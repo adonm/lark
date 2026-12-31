@@ -1,56 +1,22 @@
 /// Entrypoint and subcommand dispatcher for the Lark operator CLI (`lark_cli`).
 namespace lark_cli
 
-/// Parsed CLI command ready for execution.
 @derive(Eq, Show)
 pub enum CliCommand {
-    Help,
-    Status,
-    Auth,
-    AuthLogin { extra_args: Vec<str> },
-    Stations,
-    Rename { station: str, name: str },
-    WeatherGet,
-    WeatherSet { location: str },
-    Pair,
-    TerminalsList,
-    TerminalsAttach { terminal: str, station: str },
-    TerminalsDelete { terminal: str },
-    Say { station: str, text: str },
-    Ask { station: str, text: str },
-    Intercom { to: str, text: str },
-    MemoryList { station: str },
-    MemoryPut { scope: str, key: str, value: str, op: str },
-    MemoryDelete { scope: str, key: str },
-    TimersList { station: str },
-    TimersAdd { station: str, seconds: u64, label: str },
-    TimersCancel { id: str },
-    ModelsGet,
-    ModelsSet { primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool },
-    Owner { station: str, name: str },
-    HouseholdVoice { voice: str },
-    StationVoice { station: str, voice: str },
+    Help, Status, Auth, AuthLogin { extra_args: Vec<str> }, Stations,
+    Rename { station: str, name: str }, WeatherGet, WeatherSet { location: str }, Pair,
+    TerminalsList, TerminalsAttach { terminal: str, station: str }, TerminalsDelete { terminal: str },
+    Say { station: str, text: str }, Ask { station: str, text: str }, Intercom { to: str, text: str },
+    MemoryList { station: str }, MemoryPut { scope: str, key: str, value: str, op: str }, MemoryDelete { scope: str, key: str },
+    TimersList { station: str }, TimersAdd { station: str, seconds: u64, label: str }, TimersCancel { id: str },
+    ModelsGet, ModelsSet { primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool },
+    Owner { station: str, name: str }, HouseholdVoice { voice: str }, StationVoice { station: str, voice: str },
     Volume { terminal: str, level: u64 },
-    OtaInspect { path: str },
-    OtaVerify { host: str, board: str, before_slot: str, version: str },
+    OtaInspect { path: str }, OtaVerify { host: str, board: str, before_slot: str, version: str },
     OtaPush { bin_path: str, targets: Vec<str> },
-    FwBlood,
-    FwBuild { force: bool },
-    FwFlash { port: Option<str> },
-    FwMonitor { port: Option<str> }
-    FwBench,
-    Check { scope: CheckScope, fast_ref: str },
-    HooksInstall,
-    HostEnv { path: str },
-    HostUnits { repo: str, data_home: str, larkd_bin: str, units_dir: str, env_file: str },
-    Setup { models_only: bool },
-    Deploy,
-    CheckDiagrams { dir: str },
-    CheckRepo { dir: str, mode: RepoCheckMode },
-    Eval,
-    PuckRender { dir: str },
-    AbiGen { out_path: str },
-    Tui,
+    FwBlood, FwBuild { force: bool }, FwFlash { port: Option<str> }, FwMonitor { port: Option<str> },
+    Check { scope: CheckScope, fast_ref: str }, HooksInstall, Setup { models_only: bool }, Deploy,
+    CheckDiagrams { dir: str }, CheckRepo { dir: str, mode: RepoCheckMode },
 }
 
 priv fn join_args(args: [str], start: u64) -> str {
@@ -63,493 +29,235 @@ priv fn join_args(args: [str], start: u64) -> str {
 }
 
 priv fn parse_u64_arg(raw: str, name: str) -> u64 fails { CliError } {
-    try {
-        std.num.parse_u64(raw)?
-    } catch {
+    try { std.num.parse_u64(raw)? } catch {
         std.Malformed { .. } => fail CliError.Usage { msg: "$name must be a non-negative integer" },
         std.Overflow { .. } => fail CliError.Usage { msg: "$name is out of range" },
     }
 }
 
-priv fn parse_models_set_flags(args: [str], usage: str) -> CliCommand fails { CliError } {
-    let primary: Option<str> = .None
-    let fallback: Option<str> = .None
-    let deep: Option<str> = .None
-    let i: u64 = 2u64
-    while i < args.len() {
-        if i + 1u64 >= args.len() {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        let flag: str = args[i]
-        let val: str = args[i + 1u64].clone()
-        if flag == "--primary" {
-            primary = .Some(val)
-        } else if flag == "--fallback" {
-            fallback = .Some(val)
-        } else if flag == "--deep" {
-            deep = .Some(val)
-        } else {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        i += 2u64
-    }
-    if primary is .None && fallback is .None && deep is .None {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    CliCommand.ModelsSet { primary, fallback, deep, reset: false }
+priv fn parse_target_text(args: [str], usage: str) -> (str, str) fails { CliError } {
+    if args.len() < 3u64 { fail CliError.Usage { msg: usage.clone() } }
+    let text = join_args(args, 2u64)
+    if text.is_empty() { fail CliError.Usage { msg: usage.clone() } }
+    (args[1].clone(), text)
+}
+
+priv fn parse_opt_port(args: [str], usage: str) -> Option<str> fails { CliError } {
+    if args.len() == 2u64 { return .None }
+    if args.len() == 3u64 && !args[2].starts_with("-") { return .Some(args[2].clone()) }
+    fail CliError.Usage { msg: usage.clone() }
 }
 
 priv fn parse_models_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark models [get | set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]"
-    if args.len() <= 1u64 {
-        return CliCommand.ModelsGet
-    }
-    let sub: str = args[1]
-    if sub == "get" && args.len() == 2u64 {
-        return CliCommand.ModelsGet
-    }
-    if sub == "reset" && args.len() == 2u64 {
-        return CliCommand.ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }
-    }
-    if sub != "set" {
-        fail CliError.Usage { msg: usage.clone() }
-    }
+    let usage = "Usage: lark models [get | set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]"
+    if args.len() <= 1u64 || (args[1] == "get" && args.len() == 2u64) { return .ModelsGet }
+    if args[1] == "reset" && args.len() == 2u64 { return .ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true } }
+    if args[1] != "set" { fail CliError.Usage { msg: usage.clone() } }
     if args.len() == 4u64 && (args[2] == "primary" || args[2] == "fallback" || args[2] == "deep") {
-        let role: str = args[2]
-        let spec: str = args[3].clone()
-        return CliCommand.ModelsSet {
-            primary: if role == "primary" { .Some(spec.clone()) } else { .None },
-            fallback: if role == "fallback" { .Some(spec.clone()) } else { .None },
-            deep: if role == "deep" { .Some(spec) } else { .None },
+        let r = args[2]; let s = args[3].clone()
+        return .ModelsSet {
+            primary: if r == "primary" { .Some(s.clone()) } else { .None },
+            fallback: if r == "fallback" { .Some(s.clone()) } else { .None },
+            deep: if r == "deep" { .Some(s) } else { .None },
             reset: false,
         }
     }
-    parse_models_set_flags(args, usage)?
+    let primary: Option<str> = .None; let fallback: Option<str> = .None; let deep: Option<str> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        if i + 1u64 >= args.len() { fail CliError.Usage { msg: usage.clone() } }
+        let val = args[i + 1u64].clone()
+        match args[i] {
+            "--primary" => primary = .Some(val), "--fallback" => fallback = .Some(val), "--deep" => deep = .Some(val),
+            _ => fail CliError.Usage { msg: usage.clone() },
+        }
+        i += 2u64
+    }
+    if primary is .None && fallback is .None && deep is .None { fail CliError.Usage { msg: usage } }
+    .ModelsSet { primary, fallback, deep, reset: false }
 }
 
 priv fn parse_memory_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark notes [list [station] | set|append|remove <scope> <key> <value...> | delete <scope> <key>]"
-    if args.len() <= 1u64 {
-        return CliCommand.MemoryList { station: "" }
+    let usage = "Usage: lark notes [list [station] | set|append|remove <scope> <key> <value...> | delete <scope> <key>]"
+    if args.len() <= 1u64 { return .MemoryList { station: "" } }
+    match args[1] {
+        "list" => .MemoryList { station: if args.len() >= 3u64 { args[2].clone() } else { "" } },
+        "set" | "append" | "remove" if args.len() >= 5u64 => {
+            let value = join_args(args, 4u64)
+            if value.is_empty() { fail CliError.Usage { msg: usage } }
+            .MemoryPut { scope: args[2].clone(), key: args[3].clone(), value, op: args[1].clone() }
+        },
+        "delete" | "rm" if args.len() == 4u64 => .MemoryDelete { scope: args[2].clone(), key: args[3].clone() },
+        _ => fail CliError.Usage { msg: usage },
     }
-    let sub: str = args[1]
-    if sub == "list" {
-        let st: str = if args.len() >= 3u64 { args[2].clone() } else { "" }
-        return CliCommand.MemoryList { station: st }
-    }
-    if sub == "set" || sub == "append" || sub == "remove" {
-        if args.len() < 5u64 {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        let value: str = join_args(args, 4u64)
-        if value.is_empty() {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        return CliCommand.MemoryPut { scope: args[2].clone(), key: args[3].clone(), value, op: sub.clone() }
-    }
-    if sub == "delete" || sub == "rm" {
-        if args.len() != 4u64 {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        return CliCommand.MemoryDelete { scope: args[2].clone(), key: args[3].clone() }
-    }
-    fail CliError.Usage { msg: usage.clone() }
-}
-
-priv fn parse_timer_add_args(args: [str], usage: str) -> CliCommand fails { CliError } {
-    if args.len() < 3u64 {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    let parsed_secs: Option<u64> = try std.num.parse_u64(args[2])
-    if parsed_secs is .Some(secs) {
-        if secs == 0u64 {
-            fail CliError.Usage { msg: "seconds must be greater than 0" }
-        }
-        let label: str = if args.len() >= 4u64 { join_args(args, 3u64) } else { "" }
-        return CliCommand.TimersAdd { station: "", seconds: secs, label }
-    }
-    if args.len() < 4u64 {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    let seconds: u64 = parse_u64_arg(args[3], "seconds")?
-    if seconds == 0u64 {
-        fail CliError.Usage { msg: "seconds must be greater than 0" }
-    }
-    let label: str = if args.len() >= 5u64 { join_args(args, 4u64) } else { "" }
-    CliCommand.TimersAdd { station: args[2].clone(), seconds, label }
 }
 
 priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark timers [list [station] | add [station] <seconds> [label...] | cancel <id>]"
-    if args.len() <= 1u64 {
-        return CliCommand.TimersList { station: "" }
+    let usage = "Usage: lark timers [list [station] | add [station] <seconds> [label...] | cancel <id>]"
+    if args.len() <= 1u64 { return .TimersList { station: "" } }
+    match args[1] {
+        "list" => .TimersList { station: if args.len() >= 3u64 { args[2].clone() } else { "" } },
+        "add" if args.len() >= 3u64 => {
+            let parsed_secs: Option<u64> = try std.num.parse_u64(args[2])
+            let (station, secs, idx): (str, u64, u64) = match parsed_secs {
+                .Some(s) => ("", s, 3u64),
+                .None => {
+                    if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
+                    (args[2].clone(), parse_u64_arg(args[3], "seconds")?, 4u64)
+                },
+            }
+            if secs == 0u64 { fail CliError.Usage { msg: "seconds must be greater than 0" } }
+            .TimersAdd { station, seconds: secs, label: if args.len() > idx { join_args(args, idx) } else { "" } }
+        },
+        "cancel" | "rm" if args.len() == 3u64 || args.len() == 4u64 => .TimersCancel { id: args[args.len() - 1u64].clone() },
+        _ => fail CliError.Usage { msg: usage },
     }
-    let sub: str = args[1]
-    if sub == "list" {
-        let st: str = if args.len() >= 3u64 { args[2].clone() } else { "" }
-        return CliCommand.TimersList { station: st }
-    }
-    if sub == "add" {
-        return parse_timer_add_args(args, usage)?
-    }
-    if sub == "cancel" || sub == "rm" {
-        if args.len() == 3u64 {
-            return CliCommand.TimersCancel { id: args[2].clone() }
-        }
-        if args.len() == 4u64 {
-            return CliCommand.TimersCancel { id: args[3].clone() }
-        }
-    }
-    fail CliError.Usage { msg: usage.clone() }
-}
-
-priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
-    if args.len() <= 1u64 {
-        return CliCommand.TerminalsList
-    }
-    let sub: str = args[1]
-    if sub == "list" && args.len() == 2u64 {
-        return CliCommand.TerminalsList
-    }
-    if sub == "attach" && args.len() == 4u64 {
-        return CliCommand.TerminalsAttach { terminal: args[2].clone(), station: args[3].clone() }
-    }
-    if (sub == "rm" || sub == "remove" || sub == "delete") && args.len() == 3u64 {
-        return CliCommand.TerminalsDelete { terminal: args[2].clone() }
-    }
-    fail CliError.Usage { msg: usage }
-}
-
-priv fn parse_auth_args(args: [str]) -> CliCommand fails { CliError } {
-    if args.len() <= 1u64 || args[1] == "status" {
-        return CliCommand.Auth
-    }
-    if args[1] == "login" {
-        let extra: Vec<str> = []
-        for i in 2u64..args.len() {
-            extra.push(args[i].clone())
-        }
-        return CliCommand.AuthLogin { extra_args: move extra }
-    }
-    fail CliError.Usage { msg: "Usage: lark auth [status | login [provider]]" }
-}
-
-priv fn parse_ask_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark ask [--station <id>] <text...>"
-    if args.len() < 2u64 {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    let (station, start): (str, u64) = if args[1] == "--station" || args[1] == "-s" {
-        if args.len() < 4u64 {
-            fail CliError.Usage { msg: usage.clone() }
-        }
-        (args[2].clone(), 3u64)
-    } else {
-        ("", 1u64)
-    }
-    let text: str = join_args(args, start)
-    if text.is_empty() {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    CliCommand.Ask { station, text }
-}
-
-priv fn parse_voice_args(args: [str]) -> CliCommand fails { CliError } {
-    if args.len() == 2u64 {
-        return CliCommand.HouseholdVoice { voice: args[1].clone() }
-    }
-    if args.len() == 3u64 {
-        let v: str = if args[2] == "default" || args[2] == "clear" { "" } else { args[2].clone() }
-        return CliCommand.StationVoice { station: args[1].clone(), voice: v }
-    }
-    fail CliError.Usage { msg: "Usage: lark voice <voice> | lark voice <station> <voice|default>" }
-}
-
-priv fn parse_ota_push_args(args: [str], usage: str) -> CliCommand fails { CliError } {
-    let bin_path: str = ""
-    let targets: Vec<str> = []
-    let i: u64 = 2u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--bin" {
-            if i + 1u64 >= args.len() { fail CliError.Usage { msg: usage.clone() } }
-            bin_path = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--all" {
-            i += 1u64
-        } else if a.starts_with("-") {
-            fail CliError.Usage { msg: usage.clone() }
-        } else {
-            targets.push(a.clone())
-            i += 1u64
-        }
-    }
-    CliCommand.OtaPush { bin_path, targets }
 }
 
 priv fn parse_ota_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version> | lark ota push [--bin <firmware.bin>] [--all | <ip...>]"
-    if args.len() == 3u64 && args[1] == "inspect" {
-        return CliCommand.OtaInspect { path: args[2].clone() }
+    let usage = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version> | lark ota push [--bin <firmware.bin>] [--all | <ip...>]"
+    if args.len() < 2u64 { fail CliError.Usage { msg: usage } }
+    match args[1] {
+        "inspect" if args.len() == 3u64 => .OtaInspect { path: args[2].clone() },
+        "verify" if args.len() == 6u64 => .OtaVerify {
+            host: args[2].clone(), board: args[3].clone(), before_slot: args[4].clone(), version: args[5].clone(),
+        },
+        "push" => {
+            let bin_path: str = ""; let targets: Vec<str> = []; let i: u64 = 2u64
+            while i < args.len() {
+                if args[i] == "--bin" {
+                    if i + 1u64 >= args.len() { fail CliError.Usage { msg: usage } }
+                    bin_path = args[i + 1u64].clone(); i += 2u64
+                } else if args[i] == "--all" { i += 1u64 }
+                else if args[i].starts_with("-") { fail CliError.Usage { msg: usage } }
+                else { targets.push(args[i].clone()); i += 1u64 }
+            }
+            .OtaPush { bin_path, targets }
+        },
+        _ => fail CliError.Usage { msg: usage },
     }
-    if args.len() == 6u64 && args[1] == "verify" {
-        return CliCommand.OtaVerify {
-            host: args[2].clone(),
-            board: args[3].clone(),
-            before_slot: args[4].clone(),
-            version: args[5].clone(),
-        }
-    }
-    if args.len() >= 2u64 && args[1] == "push" {
-        return parse_ota_push_args(args, usage)?
-    }
-    fail CliError.Usage { msg: usage.clone() }
-}
-
-priv fn parse_optional_port_arg(args: [str], usage: str) -> Option<str> fails { CliError } {
-    if args.len() == 2u64 {
-        return .None
-    }
-    if args.len() == 3u64 && !args[2].starts_with("-") {
-        return .Some(args[2].clone())
-    }
-    fail CliError.Usage { msg: usage.clone() }
 }
 
 priv fn parse_fw_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark fw blood | lark fw build [--force] | lark fw bench | lark fw flash [serial-device] | lark fw monitor [serial-device]"
-    if args.len() < 2u64 {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    let sub = args[1]
-    if sub == "blood" && args.len() == 2u64 {
-        return CliCommand.FwBlood
-    }
-    if sub == "build" {
-        let force = false
-        for i in 2u64..args.len() {
-            if args[i] == "--force" {
-                force = true
-            } else if args[i] != "vocat" {
-                fail CliError.Usage { msg: usage.clone() }
+    let usage = "Usage: lark fw blood | lark fw build [--force] | lark fw flash [serial-device] | lark fw monitor [serial-device]"
+    if args.len() < 2u64 { fail CliError.Usage { msg: usage } }
+    match args[1] {
+        "blood" if args.len() == 2u64 => .FwBlood,
+        "build" => {
+            let force = false
+            for i in 2u64..args.len() {
+                if args[i] == "--force" { force = true } else if args[i] != "vocat" { fail CliError.Usage { msg: usage } }
             }
-        }
-        return CliCommand.FwBuild { force }
-    }
-    if sub == "flash" {
-        return CliCommand.FwFlash { port: parse_optional_port_arg(args, usage)? }
-    }
-    if sub == "monitor" {
-        return CliCommand.FwMonitor { port: parse_optional_port_arg(args, usage)? }
-    }
-    if sub == "bench" && args.len() == 2u64 {
-        return CliCommand.FwBench
-    }
-    fail CliError.Usage { msg: usage.clone() }
-}
-
-priv fn parse_check_scope_flag(flag: str) -> Option<CheckScope> {
-    match flag {
-        "--blood" => .Some(CheckScope.BloodOnly),
-        "--blood-lint" => .Some(CheckScope.BloodLintOnly),
-        "--bandage" => .Some(CheckScope.BandageOnly),
-        "--proto" => .Some(CheckScope.ProtoOnly),
-        "--fw" => .Some(CheckScope.FwOnly),
-        "--repo" => .Some(CheckScope.RepoOnly),
-        "--diagrams" => .Some(CheckScope.DiagramsOnly),
-        "--docs" => .Some(CheckScope.DocsOnly),
-        "--workflows" => .Some(CheckScope.WorkflowsOnly),
-        _ => .None,
+            .FwBuild { force }
+        },
+        "flash" => .FwFlash { port: parse_opt_port(args, usage)? },
+        "monitor" => .FwMonitor { port: parse_opt_port(args, usage)? },
+        _ => fail CliError.Usage { msg: usage },
     }
 }
 
 priv fn parse_check_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark check [--fast [ref] | --bandage | --blood | --fw | --repo | --diagrams | --docs | --workflows]"
-    if args.len() == 1u64 {
-        return CliCommand.Check { scope: CheckScope.Full, fast_ref: "" }
-    }
+    let usage = "Usage: lark check [--fast [ref] | --bandage | --blood | --blood-lint | --proto | --fw | --repo | --diagrams | --docs | --workflows]"
+    if args.len() == 1u64 { return .Check { scope: .Full, fast_ref: "" } }
     if args[1] == "--fast" {
-        if args.len() == 2u64 {
-            return CliCommand.Check { scope: CheckScope.Fast, fast_ref: "" }
-        }
-        if args.len() == 3u64 && !args[2].starts_with("-") {
-            return CliCommand.Check { scope: CheckScope.Fast, fast_ref: args[2].clone() }
-        }
-        fail CliError.Usage { msg: usage.clone() }
+        if args.len() == 2u64 { return .Check { scope: .Fast, fast_ref: "" } }
+        if args.len() == 3u64 && !args[2].starts_with("-") { return .Check { scope: .Fast, fast_ref: args[2].clone() } }
+        fail CliError.Usage { msg: usage }
     }
-    if args.len() == 2u64 {
-        if parse_check_scope_flag(args[1]) is .Some(scope) {
-            return CliCommand.Check { scope, fast_ref: "" }
-        }
+    if args.len() != 2u64 { fail CliError.Usage { msg: usage } }
+    let scope: CheckScope = match args[1] {
+        "--blood" => .BloodOnly, "--blood-lint" => .BloodLintOnly, "--bandage" => .BandageOnly,
+        "--proto" => .ProtoOnly, "--fw" => .FwOnly, "--repo" => .RepoOnly,
+        "--diagrams" => .DiagramsOnly, "--docs" => .DocsOnly, "--workflows" => .WorkflowsOnly,
+        _ => fail CliError.Usage { msg: usage },
     }
-    fail CliError.Usage { msg: usage.clone() }
-}
-
-priv fn parse_host_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark host env <env-file> | lark host units <repo> <data-home> <larkd-bin> <units-dir> <env-file>"
-    if args.len() == 3u64 && args[1] == "env" {
-        return CliCommand.HostEnv { path: args[2].clone() }
-    }
-    if args.len() == 7u64 && args[1] == "units" {
-        return CliCommand.HostUnits {
-            repo: args[2].clone(),
-            data_home: args[3].clone(),
-            larkd_bin: args[4].clone(),
-            units_dir: args[5].clone(),
-            env_file: args[6].clone(),
-        }
-    }
-    fail CliError.Usage { msg: usage }
-}
-
-priv fn parse_check_repo_args(args: [str]) -> CliCommand {
-    let mode: RepoCheckMode = RepoCheckMode.All
-    let dir: str = "."
-    for i in 1u64..args.len() {
-        let a = args[i]
-        if a == "--shims-only" {
-            mode = RepoCheckMode.ShimsOnly
-        } else if a == "--hygiene-only" {
-            mode = RepoCheckMode.HygieneOnly
-        } else if a == "--doc-sync-only" {
-            mode = RepoCheckMode.DocSyncOnly
-        } else {
-            dir = a.clone()
-        }
-    }
-    CliCommand.CheckRepo { dir, mode }
-}
-
-priv fn parse_deploy_or_setup_args(args: [str], is_deploy: bool) -> CliCommand fails { CliError } {
-    if args.len() == 2u64 && args[1] == "--models-only" {
-        return CliCommand.Setup { models_only: true }
-    }
-    if args.len() != 1u64 {
-        let label = if is_deploy { "deploy" } else { "setup" }
-        fail CliError.Usage { msg: "Usage: lark ${label} [--models-only]" }
-    }
-    if is_deploy { CliCommand.Deploy } else { CliCommand.Setup { models_only: false } }
-}
-
-priv fn parse_target_text_args(args: [str], usage: str) -> (str, str) fails { CliError } {
-    if args.len() < 3u64 {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    let text: str = join_args(args, 2u64)
-    if text.is_empty() {
-        fail CliError.Usage { msg: usage.clone() }
-    }
-    (args[1].clone(), text)
-}
-
-priv fn parse_volume_args(args: [str]) -> CliCommand fails { CliError } {
-    if args.len() != 3u64 {
-        fail CliError.Usage { msg: "Usage: lark volume <terminal> <0-100>" }
-    }
-    let level: u64 = parse_u64_arg(args[2], "volume")?
-    if level > 100u64 {
-        fail CliError.Usage { msg: "volume must be between 0 and 100" }
-    }
-    CliCommand.Volume { terminal: args[1].clone(), level }
-}
-
-priv fn parse_household_cli_args(cmd: str, args: [str]) -> Option<CliCommand> fails { CliError } {
-    match cmd {
-        "--help" | "-h" | "help" => .Some(CliCommand.Help),
-        "status" => .Some(CliCommand.Status),
-        "auth" => .Some(parse_auth_args(args)?),
-        "stations" | "station" => .Some(CliCommand.Stations),
-        "rename" => {
-            let (station, name) = parse_target_text_args(args, "Usage: lark rename <station> <name...>")?
-            .Some(CliCommand.Rename { station, name })
-        }
-        "weather" => {
-            let loc: str = if args.len() > 1u64 { join_args(args, 1u64) } else { "" }
-            .Some(if loc.is_empty() { CliCommand.WeatherGet } else { CliCommand.WeatherSet { location: loc } })
-        }
-        "pair" => .Some(CliCommand.Pair),
-        "terminals" | "terminal" => .Some(parse_terminals_args(args)?),
-        "tui" => .Some(CliCommand.Tui),
-        "say" => {
-            let (station, text) = parse_target_text_args(args, "Usage: lark say <station> <text...>")?
-            .Some(CliCommand.Say { station, text })
-        }
-        "ask" => .Some(parse_ask_args(args)?),
-        "intercom" => {
-            let (to, text) = parse_target_text_args(args, "Usage: lark intercom <to|all> <text...>")?
-            .Some(CliCommand.Intercom { to, text })
-        }
-        "notes" | "note" | "memory" | "memories" => .Some(parse_memory_args(args)?),
-        "timers" | "timer" => .Some(parse_timers_args(args)?),
-        "models" => .Some(parse_models_args(args)?),
-        "owner" => {
-            let (station, name) = parse_target_text_args(args, "Usage: lark owner <station> <name>")?
-            .Some(CliCommand.Owner { station, name })
-        }
-        "voice" => .Some(parse_voice_args(args)?),
-        "volume" => .Some(parse_volume_args(args)?),
-        _ => .None,
-    }
-}
-
-priv fn parse_ops_cli_args(cmd: str, args: [str]) -> Option<CliCommand> fails { CliError } {
-    match cmd {
-        "ota" => .Some(parse_ota_args(args)?),
-        "fw" | "firmware" => .Some(parse_fw_args(args)?),
-        "check" => .Some(parse_check_args(args)?),
-        "hooks" => {
-            if args.len() == 2u64 && args[1] == "install" {
-                .Some(CliCommand.HooksInstall)
-            } else {
-                fail CliError.Usage { msg: "Usage: lark hooks install" }
-            }
-        }
-        "host" => .Some(parse_host_args(args)?),
-        "deploy" => .Some(parse_deploy_or_setup_args(args, true)?),
-        "setup" => .Some(parse_deploy_or_setup_args(args, false)?),
-        "check-diagrams" => {
-            let dir: str = if args.len() >= 2u64 { args[1].clone() } else { "docs/public/diagrams" }
-            .Some(CliCommand.CheckDiagrams { dir })
-        }
-        "check-repo" => .Some(parse_check_repo_args(args)),
-        "puck-render" => {
-            let dir: str = if args.len() >= 2u64 { args[1].clone() } else { "." }
-            .Some(CliCommand.PuckRender { dir })
-        }
-        "abi-gen" => {
-            let out_path: str = if args.len() >= 2u64 { args[1].clone() } else { "" }
-            .Some(CliCommand.AbiGen { out_path })
-        }
-        "eval" => {
-            if args.len() != 1u64 {
-                fail CliError.Usage { msg: "Usage: lark eval" }
-            }
-            .Some(CliCommand.Eval)
-        }
-        _ => .None,
-    }
+    .Check { scope, fast_ref: "" }
 }
 
 /// Parses CLI arguments (excluding argv[0]) into a typed `CliCommand`.
 pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
-    if args.is_empty() {
-        return CliCommand.Help
+    if args.is_empty() { return .Help }
+    match args[0] {
+        "--help" | "-h" | "help" => .Help,
+        "status" => .Status,
+        "auth" => {
+            if args.len() <= 1u64 || args[1] == "status" { return .Auth }
+            if args[1] == "login" {
+                let extra: Vec<str> = []
+                for i in 2u64..args.len() { extra.push(args[i].clone()) }
+                return .AuthLogin { extra_args: move extra }
+            }
+            fail CliError.Usage { msg: "Usage: lark auth [status | login [provider] [--key <k>]]" }
+        },
+        "stations" | "station" => .Stations,
+        "rename" => { let (station, name) = parse_target_text(args, "Usage: lark rename <station> <name...>")?; .Rename { station, name } },
+        "weather" => {
+            let loc = if args.len() > 1u64 { join_args(args, 1u64) } else { "" }
+            if loc.is_empty() { .WeatherGet } else { .WeatherSet { location: loc } }
+        },
+        "pair" => .Pair,
+        "terminals" | "terminal" => {
+            let usage = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
+            if args.len() <= 1u64 || (args[1] == "list" && args.len() == 2u64) { .TerminalsList }
+            else if args[1] == "attach" && args.len() == 4u64 { .TerminalsAttach { terminal: args[2].clone(), station: args[3].clone() } }
+            else if (args[1] == "rm" || args[1] == "remove" || args[1] == "delete") && args.len() == 3u64 { .TerminalsDelete { terminal: args[2].clone() } }
+            else { fail CliError.Usage { msg: usage } }
+        },
+        "say" => { let (station, text) = parse_target_text(args, "Usage: lark say <station> <text...>")?; .Say { station, text } },
+        "ask" => {
+            let usage = "Usage: lark ask [--station <id>] <text...>"
+            if args.len() < 2u64 { fail CliError.Usage { msg: usage } }
+            let (station, start): (str, u64) = if args[1] == "--station" || args[1] == "-s" {
+                if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
+                (args[2].clone(), 3u64)
+            } else { ("", 1u64) }
+            let text = join_args(args, start)
+            if text.is_empty() { fail CliError.Usage { msg: usage } }
+            .Ask { station, text }
+        },
+        "intercom" => { let (to, text) = parse_target_text(args, "Usage: lark intercom <to|all> <text...>")?; .Intercom { to, text } },
+        "notes" | "note" | "memory" | "memories" => parse_memory_args(args)?,
+        "timers" | "timer" => parse_timers_args(args)?,
+        "models" => parse_models_args(args)?,
+        "owner" => { let (station, name) = parse_target_text(args, "Usage: lark owner <station> <name>")?; .Owner { station, name } },
+        "voice" => {
+            if args.len() == 2u64 { .HouseholdVoice { voice: args[1].clone() } }
+            else if args.len() == 3u64 {
+                .StationVoice { station: args[1].clone(), voice: if args[2] == "default" || args[2] == "clear" { "" } else { args[2].clone() } }
+            } else { fail CliError.Usage { msg: "Usage: lark voice <voice> | lark voice <station> <voice|default>" } }
+        },
+        "volume" => {
+            if args.len() != 3u64 { fail CliError.Usage { msg: "Usage: lark volume <terminal> <0-100>" } }
+            let level = parse_u64_arg(args[2], "volume")?
+            if level > 100u64 { fail CliError.Usage { msg: "volume must be between 0 and 100" } }
+            .Volume { terminal: args[1].clone(), level }
+        },
+        "ota" => parse_ota_args(args)?,
+        "fw" | "firmware" => parse_fw_args(args)?,
+        "check" => parse_check_args(args)?,
+        "hooks" if args.len() == 2u64 && args[1] == "install" => .HooksInstall,
+        "hooks" => fail CliError.Usage { msg: "Usage: lark hooks install" },
+        "deploy" | "setup" => {
+            if args.len() == 2u64 && args[1] == "--models-only" { .Setup { models_only: true } }
+            else if args.len() != 1u64 { fail CliError.Usage { msg: "Usage: lark ${args[0]} [--models-only]" } }
+            else if args[0] == "deploy" { .Deploy } else { .Setup { models_only: false } }
+        },
+        "check-diagrams" => .CheckDiagrams { dir: if args.len() >= 2u64 { args[1].clone() } else { "docs/public/diagrams" } },
+        "check-repo" => {
+            let mode: RepoCheckMode = .All; let dir: str = "."
+            for i in 1u64..args.len() {
+                if args[i] == "--shims-only" { mode = .ShimsOnly }
+                else if args[i] != "--hygiene-only" { dir = args[i].clone() }
+            }
+            .CheckRepo { dir, mode }
+        },
+        other => fail CliError.Usage { msg: "unknown command \"$other\" (run 'lark --help')" },
     }
-    let cmd: str = args[0]
-    if parse_household_cli_args(cmd, args)? is .Some(c) {
-        return c
-    }
-    if parse_ops_cli_args(cmd, args)? is .Some(c) {
-        return c
-    }
-    fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
 }
 
-/// Returns the formatted CLI help text.
 pub fn help_text() -> str {
-    let body: str = """
-    Lark household instrument CLI & TUI (Blood)
+    let body = """
+    Lark household instrument CLI (Blood)
 
     Usage:
       lark status                                       Show server, household, auth, models, stations, terminals
@@ -571,19 +279,13 @@ pub fn help_text() -> str {
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark ota push [--bin <fw.bin>] [--all | <ip...>]  Upload & verify firmware OTA across VoCat fleet
-      lark fw <blood|build [--force]|bench|flash|monitor> Build Xtensa Blood firmware, run QEMU bench, flash, or monitor
-      lark check [--fast [ref]|--bandage|--blood|--fw|--docs|--workflows] Run pure-Blood verification gate or diff-scoped inner loop
-      lark hooks install                                Install native git pre-commit and pre-push hooks into .git/hooks
-      lark host env <env-file>                          Create or update lark.env atomically
-      lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
-      lark setup [--models-only]                        Download verified models/binaries, build, install & restart lark.service
-      lark deploy                                       Rebuild native Blood larkd + lark, restart lark.service, verify /health
+      lark fw <blood|build [--force]|flash|monitor>     Build Xtensa Blood firmware, flash, or monitor
+      lark check [--fast [ref]|--bandage|--blood|--fw|--docs|--workflows] Run verification gate
+      lark hooks install                                Install native git pre-commit and pre-push hooks
+      lark setup [--models-only]                        Download verified models, build, install & restart lark.service
+      lark deploy                                       Rebuild larkd + lark, restart lark.service, verify /health
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
-      lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
-      lark eval                                         Run deterministic DSP, protocol, asset, and live latency eval suite
-      lark abi-gen [out.h]                              Generate C11 firmware wire ABI header via Blood pkg/abi
-      lark puck-render [repo-dir]                       Build Rev K STLs/GLB and GPU path-trace hero & exploded studio renders via Bloodshot
-      lark tui                                          Launch the interactive Blood TUI dashboard
+      lark check-repo [--shims-only] [dir]              Verify repo hygiene and shim bans
       lark --help | -h                                  Show this help
     """
     "$body\n"
@@ -592,359 +294,201 @@ pub fn help_text() -> str {
 // ---- Output formatting ----------------------------------------------------
 
 priv fn format_station_line(s: StationInfo) -> str {
-    let out: str = "${s.id}\t${s.name}"
-    if !s.owner_name.is_empty() {
-        out.push("\towner=${s.owner_name}")
-    }
-    let eff_voice: str = if !s.effective_voice.is_empty() { s.effective_voice } else { s.voice }
-    if !eff_voice.is_empty() {
-        out.push("\tvoice=$eff_voice")
-    }
+    let out = "${s.id}\t${s.name}"
+    if !s.owner_name.is_empty() { out.push("\towner=${s.owner_name}") }
+    let eff = if !s.effective_voice.is_empty() { s.effective_voice } else { s.voice }
+    if !eff.is_empty() { out.push("\tvoice=$eff") }
     out.push("\tonline=${s.online}\tstate=${s.live_state}")
-    if !s.terminal_id.is_empty() {
-        out.push("\tterm=${s.terminal_id}")
-    }
+    if !s.terminal_id.is_empty() { out.push("\tterm=${s.terminal_id}") }
     out
 }
 
 priv fn format_terminal_line(t: TerminalInfo) -> str {
-    let out: str = "${t.id}\tstation=${t.station_id}\tonline=${t.online}"
-    if !t.ip.is_empty() {
-        out.push("\tip=${t.ip}")
-    }
-    if !t.firmware.is_empty() {
-        out.push("\tfw=${t.firmware}")
-    }
+    let out = "${t.id}\tstation=${t.station_id}\tonline=${t.online}"
+    if !t.ip.is_empty() { out.push("\tip=${t.ip}") }
+    if !t.firmware.is_empty() { out.push("\tfw=${t.firmware}") }
     out
 }
 
-/// Formats a `StatusSummary` for `lark status`.
 pub fn format_status(summary: StatusSummary) -> str {
-    let out: str = ""
-    let h: HealthInfo = summary.health
-    out.push("Server: ok=${h.ok} opencode=${h.opencode} stt=${h.stt} tts=${h.tts} deltachat=${h.deltachat}\n")
-    let hh: HouseholdInfo = summary.household
+    let h = summary.health; let hh = summary.household
+    let out = "Server: ok=${h.ok} opencode=${h.opencode} stt=${h.stt} tts=${h.tts} deltachat=${h.deltachat}\n"
     out.push("Household: voice=${hh.voice}")
     if !hh.weather_location.is_empty() {
         out.push(" weather=${hh.weather_location}")
-        if !hh.weather_line.is_empty() {
-            out.push(" (${hh.weather_line})")
-        }
+        let wl = hh.weather_line()
+        if !wl.is_empty() { out.push(" ($wl)") }
     }
-    if !hh.dc_address.is_empty() {
-        out.push(" dc=${hh.dc_address}")
-    }
+    if !hh.dc_address.is_empty() { out.push(" dc=${hh.dc_address}") }
     out.push("\n")
     if !h.models.is_empty() {
+        let names: Vec<str> = []
+        h.models.for_each { k, _v => names.push(k.clone()) }
+        names.sort()
         out.push("Models:")
-        for i in 0u64..h.models.len() {
-            out.push(" ${h.models[i].name}=${h.models[i].state}")
-        }
+        for name in names { if h.models.lookup(name) is .Some(ms) { out.push(" ${name}=${ms.state}") } }
         out.push("\n")
     }
     if !summary.auth.providers.is_empty() {
         out.push("Auth:")
-        for i in 0u64..summary.auth.providers.len() {
-            let p: AuthProviderInfo = summary.auth.providers[i]
-            out.push(" ${p.provider}=${p.state}")
-        }
+        for p in summary.auth.providers { out.push(" ${p.provider}=${p.state}") }
         out.push("\n")
     }
     out.push("Stations (${summary.stations.len()}):\n")
-    for i in 0u64..summary.stations.len() {
-        out.push(format_station_line(summary.stations[i]))
-        out.push("\n")
-    }
+    for s in summary.stations { out.push("${format_station_line(s)}\n") }
     out.push("Terminals (${summary.terminals.len()}):\n")
-    for i in 0u64..summary.terminals.len() {
-        out.push(format_terminal_line(summary.terminals[i]))
-        out.push("\n")
-    }
+    for t in summary.terminals { out.push("${format_terminal_line(t)}\n") }
     out
 }
 
 priv fn format_models(m: ModelsInfo, show_overrides: bool) -> str {
-    let p_mark: str = if show_overrides && m.override_primary { " (override)" } else { "" }
-    let f_mark: str = if show_overrides && m.override_fallback { " (override)" } else { "" }
-    let d_mark: str = if show_overrides && m.override_deep { " (override)" } else { "" }
-    "primary\t${m.primary}$p_mark\nfallback\t${m.fallback}$f_mark\ndeep\t${m.deep}$d_mark\n"
+    let pm = if show_overrides && m.overrides.primary is .Some(_) { " (override)" } else { "" }
+    let fm = if show_overrides && m.overrides.fallback is .Some(_) { " (override)" } else { "" }
+    let dm = if show_overrides && m.overrides.deep is .Some(_) { " (override)" } else { "" }
+    "primary\t${m.primary}$pm\nfallback\t${m.fallback}$fm\ndeep\t${m.deep}$dm\n"
 }
 
-/// Formats non-secret LLM provider authentication health for `lark auth`.
 pub fn format_auth(info: AuthInfo) -> str {
-    let out: str = "Auth: ok=${info.ok}\n"
-    for i in 0u64..info.providers.len() {
-        let p: AuthProviderInfo = info.providers[i]
+    let out = "Auth: ok=${info.ok}\n"
+    for p in info.providers {
         out.push("  ${p.provider}\t${p.state}\t${p.kind}")
-        if p.has_ttl {
-            if p.ttl_minutes >= 1440i64 {
-                out.push("\tttl=${p.ttl_minutes / 1440i64}d")
-            } else if p.ttl_minutes >= 60i64 {
-                out.push("\tttl=${p.ttl_minutes / 60i64}h")
-            } else if p.ttl_minutes > 0i64 {
-                out.push("\tttl=${p.ttl_minutes}m")
-            } else {
-                out.push("\tttl=expired")
-            }
+        if p.ttl_minutes is .Some(mins) {
+            if mins >= 1440i64 { out.push("\tttl=${mins / 1440i64}d") }
+            else if mins >= 60i64 { out.push("\tttl=${mins / 60i64}h") }
+            else if mins > 0i64 { out.push("\tttl=${mins}m") }
+            else { out.push("\tttl=expired") }
         }
-        if p.can_refresh {
-            out.push("\tauto-refresh")
-        }
+        if p.can_refresh { out.push("\tauto-refresh") }
         out.push("\n")
     }
-    if !info.ok {
-        out.push("Run `lark auth login` to refresh credentials (larkd hot-reloads automatically).\n")
-    }
+    if !info.ok { out.push("Run `lark auth login` to refresh credentials (larkd hot-reloads automatically).\n") }
     out
 }
 
-/// Formats `lark pair` output including a scannable UTF-8 half-block terminal QR code via `adonm/blood-qr`.
 pub fn format_pair_output(p: PairInfo) -> str {
-    let out: str = ""
-    if !p.address.is_empty() {
-        out.push("Address: ${p.address}\n")
-    }
+    let out = if !p.address.is_empty() { "Address: ${p.address}\n" } else { "" }
     out.push("QR: ${p.qr}\n")
     if !p.qr.trim().is_empty() {
         if qr.encode_str(p.qr.trim()) is .Some(m) {
-            out.push("\n")
-            out.push(m.to_terminal())
-            if !out.ends_with("\n") {
-                out.push("\n")
-            }
+            out.push("\n${m.to_terminal()}")
+            if !out.ends_with("\n") { out.push("\n") }
         }
     }
     out
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
-    try {
-        std.sys.Stdio.write_out(text)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" },
-    }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" } }
 }
 
-priv fn format_stations_list(list: [StationInfo]) -> str {
-    let out: str = ""
-    for i in 0u64..list.len() {
-        out.push(format_station_line(list[i]))
-        out.push("\n")
-    }
-    out
-}
+// ---- Command dispatch & binary entry point --------------------------------
 
-priv fn format_terminals_list(list: [TerminalInfo]) -> str {
-    let out: str = ""
-    for i in 0u64..list.len() {
-        out.push(format_terminal_line(list[i]))
-        out.push("\n")
-    }
-    out
-}
-
-priv fn format_memories_list(items: [MemoryItem]) -> str {
-    let out: str = ""
-    for i in 0u64..items.len() {
-        let m: MemoryItem = items[i]
-        let by: str = if m.updated_by.is_empty() { "" } else { "\tby=${m.updated_by}" }
-        out.push("${m.scope}\t${m.key}\t${m.value}$by\n")
-    }
-    out
-}
-
-priv fn format_timers_list(items: [TimerItem]) -> str {
-    let out: str = ""
-    for i in 0u64..items.len() {
-        let t: TimerItem = items[i]
-        out.push("${t.id}\t${t.station_id}\t${t.label}\t${t.fire_at}\n")
-    }
-    out
-}
-
-priv fn dispatch_ops_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } fails { CliError } {
+pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } fails { CliError } {
     match cmd {
-        CliCommand.OtaInspect { path } => {
-            let img: Vec<u8> = try {
-                std.sys.Fs.read(path)?
-            } catch {
-                std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $path" },
+        .Help => write_stdout(help_text())?,
+        .Status => write_stdout(format_status(client.get_status()?))?,
+        .Auth => write_stdout(format_auth(client.get_auth()?))?,
+        .AuthLogin { extra_args } => write_stdout(run_auth_login(client, extra_args)?)?,
+        .Stations => {
+            let out: str = ""
+            for s in client.list_stations()? { out.push("${format_station_line(s)}\n") }
+            write_stdout(out)?
+        },
+        .Rename { station, name } => { let u = client.rename_station(station, name)?; write_stdout("Renamed ${u.id} -> ${u.name}\n")? },
+        .WeatherGet => {
+            let hh = client.get_household()?; let wl = hh.weather_line()
+            write_stdout("${hh.weather_location}: ${if wl.is_empty() { "unavailable" } else { wl }} (${hh.weather_lat}, ${hh.weather_lon})\n")?
+        },
+        .WeatherSet { location } => {
+            let hh = client.set_household(.None, .Some(location.clone()))?; let wl = hh.weather_line()
+            write_stdout("Weather location set to ${hh.weather_location} (${hh.weather_lat}, ${hh.weather_lon}): ${if wl.is_empty() { "pending" } else { wl }}\n")?
+        },
+        .Pair => write_stdout(format_pair_output(client.get_pair_qr()?))?,
+        .TerminalsList => {
+            let out: str = ""
+            for t in client.list_terminals()? { out.push("${format_terminal_line(t)}\n") }
+            write_stdout(out)?
+        },
+        .TerminalsAttach { terminal, station } => { let u = client.attach_terminal(terminal, station)?; write_stdout("Attached ${u.id} -> ${u.station_id}\n")? },
+        .TerminalsDelete { terminal } => write_stdout("${client.delete_terminal(terminal)?.message}\n")?,
+        .Say { station, text } => write_stdout("${client.say(station, text)?.message}\n")?,
+        .Ask { station, text } => write_stdout("${client.ask(station, text)?.best_reply()}\n")?,
+        .Intercom { to, text } => {
+            let r = client.intercom(to, text)?
+            write_stdout("Intercom sent to ${r.target_label} (${r.count} ${if r.count == 1 { "device" } else { "devices" }})\n")?
+        },
+        .MemoryList { station } => {
+            let out: str = ""
+            for m in client.list_memories(station)? {
+                let by = if m.updated_by.is_empty() { "" } else { "\tby=${m.updated_by}" }
+                out.push("${m.scope}\t${m.key}\t${m.display_value()}$by\n")
             }
-            let ver: str = esp_image_version(img.view_of())?
-            write_stdout("$ver\n")?
+            write_stdout(out)?
         },
-        CliCommand.OtaVerify { host, board, before_slot, version } => {
-            let st: DeviceOtaStatus = fetch_device_ota_status(host, 5_000)?
-            if !ota_confirmed(st, board, before_slot, version) {
-                fail CliError.Firmware { msg: "device at $host did not confirm $board $version on alternate slot" }
-            }
-            write_stdout("OTA confirmed: ${st.board} ${st.firmware} on ${st.running_partition}\n")?
-        },
-        CliCommand.OtaPush { bin_path, targets } => write_stdout(run_ota_push(client.config.token, bin_path, targets)?)?,
-        CliCommand.FwBlood => write_stdout(run_fw_blood()?)?,
-        CliCommand.FwBuild { force } => write_stdout(run_fw_build(force)?)?,
-        CliCommand.FwFlash { port } => write_stdout(run_fw_flash(port)?)?,
-        CliCommand.FwMonitor { port } => {
-            let out = run_fw_monitor(port)?
-            if !out.is_empty() { write_stdout(out)? }
-        },
-        CliCommand.FwBench => write_stdout(run_fw_bench()?)?,
-        CliCommand.Check { scope, fast_ref } => write_stdout(run_check(scope, fast_ref)?)?,
-        CliCommand.HooksInstall => write_stdout(run_hooks_install()?)?,
-        CliCommand.HostEnv { path } => {
-            let _ = write_env_file(path)?
-        },
-        CliCommand.HostUnits { repo, data_home, larkd_bin, units_dir, env_file } => {
-            let _ = render_systemd_unit(SystemdUnitSpec {
-                repo: repo.clone(),
-                data_home: data_home.clone(),
-                larkd_bin: larkd_bin.clone(),
-                units_dir: units_dir.clone(),
-                env_file: env_file.clone(),
-            })?
-        },
-        CliCommand.Setup { models_only } => write_stdout(run_host_deploy(models_only)?)?,
-        CliCommand.Deploy => write_stdout(run_host_deploy(false)?)?,
-        CliCommand.CheckDiagrams { dir } => {
-            let count: u64 = check_svg_diagrams(dir)?
-            write_stdout("PASS diagrams ($count SVGs)\n")?
-        },
-        CliCommand.CheckRepo { dir, mode } => write_stdout(run_repo_checks(dir, mode)?)?,
-        CliCommand.Eval => write_stdout(run_eval(client)?)?,
-        CliCommand.AbiGen { out_path } => write_stdout(run_abi_gen(out_path)?)?,
-        _ => (),
-    }
-}
-
-/// Executes a non-TUI `CliCommand` against `client` and writes formatted output to stdout.
-pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } fails { CliError } {
-    match cmd {
-        CliCommand.Help => write_stdout(help_text())?,
-        CliCommand.Status => write_stdout(format_status(client.get_status()?))?,
-        CliCommand.Auth => write_stdout(format_auth(client.get_auth()?))?,
-        CliCommand.AuthLogin { extra_args } => write_stdout(run_auth_login(client, extra_args)?)?,
-        CliCommand.Stations => write_stdout(format_stations_list(client.list_stations()?.view_of()))?,
-        CliCommand.Rename { station, name } => {
-            let updated: StationInfo = client.rename_station(station, name)?
-            write_stdout("Renamed ${updated.id} -> ${updated.name}\n")?
-        },
-        CliCommand.WeatherGet => {
-            let hh: HouseholdInfo = client.get_household()?
-            let wx: str = if hh.weather_line.is_empty() { "unavailable" } else { hh.weather_line }
-            write_stdout("${hh.weather_location}: $wx (${hh.weather_lat}, ${hh.weather_lon})\n")?
-        },
-        CliCommand.WeatherSet { location } => {
-            let hh: HouseholdInfo = client.set_household(.None, .Some(location.clone()))?
-            let wx: str = if hh.weather_line.is_empty() { "pending" } else { hh.weather_line }
-            write_stdout("Weather location set to ${hh.weather_location} (${hh.weather_lat}, ${hh.weather_lon}): $wx\n")?
-        },
-        CliCommand.Pair => write_stdout(format_pair_output(client.get_pair_qr()?))?,
-        CliCommand.TerminalsList => write_stdout(format_terminals_list(client.list_terminals()?.view_of()))?,
-        CliCommand.TerminalsAttach { terminal, station } => {
-            let updated: TerminalInfo = client.attach_terminal(terminal, station)?
-            write_stdout("Attached ${updated.id} -> ${updated.station_id}\n")?
-        },
-        CliCommand.TerminalsDelete { terminal } => write_stdout("${client.delete_terminal(terminal)?.message}\n")?,
-        CliCommand.Say { station, text } => write_stdout("${client.say(station, text)?.message}\n")?,
-        CliCommand.Ask { station, text } => write_stdout("${client.ask(station, text)?.reply}\n")?,
-        CliCommand.Intercom { to, text } => {
-            let res: IntercomResult = client.intercom(to, text)?
-            let plural: str = if res.count == 1 { "device" } else { "devices" }
-            write_stdout("Intercom sent to ${res.target_label} (${res.count} $plural)\n")?
-        },
-        CliCommand.MemoryList { station } => write_stdout(format_memories_list(client.list_memories(station)?.view_of()))?,
-        CliCommand.MemoryPut { scope, key, value, op } => {
-            let ack: ActionAck = client.put_memory(MemoryPutRequest {
-                scope: scope.clone(),
-                key: key.clone(),
-                value: value.clone(),
-                op: op.clone(),
-            })?
+        .MemoryPut { scope, key, value, op } => {
+            let ack = client.put_memory(MemoryPutRequest { scope: scope.clone(), key: key.clone(), value: value.clone(), op: op.clone() })?
             write_stdout("${ack.message}\n")?
         },
-        CliCommand.MemoryDelete { scope, key } => write_stdout("${client.delete_memory(scope, key)?.message}\n")?,
-        CliCommand.TimersList { station } => write_stdout(format_timers_list(client.list_timers(station)?.view_of()))?,
-        CliCommand.TimersAdd { station, seconds, label } => {
-            let created: TimerItem = client.add_timer(station, seconds, label)?
-            write_stdout("Added timer ${created.id} (${created.station_id}) ${created.label}\n")?
+        .MemoryDelete { scope, key } => write_stdout("${client.delete_memory(scope, key)?.message}\n")?,
+        .TimersList { station } => {
+            let out: str = ""
+            for t in client.list_timers(station)? { out.push("${t.id}\t${t.station_id}\t${t.label}\t${t.fire_at}\n") }
+            write_stdout(out)?
         },
-        CliCommand.TimersCancel { id } => write_stdout("${client.cancel_timer(id)?.message}\n")?,
-        CliCommand.ModelsGet => write_stdout(format_models(client.get_models()?, true))?,
-        CliCommand.ModelsSet { primary, fallback, deep, reset } => {
-            let changed_deep: bool = deep is .Some(_)
-            let m: ModelsInfo = client.set_models(primary, fallback, deep, reset)?
-            write_stdout(format_models(m, false))?
-            if changed_deep {
-                write_stdout("Note: primary and fallback apply immediately; restart lark.service for deep subagent changes.\n")?
-            }
+        .TimersAdd { station, seconds, label } => { let c = client.add_timer(station, seconds, label)?; write_stdout("Added timer ${c.id} (${c.station_id}) ${c.label}\n")? },
+        .TimersCancel { id } => write_stdout("${client.cancel_timer(id)?.message}\n")?,
+        .ModelsGet => write_stdout(format_models(client.get_models()?, true))?,
+        .ModelsSet { primary, fallback, deep, reset } => {
+            let changed_deep = deep is .Some(_)
+            write_stdout(format_models(client.set_models(primary, fallback, deep, reset)?, false))?
+            if changed_deep { write_stdout("Note: primary and fallback apply immediately; restart lark.service for deep subagent changes.\n")? }
         },
-        CliCommand.Owner { station, name } => {
-            let updated: StationInfo = client.set_owner(station, name)?
-            write_stdout("Updated ${updated.id} (${updated.name}) owner=${updated.owner_name}\n")?
+        .Owner { station, name } => { let u = client.set_owner(station, name)?; write_stdout("Updated ${u.id} (${u.name}) owner=${u.owner_name}\n")? },
+        .HouseholdVoice { voice } => { let hh = client.set_household(.Some(voice.clone()), .None)?; write_stdout("Updated household default voice=${hh.voice}\n")? },
+        .StationVoice { station, voice } => {
+            let u = client.set_station_voice(station, voice)?
+            write_stdout("Updated ${u.id} (${u.name}) voice=${if !u.effective_voice.is_empty() { u.effective_voice } else { u.voice }}\n")?
         },
-        CliCommand.HouseholdVoice { voice } => {
-            let hh: HouseholdInfo = client.set_household(.Some(voice.clone()), .None)?
-            write_stdout("Updated household default voice=${hh.voice}\n")?
+        .Volume { terminal, level } => { let u = client.set_volume(terminal, level)?; write_stdout("Updated ${u.id} volume=${u.volume}\n")? },
+        .OtaInspect { path } => {
+            let img = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $path" } }
+            write_stdout("${esp_image_version(img.view_of())?}\n")?
         },
-        CliCommand.StationVoice { station, voice } => {
-            let updated: StationInfo = client.set_station_voice(station, voice)?
-            let eff: str = if !updated.effective_voice.is_empty() { updated.effective_voice } else { updated.voice }
-            write_stdout("Updated ${updated.id} (${updated.name}) voice=$eff\n")?
+        .OtaVerify { host, board, before_slot, version } => {
+            let st = fetch_device_ota_status(host, 5_000)?
+            if !ota_confirmed(st, board, before_slot, version) { fail CliError.Firmware { msg: "device at $host did not confirm $board $version on alternate slot" } }
+            write_stdout("OTA confirmed: ${st.board} ${st.firmware} on ${st.running_partition}\n")?
         },
-        CliCommand.Volume { terminal, level } => {
-            let updated: TerminalInfo = client.set_volume(terminal, level)?
-            write_stdout("Updated ${updated.id} volume=${updated.volume}\n")?
-        },
-        other => dispatch_ops_command(client, other)?,
+        .OtaPush { bin_path, targets } => write_stdout(run_ota_push(client.config.token, bin_path, targets)?)?,
+        .FwBlood => write_stdout(run_fw_blood()?)?,
+        .FwBuild { force } => write_stdout(run_fw_build(force)?)?,
+        .FwFlash { port } => write_stdout(run_fw_flash(port)?)?,
+        .FwMonitor { port } => { let out = run_fw_monitor(port)?; if !out.is_empty() { write_stdout(out)? } },
+        .Check { scope, fast_ref } => write_stdout(run_check(scope, fast_ref)?)?,
+        .HooksInstall => write_stdout(run_hooks_install()?)?,
+        .Setup { models_only } => write_stdout(run_host_deploy(models_only)?)?,
+        .Deploy => write_stdout(run_host_deploy(false)?)?,
+        .CheckDiagrams { dir } => write_stdout("PASS diagrams (${check_svg_diagrams(dir)?} SVGs)\n")?,
+        .CheckRepo { dir, mode } => write_stdout(run_repo_checks(dir, mode)?)?,
     }
 }
 
-/// Binary entry point for `lark`.
-pub fn main() -> u8 needs { std.sys.Host } {
-    let args: Vec<str> = std.os.args()
-    let cmd: CliCommand = try {
-        parse_cli_args(args.view_of())?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("lark: ${err.message()}")
-            return 1u8
-        },
-    }
-    if cmd is CliCommand.Help {
-        if (try std.sys.Stdio.write_out(help_text())) is .Err(_) {
-            return 1u8
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = try { parse_cli_args(args.view_of())? } catch {
+            err => { std.sys.Stdio.eprintln("lark: ${err.message()}"); return 1u8 },
         }
-        return if args.is_empty() { 1u8 } else { 0u8 }
-    }
-    let client: LarkClient = LarkClient.from_env()
-    provide {
-        tls.Unaudited,
-        http.DnsLookup,
-        http.ClientFetch(loopback_fetch_config()),
-    } {
-        if cmd is CliCommand.Tui {
-            return run_tui_app(client)
+        if cmd is .Help {
+            if (try std.sys.Stdio.write_out(help_text())) is .Err(_) { return 1u8 }
+            return if args.is_empty() { 1u8 } else { 0u8 }
         }
-        if cmd is CliCommand.PuckRender { dir } {
-            return try {
-                let out = run_puck_render(dir)?
-                write_stdout(out)?
-                0u8
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("lark: ${err.message()}")
-                    1u8
-                },
+        let client = LarkClient.from_env()
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(loopback_fetch_config()) } {
+            try { dispatch_cli_command(client, cmd)?; 0u8 } catch {
+                err => { std.sys.Stdio.eprintln("lark: ${err.message()}"); 1u8 },
             }
-        }
-        try {
-            dispatch_cli_command(client, cmd)?
-            0u8
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("lark: ${err.message()}")
-                1u8
-            },
         }
     }
 }

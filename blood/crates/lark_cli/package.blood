@@ -1,22 +1,13 @@
 Package {
     name: "lark_cli"
     entry: "lark_cli.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
-        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
-        Dep { name: "ui.tokens", source: .Blood }
-        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
-        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/audio_dsp" }, caps: [] }
-        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "xml", source: .Blood }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.1" } }
-        Dep { name: "image", source: .Blood, caps: [] }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
-        Dep { name: "abi", source: .Blood, caps: [] }
     ]
 }

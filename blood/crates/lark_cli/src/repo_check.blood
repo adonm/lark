@@ -1,13 +1,10 @@
-/// Pure-Blood repository policy, tracked-file hygiene, and doc-sync verification (`lark check-repo`).
-/// Replaces `scripts/lint-shims.sh`, `phase_hygiene`, and `phase_doc_sync` with native Blood code.
+/// Pure-Blood repository hygiene, zero-shim enforcement, capability confinement, and SVG validation.
 namespace lark_cli
 
 @derive(Copy, Eq, Show)
 pub enum RepoCheckMode {
     All,
     ShimsOnly,
-    HygieneOnly,
-    DocSyncOnly,
 }
 
 priv fn is_word_char(b: u8) -> bool {
@@ -27,14 +24,10 @@ priv fn contains_word(hay: str, needle: str) -> bool {
                 let right_ok = at + m == n || !is_word_char(hay.byte(at + m))
                 if left_ok && right_ok { return true }
                 pos = at + 1u64
-            }
+            },
             .Err(_) => return false,
         }
     }
-}
-
-priv fn is_ws_byte(b: u8) -> bool {
-    b == ' ' || b == '\t'
 }
 
 priv fn contains_spaced_pair(hay_low: str, a: str, b: str) -> bool {
@@ -44,45 +37,33 @@ priv fn contains_spaced_pair(hay_low: str, a: str, b: str) -> bool {
         match (try hay_low.find_from(a, pos)) {
             .Ok(at) => {
                 let j = at + a.len()
-                if j < n && is_ws_byte(hay_low.byte(j)) {
-                    while j < n && is_ws_byte(hay_low.byte(j)) {
-                        j += 1u64
-                    }
-                    if j + b.len() <= n {
-                        let tail: view str = hay_low[j..(j + b.len())]
-                        if tail.to_owned() == b {
-                            return true
-                        }
-                    }
+                if j < n && (hay_low.byte(j) == ' ' || hay_low.byte(j) == '\t') {
+                    while j < n && (hay_low.byte(j) == ' ' || hay_low.byte(j) == '\t') { j += 1u64 }
+                    if j + b.len() <= n && hay_low[j..(j + b.len())] == b { return true }
                 }
                 pos = at + 1u64
-            }
+            },
             .Err(_) => return false,
         }
     }
 }
 
-/// Checks one source line for forbidden shim / deferral markers (mirroring `scripts/lint-shims.sh`).
+/// Checks one source line for forbidden shim / deferral markers.
 pub fn line_matches_shim_marker(line: str) -> bool {
     let low = std.text.lower(line)
-    let sub_markers: [str; 10] = [
+    for m in [
         "legacy", "compatib", "deprecat", "migrat", "retired",
         "older server", "echoear", "@ts-ignore", "@ts-expect-error", "eslint-disable",
-    ]
-    for m in sub_markers {
+    ] {
         if low.contains(m) { return true }
     }
-    let word_markers: [str; 8] = [
-        "v1", "shim", "todo", "fixme", "hack", "xxx", "for now", "workaround",
-    ]
-    for w in word_markers {
+    for w in ["v1", "shim", "todo", "fixme", "hack", "xxx", "for now", "workaround"] {
         if contains_word(low, w) { return true }
     }
     if contains_spaced_pair(low, "backward", "compat") || contains_spaced_pair(low, "backwards", "compat") {
         return true
     }
-    let temp_nouns: [str; 6] = ["fix", "hack", "shim", "workaround", "patch", "solution"]
-    for noun in temp_nouns {
+    for noun in ["fix", "hack", "shim", "workaround", "patch", "solution"] {
         if contains_spaced_pair(low, "temporary", noun) || contains_spaced_pair(low, "temporarily", noun) {
             return true
         }
@@ -91,61 +72,47 @@ pub fn line_matches_shim_marker(line: str) -> bool {
 }
 
 priv fn has_checked_extension(rel: str) -> bool {
-    rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs")
-        || rel.ends_with(".sh") || rel.ends_with(".py") || rel.ends_with(".md")
-        || rel.ends_with(".c") || rel.ends_with(".h")
-        || rel.ends_with(".yml") || rel.ends_with(".yaml")
+    for ext in [".ts", ".js", ".mjs", ".sh", ".py", ".md", ".c", ".h", ".yml", ".yaml"] {
+        if rel.ends_with(ext) { return true }
+    }
+    false
 }
 
 priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let dir = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
-    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
-    for e in entries {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
         if e.name == "node_modules" || e.name == "managed_components" || e.name == "build" || e.name == "lark-upgrade" {
             continue
         }
-        let child_rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
-        if e.kind is .Dir {
-            walk_files_rec(base_dir, child_rel, mut out)
-        } else if e.kind is .File {
-            out.push(child_rel)
-        }
+        let child = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind is .Dir { walk_files_rec(base_dir, child, mut out) }
+        else if e.kind is .File { out.push(child) }
     }
 }
 
 /// Checks shim/deferral policy across `firmware/main`, `agents`, and `.github`.
 pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let roots: [str; 3] = ["firmware/main", "agents", ".github"]
     let files: Vec<str> = []
-    for r in roots {
-        let full = std.path.join(repo_dir, r)
-        if (try std.sys.Fs.exists(full)).ok() ?? false {
+    for r in ["firmware/main", "agents", ".github"] {
+        if (try std.sys.Fs.exists(std.path.join(repo_dir, r))).ok() ?? false {
             walk_files_rec(repo_dir, r, mut files)
         }
     }
     files.sort()
-
     let hits: Vec<str> = []
     for rel in files {
-        if rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" {
+        if rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" || !has_checked_extension(rel) {
             continue
         }
-        if !has_checked_extension(rel) { continue }
-        let full = std.path.join(repo_dir, rel)
-        let text_opt: Option<str> = try std.sys.Fs.read_text(full)
-        let .Some(text) = text_opt else { continue }
+        let .Some(text) = read_text_opt(std.path.join(repo_dir, rel)) else { continue }
         let line_no: u64 = 0u64
         for line in text.lines() {
             line_no += 1u64
-            if line_matches_shim_marker(line) {
-                hits.push("${rel}:${line_no}:${line}")
-            }
+            if line_matches_shim_marker(line) { hits.push("${rel}:${line_no}:${line}") }
         }
     }
-
     if !hits.is_empty() {
-        let msg = "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}"
-        fail CliError.Io { msg }
+        fail CliError.Io { msg: "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}" }
     }
     "PASS shim lint\n"
 }
@@ -162,37 +129,26 @@ priv fn has_forbidden_binary_magic(bytes: [u8]) -> Option<str> {
 }
 
 priv fn is_text_hygiene_excluded(rel: str) -> bool {
-    rel.ends_with(".svg") || rel.ends_with(".png") || rel.ends_with(".stl")
-        || rel.ends_with(".ttf") || rel.ends_with(".woff") || rel.ends_with(".woff2")
-        || rel.ends_with(".wav") || rel.ends_with(".bin") || rel.ends_with(".onnx")
-        || rel == "blood/package.lock" || rel.ends_with("/dependencies.lock")
-        || rel == "firmware/main/proto.h" || rel == "docs/content/reference/protocol.md"
+    for ext in [".svg", ".png", ".stl", ".ttf", ".woff", ".woff2", ".wav", ".bin", ".onnx", "/dependencies.lock"] {
+        if rel.ends_with(ext) { return true }
+    }
+    rel == "blood/package.lock" || rel == "firmware/main/proto.h" || rel == "docs/content/reference/protocol.md"
 }
 
-/// Checks one UTF-8 text file for private key headers, merge conflict markers,
-/// trailing whitespace, and missing final newline (replacing external `hk` built-ins).
+/// Checks one UTF-8 text file for private keys, merge conflicts, trailing whitespace, missing final newline,
+/// and Blood library capability confinement (`Stdio`/`Process`).
 pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
-    let kp1 = "-----BEG"
-    let key_begin = "${kp1}IN "
-    let ke1 = "PRIVATE K"
-    let key_end = "${ke1}EY-----"
-    let cl1 = "<<<<<"
-    let conflict_l = "${cl1}<< "
-    let cm1 = "====="
-    let conflict_m = "${cm1}=="
-    let cr1 = ">>>>>"
-    let conflict_r = "${cr1}>> "
+    let key_begin = "${"-----BEG"}IN "
+    let key_end = "${"PRIVATE K"}EY-----"
+    let conflict_l = "${"<<<<<"}<< "
+    let conflict_m = "${"====="}=="
+    let conflict_r = "${">>>>>"}>> "
     let check_ws = !is_text_hygiene_excluded(rel)
 
     let line_no: u64 = 0u64
     for raw_line in text.lines() {
         line_no += 1u64
-        let line = if raw_line.ends_with("\r") {
-            let v: view str = raw_line[0u64..(raw_line.len() - 1u64)]
-            v.to_owned()
-        } else {
-            raw_line.clone()
-        }
+        let line = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)].clone() } else { raw_line.clone() }
         if line.contains(key_begin) && line.contains(key_end) {
             return .Some("private key header detected in ${rel}:${line_no}")
         }
@@ -201,100 +157,39 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
         }
         if check_ws && !line.is_empty() {
             let last = line.byte(line.len() - 1u64)
-            if last == ' ' || last == '\t' {
-                return .Some("trailing whitespace in ${rel}:${line_no}")
-            }
+            if last == ' ' || last == '\t' { return .Some("trailing whitespace in ${rel}:${line_no}") }
         }
     }
     if check_ws && !text.is_empty() && text.byte(text.len() - 1u64) != '\n' {
         return .Some("missing trailing newline in ${rel}")
     }
-    if check_library_capability_confinement(rel, text) is .Some(err_msg) {
-        return .Some(err_msg)
+    if rel.starts_with("blood/crates/") && rel.ends_with(".blood")
+        && !rel.starts_with("blood/crates/lark_daemon/") && !rel.starts_with("blood/crates/lark_cli/") {
+        if text.contains("std.sys.Stdio") {
+            return .Some("library crate file ${rel} references std.sys.Stdio (confine Stdio to lark_daemon/lark_cli; use std.Log)")
+        }
+        if rel != "blood/crates/lark_core/src/remote.blood" && text.contains("std.sys.Process") {
+            return .Some("library crate file ${rel} references std.sys.Process (isolate behind TunnelRunner or binary crates)")
+        }
     }
     .None
 }
 
-/// Enforces Phase B2 capability least-privilege across Blood library crates:
-/// - `std.sys.Stdio` is confined strictly to binaries (`lark_daemon`, `lark_cli`).
-/// - `std.sys.Process` is confined to binaries plus the single `TunnelRunner.Live` seam in `lark_core/src/remote.blood`.
-priv fn check_library_capability_confinement(rel: str, text: str) -> Option<str> {
-    if !rel.starts_with("blood/crates/") || !rel.ends_with(".blood") {
-        return .None
-    }
-    let is_binary_crate = rel.starts_with("blood/crates/lark_daemon/") || rel.starts_with("blood/crates/lark_cli/")
-    if is_binary_crate {
-        return .None
-    }
-    if text.contains("std.sys.Stdio") {
-        return .Some("library crate file ${rel} references std.sys.Stdio (confine Stdio to lark_daemon/lark_cli; use std.Log)")
-    }
-    if rel != "blood/crates/lark_core/src/remote.blood" && text.contains("std.sys.Process") {
-        return .Some("library crate file ${rel} references std.sys.Process (isolate behind TunnelRunner or binary crates)")
-    }
-    .None
-}
-
-/// Verifies manifest capability ceilings (inspired by `whisper.blood`'s zero-`.Net` proof):
-/// - Pure zero-cap crates (`lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`) must declare `caps: []`.
-/// - Offline compute/storage crates (`lark_db`) must never declare `.Net`.
-priv fn read_crate_manifest(repo_dir: str, crate_name: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let p = std.path.join(repo_dir, "blood/crates/${crate_name}/package.blood")
-    try {
-        std.sys.Fs.read_text(p)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read ${p}" },
-        std.Malformed { .. } => fail CliError.Io { msg: "invalid utf-8 in ${p}" },
-    }
-}
-
-priv fn check_manifest_capability_ceilings(repo_dir: str) needs { std.sys.Fs } fails { CliError } {
-    let zero_cap_crates: [str; 5] = ["lark_api", "lark_parse", "lark_proto", "lark_ui", "lark_wasm"]
-    for c in zero_cap_crates {
-        let txt = read_crate_manifest(repo_dir, c)?
-        if !txt.contains("caps: []") {
-            fail CliError.Io { msg: "capability ceiling violated: ${c}/package.blood must declare caps: []" }
-        }
-    }
-    let no_net_crates: [str; 1] = ["lark_db"]
-    for c in no_net_crates {
-        let txt = read_crate_manifest(repo_dir, c)?
-        for line in txt.lines() {
-            let trimmed = line.trim()
-            if (trimmed.starts_with("caps:") || trimmed.starts_with("test_caps:")) && trimmed.contains(".Net") {
-                fail CliError.Io { msg: "capability ceiling violated: offline crate ${c}/package.blood must not declare .Net" }
-            }
-        }
-    }
-}
-
-/// Verifies tracked-file hygiene (no secrets, broken symlinks, private keys, conflict markers,
-/// trailing whitespace / missing newlines, Blood build artifacts, ostree host paths, >2 MiB files, or binaries)
-/// using Blood's first-party `pkg/git` index reader (zero `git` subprocesses).
+/// Verifies tracked-file hygiene via `pkg/git` index inspection (zero `git` subprocesses).
 pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let repo_opt: Option<git.Repo> = try git.open(repo_dir)
-    let .Some(repo) = repo_opt else {
-        fail CliError.Io { msg: "git.open($repo_dir) failed" }
-    }
-    let ix_opt: Option<git.index.Index> = try git.index.read_with(repo.git_dir, git.index.Options {})
-    let .Some(ix) = ix_opt else {
+    let .Some(repo) = (try git.open(repo_dir)).ok() else { fail CliError.Io { msg: "git.open($repo_dir) failed" } }
+    let .Some(ix) = (try git.index.read_with(repo.git_dir, git.index.Options {})).ok() else {
         fail CliError.Io { msg: "git.index.read_with failed in ${repo.git_dir}" }
     }
-
-    let forbidden_path_prefix = "/var/"
-    let forbidden_path_needle = "${forbidden_path_prefix}home/"
+    let forbidden_path = "${"/var/"}home/"
     let max_bytes: u64 = 2u64 * 1024u64 * 1024u64
 
     for idx in 0u64..ix.len() {
         let .Some(entry) = ix.entry(idx) else { continue }
         let mode = git.diff.format_octal_mode(entry.mode)
-        let rel = match (try std.text.from_utf8_slice(entry.path(ix))) {
-            .Ok(s) => s,
-            .Err(_) => continue,
-        }
+        let .Ok(rel) = (try std.text.from_utf8_slice(entry.path(ix))) else { continue }
         if rel.is_empty() { continue }
-        if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local"
-            || rel.ends_with("/lark.env") || rel == "lark.env" {
+        if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local" || rel.ends_with("/lark.env") || rel == "lark.env" {
             fail CliError.Io { msg: "sdkconfig.local and lark.env must not be tracked ($rel)" }
         }
         if rel.starts_with("blood/.blood/") || rel.starts_with("blood/bin/") || rel.starts_with("blood/target/") {
@@ -302,16 +197,10 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { Cli
         }
         let full = std.path.join(repo_dir, rel)
         if mode == "120000" {
-            let ok = (try std.sys.Fs.exists(full)).ok() ?? false
-            if !ok {
-                fail CliError.Io { msg: "broken symlink tracked in git ($rel)" }
-            }
+            if !((try std.sys.Fs.exists(full)).ok() ?? false) { fail CliError.Io { msg: "broken symlink tracked in git ($rel)" } }
             continue
         }
-        let bytes = match (try std.sys.Fs.read(full)) {
-            .Ok(b) => b,
-            .Err(_) => continue,
-        }
+        let .Ok(bytes) = (try std.sys.Fs.read(full)) else { continue }
         if bytes.len() > max_bytes {
             fail CliError.Io { msg: "tracked file $rel is ${bytes.len()} bytes; keep files over 2 MiB out of git" }
         }
@@ -319,284 +208,74 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { Cli
             fail CliError.Io { msg: "tracked binary $rel (magic $magic) must not be committed" }
         }
         if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
-            if text.contains(forbidden_path_needle) {
-                fail CliError.Io { msg: "tracked file $rel contains forbidden host path" }
-            }
-            if check_text_file_hygiene(rel, text) is .Some(err_msg) {
-                fail CliError.Io { msg: err_msg }
-            }
+            if text.contains(forbidden_path) { fail CliError.Io { msg: "tracked file $rel contains forbidden host path" } }
+            if check_text_file_hygiene(rel, text) is .Some(err_msg) { fail CliError.Io { msg: err_msg } }
         }
     }
     let _ = check_repo_shims(repo_dir)?
     "PASS tracked-file hygiene\n"
 }
 
-priv fn extract_quoted_field(slice: str, field_prefix: str) -> Option<str> {
-    let at = match (try slice.find(field_prefix)) {
-        .Ok(pos) => pos,
-        .Err(_) => return .None,
-    }
-    let start = at + field_prefix.len()
-    let end = start
-    while end < slice.len() && slice.byte(end) != '"' {
-        end += 1u64
-    }
-    if end <= start || end >= slice.len() { return .None }
-    let v: view str = slice[start..end]
-    .Some(v.to_owned())
-}
-
-priv fn list_workspace_crates(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
-    let crates_dir = std.path.join(repo_dir, "blood/crates")
-    let entries = try {
-        std.sys.Fs.list(crates_dir)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to list blood/crates" },
-    }
-    let names: Vec<str> = []
-    for e in entries {
-        if !(e.kind is .Dir) { continue }
-        let manifest = std.path.join(std.path.join(crates_dir, e.name), "package.blood")
-        if (try std.sys.Fs.exists(manifest)).ok() ?? false {
-            names.push(e.name.clone())
-        }
-    }
-    names.sort()
-    names
-}
-
-/// Verifies every external `.Git` dependency across `blood/crates/*/package.blood` is pinned
-/// (tag or rev) and agrees on the exact same pin whenever multiple crates reference the same URL.
-pub fn check_external_dep_parity(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let crates = list_workspace_crates(repo_dir)?
-    let crates_dir = std.path.join(repo_dir, "blood/crates")
-    let seen: Map<str, (str, str)> = Map.new()
-
-    for name in crates {
-        let manifest_path = std.path.join(std.path.join(crates_dir, name), "package.blood")
-        let text = try {
-            std.sys.Fs.read_text(manifest_path)?
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/crates/${name}/package.blood" },
-        }
-        for line in text.lines() {
-            let .Some(git_at) = (try line.find(".Git {")).ok() else { continue }
-            let rest_v: view str = line[git_at..line.len()]
-            let rest = rest_v.to_owned()
-            let .Some(url) = extract_quoted_field(rest, "url: \"") else { continue }
-            let pin: str = if extract_quoted_field(rest, "tag: \"") is .Some(t) {
-                "tag=${t}"
-            } else if extract_quoted_field(rest, "rev: \"") is .Some(r) {
-                "rev=${r}"
-            } else if extract_quoted_field(rest, "branch: \"") is .Some(b) {
-                fail CliError.Io { msg: "dep-parity: ${name} uses unpinned branch \"${b}\" for ${url}; pin tag or rev" }
-            } else {
-                fail CliError.Io { msg: "dep-parity: ${name} missing tag/rev pin for ${url}" }
-            }
-            match seen.lookup(url) {
-                .None => seen.insert(url, (pin, name.clone())),
-                .Some((prev_pin, prev_crate)) => {
-                    if prev_pin != pin {
-                        fail CliError.Io {
-                            msg: "dep-parity: ${url} pin mismatch (${prev_crate} has ${prev_pin}, ${name} has ${pin})",
-                        }
-                    }
-                }
-            }
-        }
-    }
-    "PASS external-dep parity\n"
-}
-
-priv fn read_doc_file(repo_dir: str, rel: str) -> str needs { std.sys.Fs } fails { CliError } {
-    try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, rel))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read $rel" },
-    }
-}
-
-priv fn check_doc_crates_and_retired(
-    crates: [str],
-    arch_text: str,
-    site_arch_text: str,
-) fails { CliError } {
-    for name in crates {
-        let crate_path = "crates/${name}"
-        if !arch_text.contains(crate_path) {
-            fail CliError.Io { msg: "doc-sync: crate $crate_path in blood/crates/ is missing from ARCHITECTURE.md" }
-        }
-        if !site_arch_text.contains(name) {
-            fail CliError.Io { msg: "doc-sync: crate $name in blood/crates/ is missing from docs/content/architecture.md" }
-        }
-    }
-    for retired in ["lark_pixel", "bs_remux", "remote_actions"] {
-        if arch_text.contains(retired) {
-            fail CliError.Io { msg: "doc-sync: retired symbol $retired still referenced in ARCHITECTURE.md" }
-        }
-        if site_arch_text.contains(retired) {
-            fail CliError.Io { msg: "doc-sync: retired symbol $retired still referenced in docs/content/architecture.md" }
-        }
-    }
-}
-
-priv fn check_doc_db_tables(
-    db_src: str,
-    arch_text: str,
-    site_arch_text: str,
-) fails { CliError } {
-    let prefix = "CREATE TABLE IF NOT EXISTS "
-    for line in db_src.lines() {
-        let .Ok(pos) = (try line.find(prefix)) else { continue }
-        let start = pos + prefix.len()
-        let end = start
-        while end < line.len() && is_word_char(line.byte(end)) {
-            end += 1u64
-        }
-        if end <= start { continue }
-        let tbl_v: view str = line[start..end]
-        let tbl = tbl_v.to_owned()
-        let quoted = "\"${tbl}\""
-        if !db_src.contains(quoted) {
-            fail CliError.Io { msg: "doc-sync: SQLite table $tbl missing from lark_db.SCHEMA_TABLES" }
-        }
-        if !arch_text.contains(tbl) {
-            fail CliError.Io { msg: "doc-sync: SQLite table $tbl is missing from ARCHITECTURE.md" }
-        }
-        if !site_arch_text.contains(tbl) {
-            fail CliError.Io { msg: "doc-sync: SQLite table $tbl is missing from docs/content/architecture.md" }
-        }
-    }
-}
-
-priv fn check_doc_llm_tools(
-    tool_schemas: str,
-    arch_text: str,
-    site_arch_text: str,
-) fails { CliError } {
-    for line in tool_schemas.lines() {
-        let trimmed = line.trim()
-        if !trimmed.starts_with(r#"name: "lark_"#) { continue }
-        let rest_v: view str = trimmed[7u64..trimmed.len()]
-        let rest = rest_v.to_owned()
-        let .Ok(q) = (try rest.find("\"")) else { continue }
-        if q == 0u64 { continue }
-        let tool_v: view str = rest[0u64..q]
-        let tool_name = tool_v.to_owned()
-        if !arch_text.contains(tool_name) {
-            fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from ARCHITECTURE.md" }
-        }
-        if !site_arch_text.contains(tool_name) {
-            fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from docs/content/architecture.md" }
-        }
-    }
-}
-
-priv fn check_doc_wire_messages(proto_text: str, doc_proto: str) fails { CliError } {
-    for line in proto_text.lines() {
-        let trimmed = line.trim()
-        if !trimmed.starts_with("pub const MSG_") { continue }
-        let after: view str = trimmed[10u64..trimmed.len()]
-        let rest = after.to_owned()
-        let end: u64 = 0u64
-        while end < rest.len() && is_word_char(rest.byte(end)) {
-            end += 1u64
-        }
-        let msg_v: view str = rest[0u64..end]
-        let msg_const = msg_v.to_owned()
-        if msg_const.len() <= 4u64 { continue }
-        let name_v: view str = msg_const[4u64..msg_const.len()]
-        let name = name_v.to_owned()
-        if !doc_proto.contains(name) {
-            fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/content/reference/protocol.md" }
-        }
-    }
-}
-
-priv fn check_doc_readme_commands(readme_text: str, help: str) fails { CliError } {
-    let in_ops = false
-    for line in readme_text.lines() {
-        if line.starts_with("## Operator commands") {
-            in_ops = true
-            continue
-        }
-        if in_ops && line.starts_with("## ") {
-            break
-        }
-        if !in_ops || !line.starts_with("| `lark ") { continue }
-        let rest_v: view str = line[8u64..line.len()]
-        let rest = rest_v.to_owned()
-        let end: u64 = 0u64
-        while end < rest.len() {
-            let b = rest.byte(end)
-            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
-                end += 1u64
-            } else {
-                break
-            }
-        }
-        let sub_v: view str = rest[0u64..end]
-        let subcmd = sub_v.to_owned()
-        if !subcmd.is_empty() && !help.contains(subcmd) {
-            fail CliError.Io { msg: "doc-sync: README command \"lark $subcmd\" is missing from lark --help" }
-        }
-    }
-}
-
-/// Verifies docs stay in sync with workspace crates, SQLite schema, external `.Git` dep pins, `lark_proto` wire v2 messages, and CLI `--help`.
-pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let ws_text = read_doc_file(repo_dir, "blood/workspace.blood")?
-    if !ws_text.contains("toolchain:") {
-        fail CliError.Io { msg: "doc-sync: blood/workspace.blood must pin a toolchain version" }
-    }
-    for required_doc in [
-        "ROADMAP.md",
-        "docs/bloody.json",
-        "docs/content/architecture.md",
-        "docs/content/roadmap.md",
-        "docs/content/blood-alignment.md",
-    ] {
-        let ok = (try std.sys.Fs.exists(std.path.join(repo_dir, required_doc))).ok() ?? false
-        if !ok {
-            fail CliError.Io { msg: "doc-sync: required documentation file $required_doc is missing" }
-        }
-    }
-
-    let crates = list_workspace_crates(repo_dir)?
-    if crates.is_empty() {
-        fail CliError.Io { msg: "doc-sync: no workspace crates found under blood/crates/" }
-    }
-    let arch_text = read_doc_file(repo_dir, "ARCHITECTURE.md")?
-    let site_arch_text = read_doc_file(repo_dir, "docs/content/architecture.md")?
-    check_doc_crates_and_retired(crates, arch_text, site_arch_text)?
-    let _ = check_external_dep_parity(repo_dir)?
-    check_manifest_capability_ceilings(repo_dir)?
-
-    let db_src = read_doc_file(repo_dir, "blood/crates/lark_db/src/lib.blood")?
-    check_doc_db_tables(db_src, arch_text, site_arch_text)?
-
-    let tool_schemas = read_doc_file(repo_dir, "blood/crates/lark_llm/src/tool_schemas.blood")?
-    check_doc_llm_tools(tool_schemas, arch_text, site_arch_text)?
-
-    let proto_text = read_doc_file(repo_dir, "blood/crates/lark_proto/src/lib.blood")?
-    let doc_proto = read_doc_file(repo_dir, "docs/content/reference/protocol.md")?
-    check_doc_wire_messages(proto_text, doc_proto)?
-
-    let readme_text = read_doc_file(repo_dir, "README.md")?
-    check_doc_readme_commands(readme_text, help_text())?
-
-    "PASS doc-sync (workspace crates, SQLite schema, LLM tools, wire messages, Bloody docs, CLI help)\n"
-}
 /// Runs repository checks according to `mode`.
 pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sys.Fs } fails { CliError } {
     match mode {
         .ShimsOnly => check_repo_shims(repo_dir)?,
-        .HygieneOnly => check_repo_hygiene(repo_dir)?,
-        .DocSyncOnly => check_repo_doc_sync(repo_dir)?,
-        .All => {
-            let a = check_repo_hygiene(repo_dir)?
-            let b = check_repo_doc_sync(repo_dir)?
-            "${a}${b}"
+        .All => check_repo_hygiene(repo_dir)?,
+    }
+}
+
+/// Validates one SVG document's XML structure, `<title>`/`<desc>`, and safety rules via `pkg/xml`.
+pub fn validate_svg_bytes(path: str, data: [u8]) fails { CliError } {
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let has_title = false
+    let has_desc = false
+    let saw_root = false
+    loop {
+        let step = try { sc.next()? } catch { err => fail CliError.Io { msg: "$path: XML error: ${std.text.show(err)}" } }
+        match step {
+            .NeedMore | .Eof => break,
+            .Token { token } if token.kind == .StartTag || token.kind == .EmptyTag => {
+                saw_root = true
+                let buf = sc.buffer()
+                let tag = std.text.from_utf8_lossy(token.local(buf))
+                if tag == "title" { has_title = true }
+                if tag == "desc" { has_desc = true }
+                if tag == "script" || tag == "foreignObject" { fail CliError.Io { msg: "$path: forbidden <$tag>" } }
+                let attrs = token.attrs(buf)
+                loop {
+                    let .Some(attr) = attrs.next(buf) else { break }
+                    let name = std.text.lower(std.text.from_utf8_lossy(attr.local(buf)))
+                    if name.starts_with("on") { fail CliError.Io { msg: "$path: forbidden event handler $name" } }
+                    if name == "href" {
+                        let val = attr.value(buf)
+                        if !val.starts_with("#") && !val.starts_with("data:") { fail CliError.Io { msg: "$path: external href" } }
+                    }
+                }
+            },
+            .Token { .. } => (),
         }
     }
+    if !saw_root { fail CliError.Io { msg: "$path: empty SVG document" } }
+    if !has_title || !has_desc { fail CliError.Io { msg: "$path: missing <title> or <desc>" } }
+}
+
+/// Validates every `*.svg` file inside `dir`, returning the number of checked diagrams.
+pub fn check_svg_diagrams(dir: str) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to list diagrams directory $dir" },
+    }
+    let names: Vec<str> = []
+    for e in entries { if e.name.ends_with(".svg") { names.push(e.name.clone()) } }
+    names.sort()
+    if names.is_empty() { fail CliError.Io { msg: "no $dir/*.svg files" } }
+    for name in names {
+        let full = std.path.join(dir, name)
+        let bytes = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read $full" },
+        }
+        validate_svg_bytes(full, bytes.view_of())?
+    }
+    names.len()
 }

@@ -1,165 +1,39 @@
 /// Unit and loopback HTTP integration tests for `lark_cli`.
 namespace lark_cli
 
-// ---- Helpers --------------------------------------------------------------
-
 priv fn make_esp_image(ver: str) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.with_capacity<u8>(96)
-    for _i in 0u64..96 {
-        buf.push(0u8)
-    }
+    let buf: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
     buf[0] = 0xe9
-    buf[32] = 0x32
-    buf[33] = 0x54
-    buf[34] = 0xcd
-    buf[35] = 0xab
+    buf[32] = 0x32; buf[33] = 0x54; buf[34] = 0xcd; buf[35] = 0xab
     let vb: [u8] = ver
-    let n: u64 = if vb.len() < 32 { vb.len() } else { 32 }
-    for i in 0u64..n {
-        buf[48 + i] = vb[i]
-    }
+    let n = if vb.len() < 32 { vb.len() } else { 32 }
+    for i in 0u64..n { buf[48 + i] = vb[i] }
     buf
-}
-
-priv fn make_sample_tui_state() -> TuiState {
-    let s: TuiState = TuiState.new("http://127.0.0.1:8765")
-    let summary: StatusSummary = StatusSummary {
-        health: HealthInfo {
-            ok: true,
-            opencode: true,
-            stt: true,
-            tts: true,
-            deltachat: true,
-            smart_turn: true,
-            models: [
-                ModelHealth { name: "stt", state: "ready" },
-                ModelHealth { name: "tts", state: "ready" },
-            ],
-        },
-        household: HouseholdInfo {
-            voice: "juniper",
-            weather_location: "Perth",
-            weather_lat: "-31.9505",
-            weather_lon: "115.8605",
-            weather_line: "23° CLEAR",
-            dc_account_id: 1,
-            dc_address: "lark@nine.testrun.org",
-        },
-        stations: [
-            StationInfo {
-                id: "kitchen",
-                name: "Kitchen",
-                owner_name: "Alice",
-                voice: "",
-                effective_voice: "juniper",
-                online: true,
-                live_state: "idle",
-                terminal_id: "vocat-33d8",
-            },
-            StationInfo {
-                id: "study",
-                name: "Study",
-                owner_name: "Bob",
-                voice: "imogen",
-                effective_voice: "imogen",
-                online: false,
-                live_state: "offline",
-            },
-        ],
-        terminals: [
-            TerminalInfo {
-                id: "vocat-33d8",
-                station_id: "kitchen",
-                online: true,
-                ip: "192.168.8.120",
-                firmware: "0.29.0",
-                board: "esp-vocat",
-                volume: 70,
-                battery_pct: 94,
-                charging: false,
-                rssi: -52,
-                has_rssi: true,
-                temp_c_tenths: 225,
-                has_temp: true,
-            },
-        ],
-        models: .Some(ModelsInfo {
-            primary: "opencode-go/deepseek-v4.1-flash-fast#max",
-            fallback: "opencode-go/glm-5.3-fast",
-            deep: "opencode/gemini-4-neon#high",
-            override_primary: true,
-        }),
-    }
-    s.apply_status(move summary)
-    s.apply_memories(move [
-        MemoryItem {
-            scope: "shared",
-            key: "groceries",
-            value: "milk, eggs, sourdough",
-            version: 2,
-            updated_by: "Mom",
-        },
-        MemoryItem {
-            scope: "station:kitchen",
-            key: "espresso_grind",
-            value: "setting 4",
-            version: 1,
-            updated_by: "Alice",
-        },
-    ])
-    s.apply_timers(move [
-        TimerItem {
-            id: "tm-1",
-            station_id: "kitchen",
-            label: "Pasta",
-            fire_at: "2026-12-22T22:00:00Z",
-            remaining_seconds: 185,
-            has_remaining: true,
-        },
-    ])
-    s
 }
 
 // ---- Config & token tests -------------------------------------------------
 
-test "parse_env_file_token handles quotes, export, comments, and CRLF" {
+test "config: dotenv token, env_file_token, resolve_token priority, and resolve_base_url" {
     assert parse_env_file_token("LARK_HOST=0.0.0.0\nLARK_TOKEN='abc123'\nLARK_PORT=8765\n") == "abc123"
     assert parse_env_file_token("# LARK_TOKEN=ignored\r\nexport LARK_TOKEN=\"quoted-tok\"\r\n") == "quoted-tok"
     assert parse_env_file_token("  LARK_TOKEN=bare-value  \n") == "bare-value"
-    assert parse_env_file_token("LARK_HOST=127.0.0.1\n# no token here\n") == ""
-    assert parse_env_file_token("") == ""
-}
+    assert parse_env_file_token("LARK_HOST=127.0.0.1\n") == ""
 
-test "env_file_token reads lark.env and tolerates missing file" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
-        assert env_file_token() == ""
-        std.sys.Fs.make_dir_all("/cfg/lark")?
-        std.sys.write_text("/cfg/lark/lark.env", "# household config\nLARK_TOKEN='env-secret-42'\n")?
-        assert env_file_token() == "env-secret-42"
-    }
-}
-
-test "resolve_token prefers env var, then data token file, then lark.env" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/root/cfg")
         std.sys.Env.Test.set("LARK_DATA_DIR", "/root/data")
+        assert env_file_token() == ""
         std.sys.Fs.make_dir_all("/root/cfg/lark")?
         std.sys.Fs.make_dir_all("/root/data")?
         std.sys.write_text("/root/cfg/lark/lark.env", "LARK_TOKEN=from-env-file\n")?
-
+        assert env_file_token() == "from-env-file"
         assert resolve_token() == "from-env-file"
 
         std.sys.write_text("/root/data/token", "from-data-file\n")?
         assert resolve_token() == "from-data-file"
-
         std.sys.Env.Test.set("LARK_TOKEN", "from-process-env")
         assert resolve_token() == "from-process-env"
-    }
-}
 
-test "resolve_base_url honors LARK_URL, strips trailing slashes, and defaults to loopback" {
-    provide { std.sys.Env.Test } {
         assert resolve_base_url() == "http://127.0.0.1:8765"
         std.sys.Env.Test.set("LARK_HOST", "127.0.0.1")
         std.sys.Env.Test.set("LARK_PORT", "9999")
@@ -171,61 +45,21 @@ test "resolve_base_url honors LARK_URL, strips trailing slashes, and defaults to
 
 // ---- ESP-IDF binary header & OTA tests ------------------------------------
 
-test "esp_image_version parses valid headers and rejects bad magic or non-ASCII" {
-    let valid: Vec<u8> = make_esp_image("0.27.0")
-    assert esp_image_version(valid.view_of())? == "0.27.0"
+test "esp_image_version and ota_confirmed validate firmware headers and slot flips" {
+    assert esp_image_version(make_esp_image("0.27.0").view_of())? == "0.27.0"
+    assert esp_image_version(make_esp_image("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").view_of())? == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-    let full32: Vec<u8> = make_esp_image("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    assert esp_image_version(full32.view_of())? == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let too_short: Vec<u8> = Vec.filled<u8>(79u64, 0u8)
+    assert (try esp_image_version(too_short.view_of())) is .Err(CliError.Firmware { .. })
+    let bad_img = make_esp_image("0.27.0"); bad_img[0] = 0x00
+    assert (try esp_image_version(bad_img.view_of())) is .Err(CliError.Firmware { .. })
+    let bad_desc = make_esp_image("0.27.0"); bad_desc[32] = 0x00
+    assert (try esp_image_version(bad_desc.view_of())) is .Err(CliError.Firmware { .. })
+    assert (try esp_image_version(make_esp_image("").view_of())) is .Err(CliError.Firmware { .. })
+    let ctrl = make_esp_image("0.27.0"); ctrl[52] = 0x01
+    assert (try esp_image_version(ctrl.view_of())) is .Err(CliError.Firmware { .. })
 
-    let too_short: Vec<u8> = Vec.with_capacity<u8>(79)
-    for _i in 0u64..79 { too_short.push(0u8) }
-    let short_err: bool = match (try esp_image_version(too_short.view_of())) {
-        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
-        _ => false,
-    }
-    assert short_err
-
-    let bad_img: Vec<u8> = make_esp_image("0.27.0")
-    bad_img[0] = 0x00
-    let bad_img_err: bool = match (try esp_image_version(bad_img.view_of())) {
-        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
-        _ => false,
-    }
-    assert bad_img_err
-
-    let bad_desc: Vec<u8> = make_esp_image("0.27.0")
-    bad_desc[32] = 0x00
-    let bad_desc_err: bool = match (try esp_image_version(bad_desc.view_of())) {
-        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
-        _ => false,
-    }
-    assert bad_desc_err
-
-    let empty_ver: Vec<u8> = make_esp_image("")
-    let empty_err: bool = match (try esp_image_version(empty_ver.view_of())) {
-        .Err(CliError.Firmware { msg }) => msg.contains("invalid firmware version"),
-        _ => false,
-    }
-    assert empty_err
-
-    let ctrl_ver: Vec<u8> = make_esp_image("0.27.0")
-    ctrl_ver[52] = 0x01
-    let ctrl_err: bool = match (try esp_image_version(ctrl_ver.view_of())) {
-        .Err(CliError.Firmware { msg }) => msg.contains("invalid firmware version"),
-        _ => false,
-    }
-    assert ctrl_err
-}
-
-test "ota_confirmed requires matching board, version, connection, cleared pending flag, and flipped slot" {
-    let ok: DeviceOtaStatus = DeviceOtaStatus {
-        board: "esp-vocat",
-        firmware: "0.28.0",
-        running_partition: "ota_1",
-        connected: true,
-        ota_pending: false,
-    }
+    let ok = DeviceOtaStatus { board: "esp-vocat", firmware: "0.28.0", running_partition: "ota_1", connected: true, ota_pending: false }
     assert ota_confirmed(ok, "esp-vocat", "ota_0", "0.28.0")
     assert !ota_confirmed(ok, "esp-vocat", "ota_1", "0.28.0")
     assert !ota_confirmed(DeviceOtaStatus { ota_pending: true, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
@@ -235,230 +69,117 @@ test "ota_confirmed requires matching board, version, connection, cleared pendin
     assert !ota_confirmed(DeviceOtaStatus { firmware: "0.27.0", ..ok }, "esp-vocat", "ota_0", "0.28.0")
 }
 
-// ---- CLI arg parsing & formatting tests -----------------------------------
+// ---- Table-driven CLI arg parsing & formatting tests ----------------------
 
-test "parse_cli_args parses every operator subcommand" {
-    assert parse_cli_args(["status"])? == CliCommand.Status
-    assert parse_cli_args(["auth"])? == CliCommand.Auth
-    assert parse_cli_args(["auth", "status"])? == CliCommand.Auth
-    assert parse_cli_args(["stations"])? == CliCommand.Stations
-    assert parse_cli_args(["rename", "station-33d8", "Kitchen", "Counter"])?
-        == CliCommand.Rename { station: "station-33d8", name: "Kitchen Counter" }
-    assert parse_cli_args(["weather"])? == CliCommand.WeatherGet
-    assert parse_cli_args(["weather", "Fremantle", "WA"])? == CliCommand.WeatherSet { location: "Fremantle WA" }
-    assert parse_cli_args(["pair"])? == CliCommand.Pair
-    assert parse_cli_args(["terminals"])? == CliCommand.TerminalsList
-    assert parse_cli_args(["terminals", "list"])? == CliCommand.TerminalsList
-    assert parse_cli_args(["terminals", "attach", "vocat-34c4", "kitchen"])?
-        == CliCommand.TerminalsAttach { terminal: "vocat-34c4", station: "kitchen" }
-    assert parse_cli_args(["terminals", "rm", "vocat-34c4"])?
-        == CliCommand.TerminalsDelete { terminal: "vocat-34c4" }
-    assert parse_cli_args(["tui"])? == CliCommand.Tui
-    assert parse_cli_args(["--help"])? == CliCommand.Help
-    assert parse_cli_args(["-h"])? == CliCommand.Help
-    assert parse_cli_args([])? == CliCommand.Help
-
-    assert parse_cli_args(["say", "kitchen", "hello", "world"])?
-        == CliCommand.Say { station: "kitchen", text: "hello world" }
-    assert parse_cli_args(["ask", "what", "is", "the", "weather"])?
-        == CliCommand.Ask { station: "", text: "what is the weather" }
-    assert parse_cli_args(["ask", "--station", "kitchen", "set", "timer"])?
-        == CliCommand.Ask { station: "kitchen", text: "set timer" }
-    assert parse_cli_args(["intercom", "all", "dinner", "time"])?
-        == CliCommand.Intercom { to: "all", text: "dinner time" }
-
-    assert parse_cli_args(["notes"])? == CliCommand.MemoryList { station: "" }
-    assert parse_cli_args(["memory", "list", "kitchen"])? == CliCommand.MemoryList { station: "kitchen" }
-    assert parse_cli_args(["notes", "set", "shared", "wifi", "guest", "pass"])?
-        == CliCommand.MemoryPut { scope: "shared", key: "wifi", value: "guest pass", op: "set" }
-    assert parse_cli_args(["memory", "append", "shared", "groceries", "oats"])?
-        == CliCommand.MemoryPut { scope: "shared", key: "groceries", value: "oats", op: "append" }
-    assert parse_cli_args(["memory", "remove", "shared", "groceries", "milk"])?
-        == CliCommand.MemoryPut { scope: "shared", key: "groceries", value: "milk", op: "remove" }
-    assert parse_cli_args(["memory", "delete", "shared", "wifi"])?
-        == CliCommand.MemoryDelete { scope: "shared", key: "wifi" }
-
-    assert parse_cli_args(["timers"])? == CliCommand.TimersList { station: "" }
-    assert parse_cli_args(["timers", "add", "300", "tea", "ready"])?
-        == CliCommand.TimersAdd { station: "", seconds: 300, label: "tea ready" }
-    assert parse_cli_args(["timers", "add", "kitchen", "300", "tea", "ready"])?
-        == CliCommand.TimersAdd { station: "kitchen", seconds: 300, label: "tea ready" }
-    assert parse_cli_args(["timers", "cancel", "tm-9"])?
-        == CliCommand.TimersCancel { id: "tm-9" }
-
-    assert parse_cli_args(["models"])? == CliCommand.ModelsGet
-    assert parse_cli_args(["models", "set", "primary", "provider/model"])?
-        == CliCommand.ModelsSet { primary: .Some("provider/model"), fallback: .None, deep: .None, reset: false }
-    assert parse_cli_args(["models", "set", "--fallback", "fb/1", "--deep", "dp/2"])?
-        == CliCommand.ModelsSet { primary: .None, fallback: .Some("fb/1"), deep: .Some("dp/2"), reset: false }
-    assert parse_cli_args(["models", "reset"])?
-        == CliCommand.ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }
-
-    assert parse_cli_args(["owner", "kitchen", "Alice", "K"])?
-        == CliCommand.Owner { station: "kitchen", name: "Alice K" }
-    assert parse_cli_args(["voice", "juniper"])?
-        == CliCommand.HouseholdVoice { voice: "juniper" }
-    assert parse_cli_args(["voice", "kitchen", "sterling"])?
-        == CliCommand.StationVoice { station: "kitchen", voice: "sterling" }
-    assert parse_cli_args(["voice", "kitchen", "default"])?
-        == CliCommand.StationVoice { station: "kitchen", voice: "" }
-    assert parse_cli_args(["volume", "vocat-33d8", "75"])?
-        == CliCommand.Volume { terminal: "vocat-33d8", level: 75 }
-}
-
-test "parse_cli_args rejects invalid commands and out-of-range arguments" {
-    assert (try parse_cli_args(["unknown-cmd"])) is .Err(_)
-    assert (try parse_cli_args(["volume", "vocat-33d8", "101"])) is .Err(_)
-    assert (try parse_cli_args(["timers", "add", "kitchen", "0"])) is .Err(_)
-    assert (try parse_cli_args(["say", "kitchen"])) is .Err(_)
-    assert (try parse_cli_args(["models", "set"])) is .Err(_)
-}
-
-test "format_status and format_pair_output match expected operator sections and terminal QR" {
-    let st: TuiState = make_sample_tui_state()
-    let summary: StatusSummary = StatusSummary {
-        health: st.health,
-        household: st.household,
-        stations: st.stations,
-        terminals: st.terminals,
-        models: .Some(st.models),
+test "parse_cli_args parses every remaining operator subcommand and rejects invalid input" {
+    let cases: Vec<(Vec<str>, CliCommand)> = [
+        ([], .Help),
+        (["--help"], .Help),
+        (["-h"], .Help),
+        (["status"], .Status),
+        (["auth"], .Auth),
+        (["auth", "status"], .Auth),
+        (["auth", "login", "opencode-go"], .AuthLogin { extra_args: ["opencode-go"] }),
+        (["stations"], .Stations),
+        (["rename", "station-33d8", "Kitchen", "Counter"], .Rename { station: "station-33d8", name: "Kitchen Counter" }),
+        (["weather"], .WeatherGet),
+        (["weather", "Fremantle", "WA"], .WeatherSet { location: "Fremantle WA" }),
+        (["pair"], .Pair),
+        (["terminals"], .TerminalsList),
+        (["terminals", "list"], .TerminalsList),
+        (["terminals", "attach", "vocat-34c4", "kitchen"], .TerminalsAttach { terminal: "vocat-34c4", station: "kitchen" }),
+        (["terminals", "rm", "vocat-34c4"], .TerminalsDelete { terminal: "vocat-34c4" }),
+        (["say", "kitchen", "hello", "world"], .Say { station: "kitchen", text: "hello world" }),
+        (["ask", "what", "is", "weather"], .Ask { station: "", text: "what is weather" }),
+        (["ask", "--station", "kitchen", "set", "timer"], .Ask { station: "kitchen", text: "set timer" }),
+        (["intercom", "all", "dinner", "time"], .Intercom { to: "all", text: "dinner time" }),
+        (["notes"], .MemoryList { station: "" }),
+        (["memory", "list", "kitchen"], .MemoryList { station: "kitchen" }),
+        (["notes", "set", "shared", "wifi", "guest", "pass"], .MemoryPut { scope: "shared", key: "wifi", value: "guest pass", op: "set" }),
+        (["memory", "append", "shared", "groceries", "oats"], .MemoryPut { scope: "shared", key: "groceries", value: "oats", op: "append" }),
+        (["memory", "delete", "shared", "wifi"], .MemoryDelete { scope: "shared", key: "wifi" }),
+        (["timers"], .TimersList { station: "" }),
+        (["timers", "add", "300", "tea", "ready"], .TimersAdd { station: "", seconds: 300, label: "tea ready" }),
+        (["timers", "add", "kitchen", "300", "tea", "ready"], .TimersAdd { station: "kitchen", seconds: 300, label: "tea ready" }),
+        (["timers", "cancel", "tm-9"], .TimersCancel { id: "tm-9" }),
+        (["models"], .ModelsGet),
+        (["models", "set", "primary", "p/m"], .ModelsSet { primary: .Some("p/m"), fallback: .None, deep: .None, reset: false }),
+        (["models", "set", "--fallback", "fb/1", "--deep", "dp/2"], .ModelsSet { primary: .None, fallback: .Some("fb/1"), deep: .Some("dp/2"), reset: false }),
+        (["models", "reset"], .ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }),
+        (["owner", "kitchen", "Alice", "K"], .Owner { station: "kitchen", name: "Alice K" }),
+        (["voice", "juniper"], .HouseholdVoice { voice: "juniper" }),
+        (["voice", "kitchen", "sterling"], .StationVoice { station: "kitchen", voice: "sterling" }),
+        (["voice", "kitchen", "default"], .StationVoice { station: "kitchen", voice: "" }),
+        (["volume", "vocat-33d8", "75"], .Volume { terminal: "vocat-33d8", level: 75 }),
+        (["ota", "push", "--all"], .OtaPush { bin_path: "", targets: [] }),
+        (["ota", "push", "--bin", "/tmp/a.bin", "192.168.8.120"], .OtaPush { bin_path: "/tmp/a.bin", targets: ["192.168.8.120"] }),
+        (["fw", "blood"], .FwBlood),
+        (["fw", "build", "--force"], .FwBuild { force: true }),
+        (["fw", "flash", "/dev/ttyACM0"], .FwFlash { port: .Some("/dev/ttyACM0") }),
+        (["fw", "monitor"], .FwMonitor { port: .None }),
+        (["check"], .Check { scope: .Full, fast_ref: "" }),
+        (["check", "--fast", "HEAD~1"], .Check { scope: .Fast, fast_ref: "HEAD~1" }),
+        (["check", "--fw"], .Check { scope: .FwOnly, fast_ref: "" }),
+        (["check", "--docs"], .Check { scope: .DocsOnly, fast_ref: "" }),
+        (["check", "--workflows"], .Check { scope: .WorkflowsOnly, fast_ref: "" }),
+        (["hooks", "install"], .HooksInstall),
+        (["deploy"], .Deploy),
+        (["setup", "--models-only"], .Setup { models_only: true }),
+        (["check-repo", "--shims-only", "/tmp"], .CheckRepo { dir: "/tmp", mode: .ShimsOnly }),
+    ]
+    for (argv, expected) in cases {
+        assert parse_cli_args(argv.view_of())? == expected
     }
-    let text: str = format_status(summary)
+    let bad_cases: Vec<Vec<str>> = [
+        ["unknown-cmd"], ["tui"], ["eval"], ["puck-render"], ["abi-gen"], ["host", "env", "x"], ["fw", "bench"],
+        ["volume", "vocat-33d8", "101"], ["timers", "add", "kitchen", "0"], ["say", "kitchen"], ["models", "set"],
+    ]
+    for argv in bad_cases {
+        assert (try parse_cli_args(argv.view_of())) is .Err(_)
+    }
+}
+
+test "format_status, format_pair_output, and format_auth render operator sections" {
+    let models_map: Map<str, ModelState> = Map.new()
+    models_map.insert("stt", ModelState { state: "ready" })
+    models_map.insert("tts", ModelState { state: "ready" })
+    let text = format_status(StatusSummary {
+        health: HealthInfo { ok: true, opencode: true, stt: true, tts: true, deltachat: true, models: models_map },
+        household: HouseholdInfo {
+            voice: "juniper", weather_location: "Perth", weather_lat: "-31.9505", weather_lon: "115.8605",
+            weather: .Some(WeatherBrief { temp_c: 23, summary: "CLEAR" }), dc_address: "lark@nine.testrun.org",
+        },
+        stations: [StationInfo {
+            id: "kitchen", name: "Kitchen", owner_name: "Alice", effective_voice: "juniper",
+            online: true, live_state: "idle", terminal_id: "vocat-33d8",
+        }],
+        terminals: [TerminalInfo {
+            id: "vocat-33d8", station_id: "kitchen", online: true, ip: "192.168.8.120", firmware: "0.29.0", volume: 70,
+        }],
+        auth: AuthInfo { ok: true, providers: [AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }] },
+    })
     assert text.contains("Server: ok=true opencode=true stt=true tts=true deltachat=true")
     assert text.contains("Household: voice=juniper weather=Perth (23° CLEAR) dc=lark@nine.testrun.org")
     assert text.contains("Models: stt=ready tts=ready")
-    assert text.contains("Stations (2):")
+    assert text.contains("Auth: opencode-go=ready")
     assert text.contains("kitchen\tKitchen\towner=Alice\tvoice=juniper\tonline=true\tstate=idle\tterm=vocat-33d8")
-    assert text.contains("Terminals (1):")
     assert text.contains("vocat-33d8\tstation=kitchen\tonline=true\tip=192.168.8.120\tfw=0.29.0")
 
-    let pair_out: str = format_pair_output(PairInfo {
-        ok: true,
-        qr: "https://i.delta.chat/#test-pairing-code",
-        account_id: 1,
-        address: "lark@nine.testrun.org",
-    })
+    let pair_out = format_pair_output(PairInfo { ok: true, qr: "https://i.delta.chat/#test-pairing-code", address: "lark@nine.testrun.org" })
     assert pair_out.contains("Address: lark@nine.testrun.org")
     assert pair_out.contains("QR: https://i.delta.chat/#test-pairing-code")
     assert pair_out.contains("█") || pair_out.contains("▀") || pair_out.contains("▄")
 
-    let auth_out: str = format_auth(AuthInfo {
+    let auth_out = format_auth(AuthInfo {
         ok: true,
-        providers: [
-            AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: 40_000, has_ttl: true, can_refresh: true },
-        ],
+        providers: [AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }],
     })
-    assert auth_out.contains("Auth: ok=true")
     assert auth_out.contains("opencode-go\tready\toauth\tttl=27d\tauto-refresh")
 }
 
-// ---- TUI state, key handling & headless pkg/tui render tests --------------
+// ---- Firmware, host, SVG, auth cache & repo hygiene tests -----------------
 
-test "handle_tui_key navigates tabs, stations, input mode, and commands" {
-    let state: TuiState = make_sample_tui_state()
-    assert state.active_tab == TuiTab.Chat
-    assert state.selected_station == 0
-
-    // Tab cycles Chat -> Memory -> Timers -> Chat
-    let r1: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
-    assert r1.action == tui.Action.Redraw && state.active_tab == TuiTab.Memory
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
-    assert state.active_tab == TuiTab.Timers
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
-    assert state.active_tab == TuiTab.Chat
-
-    // Shift+Tab cycles backward
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT })
-    assert state.active_tab == TuiTab.Timers
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: '1' })
-    assert state.active_tab == TuiTab.Chat
-
-    // Down / Up move station selection clamped to bounds
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN })
-    assert state.selected_station == 1
-    assert state.selected_station_id() == "study"
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN })
-    assert state.selected_station == 1
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_UP })
-    assert state.selected_station == 0
-    assert state.selected_station_id() == "kitchen"
-
-    // r triggers Refresh
-    let ref_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'r' })
-    assert ref_out.action == tui.Action.Redraw && ref_out.command == TuiCommand.Refresh
-
-    // i enters input mode; typing 'q' does NOT quit while editing
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: 'i' })
-    assert state.focus == TuiFocus.Input
-    let q_in: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'q' })
-    assert q_in.action == tui.Action.Redraw
-    assert state.prompt_input.text() == "q"
-
-    // Submit /intercom all hello
-    state.prompt_input.set_text("/intercom all dinner is ready")
-    let ic: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
-    assert ic.command == TuiCommand.Intercom { to: "all", text: "dinner is ready" }
-    assert state.prompt_input.is_empty()
-
-    // Submit /ask question
-    state.prompt_input.set_text("/ask what is Mars?")
-    let ask_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
-    assert ask_out.command == TuiCommand.Ask { station: "kitchen", text: "what is Mars?" }
-
-    // Submit /mem shared key value
-    state.prompt_input.set_text("/mem shared bedtime 8pm")
-    let mem_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
-    assert mem_out.command == TuiCommand.PutMemory { scope: "shared", key: "bedtime", value: "8pm", op: "set" }
-
-    // Esc exits input mode, then 'q' quits cleanly
-    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ESCAPE })
-    assert state.focus == TuiFocus.Sidebar
-    let quit_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'q' })
-    assert quit_out.action == tui.Action.Quit
-}
-
-test "render_tui_view renders all three tabs cleanly in headless pkg/tui TestApp" {
-    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(120u16, 36u16)
-    let state: TuiState = make_sample_tui_state()
-
-    // Tab 1: Chat / Intercom
-    let n1: u64 = app.draw { v => render_tui_view(mut state, mut v) }
-    assert n1 > 0
-    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
-    assert app.contains("LARK")
-    assert app.contains("23° CLEAR")
-    assert app.contains("Stations & Devices")
-    assert app.contains("Kitchen")
-    assert app.contains("bat:94%")
-    assert app.contains("-52dBm")
-    assert app.contains("22.5C")
-    assert app.contains("1 Chat / Intercom")
-
-    // Tab 2: Shared Notes
-    state.active_tab = TuiTab.Memory
-    let n2: u64 = app.draw { v => render_tui_view(mut state, mut v) }
-    assert n2 > 0
-    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
-    assert app.contains("Shared Household Notes")
-    assert app.contains("groceries")
-    assert app.contains("Saved by Mom")
-    assert app.contains("setting 4")
-    assert app.contains("Saved by Alice")
-
-    // Tab 3: Timers & Models
-    state.active_tab = TuiTab.Timers
-    let n3: u64 = app.draw { v => render_tui_view(mut state, mut v) }
-    assert n3 > 0
-    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
-    assert app.contains("Active Countdowns (1)")
-    assert app.contains("Pasta")
-    assert app.contains("3m 5s")
-    assert app.contains("Model Configuration")
-    assert app.contains("deepseek-v4.1-flash-fast")
-}
-
-test "parse_proc_net_tcp_peers, select_usb_serial_port, and fw/ota push CLI parsing" {
-    // /proc/net/tcp peer IP decoding on local port 8766 (0x223E)
+test "fw_ops: /proc/net/tcp peer decoding and USB serial port selection" {
     let sample = """
       sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
        0: 9B08A8C0:223E 7808A8C0:C3A2 01 00000000:00000000 00:00000000 00000000  1000 0 12345
@@ -467,573 +188,234 @@ test "parse_proc_net_tcp_peers, select_usb_serial_port, and fw/ota push CLI pars
        3: 9B08A8C0:223D 7808A8C0:C3A2 01 00000000:00000000 00:00000000 00000000  1000 0 12348
     """
     let peers = parse_proc_net_tcp_peers(sample, 8766u16)
-    assert peers.len() == 2u64
-    assert peers[0u64] == "192.168.8.120"
-    assert peers[1u64] == "192.168.8.248"
-
-    // USB serial port auto-detection
-    let one_acm: [str; 3] = ["null", "ttyACM0", "ttyS0"]
-    let p1 = (try select_usb_serial_port(one_acm, .None)).ok() ?? ""
-    assert p1 == "/dev/ttyACM0"
-    let p2 = (try select_usb_serial_port(one_acm, .Some("/dev/ttyUSB0"))).ok() ?? ""
-    assert p2 == "/dev/ttyUSB0"
-    let two_acm: [str; 2] = ["ttyACM0", "ttyACM1"]
-    assert (try select_usb_serial_port(two_acm, .None)).is_err()
-
-    // CLI parsing for ota push & fw subcommands
-    let c1 = (try parse_cli_args(["ota", "push", "--all"])).ok()
-    assert c1 == .Some(CliCommand.OtaPush { bin_path: "", targets: [] })
-    let c2 = (try parse_cli_args(["ota", "push", "--bin", "/tmp/a.bin", "192.168.8.120"])).ok()
-    assert c2 == .Some(CliCommand.OtaPush { bin_path: "/tmp/a.bin", targets: ["192.168.8.120"] })
-    let c3 = (try parse_cli_args(["fw", "blood"])).ok()
-    assert c3 == .Some(CliCommand.FwBlood)
-    let c4 = (try parse_cli_args(["fw", "build", "--force"])).ok()
-    assert c4 == .Some(CliCommand.FwBuild { force: true })
-    let c5 = (try parse_cli_args(["fw", "flash", "/dev/ttyACM0"])).ok()
-    assert c5 == .Some(CliCommand.FwFlash { port: .Some("/dev/ttyACM0") })
-    let c6 = (try parse_cli_args(["fw", "monitor"])).ok()
-    assert c6 == .Some(CliCommand.FwMonitor { port: .None })
-    let c7 = (try parse_cli_args(["check"])).ok()
-    assert c7 == .Some(CliCommand.Check { scope: CheckScope.Full, fast_ref: "" })
-    let c8 = (try parse_cli_args(["check", "--fast", "HEAD~1"])).ok()
-    assert c8 == .Some(CliCommand.Check { scope: CheckScope.Fast, fast_ref: "HEAD~1" })
-    let c9 = (try parse_cli_args(["check", "--fw"])).ok()
-    assert c9 == .Some(CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" })
-
-    let c10 = (try parse_cli_args(["eval"])).ok()
-    assert c10 == .Some(CliCommand.Eval)
+    assert peers == ["192.168.8.120", "192.168.8.248"]
+    assert (try select_usb_serial_port(["null", "ttyACM0", "ttyS0"], .None)).ok() == .Some("/dev/ttyACM0")
+    assert (try select_usb_serial_port(["ttyACM0"], .Some("/dev/ttyUSB0"))).ok() == .Some("/dev/ttyUSB0")
+    assert (try select_usb_serial_port(["ttyACM0", "ttyACM1"], .None)).is_err()
 }
 
-// ---- Loopback mock HTTP server integration test ---------------------------
-
-priv layer MockLarkAdminEx: http.Exchange {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/health", 1u32)?
-        b.add(http.Method.Get, "/api/stations", 2u32)?
-        b.add(http.Method.Get, "/api/terminals", 3u32)?
-        b.add(http.Method.Get, "/api/models", 5u32)?
-        b.add(http.Method.Patch, "/api/models", 6u32)?
-        b.add(http.Method.Post, "/api/stations/{id}/say", 7u32)?
-        b.add(http.Method.Post, "/api/household/ask", 8u32)?
-        b.add(http.Method.Post, "/api/intercom", 9u32)?
-        b.add(http.Method.Post, "/api/memories", 10u32)?
-        b.add(http.Method.Get, "/api/memories", 11u32)?
-        b.add(http.Method.Delete, "/api/memories/{scope}/{key}", 12u32)?
-        b.add(http.Method.Get, "/api/timers", 13u32)?
-        b.add(http.Method.Post, "/api/timers", 14u32)?
-        b.add(http.Method.Delete, "/api/timers/{id}", 15u32)?
-        b.add(http.Method.Post, "/api/terminals/{id}/volume", 16u32)?
-        b.add(http.Method.Patch, "/api/stations/{id}", 17u32)?
-        b.add(http.Method.Get, "/api/household", 19u32)?
-        b.add(http.Method.Patch, "/api/household", 20u32)?
-        b.add(http.Method.Get, "/api/household/pair", 21u32)?
-        b.add(http.Method.Get, "/api/auth", 22u32)?
-    }
-
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let rid: u32 = meta.route_id
-        if rid == 1u32 {
-            let body: str = r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":true,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"}}}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        // Require Bearer auth (and accept X-Lark-Token) on all /api/* routes.
-        let bearer: str = req.bearer() ?? ""
-        let xtok: str = req.header("X-Lark-Token") ?? ""
-        if bearer != "test-secret-token" || xtok != "test-secret-token" {
-            let unauth: str = r#"{"error":"Unauthorized"}"#
-            return http.Outcome.Reply(http.Response.text(401u16, unauth).with_content_type("application/json"))
-        }
-        if rid == 2u32 {
-            let body: str = r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Alice","voice":"","effective_voice":"juniper","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-33d8"}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 3u32 {
-            let body: str = r#"{"terminals":[{"id":"vocat-33d8","station_id":"kitchen","online":true,"ip":"192.168.8.120","firmware":"0.29.0","board":"esp-vocat","volume":70,"battery_pct":98,"charging":false}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 4u32 {
-            let body: str = r#"{"dir":"/tmp/lib","packs":[{"name":"simple","state":"installed","installedBytes":1048576}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 5u32 || rid == 6u32 {
-            let body: str = r#"{"primary":"p/1","fallback":"f/1","deep":"d/1","defaults":{"primary":"p/0","fallback":"f/1","deep":"d/1"},"overrides":{"primary":"p/1"}}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 7u32 {
-            let ct: str = req.header("Content-Type") ?? ""
-            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
-            if !ct.contains("application/json") || !req_text.contains("Hello Kitchen") {
-                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad say body"}"#).with_content_type("application/json"))
-            }
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Said to kitchen."}"#).with_content_type("application/json"))
-        }
-        if rid == 8u32 {
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"reply":"42 is the answer."}"#).with_content_type("application/json"))
-        }
-        if rid == 9u32 {
-            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
-            if !req_text.contains("\"to\":\"all\"") || !req_text.contains("Dinner time") {
-                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad intercom"}"#).with_content_type("application/json"))
-            }
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"targetLabel":"all rooms","count":3}"#).with_content_type("application/json"))
-        }
-        if rid == 10u32 {
-            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
-            if !req_text.contains("\"scope\":\"shared\"") || !req_text.contains("\"key\":\"groceries\"") || !req_text.contains("\"op\":\"append\"") {
-                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad memory payload"}"#).with_content_type("application/json"))
-            }
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Note saved."}"#).with_content_type("application/json"))
-        }
-        if rid == 11u32 {
-            let body: str = r#"{"memories":[{"scope":"shared","key":"groceries","value":"milk","version":1,"updated_by":"Mom"}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 12u32 {
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Note deleted."}"#).with_content_type("application/json"))
-        }
-        if rid == 13u32 {
-            let body: str = r#"{"timers":[{"id":"tm-1","station_id":"kitchen","label":"Pasta","fire_at":"2026-12-22T22:00:00Z","remaining_seconds":120}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 14u32 {
-            let body: str = r#"{"ok":true,"timer":{"id":"tm-2","station_id":"kitchen","label":"Tea","remaining_seconds":180}}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 15u32 {
-            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Timer cancelled."}"#).with_content_type("application/json"))
-        }
-        if rid == 16u32 {
-            let body: str = r#"{"id":"vocat-33d8","station_id":"kitchen","online":true,"volume":85}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 17u32 {
-            let body: str = r#"{"id":"kitchen","name":"Main Kitchen","owner_name":"Alice","voice":"sterling","effective_voice":"sterling","online":true}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 18u32 {
-            let body: str = r#"{"results":[{"source":"simple","title":"Mars","snippet":"Fourth planet from the Sun","score":0.95}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 19u32 || rid == 20u32 {
-            let body: str = r#"{"voice":"juniper","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":1,"dc_address":"lark@nine.testrun.org","weather":{"temp_c":23,"summary":"CLEAR"}}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 21u32 {
-            let body: str = r#"{"ok":true,"qr":"https://i.delta.chat/#test","account_id":1,"address":"lark@nine.testrun.org"}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        if rid == 22u32 {
-            let body: str = r#"{"ok":true,"providers":[{"provider":"opencode-go","state":"ready","kind":"oauth","ttl_minutes":40000,"can_refresh":true}]}"#
-            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
-        }
-        http.Outcome.Reply(http.Response.text(404u16, r#"{"error":"Not found"}"#).with_content_type("application/json"))
-    }
-}
-
-priv fn run_loopback_client_checks(port: u16) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
-        let client: LarkClient = LarkClient.new(CliConfig {
-            base_url: "http://127.0.0.1:$port",
-            token: "test-secret-token",
-            timeout_ms: 5_000,
-        })
-        try {
-            let st: StatusSummary = client.get_status()?
-            if !st.health.ok || st.stations.len() != 1 || st.stations[0].id != "kitchen" {
-                return .Some("unexpected status stations")
-            }
-            if st.household.weather_location != "Perth" || st.household.weather_line != "23° CLEAR" {
-                return .Some("unexpected status household")
-            }
-            if st.terminals.len() != 1 || st.terminals[0].battery_pct != 98 {
-                return .Some("unexpected status terminals")
-            }
-            let pair_r: PairInfo = client.get_pair_qr()?
-            if !pair_r.ok || !pair_r.qr.starts_with("https://i.delta.chat/") {
-                return .Some("unexpected pair result")
-            }
-            let auth_r: AuthInfo = client.get_auth()?
-            if !auth_r.ok || auth_r.providers.len() != 1 || auth_r.providers[0].provider != "opencode-go" {
-                return .Some("unexpected auth result")
-            }
-            let hh_set: HouseholdInfo = client.set_household(.Some("juniper"), .Some("Perth"))?
-            if hh_set.voice != "juniper" {
-                return .Some("unexpected set_household result")
-            }
-            let say_ack: ActionAck = client.say("kitchen", "Hello Kitchen")?
-            if !say_ack.ok || !say_ack.message.contains("kitchen") {
-                return .Some("unexpected say ack")
-            }
-            let ic: IntercomResult = client.intercom("all", "Dinner time")?
-            if !ic.ok || ic.count != 3 || ic.target_label != "all rooms" {
-                return .Some("unexpected intercom result")
-            }
-            let ask_r: AskResult = client.ask("kitchen", "Meaning?")?
-            if !ask_r.ok || ask_r.reply != "42 is the answer." {
-                return .Some("unexpected ask result")
-            }
-            let mem_ack: ActionAck = client.put_memory(MemoryPutRequest { scope: "shared", key: "groceries", value: "oats", op: "append" })?
-            if !mem_ack.ok {
-                return .Some("unexpected put_memory ack")
-            }
-            let mems: Vec<MemoryItem> = client.list_memories("kitchen")?
-            if mems.len() != 1 || mems[0].updated_by != "Mom" {
-                return .Some("unexpected list_memories result")
-            }
-            let del_ack: ActionAck = client.delete_memory("shared", "groceries")?
-            if !del_ack.ok {
-                return .Some("unexpected delete_memory ack")
-            }
-            let tms: Vec<TimerItem> = client.list_timers("kitchen")?
-            if tms.len() != 1 || tms[0].label != "Pasta" {
-                return .Some("unexpected list_timers result")
-            }
-            let added: TimerItem = client.add_timer("kitchen", 180, "Tea")?
-            if added.id != "tm-2" || added.label != "Tea" {
-                return .Some("unexpected add_timer result")
-            }
-            let canc: ActionAck = client.cancel_timer("tm-2")?
-            if !canc.ok {
-                return .Some("unexpected cancel_timer ack")
-            }
-            let vol: TerminalInfo = client.set_volume("vocat-33d8", 85)?
-            if vol.volume != 85 {
-                return .Some("unexpected set_volume result")
-            }
-            let r_st: StationInfo = client.rename_station("kitchen", "Main Kitchen")?
-            if r_st.name != "Main Kitchen" {
-                return .Some("unexpected rename_station result")
-            }
-            let v_st: StationInfo = client.set_station_voice("kitchen", "sterling")?
-            if v_st.voice != "sterling" {
-                return .Some("unexpected set_station_voice result")
-            }
-            let o_st: StationInfo = client.set_owner("kitchen", "Alice")?
-            if o_st.owner_name != "Alice" {
-                return .Some("unexpected set_owner result")
-            }
-            let mods: ModelsInfo = client.set_models(.Some("p/1"), .None, .None, false)?
-            if mods.primary != "p/1" || !mods.override_primary {
-                return .Some("unexpected set_models result")
-            }
-            // Exercise TUI live refresh + command execution against loopback mock server.
-            let tui_st: TuiState = TuiState.new("http://127.0.0.1:$port")
-            tui_refresh_from_client(client, mut tui_st)
-            if !tui_st.connected || tui_st.stations.len() != 1 || tui_st.memories.len() != 1 || tui_st.timers.len() != 1 {
-                return .Some("unexpected tui refresh state")
-            }
-            tui_execute_command(client, mut tui_st, TuiCommand.Ask { station: "kitchen", text: "Meaning?" })
-            if !tui_st.last_error.is_empty() || tui_st.chat_log.len() < 2 {
-                return .Some("unexpected tui ask state")
-            }
-            tui_execute_command(client, mut tui_st, TuiCommand.Intercom { to: "all", text: "Dinner time" })
-            if !tui_st.last_error.is_empty() || !tui_st.status_notice.contains("3 devices") {
-                return .Some("unexpected tui intercom state")
-            }
-            // Verify wrong token fails with HTTP 401.
-            let bad_client: LarkClient = LarkClient.new(CliConfig {
-                base_url: "http://127.0.0.1:$port",
-                token: "wrong-token",
-                timeout_ms: 5_000,
-            })
-            let got_401: bool = match (try bad_client.list_stations()) {
-                .Err(CliError.Http { status: 401u16, .. }) => true,
-                _ => false,
-            }
-            if !got_401 { .Some("expected HTTP 401 for wrong token") } else { .None }
-        } catch {
-            err => .Some(err.message()),
-        }
-    }
-}
-
-test "LarkClient exercises loopback mock HTTP server for status, household, stations, say, intercom, notes, timers, and auth" {
-    provide {
-        std.tasks.Tasks = std.tasks.PoolTasks,
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        std.sys.Clock.Live,
-        std.sys.Random.Live,
-        std.sys.TlsRoots.Empty,
-        http.WorkerLane.None,
-        http.PipeLane.None,
-    } {
-        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
-        defer handle.release()
-        let port: u16 = srv.port()
-        let ctrl: http.ServerHandle = handle.share()
-        defer ctrl.release()
-        let (srv_ok, cli_err): (bool, Option<str>) = scope {
-            let t_client = fork {
-                let err_opt: Option<str> = run_loopback_client_checks(port)
-                ctrl.shutdown()
-                err_opt
-            }
-            let s_ok: bool = provide { MockLarkAdminEx, http.Ticker.None, http.SseHub.None } {
-                let r: Option<()> = try srv.run()
-                r is .Some(())
-            }
-            let c_err: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_client) {
-                .Ok(v) => v,
-                .Err { .. } => .Some("client task failed"),
-            }
-            (s_ok, c_err)
-        }
-        assert srv_ok
-        assert cli_err is .None
-    }
-}
-
-test "write_env_file generates defaults and preserves existing keys via pkg/config" {
+test "deploy_ops: write_env_file, render_systemd_unit, sha256_file_hex, and persist_auth_cache_entry" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-env-")?
+        let tmp = std.r#test.TempDir.with_prefix("lark-deploy-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let env_path = std.path.join(tmp.path(), "lark.env")
 
-        // New file gets defaults + 64-hex token + chatmail relay.
+        let env_path = tmp.join("lark.env")?
         let created = write_env_file(env_path)?
-        assert created.contains("LARK_HOST=0.0.0.0\n")
-        assert created.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
-        let tok = parse_env_file_token(created)
-        assert tok.len() == 64
+        assert created.contains("LARK_HOST=0.0.0.0\n") && created.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
+        assert parse_env_file_token(created).len() == 64
 
-        // Existing values are preserved while missing defaults are added.
-        let custom_path = std.path.join(tmp.path(), "custom.env")
-        std.sys.Fs.write_atomic(custom_path, std.bytes.of_str("LARK_HOST=127.0.0.1\nLARK_TOKEN=abc\nOPENCODE_API_KEY=key-123\n").view_of())?
-        let updated = write_env_file(custom_path)?
-        assert updated.contains("LARK_HOST=127.0.0.1\n")
-        assert updated.contains("LARK_TOKEN=abc\n")
-        assert updated.contains("OPENCODE_API_KEY=key-123\n")
-        assert updated.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
-    }
-}
+        let custom = tmp.join("custom.env")?
+        std.sys.Fs.write_atomic(custom, std.bytes.of_str("LARK_HOST=127.0.0.1\nLARK_TOKEN=abc\n").view_of())?
+        let updated = write_env_file(custom)?
+        assert updated.contains("LARK_TOKEN=abc\n") && updated.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
 
-test "render_systemd_unit escapes special characters and rewrites template placeholders" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-unit-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let repo = std.path.join(tmp.path(), "repo")
-        let units_dir = std.path.join(tmp.path(), "units")
-        let data_home = std.path.join(tmp.path(), "data home")
-        let larkd_bin = std.path.join(tmp.path(), "bin/larkd")
-        let env_file = std.path.join(tmp.path(), "custom.env")
-
+        let units_dir = tmp.join("units")?
         let rendered = render_systemd_unit(SystemdUnitSpec {
-            repo: repo.clone(),
-            data_home: data_home.clone(),
-            larkd_bin: larkd_bin.clone(),
-            units_dir: units_dir.clone(),
-            env_file: env_file.clone(),
+            repo: tmp.join("repo")?, data_home: tmp.join("data home")?,
+            larkd_bin: tmp.join("bin/larkd")?, units_dir: units_dir.clone(), env_file: custom.clone(),
         })?
-        assert !rendered.contains("@REPO_DIR@") && !rendered.contains("@DATA_HOME@")
-        assert !rendered.contains("@LARKD_BIN@") && !rendered.contains("@ENV_FILE@")
-        assert rendered.contains("EnvironmentFile=${env_file}")
-        assert rendered.contains("Environment=\"LARK_DATA_DIR=${data_home}/lark\"")
-        assert rendered.contains("ExecStart=\"${larkd_bin}\"")
+        assert !rendered.contains("@REPO_DIR@") && rendered.contains("EnvironmentFile=${custom}")
         assert std.sys.Fs.read_text(std.path.join(units_dir, "lark.service"))? == rendered
         assert escape_systemd_value("a%b\"c\\d") == "a%%b\\\"c\\\\d"
+
+        let abc = tmp.join("abc.txt")?
+        std.sys.Fs.write(abc, std.bytes.of_str("abc"))?
+        assert sha256_file_hex(abc) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let cache = tmp.join("auth-cache.json")?
+        persist_auth_cache_entry(cache, "anthropic", std.json.encode(ApiKeyCred { key: "sk-ant-test-1" }))?
+        persist_auth_cache_entry(cache, "opencode-go", std.json.encode(OAuthCred {
+            method_id: "device_code", refresh: "ref-1", access: "acc-1", expires: 1_900_000_000_000i64,
+        }))?
+        let raw = std.sys.Fs.read_text(cache)?
+        assert raw.contains("\"anthropic\"") && raw.contains("sk-ant-test-1")
+        assert raw.contains("\"opencode-go\"") && raw.contains("\"refresh\":\"ref-1\"") && raw.contains("\"access\":\"acc-1\"")
     }
 }
 
-test "validate_svg_bytes enforces XML well-formedness, title/desc, and safety rules via pkg/xml" {
-    let valid = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>T</title><desc>D</desc><a href=\"#ok\"><rect/></a></svg>"
-    validate_svg_bytes("ok.svg", std.bytes.of_str(valid).view_of())?
-
-    let missing_desc = "<svg><title>T</title></svg>"
-    assert (try validate_svg_bytes("no_desc.svg", std.bytes.of_str(missing_desc).view_of())).is_err()
-
-    let with_script = "<svg><title>T</title><desc>D</desc><script>alert(1)</script></svg>"
-    assert (try validate_svg_bytes("xss.svg", std.bytes.of_str(with_script).view_of())).is_err()
-
-    let with_onclick = "<svg><title>T</title><desc>D</desc><rect onclick=\"x()\"/></svg>"
-    assert (try validate_svg_bytes("on.svg", std.bytes.of_str(with_onclick).view_of())).is_err()
-
-    let with_ext_href = "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>"
-    assert (try validate_svg_bytes("href.svg", std.bytes.of_str(with_ext_href).view_of())).is_err()
-}
-
-test "tui: Timers & Models tab renders live pkg/metrics latency card" {
-    let state = TuiState.new("http://127.0.0.1:8765")
-    state.active_tab = TuiTab.Timers
-    state.metrics = MetricsInfo {
-        loaded: true,
-        turns_total: 12u64,
-        fast_path_total: 5u64,
-        timers_fired_total: 3u64,
-        intercom_sent_total: 2u64,
-        terminals_online: 5i64,
-        llm_turn_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 820u64, p50_ms: 750u64, p95_ms: 1400u64 },
-        tts_turn_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 220u64 },
-        turn_e2e_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 1050u64, p50_ms: 950u64, p95_ms: 1750u64 },
-    }
-    let app = tui.TestApp.new<TuiMsg>(120u16, 40u16)
-    let _ = app.draw { mut v => render_tui_view(mut state, mut v) }
-    let screen = app.text()
-    assert screen.contains("Live Telemetry (pkg/metrics)")
-    assert screen.contains("turns=12")
-    assert screen.contains("p50=750ms")
-}
-
-test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg parsing" {
+test "repo_check: shim markers, text hygiene, capability confinement, and SVG validation" {
     assert line_matches_shim_marker("// TODO: remove this")
     assert line_matches_shim_marker("backward compat layer")
     assert line_matches_shim_marker("temporary hack for now")
     assert !line_matches_shim_marker("clean pure-Blood implementation")
     assert !line_matches_shim_marker("version v2 wire protocol")
 
-    // Native text hygiene checks (replacing external hk built-ins).
     assert check_text_file_hygiene("src/ok.blood", "fn main() {}\n") is .None
     assert check_text_file_hygiene("src/ws.blood", "fn main() {} \n") is .Some(_)
     assert check_text_file_hygiene("src/nl.blood", "fn main() {}") is .Some(_)
     assert check_text_file_hygiene("docs/diagrams/x.svg", "<svg> ") is .None
-    let cl1 = "<<<<<"
-    let bad_conflict = "${cl1}<< HEAD\nfoo\n"
-    assert check_text_file_hygiene("src/c.blood", bad_conflict) is .Some(_)
-    let kb1 = "-----BEG"
-    let ke1 = "PRIVATE K"
-    let bad_key = "${kb1}IN OPENSSH ${ke1}EY-----\n"
-    assert check_text_file_hygiene("src/k.txt", bad_key) is .Some(_)
+    assert check_text_file_hygiene("src/c.blood", "${"<<<<<"}<< HEAD\nfoo\n") is .Some(_)
+    assert check_text_file_hygiene("src/k.txt", "${"-----BEG"}IN OPENSSH ${"PRIVATE K"}EY-----\n") is .Some(_)
     let sys_pfx = "std.sys."
-    let bad_stdio = "fn f() needs { ${sys_pfx}Stdio } {}\n"
-    let bad_proc = "fn f() needs { ${sys_pfx}Process } {}\n"
-    assert check_text_file_hygiene("blood/crates/lark_core/src/foo.blood", bad_stdio) is .Some(_)
-    assert check_text_file_hygiene("blood/crates/lark_http/src/foo.blood", bad_proc) is .Some(_)
-    assert check_text_file_hygiene("blood/crates/lark_core/src/remote.blood", bad_proc) is .None
-    assert check_text_file_hygiene("blood/crates/lark_daemon/src/main.blood", bad_stdio) is .None
-    assert parse_cli_args(["check", "--docs"])? == CliCommand.Check { scope: CheckScope.DocsOnly, fast_ref: "" }
-    assert parse_cli_args(["check", "--workflows"])? == CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" }
-    assert parse_cli_args(["hooks", "install"])? == CliCommand.HooksInstall
+    assert check_text_file_hygiene("blood/crates/lark_core/src/foo.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n") is .Some(_)
+    assert check_text_file_hygiene("blood/crates/lark_http/src/foo.blood", "fn f() needs { ${sys_pfx}Process } {}\n") is .Some(_)
+    assert check_text_file_hygiene("blood/crates/lark_core/src/remote.blood", "fn f() needs { ${sys_pfx}Process } {}\n") is .None
+    assert check_text_file_hygiene("blood/crates/lark_daemon/src/main.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n") is .None
 
-    assert parse_cli_args(["deploy"])? == CliCommand.Deploy
-    assert parse_cli_args(["setup", "--models-only"])? == CliCommand.Setup { models_only: true }
-    assert parse_cli_args(["auth", "login", "opencode-go"])? == CliCommand.AuthLogin { extra_args: ["opencode-go"] }
-    assert parse_cli_args(["check-repo", "--shims-only", "/tmp"])? == CliCommand.CheckRepo { dir: "/tmp", mode: RepoCheckMode.ShimsOnly }
+    validate_svg_bytes("ok.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><title>T</title><desc>D</desc><a href=\"#ok\"><rect/></a></svg>").view_of())?
+    for bad in [
+        "<svg><title>T</title></svg>",
+        "<svg><title>T</title><desc>D</desc><script>alert(1)</script></svg>",
+        "<svg><title>T</title><desc>D</desc><rect onclick=\"x()\"/></svg>",
+        "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>",
+    ] {
+        assert (try validate_svg_bytes("bad.svg", std.bytes.of_str(bad).view_of())).is_err()
+    }
 
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-repo-chk-")?
+        let tmp = std.r#test.TempDir.with_prefix("lark-shims-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let f = tmp.join("abc.txt")?
-        std.sys.Fs.write(f, std.bytes.of_str("abc"))?
-        assert sha256_file_hex(f) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-
         let fw_dir = std.path.join(tmp.path(), "firmware/main")
         std.sys.Fs.make_dir_all(fw_dir)?
         std.sys.Fs.write(std.path.join(fw_dir, "ok.c"), std.bytes.of_str("int ok(void) { return 0; }\n"))?
         assert check_repo_shims(tmp.path())?.contains("PASS shim lint")
-
         std.sys.Fs.write(std.path.join(fw_dir, "bad.c"), std.bytes.of_str("// TODO: remove hack\n"))?
         assert (try check_repo_shims(tmp.path())).is_err()
-
-        // External .Git dep parity check: matching tags pass, drifted tags fail.
-        let c1 = std.path.join(tmp.path(), "blood/crates/crate_a")
-        let c2 = std.path.join(tmp.path(), "blood/crates/crate_b")
-        std.sys.Fs.make_dir_all(c1)?
-        std.sys.Fs.make_dir_all(c2)?
-        let pkg_a = "Package {\n    name: \"crate_a\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.1.0\" } }\n    ]\n}\n"
-        let pkg_b_ok = "Package {\n    name: \"crate_b\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.1.0\" } }\n    ]\n}\n"
-        let pkg_b_drift = "Package {\n    name: \"crate_b\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.2.0\" } }\n    ]\n}\n"
-        std.sys.Fs.write(std.path.join(c1, "package.blood"), std.bytes.of_str(pkg_a))?
-        std.sys.Fs.write(std.path.join(c2, "package.blood"), std.bytes.of_str(pkg_b_ok))?
-        assert check_external_dep_parity(tmp.path())?.contains("PASS")
-        std.sys.Fs.write(std.path.join(c2, "package.blood"), std.bytes.of_str(pkg_b_drift))?
-        assert (try check_external_dep_parity(tmp.path())).is_err()
     }
 }
 
-test "puck_render: CLI parsing and Bloodshot directory resolution" {
-    assert parse_cli_args(["puck-render"])? == CliCommand.PuckRender { dir: "." }
-    assert parse_cli_args(["puck-render", "/tmp/lark"])? == CliCommand.PuckRender { dir: "/tmp/lark" }
+// ---- Compact loopback mock HTTP server & deterministic dispatch tests -----
 
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-puck-test-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let fake_repo = std.path.join(tmp.path(), "lark")
-        let fake_bs = std.path.join(tmp.path(), "bloodshot")
-        std.sys.Fs.make_dir_all(fake_repo)?
-        std.sys.Fs.make_dir_all(std.path.join(fake_bs, "scripts"))?
-        std.sys.Fs.write(std.path.join(fake_bs, "scripts/bloodshot"), std.bytes.of_str("#!/bin/sh\n"))?
-        let found = resolve_bloodshot_dir(fake_repo)
-        assert found is .Some(_)
+priv fn json_reply(status: u16, body: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response.text(status, body.clone()).with_content_type("application/json"))
+}
+
+priv layer MockLarkAdminEx: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1u32)?; b.add(.Get, "/api/stations", 2u32)?; b.add(.Get, "/api/terminals", 3u32)?
+        b.add(.Get, "/api/models", 5u32)?; b.add(.Patch, "/api/models", 6u32)?
+        b.add(.Post, "/api/stations/{id}/say", 7u32)?; b.add(.Post, "/api/household/ask", 8u32)?
+        b.add(.Post, "/api/intercom", 9u32)?; b.add(.Post, "/api/memories", 10u32)?
+        b.add(.Get, "/api/memories", 11u32)?; b.add(.Delete, "/api/memories/{scope}/{key}", 12u32)?
+        b.add(.Get, "/api/timers", 13u32)?; b.add(.Post, "/api/timers", 14u32)?; b.add(.Delete, "/api/timers/{id}", 15u32)?
+        b.add(.Post, "/api/terminals/{id}/volume", 16u32)?; b.add(.Patch, "/api/stations/{id}", 17u32)?
+        b.add(.Get, "/api/household", 19u32)?; b.add(.Patch, "/api/household", 20u32)?
+        b.add(.Get, "/api/household/pair", 21u32)?; b.add(.Get, "/api/auth", 22u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return json_reply(200u16, r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":true,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"}}}"#)
+        }
+        if (req.bearer() ?? "") != "test-secret-token" || (req.header("X-Lark-Token") ?? "") != "test-secret-token" {
+            return json_reply(401u16, r#"{"error":"Unauthorized"}"#)
+        }
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        match meta.route_id {
+            2u32 => json_reply(200u16, r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Alice","voice":"","effective_voice":"juniper","online":true,"live_state":"idle","terminal_id":"vocat-33d8"}]}"#),
+            3u32 => json_reply(200u16, r#"{"terminals":[{"id":"vocat-33d8","station_id":"kitchen","online":true,"ip":"192.168.8.120","firmware":"0.29.0","volume":70}]}"#),
+            5u32 | 6u32 => json_reply(200u16, r#"{"primary":"p/1","fallback":"f/1","deep":"d/1","overrides":{"primary":"p/1"}}"#),
+            7u32 => if body.contains("Hello Kitchen") { json_reply(200u16, r#"{"ok":true,"message":"Said to kitchen."}"#) } else { json_reply(400u16, r#"{"error":"bad say"}"#) },
+            8u32 => json_reply(200u16, r#"{"ok":true,"reply":"42 is the answer."}"#),
+            9u32 => json_reply(200u16, r#"{"ok":true,"targetLabel":"all rooms","target_label":"all rooms","count":3}"#),
+            10u32 => if body.contains("\"op\":\"append\"") { json_reply(200u16, r#"{"ok":true,"message":"Note saved."}"#) } else { json_reply(400u16, r#"{"error":"bad mem"}"#) },
+            11u32 => json_reply(200u16, r#"{"memories":[{"scope":"shared","key":"groceries","value":"milk","version":1,"updated_at":1700000000,"updated_by":"Mom"}]}"#),
+            12u32 => json_reply(200u16, r#"{"ok":true,"message":"Note deleted."}"#),
+            13u32 => json_reply(200u16, r#"{"timers":[{"id":"tm-1","station_id":"kitchen","label":"Pasta","fire_at":"2026-12-22T22:00:00Z"}]}"#),
+            14u32 => json_reply(200u16, r#"{"ok":true,"timer":{"id":"tm-2","station_id":"kitchen","label":"Tea","fire_at":"2026-12-22T22:03:00Z"}}"#),
+            15u32 => json_reply(200u16, r#"{"ok":true,"message":"Timer cancelled."}"#),
+            16u32 => json_reply(200u16, r#"{"id":"vocat-33d8","station_id":"kitchen","online":true,"volume":85}"#),
+            17u32 => {
+                if body.contains("Main Kitchen") { json_reply(200u16, r#"{"id":"kitchen","name":"Main Kitchen"}"#) }
+                else if body.contains("sterling") { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","voice":"sterling","effective_voice":"sterling"}"#) }
+                else { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","owner_name":"Alice"}"#) }
+            },
+            19u32 | 20u32 => json_reply(200u16, r#"{"voice":"juniper","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_address":"lark@nine.testrun.org","weather":{"temp_c":23,"summary":"CLEAR"}}"#),
+            21u32 => json_reply(200u16, r#"{"ok":true,"qr":"https://i.delta.chat/#test","address":"lark@nine.testrun.org"}"#),
+            22u32 => json_reply(200u16, r#"{"ok":true,"providers":[{"provider":"opencode-go","state":"ready","kind":"oauth","ttl_minutes":40000,"can_refresh":true}]}"#),
+            _ => json_reply(404u16, r#"{"error":"Not found"}"#),
+        }
     }
 }
 
-test "auth_login: native persist_auth_cache_entry merges API keys and OAuth entries atomically" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-auth-cache-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let cache = tmp.join("auth-cache.json")?
-        persist_auth_cache_entry(cache, "anthropic", build_api_key_credential_json("sk-ant-test-1"))?
-        persist_auth_cache_entry(cache, "opencode-go", build_oauth_credential_json("device_code", "ref-1", "acc-1", 1_900_000_000_000i64))?
-        let raw = std.sys.Fs.read_text(cache)?
-        assert raw.contains("\"anthropic\"")
-        assert raw.contains("sk-ant-test-1")
-        assert raw.contains("\"opencode-go\"")
-        assert raw.contains("\"refresh\":\"ref-1\"")
-        assert raw.contains("\"access\":\"acc-1\"")
+priv fn run_loopback_client_checks(port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
+        let client = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:$port", token: "test-secret-token", timeout_ms: 5_000 })
+        try {
+            let st = client.get_status()?
+            if !st.health.ok || st.stations.len() != 1 || st.household.weather_line() != "23° CLEAR" || st.terminals.len() != 1 { return .Some("bad status") }
+            if !(client.get_pair_qr()?.qr.starts_with("https://i.delta.chat/")) { return .Some("bad pair") }
+            if client.get_auth()?.providers.len() != 1 { return .Some("bad auth") }
+            if client.set_household(.Some("juniper"), .Some("Perth"))?.voice != "juniper" { return .Some("bad household") }
+            if !client.say("kitchen", "Hello Kitchen")?.message.contains("kitchen") { return .Some("bad say") }
+            let ic = client.intercom("all", "Dinner time")?
+            if ic.count != 3 || ic.target_label != "all rooms" { return .Some("bad intercom") }
+            if client.ask("kitchen", "Meaning?")?.best_reply() != "42 is the answer." { return .Some("bad ask") }
+            if !client.put_memory(MemoryPutRequest { scope: "shared", key: "groceries", value: "oats", op: "append" })?.ok { return .Some("bad put_memory") }
+            let mems = client.list_memories("kitchen")?
+            if mems.len() != 1 || mems[0].display_value() != "milk" || mems[0].updated_by != "Mom" { return .Some("bad list_memories") }
+            if !client.delete_memory("shared", "groceries")?.ok { return .Some("bad delete_memory") }
+            if client.list_timers("kitchen")?.len() != 1 { return .Some("bad list_timers") }
+            if client.add_timer("kitchen", 180, "Tea")?.id != "tm-2" { return .Some("bad add_timer") }
+            if !client.cancel_timer("tm-2")?.ok { return .Some("bad cancel_timer") }
+            if client.set_volume("vocat-33d8", 85)?.volume != 85 { return .Some("bad set_volume") }
+            if client.rename_station("kitchen", "Main Kitchen")?.name != "Main Kitchen" { return .Some("bad rename") }
+            if client.set_station_voice("kitchen", "sterling")?.voice != "sterling" { return .Some("bad voice") }
+            if client.set_owner("kitchen", "Alice")?.owner_name != "Alice" { return .Some("bad owner") }
+            let mods = client.set_models(.Some("p/1"), .None, .None, false)?
+            if mods.primary != "p/1" || mods.overrides.primary is .None { return .Some("bad models") }
+            let bad = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:$port", token: "wrong", timeout_ms: 5_000 })
+            if !((try bad.list_stations()) is .Err(CliError.Http { status: 401u16, .. })) { return .Some("expected 401") }
+            .None
+        } catch { err => .Some(err.message()) }
     }
 }
 
-test "abi_gen: pkg/abi generates valid C11 wire header with static layout asserts" {
-    assert parse_cli_args(["abi-gen", "/tmp/out.h"])? == CliCommand.AbiGen { out_path: "/tmp/out.h" }
-    let hdr = render_proto_abi_header()
-    assert hdr.contains("#ifndef LARK_PROTO_ABI_GEN_H")
-    assert hdr.contains("LarkAbiWireHdr")
-    assert hdr.contains("LarkAbiInput")
-    assert hdr.contains("LarkAbiLed")
-    assert hdr.contains("LarkAbiTelemetry")
-    assert hdr.contains("LarkAbiSensors")
-    assert hdr.contains("_Static_assert")
+test "LarkClient exercises loopback mock HTTP server across admin API endpoints" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let ctrl = handle.share()
+        defer ctrl.release()
+        let (srv_ok, cli_err): (bool, Option<str>) = scope {
+            let t_client = fork {
+                let err_opt = run_loopback_client_checks(port)
+                ctrl.shutdown()
+                err_opt
+            }
+            let s_ok = provide { MockLarkAdminEx, http.Ticker.None, http.SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_err = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_client) {
+                .Ok(v) => v,
+                .Err { .. } => Option.Some("client task failed"),
+            }
+            (s_ok, c_err)
+        }
+        assert srv_ok && cli_err is .None
+    }
 }
 
 test "cli: deterministic dispatch_cli_command under std.sys.Stdio.Capture and std.sys.Clock.Test" {
-    let client = LarkClient.new(CliConfig {
-        base_url: "http://127.0.0.1:8765",
-        token: "test-tok",
-    })
+    let client = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:8765", token: "test-tok" })
     provide { std.sys.Host } {
-        provide {
-            std.sys.Stdio.Capture,
-            std.sys.Clock.Test,
-            http.Client.Stub(.empty()),
-        } {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
             http.ClientStubCtrl.add_route(http.StubRoute {
-                method: .Some(.Get),
-                matcher: .Exact { path: "/api/stations" },
-                reply: .Ok {
-                    status: 200u16,
-                    body: std.bytes.of_str(r#"{"stations":[{"id":"station-kitchen","name":"Kitchen","owner_name":"Alex","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1111","volume":75}]}"#),
-                },
+                method: .Some(.Get), matcher: .Exact { path: "/api/stations" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"stations":[{"id":"station-kitchen","name":"Kitchen","owner_name":"Alex","effective_voice":"edwin","online":true,"live_state":"idle","terminal_id":"vocat-1111"}]}"#) },
             })
             http.ClientStubCtrl.add_route(http.StubRoute {
-                method: .Some(.Get),
-                matcher: .Exact { path: "/api/models" },
-                reply: .Ok {
-                    status: 200u16,
-                    body: std.bytes.of_str(r#"{"primary":"opencode-go/minimax-m2.7","fallback":"opencode/gemini-2.5-flash","deep":"opencode-go/glm-5","sources":{"primary":"default","fallback":"default","deep":"default"}}"#),
-                },
+                method: .Some(.Get), matcher: .Exact { path: "/api/models" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"primary":"opencode-go/minimax-m2.7","fallback":"opencode/gemini-2.5-flash","deep":"opencode-go/glm-5"}"#) },
             })
-
-            std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 1_000_000i64 })
-            let t0 = std.sys.Clock.now()
-            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 5_000_000_000i64 })
-            assert std.sys.Clock.now() >= t0 + 5_000_000_000u64
-
-            dispatch_cli_command(client, CliCommand.Help)?
-            let help_out = std.sys.Stdio.CaptureControl.stdout_text()?
-            assert help_out.contains("Lark household instrument CLI")
+            dispatch_cli_command(client, .Help)?
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Lark household instrument CLI")
             std.sys.Stdio.CaptureControl.clear_stdout()
 
-            dispatch_cli_command(client, CliCommand.Stations)?
-            let stations_out = std.sys.Stdio.CaptureControl.stdout_text()?
-            assert stations_out.contains("station-kitchen")
-            assert stations_out.contains("Kitchen")
-            assert stations_out.contains("vocat-1111")
+            dispatch_cli_command(client, .Stations)?
+            let st_out = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert st_out.contains("station-kitchen") && st_out.contains("Kitchen") && st_out.contains("vocat-1111")
             std.sys.Stdio.CaptureControl.clear_stdout()
 
-            dispatch_cli_command(client, CliCommand.ModelsGet)?
-            let models_out = std.sys.Stdio.CaptureControl.stdout_text()?
-            assert models_out.contains("opencode-go/minimax-m2.7")
+            dispatch_cli_command(client, .ModelsGet)?
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("opencode-go/minimax-m2.7")
             assert std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
         }
     }

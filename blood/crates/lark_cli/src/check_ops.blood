@@ -4,61 +4,59 @@ namespace lark_cli
 
 @derive(Copy, Eq, Show)
 pub enum CheckScope {
-    Full,
-    Fast,
-    BloodOnly,
-    BloodLintOnly,
-    BandageOnly,
-    ProtoOnly,
-    FwOnly,
-    RepoOnly,
-    DiagramsOnly,
-    DocsOnly,
-    WorkflowsOnly,
+    Full, Fast, BloodOnly, BloodLintOnly, BandageOnly, ProtoOnly,
+    FwOnly, RepoOnly, DiagramsOnly, DocsOnly, WorkflowsOnly,
+}
+
+priv struct ToolSpec {
+    env_var: str,
+    bin_name: str,
+    require_env: str,
+    label: str,
 }
 
 priv fn resolve_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let fallbacks: [str; 2] = [
+    let fb: [str; 2] = [
         if home.is_empty() { "" } else { "${home}/.blood/bin/blood" },
         if home.is_empty() { "" } else { "${home}/.local/blood/blood" },
     ]
-    resolve_host_binary("LARK_BLOOD_BIN", "blood", fallbacks)
+    resolve_host_binary("LARK_BLOOD_BIN", "blood", fb)
 }
 
 priv fn resolve_c_compiler() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let fallbacks: [str; 3] = [
-        "/usr/bin/gcc",
-        "/home/linuxbrew/.linuxbrew/bin/gcc-16",
-        "/usr/bin/clang",
-    ]
-    if resolve_host_binary("CC", "gcc", fallbacks) is .Some(p) {
-        return .Some(p)
+    let fb: [str; 3] = ["/usr/bin/gcc", "/home/linuxbrew/.linuxbrew/bin/gcc-16", "/usr/bin/clang"]
+    match resolve_host_binary("CC", "gcc", fb) {
+        .Some(p) => .Some(p),
+        .None => resolve_host_binary("", "clang", []),
     }
-    resolve_host_binary("", "clang", [])
+}
+
+priv fn resolve_optional_tool(spec: ToolSpec) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let fb: [str; 1] = [if home.is_empty() { "" } else { std.path.join(home, ".local/bin/${spec.bin_name}") }]
+    if resolve_host_binary(spec.env_var, spec.bin_name, fb) is .Some(p) { return .Some(p) }
+    if (std.sys.Env.var(spec.require_env) ?? "0") == "1" {
+        fail CliError.Config { msg: "${spec.bin_name} is required for ${spec.label} (${spec.require_env}=1)" }
+    }
+    .None
 }
 
 priv fn fmt_tenths_s(elapsed_ns: u64) -> str {
     let tenths = elapsed_ns / 100_000_000u64
-    let whole = tenths / 10u64
-    let frac = tenths % 10u64
-    "${whole}.${frac}s"
+    "${tenths / 10u64}.${tenths % 10u64}s"
 }
 
 priv fn git_resolve_head_oid(repo: str) -> Option<(git.Repo, git.Oid)> needs { std.sys.Fs } {
-    let r_opt: Option<git.Repo> = try git.open(repo)
-    let r = r_opt?
-    let s_opt: Option<git.object.Store> = try git.object.Store.open(r)
-    let store = s_opt?
-    let h_opt: Option<git.Oid> = try git.rev.rev_parse(r, mut store, "HEAD")
-    let head = h_opt?
+    let r = (try git.open(repo)).ok()?
+    let store = (try git.object.Store.open(r)).ok()?
+    let head = (try git.rev.rev_parse(r, mut store, "HEAD")).ok()?
     .Some((r, head))
 }
 
 priv fn render_git_hook(subargs: str) -> str {
     let lines: Vec<str> = [
-        "#!/usr/bin/env sh",
-        "set -eu",
+        "#!/usr/bin/env sh", "set -eu",
         "repo=$$(git rev-parse --show-toplevel)",
         "cli=\"$$repo/blood/bin/lark\"",
         "if [ ! -x \"$$cli\" ]; then",
@@ -72,205 +70,55 @@ priv fn render_git_hook(subargs: str) -> str {
     "${std.text.join(lines, "\n")}\n"
 }
 
-/// Installs native `pre-commit` (`lark check --fast`) and `pre-push` (`lark check`) hooks
-/// directly into the repository's `.git/hooks/` directory (zero tracked shell scripts).
-pub fn run_hooks_install(repo_override: str = "") -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+/// Installs native `pre-commit` (`lark check --fast`) and `pre-push` (`lark check`) hooks.
+pub fn run_hooks_install(repo_override: str = "") -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     let repo = if repo_override.is_empty() { resolve_repo_dir()? } else { repo_override.clone() }
-    let git_repo_opt: Option<git.Repo> = try git.open(repo)
-    let .Some(git_repo) = git_repo_opt else {
+    let .Some(git_repo) = (try git.open(repo)).ok() else {
         fail CliError.Config { msg: "unable to locate git repository in $repo" }
     }
     let hooks_dir = std.path.join(git_repo.common_dir, "hooks")
-    try {
-        std.sys.Fs.make_dir_all(hooks_dir)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ${hooks_dir}: ${kind.message()}" },
-    }
     let pre_commit = std.path.join(hooks_dir, "pre-commit")
     let pre_push = std.path.join(hooks_dir, "pre-push")
-    try {
-        std.sys.Fs.write_atomic(pre_commit, std.bytes.of_str(render_git_hook("check --fast")).view_of())?
-        std.sys.Fs.write_atomic(pre_push, std.bytes.of_str(render_git_hook("check")).view_of())?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write git hooks in ${hooks_dir}: ${kind.message()}" },
-    }
-    run_process_env("chmod", ["755", pre_commit.clone(), pre_push.clone()], repo, [], [])?
+    write_bytes_mode_atomic(pre_commit, std.bytes.of_str(render_git_hook("check --fast")).view_of(), 0o755u32)?
+    write_bytes_mode_atomic(pre_push, std.bytes.of_str(render_git_hook("check")).view_of(), 0o755u32)?
     "Installed git hooks:\n  ${pre_commit}\n  ${pre_push}\n"
 }
 
-/// Runs `arbitre` over `.github/workflows/*.{yml,yaml}` when `arbitre` is installed.
 pub fn run_check_workflows(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
-    let wf_dir = std.path.join(std.path.join(repo, ".github"), "workflows")
-    let entries = (try std.sys.Fs.list(wf_dir)).ok() ?? []
+    let wf_dir = std.path.join(repo, ".github/workflows")
     let files: Vec<str> = []
-    for e in entries {
+    for e in (try std.sys.Fs.list(wf_dir)).ok() ?? [] {
         if e.kind is .File && (e.name.ends_with(".yml") || e.name.ends_with(".yaml")) {
             files.push(std.path.join(wf_dir, e.name))
         }
     }
     files.sort()
-    if files.is_empty() {
-        return "PASS workflow checks (0 workflows)\n"
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let fallbacks: [str; 1] = [
-        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/arbitre") },
-    ]
-    let .Some(arb) = resolve_host_binary("LARK_ARBITRE_BIN", "arbitre", fallbacks) else {
-        if (std.sys.Env.var("LARK_REQUIRE_ARBITRE") ?? "0") == "1" {
-            fail CliError.Config { msg: "arbitre is required for workflow checks (LARK_REQUIRE_ARBITRE=1)" }
-        }
-        return "SKIP workflow checks (install arbitre to enable)\n"
-    }
-    run_process_env(arb, files, repo, [], [])?
+    if files.is_empty() { return "PASS workflow checks (0 workflows)\n" }
+    let .Some(arb) = resolve_optional_tool(ToolSpec {
+        env_var: "LARK_ARBITRE_BIN", bin_name: "arbitre", require_env: "LARK_REQUIRE_ARBITRE", label: "workflow checks",
+    })? else { return "SKIP workflow checks (install arbitre to enable)\n" }
+    run_proc(arb, files, ProcSpec { cwd: repo.clone() })?
     "PASS workflow checks (arbitre)\n"
 }
 
-/// Runs `bandage` static analysis over `blood/` and `firmware/blood_fw/` when installed.
 pub fn run_check_bandage(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let fallbacks: [str; 1] = [
-        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/bandage") },
-    ]
-    let .Some(bnd) = resolve_host_binary("LARK_BANDAGE_BIN", "bandage", fallbacks) else {
-        if (std.sys.Env.var("LARK_REQUIRE_BANDAGE") ?? "0") == "1" {
-            fail CliError.Config { msg: "bandage is required for static analysis checks (LARK_REQUIRE_BANDAGE=1)" }
-        }
-        return "SKIP bandage static analysis (install bandage to enable)\n"
-    }
-    let blood_dir = std.path.join(repo, "blood")
-    let fw_dir = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
-    run_process_env(bnd, [], blood_dir, [], [])?
-    run_process_env(bnd, ["--fail-on", "warn"], fw_dir, [], [])?
+    let .Some(bnd) = resolve_optional_tool(ToolSpec {
+        env_var: "LARK_BANDAGE_BIN", bin_name: "bandage", require_env: "LARK_REQUIRE_BANDAGE", label: "static analysis checks",
+    })? else { return "SKIP bandage static analysis (install bandage to enable)\n" }
+    run_proc(bnd, [], ProcSpec { cwd: std.path.join(repo, "blood") })?
+    run_proc(bnd, ["--fail-on", "warn"], ProcSpec { cwd: std.path.join(repo, "firmware/blood_fw") })?
     "PASS bandage static analysis (blood + firmware/blood_fw)\n"
 }
 
-/// Runs `bloody check --strict` over the in-repo Bloody docs site (`docs/`) when `bloody` is installed.
 pub fn run_check_docs(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let docs_dir = std.path.join(repo, "docs")
     let cfg = std.path.join(docs_dir, "bloody.json")
-    let has_cfg = (try std.sys.Fs.exists(cfg)).ok() ?? false
-    if !has_cfg {
-        fail CliError.Config { msg: "missing Bloody docs config: $cfg" }
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let fallbacks: [str; 1] = [
-        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/bloody") },
-    ]
-    let .Some(bloody_bin) = resolve_host_binary("LARK_BLOODY_BIN", "bloody", fallbacks) else {
-        if (std.sys.Env.var("LARK_REQUIRE_BLOODY") ?? "0") == "1" {
-            fail CliError.Config { msg: "bloody is required for docs checks (LARK_REQUIRE_BLOODY=1)" }
-        }
-        return "SKIP bloody docs check (install bloody to enable)\n"
-    }
-    run_process_env(bloody_bin, ["check", "--strict"], docs_dir, [], [])?
+    if !((try std.sys.Fs.exists(cfg)).ok() ?? false) { fail CliError.Config { msg: "missing Bloody docs config: $cfg" } }
+    let .Some(bloody_bin) = resolve_optional_tool(ToolSpec {
+        env_var: "LARK_BLOODY_BIN", bin_name: "bloody", require_env: "LARK_REQUIRE_BLOODY", label: "docs checks",
+    })? else { return "SKIP bloody docs check (install bloody to enable)\n" }
+    run_proc(bloody_bin, ["check", "--strict"], ProcSpec { cwd: docs_dir })?
     "PASS bloody docs (docs/bloody.json)\n"
-}
-
-priv fn c_abi_smoke_source() -> str {
-    let lines: Vec<str> = [
-        "#include <assert.h>",
-        "#include <stdbool.h>",
-        "#include <stdint.h>",
-        "#include <stddef.h>",
-        "#include <string.h>",
-        "#include \"lark_fw_blood.h\"",
-        "#include \"audio_logic.h\"",
-        "#include \"debug_parse.h\"",
-        "#include \"display_logic.h\"",
-        "#include \"frame.h\"",
-        "#include \"gfx.h\"",
-        "#include \"net_logic.h\"",
-        "#include \"peripherals_logic.h\"",
-        "#include \"proto.h\"",
-        "#include \"telemetry_logic.h\"",
-        "#include \"touch_gesture.h\"",
-        "int64_t lark_esp_hal_uptime_us(void) { return 0; }",
-        "void lark_esp_hal_log_boot(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a;(void)b;(void)c;(void)d; }",
-        "void lark_esp_hal_delay_ms(uint32_t ms) { (void)ms; }",
-        "void lark_esp_hal_restart(void) {}",
-        "void lark_esp_hal_init_nvs_and_pm(void) {}",
-        "void lark_esp_hal_init_wifi_identity(void) {}",
-        "void lark_esp_hal_init_audio_and_media(void) {}",
-        "void lark_esp_hal_init_display(void) {}",
-        "void lark_esp_hal_start_power_and_peripherals(void) {}",
-        "void lark_esp_hal_start_net_wifi_ota(void) {}",
-        "void lark_esp_hal_log_ready(void) {}",
-        "bool lark_esp_hal_ota_is_pending_verify(void) { return false; }",
-        "bool lark_esp_hal_ota_media_audio_ready(void) { return true; }",
-        "bool lark_esp_hal_ota_wait_connected(uint32_t ms) { (void)ms; return true; }",
-        "bool lark_esp_hal_ota_confirm_valid(void) { return true; }",
-        "void lark_esp_hal_ota_rollback_and_reboot(void) {}",
-        "void lark_esp_hal_wifi_force_reconnect(void) {}",
-        "void lark_esp_hal_net_on_welcome(uint32_t s, uint8_t v) { (void)s;(void)v; }",
-        "void lark_esp_hal_net_on_reject(uint8_t r, const uint8_t *p, size_t n) { (void)r;(void)p;(void)n; }",
-        "void lark_esp_hal_net_display_ui_state(const uint8_t *p, size_t n) { (void)p;(void)n; }",
-        "void lark_esp_hal_net_display_brightness(uint8_t l) { (void)l; }",
-        "void lark_esp_hal_net_rec_start(uint32_t s, uint16_t r) { (void)s;(void)r; }",
-        "void lark_esp_hal_net_rec_stop(bool c) { (void)c; }",
-        "bool lark_esp_hal_net_tts_start(uint32_t s, uint32_t a) { (void)s;(void)a; return true; }",
-        "void lark_esp_hal_net_tts_pcm(const uint8_t *p, size_t n) { (void)p;(void)n; }",
-        "bool lark_esp_hal_net_tts_close(bool e, uint32_t a) { (void)e;(void)a; return true; }",
-        "void lark_esp_hal_net_chime(uint8_t t) { (void)t; }",
-        "void lark_esp_hal_net_set_volume(uint8_t l) { (void)l; }",
-        "void lark_esp_hal_net_set_led(uint8_t m, uint8_t r, uint8_t g, uint8_t b, uint16_t p) { (void)m;(void)r;(void)g;(void)b;(void)p; }",
-        "void lark_esp_hal_net_send_pong(uint32_t s, const uint8_t *p, size_t n) { (void)s;(void)p;(void)n; }",
-        "void lark_esp_hal_power_enter_deep_sleep(int32_t pct, uint32_t mv) { (void)pct;(void)mv; }",
-        "bool lark_esp_hal_power_read_gauge(uint16_t *o, size_t n) { (void)o;(void)n; return false; }",
-        "void lark_esp_hal_power_publish(int32_t pct, uint32_t mv, bool c) { (void)pct;(void)mv;(void)c; }",
-        "void lark_esp_hal_power_log_unavailable(void) {}",
-        "void lark_esp_hal_touch_wait(bool d) { (void)d; }",
-        "bool lark_esp_hal_touch_take_injected(uint16_t *xy, size_t n) { (void)xy;(void)n; return false; }",
-        "int32_t lark_esp_hal_touch_read_point(uint16_t *xy, size_t n) { (void)xy;(void)n; return 0; }",
-        "uint16_t lark_esp_hal_touch_on_press(uint16_t x, uint16_t y) { (void)x;(void)y; return 0; }",
-        "void lark_esp_hal_touch_on_tap(uint16_t x, uint16_t y, uint16_t r) { (void)x;(void)y;(void)r; }",
-        "void lark_esp_hal_display_poll_flags(uint8_t *o, size_t n) { (void)o;(void)n; }",
-        "void lark_esp_hal_display_wait_notify(uint32_t ms) { (void)ms; }",
-        "bool lark_esp_hal_display_drain_pkt(void) { return false; }",
-        "void lark_esp_hal_display_step_frame(int32_t *s, size_t n) { (void)s;(void)n; }",
-        "uint8_t lark_esp_hal_media_next_job(uint32_t *m, size_t n) { (void)m;(void)n; return 0; }",
-        "void lark_esp_hal_media_run_record(uint32_t s, uint16_t r) { (void)s;(void)r; }",
-        "void lark_esp_hal_media_run_chime(uint8_t t, uint32_t e) { (void)t;(void)e; }",
-        "bool lark_esp_hal_media_play_begin(uint32_t *s, size_t n) { (void)s;(void)n; return false; }",
-        "bool lark_esp_hal_media_play_prefill_wait(uint32_t s, uint32_t m) { (void)s;(void)m; return false; }",
-        "int32_t lark_esp_hal_media_play_step_chunk(uint32_t s, bool f, uint64_t *st, size_t n) { (void)s;(void)f;(void)st;(void)n; return 0; }",
-        "void lark_esp_hal_media_play_note_underrun(uint32_t g) { (void)g; }",
-        "void lark_esp_hal_media_play_update_progress(uint32_t s, uint32_t g) { (void)s;(void)g; }",
-        "void lark_esp_hal_media_play_wait_data(void) {}",
-        "void lark_esp_hal_media_play_finish(uint32_t s, bool e, uint32_t t, uint32_t r, uint32_t g) { (void)s;(void)e;(void)t;(void)r;(void)g; }",
-        "bool lark_esp_hal_net_wifi_online(void) { return false; }",
-        "void lark_esp_hal_net_close_sockets(void) {}",
-        "void lark_esp_hal_net_wait_notify(uint32_t ms) { (void)ms; }",
-        "bool lark_esp_hal_net_open_connection(uint32_t *s, size_t n) { (void)s;(void)n; return false; }",
-        "bool lark_esp_hal_net_session_alive(void) { return false; }",
-        "void lark_esp_hal_net_drain_outbound(uint8_t *f, size_t n) { (void)f;(void)n; }",
-        "uint32_t lark_esp_hal_net_ready_session(void) { return 0; }",
-        "bool lark_esp_hal_net_display_is_sleeping(void) { return false; }",
-        "void lark_esp_hal_net_log_rx_timeout(bool w, int64_t ms) { (void)w;(void)ms; }",
-        "void lark_esp_hal_net_send_status(uint32_t s) { (void)s; }",
-        "bool lark_esp_hal_net_sensors_dirty_take(void) { return false; }",
-        "void lark_esp_hal_net_send_sensors(uint32_t s) { (void)s; }",
-        "int32_t lark_esp_hal_net_select_and_recv(uint32_t s, int64_t ms) { (void)s;(void)ms; return -1; }",
-        "int main(void) {",
-        "    assert(lark_fw_blood_version() >= 0x00002400u);",
-        "    uint16_t fb[FRAME_PIXELS];",
-        "    gfx_offline(fb);",
-        "    assert(fb[0] == 0xc518u);",
-        "    touch_gesture_t tg = { 0 };",
-        "    assert(touch_gesture_update(&tg, true, 10, 20).kind == TOUCH_PRESS);",
-        "    assert(touch_gesture_update(&tg, false, 0, 0).kind == TOUCH_NONE);",
-        "    touch_event_t tap = touch_gesture_update(&tg, false, 0, 0);",
-        "    assert(tap.kind == TOUCH_TAP && tap.x == 10 && tap.y == 20);",
-        "    uint8_t hdr[LARK_PROTO_HDR_SIZE];",
-        "    lark_pack_hdr(hdr, LARK_MSG_PING, 7, 4);",
-        "    lark_hdr_t out;",
-        "    assert(lark_unpack_hdr(hdr, &out) && out.type == LARK_MSG_PING && out.seq == 7 && out.length == 4);",
-        "    net_backoff_t b; net_backoff_init(&b); net_backoff_failed(&b);",
-        "    assert(net_backoff_delay_ms(&b) == 2000);",
-        "    return 0;",
-        "}",
-    ]
-    "${std.text.join(lines, "\n")}\n"
 }
 
 /// Checks, unit/PBT-tests, and C-ABI-verifies `firmware/blood_fw` against host `liblark_fw_host.a`.
@@ -282,62 +130,52 @@ pub fn run_check_fw(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
         return "SKIP blood firmware checks (install blood to enable)\n"
     }
     let stage_ws = std.path.join(resolve_cache_home(), "lark-check-fw-ws")
-    let ui_crate = std.path.join(std.path.join(std.path.join(repo, "blood"), "crates"), "lark_ui")
-    let fw_crate = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
     stage_fw_blood_workspace(FwWorkspaceStage {
         stage_ws: stage_ws.clone(),
-        ui_crate,
-        fw_crate,
+        ui_crate: std.path.join(repo, "blood/crates/lark_ui"),
+        fw_crate: std.path.join(repo, "firmware/blood_fw"),
         err_prefix: "unable to stage firmware check workspace",
     })?
-
     let lib_out = std.path.join(stage_ws, "liblark_fw_host.a")
     let hdr_out = std.path.join(stage_ws, "lark_fw_blood.h")
-    run_process_env(blood_bin, ["check"], stage_ws, [], ["CC"])?
-    run_process_env(blood_bin, ["test", "--release", "lark_fw/"], stage_ws, [], ["CC"])?
-    run_process_env(
-        blood_bin,
-        ["build", "lark_fw", "--emit", "staticlib", "--emit-header", hdr_out, "-o", lib_out.clone()],
-        stage_ws,
-        [],
-        ["CC"],
-    )?
+    let spec = ProcSpec { cwd: stage_ws.clone(), env_drop: ["CC"] }
+    run_proc(blood_bin, ["check"], spec)?
+    run_proc(blood_bin, ["test", "--release", "lark_fw/"], spec)?
+    run_proc(blood_bin, ["build", "lark_fw", "--emit", "staticlib", "--emit-header", hdr_out, "-o", lib_out.clone()], spec)?
 
     let .Some(cc) = resolve_c_compiler() else {
         fail CliError.Config { msg: "no C compiler found for firmware C ABI smoke verification" }
     }
+    let smoke_src_path = std.path.join(repo, "firmware/tests/abi_smoke.c")
+    let smoke_bytes = try { std.sys.Fs.read(smoke_src_path)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to read ${smoke_src_path}: ${kind.message()}" },
+    }
     let smoke_c = std.path.join(stage_ws, "c_abi_smoke.c")
     let smoke_bin = std.path.join(stage_ws, "c_abi_smoke")
-    try {
-        std.sys.Fs.write_atomic(smoke_c, std.bytes.of_str(c_abi_smoke_source()).view_of())?
-    } catch {
+    try { std.sys.Fs.write_atomic(smoke_c, smoke_bytes.view_of())? } catch {
         std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write C ABI smoke test: ${kind.message()}" },
     }
-    let fw_main = std.path.join(std.path.join(repo, "firmware"), "main")
-    run_process_env(
-        cc,
-        [
-            "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-I", stage_ws.clone(), "-I", fw_main.clone(),
-            smoke_c,
-            std.path.join(fw_main, "frame.c"),
-            std.path.join(fw_main, "gfx.c"),
-            std.path.join(fw_main, "touch_gesture.c"),
-            lib_out,
-            "-lpthread", "-ldl", "-lm",
-            "-o", smoke_bin.clone(),
-        ],
-        repo,
-        [],
-        [],
-    )?
-    run_process_env(smoke_bin, [], repo, [], [])?
+    let fw_main = std.path.join(repo, "firmware/main")
+    run_proc(cc, [
+        "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", stage_ws, "-I", fw_main.clone(),
+        smoke_c, std.path.join(fw_main, "frame.c"), std.path.join(fw_main, "gfx.c"),
+        std.path.join(fw_main, "touch_gesture.c"), lib_out, "-lpthread", "-ldl", "-lm", "-o", smoke_bin.clone(),
+    ], ProcSpec { cwd: repo.clone() })?
+    run_proc(smoke_bin, [], ProcSpec { cwd: repo.clone() })?
     "PASS blood firmware unit/PBT/task-loop tests + C ABI smoke verification\n"
 }
 
-/// Runs Blood workspace `load`, `check`, `lint`, cohort `test` (native + deterministic VM `@tag("sim")`),
-/// and native `larkd`/`lark` builds. When `fast_mode` is true, skips `@tag("slow")` and executes pure
-/// crates via `BLOOD_TEST_VM=1`.
+priv fn push_crates(mut args: Vec<str>, crates: [str]) {
+    for c in crates { args.push(c.clone()) }
+}
+
+priv fn run_blood_load_check_lint(blood_bin: str, spec: ProcSpec) needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    run_proc(blood_bin, ["load", "."], spec)?
+    run_proc(blood_bin, ["check"], spec)?
+    run_proc(blood_bin, ["lint", "crates/"], spec)?
+}
+
+/// Runs Blood workspace `load`, `check`, `lint`, cohort `test`, and native builds.
 pub fn run_check_blood(repo: str, fast_mode: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let .Some(blood_bin) = resolve_blood_bin() else {
         if (std.sys.Env.var("LARK_REQUIRE_BLOOD") ?? "0") == "1" {
@@ -346,112 +184,55 @@ pub fn run_check_blood(repo: str, fast_mode: bool = false) -> str needs { std.sy
         return "SKIP blood checks (install blood to enable)\n"
     }
     let blood_dir = std.path.join(repo, "blood")
-    try {
-        std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin"))?
-    } catch {
+    try { std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin"))? } catch {
         std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create blood/bin: ${kind.message()}" },
     }
-    run_process_env(blood_bin, ["load", "."], blood_dir, [], ["CC"])?
-    run_process_env(blood_bin, ["check"], blood_dir, [], ["CC"])?
-    run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
+    let spec = ProcSpec { cwd: blood_dir.clone(), env_drop: ["CC"] }
+    run_blood_load_check_lint(blood_bin, spec)?
     let home = std.sys.Env.var("HOME") ?? ""
-    let wasm_ld_fallbacks: [str; 1] = [
-        if home.is_empty() { "" } else { "${home}/.local/bin/wasm-ld" },
-    ]
-    if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", wasm_ld_fallbacks) is .Some(wld) {
-        try {
-            std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin"))?
-        } catch {
-            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create blood/bin directory" },
-        }
-        run_process_env(
-            blood_bin,
+    let wld_fb: [str; 1] = [if home.is_empty() { "" } else { "${home}/.local/bin/wasm-ld" }]
+    if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", wld_fb) is .Some(wld) {
+        run_proc(blood_bin,
             ["build", "lark_wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "-o", "bin/vocat.wasm"],
-            blood_dir,
-            [("BLOOD_WASM_LD", wld)],
-            ["CC"],
-        )?
+            ProcSpec { cwd: blood_dir.clone(), env_set: [("BLOOD_WASM_LD", wld)], env_drop: ["CC"] })?
     }
+
+    let pure_crates: [str; 4] = ["crates/lark_api/", "crates/lark_parse/", "crates/lark_proto/", "crates/lark_ui/"]
+    let host_crates: [str; 8] = [
+        "crates/lark_wasm/", "crates/lark_db/", "crates/lark_edge/", "crates/lark_llm/",
+        "crates/lark_media/", "crates/lark_core/", "crates/lark_http/", "crates/lark_cli/",
+    ]
     if fast_mode {
-        run_process_env(
-            blood_bin,
-            [
-                "test", "--skip-tag", "slow", "--skip-tag", "sim",
-                "crates/lark_api/",
-                "crates/lark_parse/",
-                "crates/lark_proto/",
-                "crates/lark_ui/",
-            ],
-            blood_dir,
-            [("BLOOD_TEST_VM", "1")],
-            ["CC"],
-        )?
-        run_process_env(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], blood_dir, [], ["CC"])?
-        run_process_env(
-            blood_bin,
-            [
-                "test", "--dev", "--skip-tag", "slow", "--skip-tag", "sim",
-                "crates/lark_wasm/",
-                "crates/lark_db/",
-                "crates/lark_edge/",
-                "crates/lark_llm/",
-                "crates/lark_media/",
-                "crates/lark_core/",
-                "crates/lark_http/",
-                "crates/lark_cli/",
-                "crates/lark_daemon/",
-            ],
-            blood_dir,
-            [],
-            ["CC"],
-        )?
+        let vm_args: Vec<str> = ["test", "--skip-tag", "slow", "--skip-tag", "sim"]
+        push_crates(mut vm_args, pure_crates)
+        run_proc(blood_bin, vm_args, ProcSpec { cwd: blood_dir.clone(), env_set: [("BLOOD_TEST_VM", "1")], env_drop: ["CC"] })?
+        run_proc(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], spec)?
+        let dev_args: Vec<str> = ["test", "--dev", "--skip-tag", "slow", "--skip-tag", "sim"]
+        push_crates(mut dev_args, host_crates)
+        dev_args.push("crates/lark_daemon/")
+        run_proc(blood_bin, dev_args, spec)?
         return "PASS blood fast inner-loop check, lint, VM + non-slow tests\n"
     }
-    run_process_env(
-        blood_bin,
-        [
-            "test", "--release", "--skip-tag", "sim",
-            "crates/lark_api/",
-            "crates/lark_parse/",
-            "crates/lark_proto/",
-            "crates/lark_ui/",
-            "crates/lark_wasm/",
-            "crates/lark_db/",
-            "crates/lark_edge/",
-            "crates/lark_llm/",
-            "crates/lark_media/",
-            "crates/lark_core/",
-            "crates/lark_http/",
-            "crates/lark_cli/",
-        ],
-        blood_dir,
-        [],
-        ["CC"],
-    )?
-    run_process_env(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], blood_dir, [], ["CC"])?
-    run_process_env(blood_bin, ["test", "--dev", "--skip-tag", "sim", "crates/lark_daemon/"], blood_dir, [], ["CC"])?
-    run_process_env(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", "bin/larkd"], blood_dir, [], ["CC"])?
-    run_process_env(blood_bin, ["build", "lark_cli.main", "-o", "bin/lark"], blood_dir, [], ["CC"])?
+    let rel_args: Vec<str> = ["test", "--release", "--skip-tag", "sim"]
+    push_crates(mut rel_args, pure_crates)
+    push_crates(mut rel_args, host_crates)
+    run_proc(blood_bin, rel_args, spec)?
+    run_proc(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], spec)?
+    run_proc(blood_bin, ["test", "--dev", "--skip-tag", "sim", "crates/lark_daemon/"], spec)?
+    run_proc(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", "bin/larkd"], spec)?
+    run_proc(blood_bin, ["build", "lark_cli.main", "-o", "bin/lark"], spec)?
     "PASS blood workspace check, lint, tests (native + VM sim), and native builds\n"
 }
 
 priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if !explicit_ref.is_empty() {
-        return explicit_ref.clone()
-    }
-    if std.sys.Env.var("LARK_FAST_BASE") is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() { return t }
-    }
+    if !explicit_ref.is_empty() { return explicit_ref.clone() }
+    if env_nonempty("LARK_FAST_BASE") is .Some(v) { return v }
     if git_resolve_head_oid(repo) is .Some((r, head_oid)) {
-        let gpath = std.path.join(r.git_dir, "lark-check-green")
-        let sha = ((try std.sys.Fs.read_text(gpath)).ok() ?? "").trim()
+        let sha = (read_text_opt(std.path.join(r.git_dir, "lark-check-green")) ?? "").trim()
         if sha.len() == 40u64 {
             if (try git.Oid.parse(sha)) is .Ok(sha_oid) {
-                let s_opt: Option<git.object.Store> = try git.object.Store.open(r)
-                if s_opt is .Some(store) {
-                    let mb_opt: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, sha_oid, head_oid)
-                    if mb_opt is .Some(.Some(mb)) && mb == sha_oid {
+                if (try git.object.Store.open(r)).ok() is .Some(store) {
+                    if (try git.rev.merge_base(mut store, sha_oid, head_oid)).ok() is .Some(.Some(mb)) && mb == sha_oid {
                         return sha
                     }
                 }
@@ -464,9 +245,35 @@ priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.E
 priv fn record_green_commit(repo: str) needs { std.sys.Fs } {
     let .Some((r, head_oid)) = git_resolve_head_oid(repo) else { return }
     let head = head_oid.to_hex()
-    if head.len() != 40u64 { return }
-    let gpath = std.path.join(r.git_dir, "lark-check-green")
-    let _ = (try std.sys.Fs.write_atomic(gpath, std.bytes.of_str("${head}\n").view_of())).ok()
+    if head.len() == 40u64 {
+        let _ = (try std.sys.Fs.write_atomic(std.path.join(r.git_dir, "lark-check-green"), std.bytes.of_str("${head}\n").view_of())).ok()
+    }
+}
+
+priv fn collect_fast_changed(repo: str, base: str) -> (Vec<str>, str) needs { std.sys.Fs } fails { CliError } {
+    let .Some(git_repo) = (try git.open(repo)).ok() else { fail CliError.Usage { msg: "fast: unable to open git repo $repo" } }
+    let .Some(store) = (try git.object.Store.open(git_repo)).ok() else { fail CliError.Usage { msg: "fast: unable to open git object store" } }
+    let .Some(head_oid) = (try git.rev.rev_parse(git_repo, mut store, "HEAD")).ok() else { fail CliError.Usage { msg: "fast: cannot resolve HEAD" } }
+    let .Some(base_oid) = (try git.rev.rev_parse(git_repo, mut store, base)).ok() else { fail CliError.Usage { msg: "fast: cannot resolve base ref $base" } }
+    let .Some(.Some(merge_oid)) = (try git.rev.merge_base(mut store, base_oid, head_oid)).ok() else {
+        fail CliError.Usage { msg: "fast: cannot find a merge base for $base" }
+    }
+    let changed: Vec<str> = []
+    if (try git.object.Store.peel_to_tree(mut store, merge_oid)).ok() is .Some(mt)
+        && (try git.object.Store.peel_to_tree(mut store, head_oid)).ok() is .Some(ht) {
+        if (try git.diff.diff_trees(mut store, .Some(mt), .Some(ht), git.diff.TreeDiffOptions.default())).ok() is .Some(diffs) {
+            for d in diffs { if !d.path.is_empty() && !changed.contains(d.path) { changed.push(d.path.clone()) } }
+        }
+    }
+    for e in (try git.status.status(git_repo, git.status.Options.default())).ok() ?? [] {
+        if !e.path.is_empty() && !changed.contains(e.path) { changed.push(e.path.clone()) }
+    }
+    (changed, merge_oid.short_hex(12u64))
+}
+
+priv fn run_step(label: str, mut summary: str, msg: str, t0: u64) needs { std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    write_stdout(msg)?
+    summary.push(" ${label} ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
 }
 
 /// Runs the native Blood verification gate (`lark check`) or diff-scoped inner loop (`lark check --fast [ref]`).
@@ -476,182 +283,57 @@ pub fn run_check(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
     let repo = resolve_repo_dir()?
     let total_t0 = std.sys.Clock.now()
-
-    if scope is CheckScope.BloodOnly {
-        return run_check_blood(repo)?
-    }
-    if scope is CheckScope.BloodLintOnly {
-        let .Some(blood_bin) = resolve_blood_bin() else {
-            return "SKIP blood_check (blood not installed)\n"
-        }
-        let blood_dir = std.path.join(repo, "blood")
-        run_process_env(blood_bin, ["load", "."], blood_dir, [], ["CC"])?
-        run_process_env(blood_bin, ["check"], blood_dir, [], ["CC"])?
-        run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
-        return "PASS blood load, check, and lint\n"
-    }
-    if scope is CheckScope.BandageOnly {
-        return run_check_bandage(repo)?
-    }
-    if scope is CheckScope.ProtoOnly {
-        let .Some(blood_bin) = resolve_blood_bin() else {
-            return "SKIP proto (blood not installed)\n"
-        }
-        let blood_dir = std.path.join(repo, "blood")
-        run_process_env(blood_bin, ["test", "--release", "crates/lark_proto/"], blood_dir, [], ["CC"])?
-        return "PASS lark_proto tests\n"
-    }
-    if scope is CheckScope.FwOnly {
-        return run_check_fw(repo)?
-    }
-    if scope is CheckScope.RepoOnly {
-        return run_repo_checks(repo, RepoCheckMode.All)?
-    }
-    if scope is CheckScope.DiagramsOnly {
-        let count = check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?
-        return "PASS diagrams ($count SVGs)\n"
-    }
-    if scope is CheckScope.DocsOnly {
-        return run_check_docs(repo)?
-    }
-    if scope is CheckScope.WorkflowsOnly {
-        return run_check_workflows(repo)?
+    match scope {
+        .BloodOnly => return run_check_blood(repo)?,
+        .BloodLintOnly => {
+            let .Some(b) = resolve_blood_bin() else { return "SKIP blood_check (blood not installed)\n" }
+            run_blood_load_check_lint(b, ProcSpec { cwd: std.path.join(repo, "blood"), env_drop: ["CC"] })?
+            return "PASS blood load, check, and lint\n"
+        },
+        .BandageOnly => return run_check_bandage(repo)?,
+        .ProtoOnly => {
+            let .Some(b) = resolve_blood_bin() else { return "SKIP proto (blood not installed)\n" }
+            run_proc(b, ["test", "--release", "crates/lark_proto/"], ProcSpec { cwd: std.path.join(repo, "blood"), env_drop: ["CC"] })?
+            return "PASS lark_proto tests\n"
+        },
+        .FwOnly => return run_check_fw(repo)?,
+        .RepoOnly => return run_repo_checks(repo, .All)?,
+        .DiagramsOnly => return "PASS diagrams (${check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?} SVGs)\n",
+        .DocsOnly => return run_check_docs(repo)?,
+        .WorkflowsOnly => return run_check_workflows(repo)?,
+        .Full | .Fast => (),
     }
 
-    let do_blood = true
-    let do_bandage = true
-    let do_fw = true
-    let do_repo = true
-    let do_diagrams = true
-    let do_docs = true
-    let do_workflows = true
-    let is_fast = scope is CheckScope.Fast
-
+    let is_fast = scope is .Fast
+    let steps: [bool; 7] = [true, true, true, true, true, true, true]
     if is_fast {
         let base = resolve_fast_base(repo, fast_ref)
-        let git_repo_opt: Option<git.Repo> = try git.open(repo)
-        let .Some(git_repo) = git_repo_opt else {
-            fail CliError.Usage { msg: "fast: unable to open git repo $repo" }
-        }
-        let store_opt: Option<git.object.Store> = try git.object.Store.open(git_repo)
-        let .Some(store) = store_opt else {
-            fail CliError.Usage { msg: "fast: unable to open git object store" }
-        }
-        let head_opt: Option<git.Oid> = try git.rev.rev_parse(git_repo, mut store, "HEAD")
-        let .Some(head_oid) = head_opt else {
-            fail CliError.Usage { msg: "fast: cannot resolve HEAD" }
-        }
-        let base_opt: Option<git.Oid> = try git.rev.rev_parse(git_repo, mut store, base)
-        let .Some(base_oid) = base_opt else {
-            fail CliError.Usage { msg: "fast: cannot resolve base ref $base" }
-        }
-        let merge_opt: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, base_oid, head_oid)
-        let .Some(.Some(merge_oid)) = merge_opt else {
-            fail CliError.Usage { msg: "fast: cannot find a merge base for $base" }
-        }
-        let changed: Vec<str> = []
-        let mt_opt: Option<git.Oid> = try git.object.Store.peel_to_tree(mut store, merge_oid)
-        let ht_opt: Option<git.Oid> = try git.object.Store.peel_to_tree(mut store, head_oid)
-        if mt_opt is .Some(merge_tree) && ht_opt is .Some(head_tree) {
-            let diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_trees(mut store, .Some(merge_tree), .Some(head_tree), git.diff.TreeDiffOptions.default())
-            if diffs_opt is .Some(diffs) {
-                for d in diffs {
-                    if !d.path.is_empty() && !changed.contains(d.path) { changed.push(d.path.clone()) }
-                }
-            }
-        }
-        let st_opt: Option<Vec<git.status.Entry>> = try git.status.status(git_repo, git.status.Options.default())
-        if st_opt is .Some(entries) {
-            for e in entries {
-                if !e.path.is_empty() && !changed.contains(e.path) { changed.push(e.path.clone()) }
-            }
-        }
-        let short_m = merge_oid.short_hex(12u64)
+        let (changed, short_m) = collect_fast_changed(repo, base)?
         write_stdout("fast: ${changed.len()} changed file(s) since $base ($short_m)\n")?
-        if changed.is_empty() {
-            return "fast: nothing changed; run `lark check` before any push\n"
-        }
-        do_blood = false
-        do_bandage = false
-        do_fw = false
-        do_repo = false
-        do_diagrams = false
-        do_docs = false
-        do_workflows = false
-        for i in 0u64..changed.len() {
-            let f = changed[i]
-            if f.starts_with("blood/") {
-                do_blood = true
-                do_bandage = true
-                do_repo = true
-            } else if f.starts_with("firmware/") {
-                do_fw = true
-                do_bandage = true
-                do_repo = true
-            } else if f.starts_with(".github/") {
-                do_workflows = true
-                do_repo = true
-            } else if f.starts_with("agents/") {
-                do_repo = true
-            } else if f.starts_with("docs/public/diagrams/") {
-                do_diagrams = true
-                do_docs = true
-            } else if f.starts_with("docs/") {
-                do_docs = true
-                do_repo = true
-            } else {
-                do_repo = true
-            }
+        if changed.is_empty() { return "fast: nothing changed; run `lark check` before any push\n" }
+        steps = [false, false, false, false, false, false, false]
+        for f in changed {
+            if f.starts_with("blood/") { steps[0] = true; steps[1] = true; steps[3] = true }
+            else if f.starts_with("firmware/") { steps[0] = true; steps[2] = true; steps[3] = true }
+            else if f.starts_with(".github/") { steps[6] = true; steps[3] = true }
+            else if f.starts_with("docs/public/diagrams/") { steps[4] = true; steps[5] = true }
+            else if f.starts_with("docs/") { steps[5] = true; steps[3] = true }
+            else { steps[3] = true }
         }
     }
 
     let summary = "check:"
-    if do_bandage {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_bandage(repo)?
-        write_stdout(msg)?
-        summary.push(" bandage ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    if steps[0] { let t = std.sys.Clock.now(); run_step("bandage", mut summary, run_check_bandage(repo)?, t)? }
+    if steps[1] { let t = std.sys.Clock.now(); run_step("blood", mut summary, run_check_blood(repo, is_fast)?, t)? }
+    if steps[2] { let t = std.sys.Clock.now(); run_step("fw", mut summary, run_check_fw(repo)?, t)? }
+    if steps[3] { let t = std.sys.Clock.now(); run_step("repo", mut summary, run_repo_checks(repo, .All)?, t)? }
+    if steps[4] {
+        let t = std.sys.Clock.now()
+        run_step("diagrams", mut summary, "PASS diagrams (${check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?} SVGs)\n", t)?
     }
-    if do_blood {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_blood(repo, is_fast)?
-        write_stdout(msg)?
-        summary.push(" blood ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if do_fw {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_fw(repo)?
-        write_stdout(msg)?
-        summary.push(" fw ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if do_repo {
-        let t0 = std.sys.Clock.now()
-        let mode = if is_fast { RepoCheckMode.HygieneOnly } else { RepoCheckMode.All }
-        let msg = run_repo_checks(repo, mode)?
-        write_stdout(msg)?
-        summary.push(" repo ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if do_diagrams {
-        let t0 = std.sys.Clock.now()
-        let count = check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?
-        write_stdout("PASS diagrams ($count SVGs)\n")?
-        summary.push(" diagrams ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if do_docs {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_docs(repo)?
-        write_stdout(msg)?
-        summary.push(" docs ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if do_workflows {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_workflows(repo)?
-        write_stdout(msg)?
-        summary.push(" workflows ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
-    if !is_fast {
-        record_green_commit(repo)
-    }
+    if steps[5] { let t = std.sys.Clock.now(); run_step("docs", mut summary, run_check_docs(repo)?, t)? }
+    if steps[6] { let t = std.sys.Clock.now(); run_step("workflows", mut summary, run_check_workflows(repo)?, t)? }
+    if !is_fast { record_green_commit(repo) }
     summary.push(" total ${fmt_tenths_s(std.sys.Clock.now() - total_t0)}\n")
     summary
 }
