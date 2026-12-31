@@ -133,9 +133,6 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { LlmError };
     fn media_discover() -> str fails { LlmError };
     fn media_playback_snapshot() -> str;
-    fn youtube_search(query: str, limit: u64) -> str fails { LlmError };
-    fn youtube_feed(feed: str, limit: u64) -> str fails { LlmError };
-    fn youtube_play(req: YouTubeToolPlayRequest) -> str fails { LlmError };
     fn listen_search(query: str, limit: u64) -> str fails { LlmError };
     fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError };
     fn listen_history() -> str fails { LlmError };
@@ -214,15 +211,6 @@ pub layer ToolHost.Unwired: ToolHost {
     }
     fn media_playback_snapshot() -> str {
         "[]"
-    }
-    fn youtube_search(_query: str, _limit: u64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "YouTube search is unavailable" }
-    }
-    fn youtube_feed(_feed: str, _limit: u64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "YouTube feeds are unavailable" }
-    }
-    fn youtube_play(_req: YouTubeToolPlayRequest) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "YouTube playback is unavailable" }
     }
     fn listen_search(_query: str, _limit: u64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "listening search is unavailable" }

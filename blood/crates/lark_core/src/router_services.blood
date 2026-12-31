@@ -1043,51 +1043,6 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         std.json.encode(router.media_playback_snapshot())
     }
 
-    fn youtube_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        let rep = match (try router.youtube_search(query, limit)) {
-            .Ok(r) => r,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-        std.json.encode(rep)
-    }
-
-    fn youtube_feed(feed: str, limit: u64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        let rep = match (try router.youtube_feed(feed, limit)) {
-            .Ok(r) => r,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-        std.json.encode(rep)
-    }
-
-    fn youtube_play(req: lark_llm.YouTubeToolPlayRequest) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        let pb = match (try router.youtube_play(YouTubePlayRequest {
-            video_id: req.video_id.clone(),
-            url: req.url.clone(),
-            query: req.query.clone(),
-            title: req.title.clone(),
-            start_secs: req.start_secs,
-            target: req.target.clone(),
-            station_id: req.station_id.clone(),
-            protocol: req.protocol.clone(),
-        })) {
-            .Ok(p) => p,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-        std.json.encode(pb)
-    }
-
     fn listen_search(query: str, _limit: u64) -> str fails { lark_llm.LlmError } {
         let .Some(router) = share_router_box(router_box) else {
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }

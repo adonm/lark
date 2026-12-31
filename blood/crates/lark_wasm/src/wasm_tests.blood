@@ -294,7 +294,7 @@ test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calend
     assert n3 > 0u32
 }
 
-test "lark_wasm: Media tab renders priority lists, toggles secret visibility, and dispatches media API fetches" {
+test "lark_wasm: Watch tab renders target selector bar and maps all tab indices" {
     let init_json = r#"{
         "token": "tok-media",
         "active_tab": "watch",
@@ -306,11 +306,10 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
             "memories": [],
             "media": {
                 "sources": [
-                    {"id":"pm-1","provider":"premiumize","label":"Home PM","has_api_key":true,"key_hint":"••••9876","endpoint_hint":"","enabled":true,"status":"ok","status_detail":"Premium active","checked_at_ms":1000},
-                    {"id":"tb-1","provider":"torbox","label":"TorBox","has_api_key":true,"key_hint":"••••4321","endpoint_hint":"","enabled":true,"status":"untested","status_detail":"","checked_at_ms":0}
+                    {"id":"pm-1","provider":"premiumize","label":"Home PM","has_api_key":true,"key_hint":"••••9876","endpoint_hint":"","enabled":true,"status":"ok","status_detail":"Premium active","checked_at_ms":1000}
                 ],
                 "cast_targets": [
-                    {"id":"ap-1","name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"location_url":"","model":"AppleTV14,1","device_id":"","station_id":"living","enabled":true,"airplay_requires_pin":true,"airplay_paired":false}
+                    {"id":"ap-1","name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"location_url":"","model":"AppleTV14,1","device_id":"","station_id":"living","enabled":true,"airplay_requires_pin":true,"airplay_paired":true}
                 ],
                 "protocol_priority": ["dlna","airplay","cast"],
                 "prefer_cached_only": true,
@@ -331,53 +330,21 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
     assert tab_index("system") == 4u8
     assert tab_name(4u8) == "system"
 
-    // 1. SSR renders Media tab with priority lists, badges, and masked secret hints
     let v0 = web.View.new<Msg>()
     draw(st, mut v0)
     let html0 = v0.render_html(.Static)
-    assert html0.contains("Stream &amp; Debrid Sources")
-    assert html0.contains("Cast Targets &amp; Discovery")
-    assert html0.contains("Protocol Priority &amp; Stream Preferences")
-    assert html0.contains("••••9876")
-    assert html0.contains("NEEDS PIN")
+    assert html0.contains("Active Target TV")
+    assert html0.contains("Apple TV (AirPlay 2)")
+    assert html0.contains("Watch &amp; Cast to TV")
     assert html0.contains("role=\"status\"")
-    assert html0.contains("type=\"password\"")
+    assert !html0.contains("Stream &amp; Debrid Sources")
+    assert !html0.contains("Sign in to YouTube")
 
-    // 2. Toggle secret reveal flips password input to plain text with aria-pressed="true"
     let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .MediaSrcKeyReveal, web.Event.empty(), mut cmds)
-    assert st.src_key_visible
-    let v1 = web.View.new<Msg>()
-    draw(st, mut v1)
-    let html1 = v1.render_html(.Static)
-    assert html1.contains("aria-pressed=\"true\"")
-
-    // 3. Move TorBox up dispatches POST /remote/api/media/sources/move and updates single status notice
-    let cmds2 = web.Cmds.new<Msg>()
-    assert on(mut st, .MediaSrcMove(1u32, -1i8), web.Event.empty(), mut cmds2)
-    assert st.media_req != 0u32
-    assert st.media_notice.contains("Moved TorBox to priority 1 of 2")
-
-    // 4. Discover + AirPlay PIN pair flows update state cleanly on FetchOk
-    let cmds3 = web.Cmds.new<Msg>()
-    assert on(mut st, .MediaDiscover, web.Event.empty(), mut cmds3)
-    assert st.discover_in_flight
-    let disc_id = st.discover_req
-    let disc_reply = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"devices":[{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323,"location_url":"http://192.168.8.113:52323/MediaRenderer.xml","model":"KD-75X80J","manufacturer":"Sony","device_id":"u1","airplay_requires_pin":false,"features_summary":"UPnP AVTransport"}]}"#,
-    }
-    let cmds4 = web.Cmds.new<Msg>()
-    assert notify(mut st, .FetchOk(disc_id, disc_reply), mut cmds4)
-    assert !st.discover_in_flight
-    assert st.discovered.len() == 1u64
-    assert st.discovered[0u64].name == "Living Room TV"
-
-    let cmds5 = web.Cmds.new<Msg>()
-    assert on(mut st, .MediaPairStart(0u32), web.Event.empty(), mut cmds5)
-    assert st.pair_target_id == "ap-1"
-    assert st.pair_in_flight
+    assert on(mut st, .MediaWatchTarget, web.Event.text(web.EVENT_CHANGE, "ap-1"), mut cmds)
+    assert st.watch_target == "ap-1"
 }
+
 test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispatches search/play/control" {
     let init_json = r#"{
         "token": "tok-media",
@@ -472,10 +439,10 @@ test "media tab renders Recent Playback history and dispatches resume, restart, 
                     "updated_at_ms": 1000
                 },
                 {
-                    "media_key": "youtube:aqz-KE-bpKQ",
+                    "media_key": "imdb:tt1254207",
                     "title": "Big Buck Bunny",
-                    "kind": "youtube",
-                    "imdb_id": "aqz-KE-bpKQ",
+                    "kind": "movie",
+                    "imdb_id": "tt1254207",
                     "season": 0,
                     "episode": 0,
                     "position_secs": 0.0,
@@ -543,92 +510,6 @@ test "media tab renders Recent Playback history and dispatches resume, restart, 
     assert notify(mut st, .FetchOk(remove_id, reply3), mut cmds3_reply)
     assert !st.media_busy
     assert st.snapshot.media_history.is_empty()
-}
-
-test "media tab YouTube device login flow, copy button, feed tabs, video cards, and TV pairing" {
-    let init_json = r#"{
-        "token": "tok-yt",
-        "active_tab": "watch",
-        "snapshot": {
-            "stations": [],
-            "timers": [],
-            "memories": [],
-            "media": {
-                "sources": [],
-                "cast_targets": [{"id":"ap-1","name":"Living Room","protocol":"airplay","host":"192.168.8.135","port":7000,"enabled":true,"airplay_paired":true}],
-                "protocol_priority": ["dlna","airplay","cast","youtube"],
-                "prefer_cached_only": true,
-                "max_quality": "2160p",
-                "youtube": {"signed_in": false}
-            }
-        }
-    }"#
-    let st = init_state(init_json)
-    let v0 = web.View.new<Msg>()
-    draw(st, mut v0)
-    let html0 = v0.render_html(.Static)
-    assert html0.contains("Sign in to YouTube")
-    assert html0.contains("role=\"tablist\"")
-    assert html0.contains("focusgroup=\"tablist nomemory\"")
-    assert html0.contains("12-digit TV code")
-
-    // 1. Start device login -> shows user code + accessible copy button + schedules poll
-    let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .YtLoginStart, web.Event.empty(), mut cmds)
-    let start_id = st.yt_login_start_req
-    let start_reply = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"user_code":"ABCD-EFGH-IJKL","verification_url":"https://www.google.com/device","interval_secs":5,"expires_in_secs":1800}"#,
-    }
-    assert notify(mut st, .FetchOk(start_id, start_reply), mut cmds)
-    assert st.yt_user_code == "ABCD-EFGH-IJKL"
-
-    let v1 = web.View.new<Msg>()
-    draw(st, mut v1)
-    let html1 = v1.render_html(.Static)
-    assert html1.contains("ABCD-EFGH-IJKL")
-    assert html1.contains("command=\"--copy\"")
-    assert html1.contains("commandfor=\"yt-device-code\"")
-    assert html1.contains("class=\"copy-tip\"")
-
-    // 2. Poll completes -> signed in badge renders and auto-triggers Home feed fetch
-    assert on(mut st, .YtLoginPollNow, web.Event.empty(), mut cmds)
-    let poll_id = st.yt_login_poll_req
-    let poll_reply = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"status":"authorized","message":"Signed in to YouTube as Alex (@alex).","interval_secs":5,"media":{"sources":[],"cast_targets":[],"protocol_priority":["dlna","airplay","cast","youtube"],"prefer_cached_only":true,"max_quality":"2160p","youtube":{"signed_in":true,"account_name":"Alex","account_handle":"@alex","token_hint":"••••9999"}}}"#,
-    }
-    assert notify(mut st, .FetchOk(poll_id, poll_reply), mut cmds)
-    assert st.snapshot.media.youtube.signed_in
-    assert st.yt_user_code.is_empty()
-    assert st.yt_tab == "home"
-    assert st.yt_videos_req != 0u32
-
-    // 3. Feed reply populates compact text-only <ul class="yt-list"> rows (no thumbnail cards)
-    let vid_req = st.yt_videos_req
-    let vid_reply = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"mode":"feed","feed":"home","signed_in":true,"videos":[{"video_id":"aqz-KE-bpKQ","title":"Big Buck Bunny 4K","channel":"Blender","duration_text":"10:35","view_count_text":"23M views","thumbnail_url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg"}]}"#,
-    }
-    assert notify(mut st, .FetchOk(vid_req, vid_reply), mut cmds)
-    assert st.yt_videos.len() == 1u64
-
-    let v2 = web.View.new<Msg>()
-    draw(st, mut v2)
-    let html2 = v2.render_html(.Static)
-    assert html2.contains("Alex (@alex)")
-    assert html2.contains("<ul class=\"yt-list\"")
-    assert html2.contains("<li class=\"yt-row\">")
-    assert !html2.contains("<img")
-    assert !html2.contains("yt-card")
-    assert html2.contains("class=\"yt-row-title\"")
-    assert html2.contains("https://youtu.be/aqz-KE-bpKQ")
-    assert html2.contains("<span>Big Buck Bunny 4K</span>")
-    assert html2.contains("Blender · 10:35")
-    assert html2.contains(">Cast</button>")
-
-    assert on(mut st, .YtCastVideo(0u32), web.Event.empty(), mut cmds)
-    assert st.play_req != 0u32
 }
 
 test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses when compact or hidden" {
@@ -706,22 +587,10 @@ test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media
     assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds)
     assert st.revoke_req != 0u32
 
-    // Media YouTube cast updates yt_status (not watch_status) and preserves unsaved pref edits across SSE.
-    assert on(mut st, .MediaPrefQuality(2u8), web.Event.empty(), mut cmds)
-    assert st.pref_quality == "720p" && st.prefs_dirty
+    // SSE state snapshot updates media snapshot cleanly.
     let sse_snap = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true}}"#
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: sse_snap }), mut cmds)
-    assert st.pref_quality == "720p"
-
-    st.yt_videos = [lark_api.YouTubeVideoItem { video_id: "vid1", title: "Demo Video" }]
-    assert on(mut st, .YtCastVideo(0u32), web.Event.empty(), mut cmds)
-    let yreq = st.play_req
-    assert yreq != 0u32 && st.play_origin == 1u8
-    let ok_rep = web.FetchReply { status: 200u32, body: r#"{"ok":true,"message":"Casting Demo Video."}"# }
-    assert notify(mut st, .FetchOk(yreq, ok_rep), mut cmds)
-    assert !st.yt_busy
-    assert st.yt_status == "Casting Demo Video."
-    assert st.watch_status.is_empty()
+    assert st.snapshot.media.max_quality == "2160p"
 }
 
 priv fn find_host_cmd_text(cmds: web.Cmds<Msg>, kind: u8) -> Option<str> {

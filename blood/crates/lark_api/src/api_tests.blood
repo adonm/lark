@@ -12,7 +12,6 @@ test "lark_api: shared DTOs round-trip JSON cleanly" {
     let cfg = MediaConfigPublic {
         sources: [DebridSourcePublic { id: "s1", provider: "torbox", label: "TB", has_api_key: true, key_hint: "••••1234" }],
         cast_targets: [CastTargetPublic { id: "tv1", name: "Living Room", protocol: "dlna", host: "192.168.1.50", port: 8080u16 }],
-        youtube: YouTubeAuthPublic { signed_in: true, account_name: "Home" },
     }
     assert std.json.decode<MediaConfigPublic>(std.json.encode(cfg))? == cfg
 

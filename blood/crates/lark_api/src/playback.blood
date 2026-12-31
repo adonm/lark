@@ -13,7 +13,7 @@ pub struct PlaybackTargetHint {
     pub protocol: str = "",
 }
 
-/// Unified playable item spanning movies, series, YouTube, and podcasts.
+/// Unified playable item spanning movies, series, and podcasts.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackItem {
     pub id: str = "",
@@ -26,7 +26,6 @@ pub struct PlaybackItem {
     pub imdb_id: str = "",
     pub season: u32 = 0u32,
     pub episode: u32 = 0u32,
-    pub video_id: str = "",
     pub feed_url: str = "",
     pub episode_guid: str = "",
     pub artwork_url: str = "",

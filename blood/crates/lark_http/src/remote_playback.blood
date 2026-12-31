@@ -17,7 +17,6 @@ priv fn parse_playback_item_body(body: view std.json.Value) -> lark_api.Playback
         imdb_id: json_optional_text(body, "imdb_id", 32u64)? ?? "",
         season: if season_i > 0i64 { season_i.to_u32() } else { 0u32 },
         episode: if episode_i > 0i64 { episode_i.to_u32() } else { 0u32 },
-        video_id: json_optional_text(body, "video_id", 64u64)? ?? "",
         feed_url: json_optional_text(body, "feed_url", 2048u64)? ?? "",
         episode_guid: json_optional_text(body, "episode_guid", 512u64)? ?? "",
         artwork_url: json_optional_text(body, "artwork_url", 2048u64)? ?? "",

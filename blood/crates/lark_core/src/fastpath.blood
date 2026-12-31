@@ -948,7 +948,7 @@ priv fn parse_routine_command(norm: str) -> Option<str> {
 priv fn parse_tv_target_phrase(rest: str) -> Option<str> {
     let t = strip_polite_suffix(rest)
     if t == "tv" || t == "the tv" || t == "playback" || t == "the movie" || t == "the show"
-        || t == "the video" || t == "casting" || t == "it" || t == "youtube" || t == "the youtube" {
+        || t == "the video" || t == "casting" || t == "it" {
         return .Some("")
     }
     if t.ends_with(" tv") {

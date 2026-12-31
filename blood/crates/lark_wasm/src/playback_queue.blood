@@ -54,7 +54,6 @@ priv fn handle_playback_handoff_reply(
 }
 
 priv fn playback_kind_badge(kind: str) -> str {
-    if kind == "youtube" { return "YT" }
     if kind == "series" { return "TV" }
     if kind == "podcast" { return "POD" }
     "MOVIE"

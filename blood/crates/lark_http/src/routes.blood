@@ -160,28 +160,6 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(103u32, .Post, "/remote/api/media/search", .Media, "Search configured debrid and media sources"),
         make_spec(104u32, .Post, "/remote/api/media/play", .Media, "Resolve and cast media to a target device"),
         make_spec(105u32, .Post, "/remote/api/media/control", .Media, "Pause, resume, seek, or stop active cast playback"),
-        make_spec(106u32, .Post, "/remote/api/media/sources", .Media, "Save or update a media source"),
-        make_spec(107u32, .Post, "/remote/api/media/sources/move", .Media, "Reorder media source priority"),
-        make_spec(108u32, .Post, "/remote/api/media/sources/toggle", .Media, "Enable or disable a media source"),
-        make_spec(109u32, .Post, "/remote/api/media/sources/test", .Media, "Test media source credentials"),
-        make_spec(110u32, .Delete, "/remote/api/media/sources/{id}", .Media, "Delete a media source"),
-        make_spec(111u32, .Post, "/remote/api/media/discover", .Media, "Discover LAN DLNA, Cast, and AirPlay targets"),
-        make_spec(112u32, .Post, "/remote/api/media/targets", .Media, "Save or update a cast target"),
-        make_spec(113u32, .Post, "/remote/api/media/targets/move", .Media, "Reorder cast target priority"),
-        make_spec(114u32, .Post, "/remote/api/media/targets/toggle", .Media, "Enable or disable a cast target"),
-        make_spec(115u32, .Delete, "/remote/api/media/targets/{id}", .Media, "Delete a cast target"),
-        make_spec(116u32, .Post, "/remote/api/media/protocols/move", .Media, "Reorder cast protocol priority"),
-        make_spec(117u32, .Post, "/remote/api/media/prefs", .Media, "Save media casting preferences"),
-        make_spec(118u32, .Post, "/remote/api/media/airplay/pair/start", .Media, "Start AirPlay PIN pairing"),
-        make_spec(119u32, .Post, "/remote/api/media/airplay/pair/finish", .Media, "Finish AirPlay PIN pairing"),
-        make_spec(120u32, .Post, "/remote/api/media/airplay/pair/cancel", .Media, "Cancel AirPlay PIN pairing"),
-        make_spec(121u32, .Post, "/remote/api/media/youtube/login/start", .Media, "Start YouTube TV OAuth login"),
-        make_spec(122u32, .Post, "/remote/api/media/youtube/login/poll", .Media, "Poll YouTube TV OAuth login status"),
-        make_spec(123u32, .Post, "/remote/api/media/youtube/logout", .Media, "Sign out of YouTube TV"),
-        make_spec(124u32, .Post, "/remote/api/media/youtube/pair", .Media, "Pair a YouTube Lounge TV screen"),
-        make_spec(125u32, .Post, "/remote/api/media/youtube/search", .Media, "Search YouTube videos"),
-        make_spec(126u32, .Post, "/remote/api/media/youtube/feed", .Media, "Fetch YouTube feed items"),
-        make_spec(127u32, .Post, "/remote/api/media/youtube/play", .Media, "Cast a YouTube video to a paired TV"),
         // Podcast Listening
         make_spec(140u32, .Get, "/remote/api/listen/history", .Listening, "Podcast listening history"),
         make_spec(141u32, .Post, "/remote/api/listen/search", .Listening, "Apple Podcasts search"),
@@ -193,7 +171,7 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(148u32, .Get, "/remote/api/listen/stream", .Listening, "Authenticated Range-capable browser audio stream proxy"),
         make_spec(149u32, .Get, "/remote/api/listen/cover", .Listening, "Authenticated podcast cover art proxy"),
         // Unified Playback Queue, History & Universal Cross-Device Handoff
-        make_spec(170u32, .Get, "/remote/api/playback/history", .Media, "Unified recent playback history across video, YouTube, podcasts, and audiobooks"),
+        make_spec(170u32, .Get, "/remote/api/playback/history", .Media, "Unified recent playback history across video and podcasts"),
         make_spec(171u32, .Get, "/remote/api/playback/queue", .Media, "List persistent household Up Next playback queue"),
         make_spec(172u32, .Post, "/remote/api/playback/queue/add", .Media, "Add or insert-next an item into the persistent Up Next queue"),
         make_spec(173u32, .Post, "/remote/api/playback/queue/remove", .Media, "Remove an item from the Up Next queue"),
@@ -265,7 +243,7 @@ pub fn generate_openapi_json() -> str {
     write_openapi_tag(mut w, .System, "Daemon health, OpenAPI schema, Prometheus metrics, auth state, and live model switching.")
     write_openapi_tag(mut w, .Household, "Stations, hardware terminals, intercom, timers, and shared household notes.")
     write_openapi_tag(mut w, .Remote, "Token-gated blood-web SSR console, SSE stream, virtual VoCat, and ICS calendar import.")
-    write_openapi_tag(mut w, .Media, "Media sources, LAN cast target discovery, YouTube Lounge, and AirPlay pairing.")
+    write_openapi_tag(mut w, .Media, "Watch catalog search, TV casting, playback transport control, and Up Next queue.")
     write_openapi_tag(mut w, .Listening, "Unified podcast and audiobook search, playback, handoff, and listening history.")
     w.end_array()
     w.key("paths")

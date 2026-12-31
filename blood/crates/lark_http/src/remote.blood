@@ -588,7 +588,6 @@ priv fn calendar_dup_key(start_date: str, start_time: str, title: str) -> str {
 
 priv fn handle_remote_api_mutation(
     router: lark_core.Router,
-    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
@@ -599,7 +598,7 @@ priv fn handle_remote_api_mutation(
 
     if name.starts_with("media/") {
         let sub_v: view str = name[6u64..name.len()]
-        return handle_remote_media_mutation(router, pair_slot, req, sub_v.to_owned())?
+        return handle_remote_media_mutation(router, req, sub_v.to_owned())?
     }
 
     if name.starts_with("listen/") {
@@ -987,7 +986,6 @@ priv fn handle_remote_api_mutation(
 pub fn handle_remote(
     _config: HttpConfig,
     router: lark_core.Router,
-    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
@@ -1004,7 +1002,7 @@ pub fn handle_remote(
         let resp = if method == "GET" || method == "HEAD" {
             handle_remote_api_get(router, req, name)?
         } else {
-            handle_remote_api_mutation(router, pair_slot, req, name)?
+            handle_remote_api_mutation(router, req, name)?
         }
         return with_referrer_policy(move resp)
     }

@@ -1,5 +1,5 @@
-/// Thread-safe `Router` facade for household debrid/stream sources, LAN cast
-/// target discovery, protocol prioritisation, and AirPlay PIN credentials.
+/// Thread-safe `Router` facade for household media search, LAN cast target
+/// discovery, playback casting, and transport control.
 namespace lark_core
 
 /// Returns the redacted public media & casting configuration.
@@ -10,172 +10,6 @@ pub fn Router.get_media_config_public(r: Router) -> lark_api.MediaConfigPublic n
             .Err(_) => lark_api.MediaConfigPublic {},
         }
     }
-}
-
-/// Adds or updates a debrid/stream source, notifies SSE clients, and returns `(public_cfg, id)`.
-pub fn Router.upsert_debrid_source(
-    r: Router,
-    inp: lark_db.DebridSourceInput,
-) -> (lark_api.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
-    let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
-        st.db.upsert_debrid_source(inp)?
-    }
-    let _ = r.notifier.notify()
-    (cfg.to_public(), id)
-}
-
-/// Deletes a debrid/stream source by ID and notifies SSE clients.
-pub fn Router.delete_debrid_source(r: Router, id: str) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.delete_debrid_source(id)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Moves a debrid/stream source up (`delta < 0`) or down (`delta > 0`) in priority order.
-pub fn Router.move_debrid_source(r: Router, id: str, delta: i32) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.move_debrid_source(id, delta)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Enables or pauses a debrid/stream source.
-pub fn Router.toggle_debrid_source(r: Router, id: str, enabled: bool) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.toggle_debrid_source(id, enabled)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Live-tests a configured debrid/stream source without holding the router lock
-/// during network I/O, persists the resulting status/detail, and notifies SSE clients.
-pub fn Router.test_debrid_source(
-    r: Router,
-    id: str,
-) -> (DebridTestOutcome, lark_api.MediaConfigPublic) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { lark_db.DbError } {
-    let src_opt: Option<lark_db.DebridSourceRecord> = Shared.with_mutex(r.state) { mut st =>
-        let cfg = st.db.get_media_config()?
-        let found: Option<lark_db.DebridSourceRecord> = .None
-        for s in cfg.sources {
-            if s.id == id {
-                found = .Some(s.clone())
-                break
-            }
-        }
-        found
-    }
-    let .Some(src) = src_opt else {
-        fail lark_db.DbError.InvalidJson { msg: "debrid source '${id}' not found" }
-    }
-    let outcome = test_debrid_source(src)
-    let now_ms = (std.sys.Clock.now() / 1_000_000u64).cast_signed()
-    let updated = Shared.with_mutex(r.state) { mut st =>
-        st.db.update_debrid_source_status(id, outcome.status, outcome.detail, now_ms)?
-    }
-    let _ = r.notifier.notify()
-    (outcome, updated.to_public())
-}
-
-/// Adds or updates a cast target, notifies SSE clients, and returns `(public_cfg, id)`.
-pub fn Router.upsert_cast_target(
-    r: Router,
-    inp: lark_db.CastTargetInput,
-) -> (lark_api.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
-    let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
-        st.db.upsert_cast_target(inp)?
-    }
-    let _ = r.notifier.notify()
-    (cfg.to_public(), id)
-}
-
-/// Deletes a saved cast target by ID and notifies SSE clients.
-pub fn Router.delete_cast_target(r: Router, id: str) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.delete_cast_target(id)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Moves a saved cast target up (`delta < 0`) or down (`delta > 0`) in priority order.
-pub fn Router.move_cast_target(r: Router, id: str, delta: i32) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.move_cast_target(id, delta)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Enables or pauses a saved cast target.
-pub fn Router.toggle_cast_target(r: Router, id: str, enabled: bool) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.toggle_cast_target(id, enabled)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Looks up `(host, port)` for an AirPlay cast target to initiate HAP PIN pairing.
-pub fn Router.get_airplay_target_endpoint(
-    r: Router,
-    id: str,
-) -> Option<(str, u16)> needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        let cfg = match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(_) => return .None,
-        }
-        for t in cfg.cast_targets {
-            if t.id == id && t.protocol == "airplay" {
-                let port = if t.port == 0u16 { 7000u16 } else { t.port }
-                return .Some((t.host.clone(), port))
-            }
-        }
-        .None
-    }
-}
-
-/// Persists paired AirPlay Ed25519 credentials for `id` and notifies SSE clients.
-pub fn Router.save_cast_target_airplay_creds(
-    r: Router,
-    id: str,
-    creds_json: str,
-) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.set_cast_target_airplay_creds(id, creds_json)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Moves a casting protocol up (`delta < 0`) or down (`delta > 0`) in default priority order.
-pub fn Router.move_protocol_priority(
-    r: Router,
-    protocol: str,
-    delta: i32,
-) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.move_protocol_priority(protocol, delta)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
-}
-
-/// Updates household media stream preferences (`prefer_cached_only`, `max_quality`).
-pub fn Router.patch_media_prefs(
-    r: Router,
-    prefer_cached_only: Option<bool>,
-    max_quality: Option<str>,
-) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        st.db.patch_media_prefs(prefer_cached_only, max_quality)?
-    }
-    let _ = r.notifier.notify()
-    cfg.to_public()
 }
 
 /// Scans the local network via SSDP + mDNS for DLNA, AirPlay, and Google Cast devices,
@@ -315,22 +149,6 @@ pub fn Router.media_play(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let restart = req.restart
-    let yt_opt = bs_youtube.parse_youtube_url(req.url.trim())
-    if yt_opt.is_none() && req.url.trim().is_empty() {
-        yt_opt = bs_youtube.parse_youtube_url(req.query.trim())
-    }
-    if yt_opt is .Some(yt) {
-        return r.youtube_play(YouTubePlayRequest {
-            video_id: yt.video_id,
-            title: req.title.clone(),
-            list_id: yt.list_id,
-            start_secs: yt.start_secs,
-            target: req.target.clone(),
-            station_id: req.station_id.clone(),
-            protocol: req.protocol.clone(),
-            restart,
-        })?
-    }
     let cfg = load_media_config_or_err(r)?
     let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol)?
     let bundle = resolve_media_for_request(req, cfg, target.device)?
@@ -593,4 +411,11 @@ pub fn Router.media_control(
     }
     let _ = r.notifier.notify()
     next_pb
+}
+
+/// Sends periodic keepalive heartbeats to any open AirPlay 2 sessions so TVs do not drop playback.
+pub fn Router.keepalive_media_sessions(
+    r: Router,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    keepalive_live_cast_sessions(r.media_sessions)
 }

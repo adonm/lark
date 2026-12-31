@@ -3,13 +3,12 @@
 /// checking active playback status, and discovering LAN TVs.
 namespace lark_llm
 
-priv const MEDIA_TOOL_KEYS: [str; 16] = [
-    "action", "query", "imdb_id", "video_id", "feed", "start_secs", "kind", "title", "season", "episode",
+priv const MEDIA_TOOL_KEYS: [str; 13] = [
+    "action", "query", "imdb_id", "kind", "title", "season", "episode",
     "url", "subtitle_url", "target", "protocol", "control", "value",
 ]
-priv const MEDIA_ACTIONS: [str; 8] = [
+priv const MEDIA_ACTIONS: [str; 5] = [
     "search", "play", "control", "status", "discover",
-    "youtube_search", "youtube_feed", "youtube_play",
 ]
 priv const MEDIA_CONTROLS: [str; 10] = [
     "pause", "resume", "toggle", "stop", "seek", "seek_delta",
@@ -27,19 +26,6 @@ pub struct MediaToolPlayRequest {
     pub episode: u32 = 0u32,
     pub url: str = "",
     pub subtitle_url: str = "",
-    pub target: str = "",
-    pub station_id: str = "",
-    pub protocol: str = "",
-}
-
-/// Typed payload passed from `lark_media` to `ToolHost.youtube_play`.
-@derive(std.Eq, std.Show)
-pub struct YouTubeToolPlayRequest {
-    pub video_id: str = "",
-    pub url: str = "",
-    pub query: str = "",
-    pub title: str = "",
-    pub start_secs: u64 = 0u64,
     pub target: str = "",
     pub station_id: str = "",
     pub protocol: str = "",
@@ -104,7 +90,7 @@ priv fn run_media_tool(
     let action = match action_opt {
         .Some(a) => std.text.lower(a.trim()),
         .None => fail LlmError.ToolInput {
-            msg: "media.action is required (search|play|control|status|discover|youtube_search|youtube_feed|youtube_play)",
+            msg: "media.action is required (search|play|control|status|discover)",
         },
     }
     check_one_of(action, MEDIA_ACTIONS, "media.action")?
@@ -167,44 +153,6 @@ priv fn run_media_tool(
 
     if action == "status" {
         let json = strip_media_image_urls(ToolHost.media_control(target, station_id, "status", 0.0)?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "youtube_search" {
-        let query = opt_str_field(obj, "query", "media", 1u64, 240u64)? ?? ""
-        if query.is_empty() {
-            fail LlmError.ToolInput { msg: "media.query is required for action=youtube_search" }
-        }
-        let json = strip_media_image_urls(ToolHost.youtube_search(query, 8u64)?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "youtube_feed" {
-        let feed = opt_str_field(obj, "feed", "media", 0u64, 32u64)? ?? "home"
-        let json = strip_media_image_urls(ToolHost.youtube_feed(feed, 12u64)?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "youtube_play" {
-        let video_id = opt_str_field(obj, "video_id", "media", 0u64, 32u64)? ?? ""
-        let url = opt_str_field(obj, "url", "media", 0u64, 2048u64)? ?? ""
-        let query = opt_str_field(obj, "query", "media", 0u64, 240u64)? ?? ""
-        let title = opt_str_field(obj, "title", "media", 0u64, 240u64)? ?? ""
-        let start_i = opt_int_field(obj, "start_secs", "media", true, 0i64, true, 86_400i64)? ?? 0i64
-        let protocol = opt_str_field(obj, "protocol", "media", 0u64, 24u64)? ?? ""
-        if video_id.is_empty() && url.is_empty() && query.is_empty() {
-            fail LlmError.ToolInput { msg: "media.youtube_play requires video_id, url, or query" }
-        }
-        let json = strip_media_image_urls(ToolHost.youtube_play(YouTubeToolPlayRequest {
-            video_id,
-            url,
-            query,
-            title,
-            start_secs: start_i.to_u64(),
-            target,
-            station_id,
-            protocol,
-        })?)
         return ToolResult { ok: true, json }
     }
 

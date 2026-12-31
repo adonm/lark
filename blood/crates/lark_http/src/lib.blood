@@ -3,18 +3,16 @@ namespace lark_http
 
 /// Dispatches one parsed `HttpRequest` through the admin, OTA, health, and remote routers,
 /// converting any `HttpError` into a standard JSON `{ "error": "..." }` response.
-/// Dispatches one parsed `HttpRequest` with a shared server-lifetime AirPlay PIN pairing slot.
 pub fn dispatch_request(
     config: HttpConfig,
     router: lark_core.Router,
-    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     let method = req.method.clone()
     let path = req.path.clone()
-    let res = try dispatch_inner(config, router, pair_slot, asset_cache, req)
+    let res = try dispatch_inner(config, router, asset_cache, req)
     match move res {
         .Ok(resp) => resp,
         .Err(err) => {
@@ -29,7 +27,6 @@ pub fn dispatch_request(
 priv fn dispatch_inner(
     config: HttpConfig,
     router: lark_core.Router,
-    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
@@ -38,7 +35,7 @@ priv fn dispatch_inner(
     let path = req.path
 
     if path == REMOTE_PATH || path.starts_with("${REMOTE_PATH}/") {
-        return handle_remote(config, router, pair_slot, asset_cache, req)?
+        return handle_remote(config, router, asset_cache, req)?
     }
 
     if path.starts_with("/api/") {

@@ -252,76 +252,7 @@ pub struct MediaActionReplyView {
     pub ok: bool = false
     pub message: str = ""
     pub error: str = ""
-    pub detail: str = ""
-    pub media: Option<lark_api.MediaConfigPublic> = .None
     pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None
-}
-
-@derive(Eq, Show, std.Json)
-pub struct DiscoverReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub devices: Vec<lark_api.DiscoveredCastDevice> = []
-}
-
-@derive(Eq, Show, std.Json)
-pub struct AirPlayPairStartReplyView {
-    pub ok: bool = false
-    pub target_id: str = ""
-    pub host: str = ""
-    pub port: u16 = 0u16
-    pub message: str = ""
-    pub error: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct SourceSavePayload {
-    pub provider: str = ""
-    pub label: str = ""
-    pub api_key: str = ""
-    pub endpoint_url: str = ""
-    pub r#test: bool = false
-}
-
-@derive(Eq, Show, std.Json)
-pub struct IdDirectionPayload {
-    pub id: str = ""
-    pub direction: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct IdEnabledPayload {
-    pub id: str = ""
-    pub enabled: bool = true
-}
-
-@derive(Eq, Show, std.Json)
-pub struct IdOnlyPayload {
-    pub id: str = ""
-}
-
-
-@derive(Eq, Show, std.Json)
-pub struct ProtocolMovePayload {
-    pub protocol: str = ""
-    pub direction: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct MediaPrefsPayload {
-    pub prefer_cached_only: bool = true
-    pub max_quality: str = "2160p"
-}
-
-@derive(Eq, Show, std.Json)
-pub struct AirPlayPairStartPayload {
-    pub target_id: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct AirPlayPairFinishPayload {
-    pub target_id: str = ""
-    pub pin: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -373,63 +304,6 @@ pub struct MediaPlayReplyView {
 pub struct MediaHistoryActionPayload {
     pub media_key: str = ""
     pub target: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubeLoginStartReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub user_code: str = ""
-    pub verification_url: str = ""
-    pub interval_secs: u64 = 5u64
-    pub expires_in_secs: u64 = 1800u64
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubeLoginPollReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub status: str = "pending"
-    pub message: str = ""
-    pub interval_secs: u64 = 5u64
-    pub media: Option<lark_api.MediaConfigPublic> = .None
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubeVideosReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub mode: str = "search"
-    pub query: str = ""
-    pub feed: str = ""
-    pub signed_in: bool = false
-    pub videos: Vec<lark_api.YouTubeVideoItem> = []
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubeSearchPayload {
-    pub query: str = ""
-    pub limit: i64 = 10i64
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubeFeedPayload {
-    pub feed: str = "home"
-    pub limit: i64 = 10i64
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubePlayPayload {
-    pub video_id: str = ""
-    pub query: str = ""
-    pub title: str = ""
-    pub target: str = ""
-}
-
-@derive(Eq, Show, std.Json)
-pub struct YouTubePairPayload {
-    pub code: str = ""
-    pub name: str = ""
 }
 
 @derive(Eq, Show, std.Json)

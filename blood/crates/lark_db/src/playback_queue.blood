@@ -1,4 +1,4 @@
-/// Persistent household Up Next playback queue across movies, TV, YouTube, podcasts, and audiobooks.
+/// Persistent household Up Next playback queue across movies, TV, and podcasts.
 namespace lark_db
 
 pub const MAX_PLAYBACK_QUEUE: u64 = 200u64

@@ -429,31 +429,7 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
         __fmt0.push("\"}")
         __fmt0
     }
-    fn youtube_feed(feed: str, _limit: u64) -> str fails { LlmError } {
-        let __fmt0: str = "{\"mode\":\"feed\",\"feed\":\""
-        std.Show.show(feed, mut __fmt0)
-        __fmt0.push("\",\"signed_in\":true,\"videos\":[{\"video_id\":\"dQw4w9WgXcQ\",\"title\":\"Sub Video\",\"channel\":\"Fav Channel\"}]}")
-        __fmt0
-    }
-    fn youtube_play(req: YouTubeToolPlayRequest) -> str fails { LlmError } {
-        let title = if !req.title.is_empty() {
-            req.title.clone()
-        } else if !req.query.is_empty() {
-            req.query.clone()
-        } else {
-            "YouTube Video"
-        }
-        let __fmt0: str = "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"airplay\",\"title\":\""
-        std.Show.show(title, mut __fmt0)
-        __fmt0.push("\",\"state\":\"playing\",\"source_label\":\"YouTube\"}")
-        __fmt0
-    }
-    fn youtube_search(query: str, _limit: u64) -> str fails { LlmError } {
-        let __fmt0: str = "{\"mode\":\"search\",\"query\":\""
-        std.Show.show(query, mut __fmt0)
-        __fmt0.push("\",\"signed_in\":true,\"videos\":[{\"video_id\":\"aqz-KE-bpKQ\",\"title\":\"Big Buck Bunny 4K\",\"channel\":\"Blender\"}]}")
-        __fmt0
-    }
+
 }
 
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
@@ -1307,18 +1283,23 @@ test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emi
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let db = lark_db.LarkDb.open("/mem/llm_media.db")?
         defer lark_db.LarkDb.close(move db)
-        let (_, _) = db.upsert_debrid_source(lark_db.DebridSourceInput {
-            provider: "premiumize",
-            label: "Home PM",
-            api_key: "super_secret_pm_9876",
-        })?
-        let (_, _) = db.upsert_cast_target(lark_db.CastTargetInput {
-            name: "Living Room TV",
-            protocol: "dlna",
-            host: "192.168.8.113",
-            port: 52323u16,
-            station_id: "kitchen",
-        })?
+        let mcfg = lark_db.MediaConfigRecord {
+            sources: [lark_db.DebridSourceRecord {
+                id: "pm-1",
+                provider: "premiumize",
+                label: "Home PM",
+                api_key: "super_secret_pm_9876",
+            }],
+            cast_targets: [lark_db.CastTargetRecord {
+                id: "tv-1",
+                name: "Living Room TV",
+                protocol: "dlna",
+                host: "192.168.8.113",
+                port: 52323u16,
+                station_id: "kitchen",
+            }],
+        }
+        db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))?
 
         let log = std.sync.Shared.new_mutex(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
@@ -1345,15 +1326,6 @@ test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emi
 
             let ct_res = execute_tool("lark_media", r#"{"action":"control","control":"pause"}"#, ctx, mut db, mut auth, deep, cache)?
             assert ct_res.ok && ct_res.json.contains("\"state\":\"paused\"")
-
-            let yts = execute_tool("lark_media", r#"{"action":"youtube_search","query":"big buck bunny"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert yts.ok && yts.json.contains("aqz-KE-bpKQ")
-
-            let ytf = execute_tool("lark_media", r#"{"action":"youtube_feed","feed":"home"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert ytf.ok && ytf.json.contains("dQw4w9WgXcQ")
-
-            let ytp = execute_tool("lark_media", r#"{"action":"youtube_play","video_id":"aqz-KE-bpKQ"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert ytp.ok && ytp.json.contains("\"source_label\":\"YouTube\"")
         }
     }
 }
@@ -1549,10 +1521,10 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
             assert !stripped.contains("poster")
             assert !stripped.contains("thumbnail_url")
 
-            // Missing media action lists YouTube actions.
+            // Missing media action lists supported actions.
             let bad_media = try execute_tool("lark_media", "{}", ctx, mut db, mut auth, deep, wc)
             match bad_media {
-                .Err(LlmError.ToolInput { msg }) => assert msg.contains("youtube_play") && msg.contains("youtube_search"),
+                .Err(LlmError.ToolInput { msg }) => assert msg.contains("search|play|control|status|discover"),
                 _ => assert false,
             }
         }

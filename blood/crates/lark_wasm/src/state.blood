@@ -22,36 +22,6 @@ pub enum Msg {
     ImportPreview
     ClearPreview
     VolumeInput(u32)
-    MediaSrcProvider(u8)
-    MediaSrcLabel
-    MediaSrcKey
-    MediaSrcKeyReveal
-    MediaSrcEndpoint
-    MediaSrcSave(bool)
-    MediaSrcMove(u32, i8)
-    MediaSrcToggle(u32)
-    MediaSrcTest(u32)
-    MediaSrcDelete(u32)
-    MediaDiscover
-    MediaAddDiscovered(u32)
-    MediaTargetMove(u32, i8)
-    MediaTargetToggle(u32)
-    MediaTargetDelete(u32)
-    MediaManualName
-    MediaManualProto(u8)
-    MediaManualHost
-    MediaManualPort
-    MediaManualLocation
-    MediaManualStation
-    MediaManualSave
-    MediaPairStart(u32)
-    MediaPairPinInput
-    MediaPairFinish
-    MediaPairCancel
-    MediaProtoMove(u32, i8)
-    MediaPrefQuality(u8)
-    MediaPrefCachedOnly
-    MediaPrefSave
     MediaWatchQuery
     MediaWatchTarget
     MediaWatchSeason
@@ -70,19 +40,6 @@ pub enum Msg {
     PlaybackQueueMove(QueueIndex, i8)
     PlaybackQueueAddWatchHistory(u32)
     MediaCtrlVol(u32)
-    YtLoginStart
-    YtLoginPollNow
-    YtLoginCancel
-    YtLogout
-    YtSelectTab(u8)
-    YtQueryInput
-    YtSearchSubmit
-    YtQuickCast
-    YtRefreshFeed
-    YtCastVideo(u32)
-    YtPairCodeInput
-    YtPairNameInput
-    YtPairSubmit
     ToggleDock
     DismissFlash
     CanvasKeyDown
@@ -122,8 +79,6 @@ pub enum Msg {
     WeatherSubmit
     RevokeClick
     MediaCtrlVolInput(u32)
-    MediaTargetStationSelect(u32)
-    MediaTargetStationSave(u32)
     ListenQueryInput
     ListenDeviceChange
     ListenSearchSubmit
@@ -158,16 +113,9 @@ pub enum ReqKind {
     Tap
     Voice
     MediaAction
-    MediaDiscover
-    MediaPairStart
-    MediaPairFinish
     MediaSearch
     MediaPlay
     MediaCtrl
-    YtLoginStart
-    YtLoginPoll
-    YtVideos
-    YtPair
     UiAction
     CalMutate
     Revoke
@@ -233,35 +181,10 @@ pub struct State {
     pub pb_queue_busy: bool = false
     pub pb_queue_status: str = ""
 
-    // Watch / Media / Casting / AirPlay / YouTube
+    // Watch / Media / Casting
     pub media_notice: str = ""
     pub media_busy: bool = false
-    pub media_action_kind: u8 = 0u8
     pub ctrl_busy: bool = false
-    pub play_origin: u8 = 0u8
-    pub prefs_dirty: bool = false
-    pub src_provider: str = "premiumize"
-    pub src_label: str = ""
-    pub src_api_key: str = ""
-    pub src_key_visible: bool = false
-    pub src_endpoint: str = ""
-    pub discover_in_flight: bool = false
-    pub discover_status: str = ""
-    pub discovered: Vec<lark_api.DiscoveredCastDevice> = []
-    pub manual_name: str = ""
-    pub manual_proto: str = "dlna"
-    pub manual_host: str = ""
-    pub manual_port: str = ""
-    pub manual_location: str = ""
-    pub manual_station: str = ""
-    pub target_station_drafts: Vec<(str, str)> = []
-    pub pair_target_id: str = ""
-    pub pair_target_name: str = ""
-    pub pair_pin: str = ""
-    pub pair_status: str = ""
-    pub pair_in_flight: bool = false
-    pub pref_quality: str = "2160p"
-    pub pref_cached_only: bool = true
     pub watch_query: str = ""
     pub watch_target: str = ""
     pub watch_season: str = "1"
@@ -269,31 +192,10 @@ pub struct State {
     pub watch_in_flight: bool = false
     pub watch_status: str = ""
     pub watch_results: Vec<lark_api.MediaSearchTitle> = []
-    pub yt_tab: str = "search"
-    pub yt_query: str = ""
-    pub yt_busy: bool = false
-    pub yt_status: str = ""
-    pub yt_videos: Vec<lark_api.YouTubeVideoItem> = []
-    pub yt_login_in_flight: bool = false
-    pub yt_user_code: str = ""
-    pub yt_verify_url: str = ""
-    pub yt_poll_interval_ms: u32 = 5_000u32
-    pub yt_login_status: str = ""
-    pub yt_pair_code: str = ""
-    pub yt_pair_name: str = ""
-    pub yt_pair_in_flight: bool = false
-    pub yt_pair_status: str = ""
     pub media_req: u32 = 0u32
-    pub discover_req: u32 = 0u32
-    pub pair_start_req: u32 = 0u32
-    pub pair_finish_req: u32 = 0u32
     pub search_req: u32 = 0u32
     pub play_req: u32 = 0u32
     pub ctrl_req: u32 = 0u32
-    pub yt_login_start_req: u32 = 0u32
-    pub yt_login_poll_req: u32 = 0u32
-    pub yt_videos_req: u32 = 0u32
-    pub yt_pair_req: u32 = 0u32
 
     // Plan / Calendar / Notes
     pub calendar: CalendarView = CalendarView {}
@@ -378,9 +280,6 @@ pub fn init_state(raw: str) -> State {
         auth: init.auth.clone(),
         metrics: init.metrics.clone(),
         ui_states: [],
-        pref_quality: if init.snapshot.media.max_quality.is_empty() { "2160p" } else { init.snapshot.media.max_quality.clone() },
-        pref_cached_only: init.snapshot.media.prefer_cached_only,
-        yt_tab: if init.snapshot.media.youtube.signed_in { "home" } else { "search" },
         cal_date: init.calendar.today.clone(),
         weather_draft: init.snapshot.household.weather_location.clone(),
     }
@@ -490,16 +389,9 @@ priv fn start_fetch(
         .Tap => s.tap_req = id,
         .Voice => s.voice_req = id,
         .MediaAction => s.media_req = id,
-        .MediaDiscover => s.discover_req = id,
-        .MediaPairStart => s.pair_start_req = id,
-        .MediaPairFinish => s.pair_finish_req = id,
         .MediaSearch => s.search_req = id,
         .MediaPlay => s.play_req = id,
         .MediaCtrl => s.ctrl_req = id,
-        .YtLoginStart => s.yt_login_start_req = id,
-        .YtLoginPoll => s.yt_login_poll_req = id,
-        .YtVideos => s.yt_videos_req = id,
-        .YtPair => s.yt_pair_req = id,
         .UiAction => s.ui_action_req = id,
         .CalMutate => s.cal_mut_req = id,
         .Revoke => s.revoke_req = id,
@@ -541,12 +433,6 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.confirm_revoke = false
             cmds.push_state("/remote?tab=${next}")
             on_tab_activated(mut s, mut cmds, next)
-            if s.active_tab == "watch" && s.snapshot.media.youtube.signed_in && s.yt_tab != "search" && s.yt_videos.is_empty() && !s.yt_busy {
-                s.yt_busy = true
-                s.yt_status = "Loading YouTube feed…"
-                let payload = std.json.encode(YouTubeFeedPayload { feed: s.yt_tab.clone(), limit: 10i64 })
-                let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/feed", payload)
-            }
             true
         }
         .ToggleDock => {
@@ -595,13 +481,6 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if req == REQ_CLOCK {
                 s.timeout_ms_pending = 0u64
                 request_wall_clock(mut s, mut cmds)
-                return false
-            }
-            if req == REQ_YT_POLL {
-                if !s.yt_user_code.is_empty() && !s.yt_login_in_flight {
-                    s.yt_login_in_flight = true
-                    let _ = start_fetch(mut s, mut cmds, .YtLoginPoll, "POST", "/remote/api/media/youtube/login/poll", "{}")
-                }
                 return false
             }
             if req == REQ_TIMER_UI {

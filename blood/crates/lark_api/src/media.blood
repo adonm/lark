@@ -1,15 +1,5 @@
-/// Shared media, cast-target, and YouTube DTOs across `lark_db`, `lark_core`, `lark_http`, and `lark_wasm`.
+/// Shared media and cast-target DTOs across `lark_db`, `lark_core`, `lark_http`, and `lark_wasm`.
 namespace lark_api
-
-/// Redacted public projection of YouTube TV OAuth state safe for `/remote` SSR and SSE.
-@derive(std.Eq, std.Show, std.Json)
-pub struct YouTubeAuthPublic {
-    pub signed_in: bool = false
-    pub account_name: str = ""
-    pub account_handle: str = ""
-    pub account_avatar: str = ""
-    pub token_hint: str = ""
-}
 
 /// Redacted public projection of a debrid/stream source safe for `/remote` SSR and SSE.
 @derive(std.Eq, std.Show, std.Json)
@@ -41,7 +31,6 @@ pub struct CastTargetPublic {
     pub enabled: bool = true
     pub airplay_requires_pin: bool = false
     pub airplay_paired: bool = false
-    pub youtube_paired: bool = false
 }
 
 /// Redacted public projection of household media & casting settings.
@@ -49,13 +38,12 @@ pub struct CastTargetPublic {
 pub struct MediaConfigPublic {
     pub sources: Vec<DebridSourcePublic> = []
     pub cast_targets: Vec<CastTargetPublic> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
-    pub youtube: YouTubeAuthPublic = YouTubeAuthPublic {}
 }
 
-/// One discovered LAN TV / casting target returned by `POST /remote/api/media/discover`.
+/// One discovered LAN TV / casting target returned by `Router.discover_cast_devices`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct DiscoveredCastDevice {
     pub name: str = "",
@@ -113,17 +101,4 @@ pub struct ActiveMediaPlayback {
     pub source_label: str = "",
     pub quality_label: str = "",
     pub updated_at_ms: i64 = 0i64,
-}
-
-/// One YouTube video item returned by `Router.youtube_search` or `Router.youtube_feed`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct YouTubeVideoItem {
-    pub video_id: str = "",
-    pub title: str = "",
-    pub channel: str = "",
-    pub duration_text: str = "",
-    pub view_count_text: str = "",
-    pub published_text: str = "",
-    pub thumbnail_url: str = "",
-    pub is_live: bool = false,
 }

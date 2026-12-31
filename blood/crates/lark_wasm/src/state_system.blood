@@ -169,10 +169,6 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
             std.json.Bad { .. } => .None,
         }
         let .Some(snap) = parsed else { return false }
-        if !s.prefs_dirty {
-            s.pref_quality = if snap.media.max_quality.is_empty() { "2160p" } else { snap.media.max_quality.clone() }
-            s.pref_cached_only = snap.media.prefer_cached_only
-        }
         s.volume_drafts = []
         s.timer_elapsed_s = 0i64
         s.snapshot = move snap

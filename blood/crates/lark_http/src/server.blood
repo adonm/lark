@@ -530,7 +530,6 @@ priv layer LarkExchange(
     limiters: Shared<ApiLimiters>,
     ctrl: http.ServerHandle,
     streams: Shared<Mutex<Map<u64, SseStreamState>>>,
-    pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     asset_cache: Shared<Mutex<RemoteAssetCache>>,
     sse_cache: Shared<Mutex<SseRenderCache>>,
 ): http.Exchange
@@ -557,7 +556,7 @@ priv layer LarkExchange(
             .Some(raw) => (try std.num.parse_u64(raw.trim())).ok(),
             .None => .None,
         }
-        let resp = dispatch_request(config, r, pair_slot, asset_cache, lark_req)
+        let resp = dispatch_request(config, r, asset_cache, lark_req)
         match move resp {
             .Sse { scope_id, raw_token } => {
                 let fid = meta.conn_id.raw()
@@ -717,10 +716,6 @@ pub fn HttpServer.serve(move srv: HttpServer)
 
     let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new())
     defer Shared.release_mutex(move streams)
-    let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
-    defer Shared.release_mutex_with(move pair_slot) { move opt =>
-        if move opt is .Some(sess) { lark_core.airplay_pair_cancel(move sess) }
-    }
     let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache {
         version: 0u64,
         state_json: "",
@@ -741,7 +736,7 @@ pub fn HttpServer.serve(move srv: HttpServer)
             run_sse_notifier_watcher(handle.share(), ready.share(), watch_router_slot.share())
         }
         provide {
-            LarkExchange(config, router_box, limiters, handle, streams, pair_slot, asset_cache, sse_cache),
+            LarkExchange(config, router_box, limiters, handle, streams, asset_cache, sse_cache),
             LarkTicker(ready, handle),
             http.SseHub.None,
             http.WorkerLane.None,

@@ -5,7 +5,6 @@ namespace lark_wasm
 pub const REQ_RAF: u32 = 1u32
 pub const REQ_CLOCK: u32 = 2u32
 pub const REQ_WALL_CLOCK: u32 = 3u32
-pub const REQ_YT_POLL: u32 = 4u32
 pub const REQ_VOCAT_VIS: u32 = 5u32
 pub const REQ_DOCK_STORE: u32 = 6u32
 pub const REQ_TIMER_UI: u32 = 7u32

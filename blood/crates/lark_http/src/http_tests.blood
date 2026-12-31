@@ -723,19 +723,40 @@ test "http: /remote station cards render inline SVG battery icon with state and 
 }
 
 @tag("slow")
-test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, and PRG actions" {
+test "http: /remote Watch tab SSR, /remote/api/media redaction, Listen & Playback Queue endpoints" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/api/account/info" },
-            200u16,
-            r#"{"status":"success","customer_id":"77","premium_until":1999999999,"limit_used":0.05,"space_used":0}"#,
-        )
         let tmp = std.r#test.TempDir.with_prefix("lark-http-media")?
         defer { let _ = try tmp.close() }
         let db = open_seeded_db(std.path.join(tmp.path(), "lark.db"))?
+        let mcfg = lark_db.MediaConfigRecord {
+            sources: [
+                lark_db.DebridSourceRecord {
+                    id: "pm-1",
+                    provider: "premiumize",
+                    label: "Home PM",
+                    api_key: "secret_pm_5555",
+                },
+                lark_db.DebridSourceRecord {
+                    id: "tb-1",
+                    provider: "torbox",
+                    label: "Backup TB",
+                    api_key: "secret_tb_6666",
+                },
+            ],
+            cast_targets: [
+                lark_db.CastTargetRecord {
+                    id: "tv-1",
+                    name: "Living Room TV",
+                    protocol: "dlna",
+                    host: "192.168.8.113",
+                    port: 52323u16,
+                },
+            ],
+        }
+        let seeded = (try db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))).is_ok()
         let router = lark_core.Router.new(lark_core.RouterConfig { data_dir: tmp.path().clone() }, move db)
         defer lark_core.Router.release(move router)
+        assert seeded
         let link = router.remote_issue_local("sam@example.org", "Sam")?
         let tok = match (try std.text.split_once(link, "token=")) {
             .Ok(p) => p.after,
@@ -760,43 +781,7 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
             let t_srv = fork { serve_slot(srv_slot.share()) }
             let ok_ready = handle.wait_ready(3_000_000_000u64)
             let check_res: std.Result<Option<str>, HttpError> = try {
-                // 1. Add Premiumize + TorBox via JSON API (testing PM immediately against stub)
-                let r1 = do_http(.Post, "${base}/remote/api/media/sources", hdrs, .Some(
-                    r#"{"provider":"premiumize","label":"Home PM","api_key":"secret_pm_5555","test":true}"#,
-                ))?
-                let r2 = do_http(.Post, "${base}/remote/api/media/sources", hdrs, .Some(
-                    r#"{"provider":"torbox","label":"Backup TB","api_key":"secret_tb_6666"}"#,
-                ))?
-                let b1 = parse_json_body(r1)?
-                let b2 = parse_json_body(r2)?
-                let id_tb = match b2.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
-
-                // 2. Move TorBox above Premiumize
-                let r_mv = do_http(.Post, "${base}/remote/api/media/sources/move", hdrs, .Some(
-                    "{\"id\":\"${id_tb}\",\"direction\":\"up\"}",
-                ))?
-                let b_mv_txt = std.text.from_utf8_lossy(r_mv.bytes())
-
-                // 3. Add two cast targets & reorder + move protocol priority + prefs
-                let r_t1 = do_http(.Post, "${base}/remote/api/media/targets", hdrs, .Some(
-                    r#"{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323}"#,
-                ))?
-                let r_t2 = do_http(.Post, "${base}/remote/api/media/targets", hdrs, .Some(
-                    r#"{"name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"airplay_requires_pin":true}"#,
-                ))?
-                let b_t2 = parse_json_body(r_t2)?
-                let id_atv = match b_t2.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
-                let r_tmv = do_http(.Post, "${base}/remote/api/media/targets/move", hdrs, .Some(
-                    "{\"id\":\"${id_atv}\",\"direction\":\"up\"}",
-                ))?
-                let r_pmv = do_http(.Post, "${base}/remote/api/media/protocols/move", hdrs, .Some(
-                    r#"{"protocol":"airplay","direction":"up"}"#,
-                ))?
-                let r_prefs = do_http(.Post, "${base}/remote/api/media/prefs", hdrs, .Some(
-                    r#"{"prefer_cached_only":false,"max_quality":"1080p"}"#,
-                ))?
-
-                // 4. Fetch GET /remote/api/media and GET /remote?tab=watch SSR HTML
+                // 1. Fetch GET /remote/api/media and GET /remote?tab=watch SSR HTML
                 let r_get = do_http(.Get, "${base}/remote/api/media", [("X-Lark-Remote-Token", tok.clone())], .None)?
                 let get_txt = std.text.from_utf8_lossy(r_get.bytes())
 
@@ -824,17 +809,9 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                 let r_pq_clr = do_http(.Post, "${base}/remote/api/playback/queue/clear", hdrs, .Some("{}"))?
                 let pq_clr_txt = std.text.from_utf8_lossy(r_pq_clr.bytes())
 
-                let diag: Option<str> = if r1.status != 200u16 || r2.status != 200u16 {
-                    .Some("source create failed: r1=${r1.status} r2=${r2.status}")
-                } else if !(match b1.get_view("test_ok") { .Some(v) => v.as_bool() ?? false, .None => false }) {
-                    .Some("expected test_ok=true on PM stub")
-                } else if r_mv.status != 200u16 || !b_mv_txt.contains("Backup TB") {
-                    .Some("source move failed: ${r_mv.status}")
-                } else if r_t1.status != 200u16 || r_t2.status != 200u16 || r_tmv.status != 200u16 || r_pmv.status != 200u16 || r_prefs.status != 200u16 {
-                    .Some("target/proto/prefs mutation failed")
-                } else if r_get.status != 200u16 || get_txt.contains("secret_pm_5555") || get_txt.contains("secret_tb_6666") || !get_txt.contains("••••5555") {
+                let diag: Option<str> = if r_get.status != 200u16 || get_txt.contains("secret_pm_5555") || get_txt.contains("secret_tb_6666") || !get_txt.contains("••••5555") {
                     .Some("GET /remote/api/media leaked secret or missing mask: ${get_txt}")
-                } else if r_html.status != 200u16 || !html_txt.contains("Stream &amp; Debrid Sources") || html_txt.contains("secret_pm_5555") {
+                } else if r_html.status != 200u16 || !html_txt.contains("Active Target TV") || html_txt.contains("secret_pm_5555") {
                     .Some("SSR /remote?tab=watch failed or leaked secret")
                 } else if !html_txt.contains("Listen") {
                     .Some("SSR /remote?tab=watch missing Listen tab")
@@ -927,10 +904,6 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
         let (router, tok) = build_test_router(tmp.path())?
         defer lark_core.Router.release(move router)
         let cfg = HttpConfig { host: "127.0.0.1", port: 0u16, data_dir: tmp.path().clone() }
-        let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
-        defer Shared.release_mutex_with(move pair_slot) { move opt =>
-            if move opt is .Some(s) { lark_core.airplay_pair_cancel(move s) }
-        }
         let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
         defer Shared.release_mutex(move asset_cache)
 
@@ -941,7 +914,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
             path: "/remote",
             query_raw: "token=${tok}",
         }
-        let resp_html = handle_remote(cfg, router, pair_slot, asset_cache, req_html)?
+        let resp_html = handle_remote(cfg, router, asset_cache, req_html)?
         let html_str = match move resp_html {
             .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()),
             _ => "",
@@ -958,7 +931,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
             query_raw: "v=${tag}",
             headers: [HttpHeader { name: "Accept-Encoding", value: "gzip, deflate" }],
         }
-        let resp_gz = handle_remote(cfg, router, pair_slot, asset_cache, req_gz)?
+        let resp_gz = handle_remote(cfg, router, asset_cache, req_gz)?
         match move resp_gz {
             .Regular { status, headers, body, .. } => {
                 assert status == 200u16
@@ -984,7 +957,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
             query_raw: "v=${tag}",
             headers: [HttpHeader { name: "If-None-Match", value: "\"${tag}\"" }],
         }
-        let resp_304 = handle_remote(cfg, router, pair_slot, asset_cache, req_304)?
+        let resp_304 = handle_remote(cfg, router, asset_cache, req_304)?
         match move resp_304 {
             .Regular { status, .. } => assert status == 304u16,
             _ => assert false,
@@ -997,7 +970,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
             path: "/remote/pwa/icon.svg",
             query_raw: "token=${tok}",
         }
-        let resp_ico = handle_remote(cfg, router, pair_slot, asset_cache, req_ico)?
+        let resp_ico = handle_remote(cfg, router, asset_cache, req_ico)?
         match move resp_ico {
             .Regular { status, headers, .. } => {
                 assert status == 200u16
@@ -1083,10 +1056,6 @@ test "lark_http: dispatch_request logs 5xx errors via std.Log" {
             lark_core.Router.close(router)
             lark_core.Router.release(move router)
         }
-        let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
-        defer Shared.release_mutex_with(move pair_slot) { move opt =>
-            if move opt is .Some(sess) { lark_core.airplay_pair_cancel(move sess) }
-        }
         let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache { entries: Map.new() })
         defer Shared.release_mutex(move asset_cache)
         let req_qr = HttpRequest {
@@ -1096,7 +1065,7 @@ test "lark_http: dispatch_request logs 5xx errors via std.Log" {
             query_raw: "",
             headers: [HttpHeader { name: "authorization", value: "Bearer test-admin" }],
         }
-        let resp_qr = dispatch_request(HttpConfig { admin_token: "test-admin" }, router, pair_slot, asset_cache, req_qr)
+        let resp_qr = dispatch_request(HttpConfig { admin_token: "test-admin" }, router, asset_cache, req_qr)
         assert match resp_qr { .Regular { status, .. } => status >= 500u16, _ => false }
     }
     let captured = Shared.with_mutex(items) { q => q.clone() }

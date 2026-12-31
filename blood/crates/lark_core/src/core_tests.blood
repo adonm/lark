@@ -1797,60 +1797,7 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
     }
 }
 
-test "media: multi-debrid live verification (Premiumize, TorBox, Real-Debrid, AllDebrid, Stremio)" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/api/account/info" },
-            200u16,
-            r#"{"status":"success","customer_id":"123","premium_until":1900000000,"limit_used":0.18,"space_used":1024}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/v1/api/user/me" },
-            200u16,
-            r#"{"success":true,"data":{"email":"family@example.org","plan":2}}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/rest/1.0/user" },
-            200u16,
-            r#"{"username":"alice","type":"premium","premium":1728000}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/v4/user" },
-            200u16,
-            r#"{"status":"success","data":{"user":{"username":"bob","isPremium":true}}}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Get,
-            .Prefix { prefix: "/abc/manifest.json" },
-            200u16,
-            r#"{"id":"org.comet","name":"Comet","version":"1.2.0","resources":["stream"]}"#,
-        )
-
-        let r_pm = test_debrid_source(lark_db.DebridSourceRecord { provider: "premiumize", api_key: "k1" })
-        assert r_pm.ok && r_pm.status == "ok" && r_pm.detail.contains("18%")
-
-        let r_tb = test_debrid_source(lark_db.DebridSourceRecord { provider: "torbox", api_key: "k2" })
-        assert r_tb.ok && r_tb.status == "ok" && r_tb.detail.contains("pro")
-
-        let r_rd = test_debrid_source(lark_db.DebridSourceRecord { provider: "realdebrid", api_key: "k3" })
-        assert r_rd.ok && r_rd.status == "ok" && r_rd.detail.contains("alice")
-
-        let r_ad = test_debrid_source(lark_db.DebridSourceRecord { provider: "alldebrid", api_key: "k4" })
-        assert r_ad.ok && r_ad.status == "ok" && r_ad.detail.contains("bob")
-
-        let r_st = test_debrid_source(lark_db.DebridSourceRecord {
-            provider: "stremio",
-            endpoint_url: "https://comet.example.org/abc",
-        })
-        assert r_st.ok && r_st.status == "ok" && r_st.detail.contains("Comet v1.2.0")
-    }
-}
-
-test "media: bloodstream discovery parser and Router media CRUD + SSE version bump + secret redaction" {
+test "media: bloodstream discovery parser and Router media snapshot secret redaction" {
     let ssdp_raw = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.113:52323/MediaRenderer.xml\r\nUSN: uuid:bravia-1\r\nSERVER: Sony/1.0\r\n\r\n"
     let hit = bs_discovery.parse_ssdp_response(ssdp_raw, "192.168.8.113")
     assert hit is .Some(h) && h.location == "http://192.168.8.113:52323/MediaRenderer.xml"
@@ -1858,39 +1805,43 @@ test "media: bloodstream discovery parser and Router media CRUD + SSE version bu
 
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
         let db = lark_db.LarkDb.open("/mem/router_media.db")?
+        let mcfg = lark_db.MediaConfigRecord {
+            sources: [
+                lark_db.DebridSourceRecord {
+                    id: "pm-1",
+                    provider: "premiumize",
+                    label: "Primary PM",
+                    api_key: "super_secret_pm_1234",
+                },
+                lark_db.DebridSourceRecord {
+                    id: "tb-1",
+                    provider: "torbox",
+                    label: "Backup TorBox",
+                    api_key: "tb_secret_9999",
+                },
+            ],
+            cast_targets: [
+                lark_db.CastTargetRecord {
+                    id: "atv-1",
+                    name: "Living Room Apple TV",
+                    protocol: "airplay",
+                    host: "192.168.8.135",
+                    port: 7000u16,
+                    airplay_requires_pin: true,
+                    airplay_creds_json: "{\"client_private_key\":\"abcd\"}",
+                },
+            ],
+        }
         let router = Router.new(RouterConfig {}, move db)
         defer Router.release(move router)
+        Shared.with_mutex(router.state) { mut st =>
+            st.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))?
+        }
 
-        let v0 = router.subscribe_version()
-        let (pub1, id1) = router.upsert_debrid_source(lark_db.DebridSourceInput {
-            provider: "premiumize",
-            label: "Primary PM",
-            api_key: "super_secret_pm_1234",
-        })?
-        assert router.subscribe_version() > v0
-        assert pub1.sources.len() == 1u64
-        assert pub1.sources[0u64].key_hint == "••••1234"
-
-        let (_, id2) = router.upsert_debrid_source(lark_db.DebridSourceInput {
-            provider: "torbox",
-            label: "Backup TorBox",
-            api_key: "tb_secret_9999",
-        })?
-        let reordered = router.move_debrid_source(id2, -1i32)?
-        assert reordered.sources[0u64].id == id2
-        assert reordered.sources[1u64].id == id1
-
-        let (_, tid) = router.upsert_cast_target(lark_db.CastTargetInput {
-            name: "Living Room Apple TV",
-            protocol: "airplay",
-            host: "192.168.8.135",
-            port: 7000u16,
-            airplay_requires_pin: true,
-        })?
-        let ep = router.get_airplay_target_endpoint(tid)
-        assert ep == .Some(("192.168.8.135", 7000u16))
-        let paired = router.save_cast_target_airplay_creds(tid, "{\"client_private_key\":\"abcd\"}")?
-        assert paired.cast_targets[0u64].airplay_paired
+        let pub_cfg = router.get_media_config_public()
+        assert pub_cfg.sources.len() == 2u64
+        assert pub_cfg.sources[0u64].key_hint == "••••1234"
+        assert pub_cfg.cast_targets[0u64].airplay_paired
 
         let snap_json = router.snapshot().to_json()
         assert snap_json.contains("\"media\":")
@@ -1975,22 +1926,29 @@ test "media: Router.media_search, media_play, and media_control end-to-end with 
         )
 
         let db = lark_db.LarkDb.open("/mem/router_media_cast.db")?
+        let tv_id = "dlna-living-room-tv"
+        let mcfg = lark_db.MediaConfigRecord {
+            sources: [lark_db.DebridSourceRecord {
+                id: "pm-1",
+                provider: "premiumize",
+                label: "Family PM",
+                api_key: "pm_live_key",
+            }],
+            cast_targets: [lark_db.CastTargetRecord {
+                id: tv_id.clone(),
+                name: "Living Room TV",
+                protocol: "dlna",
+                host: "192.168.8.113",
+                port: 52323u16,
+                location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+                station_id: "kitchen",
+            }],
+        }
         let router = Router.new(RouterConfig {}, move db)
         defer Router.release(move router)
-
-        let (_, _) = router.upsert_debrid_source(lark_db.DebridSourceInput {
-            provider: "premiumize",
-            label: "Family PM",
-            api_key: "pm_live_key",
-        })?
-        let (_, tv_id) = router.upsert_cast_target(lark_db.CastTargetInput {
-            name: "Living Room TV",
-            protocol: "dlna",
-            host: "192.168.8.113",
-            port: 52323u16,
-            location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
-            station_id: "kitchen",
-        })?
+        Shared.with_mutex(router.state) { mut st =>
+            st.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))?
+        }
 
         // 1. Search catalog parses episode marker cleanly
         let sr = router.media_search("Breaking Bad s5ep3", 8u64)?
@@ -2025,74 +1983,6 @@ test "media: Router.media_search, media_play, and media_control end-to-end with 
         assert stopped.state == "stopped"
     }
 }
-test "media: YouTube OAuth device login, token persistence redaction, personal feed, and Lounge pairing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(
-            .Post,
-            .Exact { path: "/o/oauth2/device/code" },
-            200u16,
-            r#"{"device_code":"dev-yt-secret","user_code":"WXYZ-1234-5678","verification_url":"https://www.google.com/device","interval":5,"expires_in":1800}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Post,
-            .Exact { path: "/o/oauth2/token" },
-            200u16,
-            r#"{"access_token":"yt_access_secret_1111","refresh_token":"yt_refresh_secret_2222","expires_in":3600}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Post,
-            .Exact { path: "/youtubei/v1/account/accounts_list" },
-            200u16,
-            r#"{"actions":[{"accountItem":{"accountName":{"simpleText":"Alex"},"channelHandle":{"simpleText":"@alex"}}}]}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Post,
-            .Exact { path: "/youtubei/v1/browse" },
-            200u16,
-            r#"{"contents":{"tvBrowseRenderer":{"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[{"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_VIDEO","contentId":"aqz-KE-bpKQ","metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Home Feed Clip"},"lines":[{"lineRenderer":{"items":[{"lineItemRenderer":{"text":{"simpleText":"Blender"}}}]}}]}}}}]}}}}]}}}}}}}"#,
-        )
-        http.ClientStubCtrl.on(
-            .Post,
-            .Exact { path: "/api/lounge/pairing/get_screen" },
-            200u16,
-            r#"{"screen":{"name":"Apple TV YouTube","screenId":"scr-atv-1","loungeToken":"ltok_secret_3333"}}"#,
-        )
-
-        let db = lark_db.LarkDb.open("/mem/router_yt.db")?
-        let router = Router.new(RouterConfig {}, move db)
-        defer Router.release(move router)
-
-        let started = router.youtube_login_start()?
-        assert started.user_code == "WXYZ-1234-5678"
-
-        let polled = router.youtube_login_poll()?
-        assert polled.status == "authorized"
-
-        let pub_cfg = router.get_media_config_public()
-        assert pub_cfg.youtube.signed_in
-        assert pub_cfg.youtube.account_name == "Alex"
-        assert pub_cfg.youtube.account_handle == "@alex"
-        let pub_json = std.json.encode(pub_cfg)
-        assert !pub_json.contains("yt_access_secret_1111")
-        assert !pub_json.contains("yt_refresh_secret_2222")
-        assert pub_json.contains("••••2222")
-
-        let feed = router.youtube_feed("home", 10u64)?
-        assert feed.signed_in
-        assert feed.videos.len() == 1u64
-        assert feed.videos[0u64].video_id == "aqz-KE-bpKQ"
-
-        let (paired_cfg, tid, lbl) = router.youtube_pair_tv("123 456 789 012", "Living Room YT", "")?
-        assert !tid.is_empty() && lbl == "Living Room YT"
-        let paired_json = std.json.encode(paired_cfg)
-        assert !paired_json.contains("ltok_secret_3333")
-        assert paired_json.contains("\"youtube_paired\":true")
-
-        let after_out = router.youtube_logout()?
-        assert !after_out.youtube.signed_in
-    }
-}
-
 test "deltachat: sanitize_dc_reply strips [confirm], [done], and suppresses [silent]" {
     assert sanitize_dc_reply("[confirm]") == .Some("Done.")
     assert sanitize_dc_reply("  [CONFIRM]  ") == .Some("Done.")
@@ -2165,12 +2055,10 @@ test "fastpath: wake-word intercom, spoken numbers, polite TV controls, bare pau
     assert match_fast_path("brightness 80 percent please") == .Some(FastPathCommand.BrightnessSet { level: 80i64 })
     assert match_fast_path("set screen brightness to forty") == .Some(FastPathCommand.BrightnessSet { level: 40i64 })
 
-    // TV controls with polite suffixes, bare controls, YouTube, volume, and spoken seek deltas.
+    // TV controls with polite suffixes, bare controls, volume, and spoken seek deltas.
     assert match_fast_path("pause the tv please") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
     assert match_fast_path("pause it thanks") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
     assert match_fast_path("resume it please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0 })
-    assert match_fast_path("pause youtube") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
-    assert match_fast_path("stop youtube please") == .Some(FastPathCommand.MediaControl { action: "stop", target: "", value: 0.0 })
     assert match_fast_path("pause") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0, require_active: true })
     assert match_fast_path("resume") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
     assert match_fast_path("unpause please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
@@ -2342,7 +2230,6 @@ test "media: playback keys normalize URLs and detect finished positions" {
     let k2 = playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=xyz", "Other")
     assert k1 == "url:https://cdn.example/movie.mp4"
     assert k1 == k2
-    assert playback_media_key("youtube", "aqz-KE-bpKQ", 0u32, 0u32, "", "") == "youtube:aqz-KE-bpKQ"
     assert playback_media_key("series", "tt0903747", 5u32, 3u32, "", "") == "imdb:tt0903747:s5:e3"
     assert playback_media_key("movie", "tt123", 0u32, 0u32, "", "") == "imdb:tt123"
     assert playback_is_finished(2832.0, 2832.0)
@@ -2360,16 +2247,23 @@ test "media: playback checkpoints save every 30s, survive restart, and resume on
         let expected_key = "url:https://cdn.pm.test/movie.mp4"
         {
             let db = lark_db.LarkDb.open(db_path)?
+            let saved_tv_id = "dlna-living-room-tv"
+            let mcfg = lark_db.MediaConfigRecord {
+                cast_targets: [lark_db.CastTargetRecord {
+                    id: saved_tv_id.clone(),
+                    name: "Living Room TV",
+                    protocol: "dlna",
+                    host: "192.168.8.113",
+                    port: 52323u16,
+                    location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+                    station_id: "kitchen",
+                }],
+            }
             let router = Router.new(RouterConfig {}, move db)
             defer Router.release(move router)
-            let (_, saved_tv_id) = router.upsert_cast_target(lark_db.CastTargetInput {
-                name: "Living Room TV",
-                protocol: "dlna",
-                host: "192.168.8.113",
-                port: 52323u16,
-                location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
-                station_id: "kitchen",
-            })?
+            Shared.with_mutex(router.state) { mut st =>
+                st.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))?
+            }
 
             let pb = router.media_play(MediaPlayRequest {
                 url: "https://cdn.pm.test/movie.mp4?sig=first",
@@ -2854,7 +2748,6 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert PlaybackKind.parse("Movie") == .Some(.Movie)
         assert PlaybackKind.parse("tv") == .Some(.Series)
-        assert PlaybackKind.parse("yt") == .Some(.Youtube)
         assert PlaybackKind.parse("podcast") == .Some(.Podcast)
 
         assert parse_playback_target(lark_api.PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
