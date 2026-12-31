@@ -4,12 +4,7 @@ namespace lark_edge
 priv fn serve_one_connection(
     move fd: std.os.Fd,
     conn_id: u64,
-    reg: view Shared<Mutex<ServerRegistry>>,
-    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    cancels: view Shared<Mutex<PlaybackCancelTable>>,
-    events: view std.sync.Sink<EdgeEvent>,
-    jobs: view std.sync.Sink<CaptureJob>,
+    deps: view ConnDeps,
     cancel: std.tasks.CancelToken,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
@@ -21,7 +16,7 @@ priv fn serve_one_connection(
     let .Ok(poller) = poller_res else { return }
 
     if (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) is .Ok(w) {
-        register_conn_waker(wakers, conn_id, move w)
+        register_conn_waker(deps.wakers, conn_id, move w)
     }
 
     let reg_fd_res = try std.sys.Poll.register_fd(
@@ -31,12 +26,12 @@ priv fn serve_one_connection(
         std.sys.Interest.of(.Readable),
     )
     if reg_fd_res is .Err(_) {
-        unregister_conn_waker(wakers, conn_id)
+        unregister_conn_waker(deps.wakers, conn_id)
         close_poller_quiet(mut poller)
         return
     }
 
-    let (handshake_ms, idle_ms, ping_ms) = Shared.with_mutex(reg) { mut r =>
+    let (handshake_ms, idle_ms, ping_ms) = Shared.with_mutex(deps.reg) { mut r =>
         (r.handshake_timeout_ms, r.read_idle_timeout_ms, r.ping_interval_ms)
     }
 
@@ -62,7 +57,7 @@ priv fn serve_one_connection(
         let has_more_out = false
         if terminal_id_opt is .Some(tid) {
             let buffered = if tx_buf.len() > tx_pos { tx_buf.len() - tx_pos } else { 0u64 }
-            let (alive, more) = drain_outbound_into(reg, tid, conn_id, buffered, mut tx_buf)
+            let (alive, more) = drain_outbound_into(deps.reg, tid, conn_id, buffered, mut tx_buf)
             if !alive {
                 disconnect_reason = "replaced"
                 break
@@ -167,9 +162,9 @@ priv fn serve_one_connection(
                                         env,
                                         fd,
                                         conn_id,
-                                        reg,
-                                        wakers,
-                                        events,
+                                        deps.reg,
+                                        deps.wakers,
+                                        deps.events,
                                         mut tx_buf,
                                     )
                                     if auth is .Some(tid) {
@@ -185,12 +180,12 @@ priv fn serve_one_connection(
                                         conn_id,
                                         env,
                                         now_ms,
-                                        reg,
-                                        silero,
-                                        wakers,
-                                        cancels,
-                                        events,
-                                        jobs,
+                                        deps.reg,
+                                        deps.silero,
+                                        deps.wakers,
+                                        deps.cancels,
+                                        deps.events,
+                                        deps.jobs,
                                     )
                                 }
                             }
@@ -228,11 +223,11 @@ priv fn serve_one_connection(
         }
     }
 
-    unregister_conn_waker(wakers, conn_id)
+    unregister_conn_waker(deps.wakers, conn_id)
     close_poller_quiet(mut poller)
 
     if terminal_id_opt is .Some(tid) {
-        unregister_connection(reg, cancels, events, tid, conn_id, disconnect_reason)
+        unregister_connection(deps.reg, deps.cancels, deps.events, tid, conn_id, disconnect_reason)
     }
 }
 
@@ -255,15 +250,7 @@ pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
     let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     std.sys.Net.close_quiet(move listener)
     release_stt_slot(move stt)
-    Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
-    }
-    Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
-    }
-    Shared.release_mutex(move reg)
-    Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
-    Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+    release_edge_shared_handles(move reg, move silero, move smart_turn, move wakers, move cancels)
     std.sync.Sink.release(move events)
     std.tasks.CancelSource.close(move cancel_src)
 }
@@ -274,15 +261,7 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
     let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     defer std.sys.Net.close_quiet(move listener)
     defer release_stt_slot(move stt)
-    defer Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
-    }
-    defer Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
-    }
-    defer Shared.release_mutex(move reg)
-    defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
-    defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+    defer release_edge_shared_handles(move reg, move silero, move smart_turn, move wakers, move cancels)
     defer std.sync.Sink.release(move events)
     defer std.tasks.CancelSource.close(move cancel_src)
 
@@ -328,12 +307,14 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
             let t = fork {
                 conn_worker_shared(
                     shared_chan.share(),
-                    reg.share(),
-                    silero.share(),
-                    wakers.share(),
-                    cancels.share(),
-                    events.share(),
-                    job_sink.share(),
+                    ConnDeps {
+                        reg: reg.share(),
+                        silero: silero.share(),
+                        wakers: wakers.share(),
+                        cancels: cancels.share(),
+                        events: events.share(),
+                        jobs: job_sink.share(),
+                    },
                     cancel_src.share(),
                 )
             }

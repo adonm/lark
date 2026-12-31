@@ -304,10 +304,7 @@ pub fn emit_render_home_cached(
     }
     let subtle = is_subtle_follow_up(state.mode)
 
-    let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
-        .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
-        _ => (-1i8, false),
-    }
+    let (bat_pct, bat_chg) = terminal_battery_info(state)
 
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
@@ -546,6 +543,56 @@ priv fn drawer_max_page(
 }
 
 /// Emits a `UiEffect.Render` for the terminal's Braun / TE Home instrument screen.
+priv fn parse_checklist_item_value(val: std.json.Value, i: u64) -> (bool, str) {
+    let raw_s = match val.at_view(i) {
+        .Some(v) => v.as_str() ?? v.encode(),
+        .None => "",
+    }
+    let cur_s = raw_s.trim()
+    let is_done = cur_s.starts_with("[x] ") || cur_s.starts_with("[X] ")
+    let clean = if is_done || cur_s.starts_with("[ ] ") {
+        let cv: view str = cur_s[4u64..cur_s.len()]
+        cv.trim()
+    } else {
+        cur_s
+    }
+    (is_done, clean)
+}
+
+priv fn emit_manual_recording_start(
+    mut db: lark_db.LarkDb,
+    mut state: TerminalState,
+    env: UiRenderEnv,
+    mut effects: Vec<UiEffect>,
+) needs { std.sys.Fs } {
+    emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
+    effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+    effects.push(UiEffect.StartRec {
+        terminal_id: state.id.clone(),
+        follow_up: false,
+        tap_chime: true,
+        listen_gen: state.listen_gen,
+    })
+    effects.push(UiEffect.Notify)
+}
+
+priv fn terminal_battery_info(state: TerminalState) -> (i8, bool) {
+    match state.telemetry {
+        .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
+        _ => (-1i8, false),
+    }
+}
+
+priv fn emit_volume_drawer_screen(mut db: lark_db.LarkDb, state: TerminalState, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
+    let level = ((try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME)
+    let clamped: u8 = if level < 0i64 { 0u8 } else if level > 100i64 { 100u8 } else { level.to_u8() }
+    effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: clamped })
+    effects.push(UiEffect.Render {
+        terminal_id: state.id.clone(),
+        screen: lark_edge.ScreenSpec.Volume { level: clamped },
+    })
+}
+
 pub fn emit_render_home(
     mut db: lark_db.LarkDb,
     mut state: TerminalState,
@@ -605,10 +652,7 @@ pub fn emit_render_home(
 
 
     let subtle = is_subtle_follow_up(state.mode)
-    let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
-        .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
-        _ => (-1i8, false),
-    }
+    let (bat_pct, bat_chg) = terminal_battery_info(state)
 
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
@@ -702,15 +746,7 @@ pub fn emit_render_drawer(
                 },
             })
         }
-        .Volume => {
-            let level = ((try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME)
-            let clamped: u8 = if level < 0i64 { 0u8 } else if level > 100i64 { 100u8 } else { level.to_u8() }
-            effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: clamped })
-            effects.push(UiEffect.Render {
-                terminal_id: state.id.clone(),
-                screen: lark_edge.ScreenSpec.Volume { level: clamped },
-            })
-        }
+        .Volume => emit_volume_drawer_screen(mut db, state, mut effects)
         .Stats => {
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
@@ -840,15 +876,7 @@ pub fn handle_pointer(
             // Cancel any in-flight subtle follow-up capture on firmware before starting a manual-tap session.
             effects.push(UiEffect.CancelRec { terminal_id: state.id.clone() })
         }
-        emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
-        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
-        effects.push(UiEffect.StartRec {
-            terminal_id: state.id.clone(),
-            follow_up: false,
-            tap_chime: true,
-            listen_gen: state.listen_gen,
-        })
-        effects.push(UiEffect.Notify)
+        emit_manual_recording_start(mut db, mut state, env, mut effects)
         return
     }
     if action == "stop" {
@@ -917,21 +945,7 @@ pub fn handle_pointer(
                         let next_items: Vec<str> = []
                         let list_items: Vec<lark_edge.ListItem> = []
                         for i in 0u64..arr_len {
-                            let raw_s = match val.at_view(i) {
-                                .Some(v) => v.as_str() ?? v.encode(),
-                                .None => "",
-                            }
-                            let cur_s = raw_s.trim()
-                            let is_done = cur_s.starts_with("[x] ") || cur_s.starts_with("[X] ")
-                            let clean = if is_done {
-                                let cv: view str = cur_s[4u64..cur_s.len()]
-                                cv.trim()
-                            } else if cur_s.starts_with("[ ] ") {
-                                let cv: view str = cur_s[4u64..cur_s.len()]
-                                cv.trim()
-                            } else {
-                                cur_s
-                            }
+                            let (is_done, clean) = parse_checklist_item_value(val, i)
                             let next_done = if i == idx { !is_done } else { is_done }
                             let stored = if next_done { "[x] ${clean}" } else { clean.clone() }
                             next_items.push(stored)
@@ -1030,15 +1044,7 @@ pub fn handle_pointer(
             if !was_speaking {
                 effects.push(UiEffect.StopAudio { terminal_id: state.id.clone() })
             }
-            emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
-            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
-            effects.push(UiEffect.StartRec {
-                terminal_id: state.id.clone(),
-                follow_up: false,
-                tap_chime: true,
-                listen_gen: state.listen_gen,
-            })
-            effects.push(UiEffect.Notify)
+            emit_manual_recording_start(mut db, mut state, env, mut effects)
             return
         }
     }
@@ -1064,13 +1070,7 @@ pub fn handle_pointer(
 
     // Volume refresh.
     if (state.mode is .Drawer { drawer: .Volume, .. }) || action.starts_with("volume") {
-        let level = ((try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME)
-        let clamped: u8 = if level < 0i64 { 0u8 } else if level > 100i64 { 100u8 } else { level.to_u8() }
-        effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: clamped })
-        effects.push(UiEffect.Render {
-            terminal_id: state.id.clone(),
-            screen: lark_edge.ScreenSpec.Volume { level: clamped },
-        })
+        emit_volume_drawer_screen(mut db, state, mut effects)
         return
     }
 

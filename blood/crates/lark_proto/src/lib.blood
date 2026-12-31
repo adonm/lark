@@ -12,8 +12,8 @@ pub const PROTO_MAX_PAYLOAD: u64 = 327680
 pub const DEFAULT_DEVICE_PORT: u16 = 8766
 
 /// Mic PCM chunk cadence (20 ms @ 16 kHz mono s16le).
-pub const REC_PCM_SAMPLES: u64 = 320
-pub const REC_PCM_BYTES: u64 = 640
+priv const REC_PCM_SAMPLES: u64 = 320
+pub const REC_PCM_BYTES: u64 = REC_PCM_SAMPLES * 2
 
 // ---- Message type bytes (20 messages, TCP-only) ----------------------------
 
@@ -132,27 +132,6 @@ pub enum ProtoError {
     BadField { msg: str },
 }
 
-/// Encodes one 8-byte `'L'` wire envelope + `REC_PCM` payload (`session` + raw PCM16 slice)
-/// directly into a caller-supplied `std.bytes.Bytes` buffer (zero heap allocations when pre-sized).
-pub fn encode_rec_pcm_frame_into(
-    seq: u16,
-    session: u16,
-    pcm: [u8],
-    mut out: std.bytes.Bytes,
-) fails { ProtoError } {
-    let payload_len = 2u64 + pcm.len()
-    if payload_len > PROTO_MAX_PAYLOAD {
-        fail .PayloadTooLarge { len: payload_len }
-    }
-    out.clear()
-    out.push_byte(PROTO_MAGIC)
-    out.push_byte(MSG_REC_PCM)
-    out.push_u16_le(seq)
-    out.push_u32_le(payload_len.to_u32())
-    out.push_u16_le(session)
-    out.push_bytes(pcm)
-}
-
 /// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into a caller-supplied
 /// `std.bytes.Bytes` buffer (zero heap allocations when pre-sized).
 pub fn encode_tts_pcm_frame_into(
@@ -197,11 +176,6 @@ pub struct EnvelopeDecoder {
 /// Creates a fresh empty `EnvelopeDecoder`.
 pub fn EnvelopeDecoder.new() -> EnvelopeDecoder {
     EnvelopeDecoder { buf: std.bytes.Bytes.new() }
-}
-
-/// Returns the number of unconsumed partial bytes currently buffered.
-pub fn EnvelopeDecoder.buffered_len(d: EnvelopeDecoder) -> u64 {
-    d.buf.len()
 }
 
 /// Clears all buffered partial bytes, retaining allocated buffer capacity.

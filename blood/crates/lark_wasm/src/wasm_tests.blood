@@ -72,7 +72,7 @@ test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar pa
     assert on(mut st, .PreviewKeep(0u32), web.Event.text(web.EVENT_CHANGE, "1"), mut cmds2)
     assert on(mut st, .PreviewTitle(1u32), web.Event.text(web.EVENT_INPUT, "Dentist 2pm"), mut cmds2)
     assert st.preview[0].keep
-    assert st.preview[1].title == "Dentist 2pm"
+    assert st.preview[1].ev.title == "Dentist 2pm"
     cmds2.clear()
     assert on(mut st, .ImportPreview, web.Event.empty(), mut cmds2)
     assert st.import_req != 0u32

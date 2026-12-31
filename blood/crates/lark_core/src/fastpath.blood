@@ -90,6 +90,30 @@ priv fn strip_opt_prefix(s: str, prefix: str) -> Option<str> {
     .None
 }
 
+priv fn strip_prefix_passes(input: str, prefixes: [str], ignore_case: bool) -> str {
+    let cur = input.clone()
+    for _pass in 0u64..3u64 {
+        let probe = if ignore_case { std.text.lower(cur) } else { cur.clone() }
+        let changed = for p in prefixes {
+            if probe.starts_with(p) && cur.len() > p.len() {
+                let next_b = cur.byte(p.len())
+                if next_b == ' ' || next_b == ',' || next_b == ':' {
+                    let tail: view str = cur[p.len()..cur.len()]
+                    let stripped = strip_leading_punct_ws(tail.to_owned())
+                    if !stripped.is_empty() {
+                        cur = stripped
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !changed { break }
+    }
+    cur
+}
+
 priv fn strip_polite_suffix(raw: str) -> str {
     let cur = strip_trailing_punct(raw.trim())
     for _ in 0u64..3u64 {
@@ -308,16 +332,14 @@ priv fn parse_duration_at(words: [str], start: u64) -> Option<(i64, u64)> {
     .Some((total, pos - start))
 }
 
-priv fn parse_volume_set(normalized: str) -> Option<i64> {
+priv fn strip_set_the_prefix(normalized: str) -> str {
     let s = strip_polite_suffix(normalized)
-    let s = match strip_opt_prefix(s, "set ") {
-        .Some(rest) => rest,
-        .None => s,
-    }
-    let s = match strip_opt_prefix(s, "the ") {
-        .Some(rest) => rest,
-        .None => s,
-    }
+    let s = strip_opt_prefix(s, "set ") ?? s
+    strip_opt_prefix(s, "the ") ?? s
+}
+
+priv fn parse_volume_set(normalized: str) -> Option<i64> {
+    let s = strip_set_the_prefix(normalized)
     let .Some(after_vol) = strip_opt_prefix(s, "volume") else { return .None }
     let rest = if after_vol.starts_with(" to ") {
         let t: view str = after_vol[4u64..after_vol.len()]
@@ -332,15 +354,7 @@ priv fn parse_volume_set(normalized: str) -> Option<i64> {
 }
 
 priv fn parse_brightness_set(normalized: str) -> Option<i64> {
-    let s = strip_polite_suffix(normalized)
-    let s = match strip_opt_prefix(s, "set ") {
-        .Some(rest) => rest,
-        .None => s,
-    }
-    let s = match strip_opt_prefix(s, "the ") {
-        .Some(rest) => rest,
-        .None => s,
-    }
+    let s = strip_set_the_prefix(normalized)
     let s = match strip_opt_prefix(s, "screen ") {
         .Some(rest) => rest,
         .None => match strip_opt_prefix(s, "display ") {
@@ -544,6 +558,21 @@ priv fn join_word_slice(words: [str], lo: u64, hi: u64) -> str {
     std.text.join(out, " ")
 }
 
+priv fn build_timer_set_cmd(secs: i64, pre_lbl: str, post_lbl: str) -> Option<FastPathCommand> {
+    let label = if !pre_lbl.is_empty() && post_lbl.is_empty() {
+        pre_lbl
+    } else if pre_lbl.is_empty() {
+        post_lbl
+    } else {
+        return .None
+    }
+    if label.len() <= 40u64 {
+        .Some(FastPathCommand.TimerSet { seconds: secs, label: label.clone() })
+    } else {
+        .None
+    }
+}
+
 priv fn parse_timer_set(norm: str) -> Option<FastPathCommand> {
     let base = strip_polite_suffix(norm)
     if !base.contains("timer") { return .None }
@@ -587,16 +616,7 @@ priv fn parse_timer_set(norm: str) -> Option<FastPathCommand> {
             if after_dur <= t_idx {
                 let pre_lbl = clean_timer_label(join_word_slice(words.view_of(), after_dur, t_idx))
                 let post_lbl = clean_timer_label(join_word_slice(words.view_of(), t_idx + 1u64, words.len()))
-                let label = if !pre_lbl.is_empty() && post_lbl.is_empty() {
-                    pre_lbl
-                } else if pre_lbl.is_empty() {
-                    post_lbl
-                } else {
-                    return .None
-                }
-                if label.len() <= 40u64 {
-                    return .Some(FastPathCommand.TimerSet { seconds: secs, label })
-                }
+                return build_timer_set_cmd(secs, pre_lbl, post_lbl)
             }
         }
     }
@@ -611,16 +631,7 @@ priv fn parse_timer_set(norm: str) -> Option<FastPathCommand> {
             let after_dur = dur_start + used
             let pre_lbl = clean_timer_label(join_word_slice(words.view_of(), start, t_idx))
             let post_lbl = clean_timer_label(join_word_slice(words.view_of(), after_dur, words.len()))
-            let label = if !pre_lbl.is_empty() && post_lbl.is_empty() {
-                pre_lbl
-            } else if pre_lbl.is_empty() {
-                post_lbl
-            } else {
-                return .None
-            }
-            if label.len() <= 40u64 {
-                return .Some(FastPathCommand.TimerSet { seconds: secs, label })
-            }
+            return build_timer_set_cmd(secs, pre_lbl, post_lbl)
         }
     }
 
@@ -730,27 +741,7 @@ priv fn strip_intercom_lead_in(cleaned: str) -> str {
         "can you", "could you",
         "please", "hey", "hi", "so", "um", "uh", "well",
     ]
-    let cur = cleaned.clone()
-    for _pass in 0u64..3u64 {
-        let low = std.text.lower(cur)
-        let changed = for p in prefixes {
-            if low.starts_with(p) && cur.len() > p.len() {
-                let next_b = cur.byte(p.len())
-                if next_b == ' ' || next_b == ',' || next_b == ':' {
-                    let tail: view str = cur[p.len()..cur.len()]
-                    let stripped = strip_leading_punct_ws(tail.to_owned())
-                    if !stripped.is_empty() {
-                        cur = stripped
-                        break true
-                    }
-                }
-            }
-        } else {
-            false
-        }
-        if !changed { break }
-    }
-    cur
+    strip_prefix_passes(cleaned, prefixes, true)
 }
 
 priv fn match_intercom(raw: str, intercom_targets: [str]) -> Option<FastPathCommand> {
@@ -895,26 +886,7 @@ priv fn strip_conversational_lead_in(norm: str) -> str {
         "tell me", "can you", "could you",
         "please", "hey", "hi", "so", "um", "uh", "well",
     ]
-    let cur = norm.clone()
-    for _pass in 0u64..3u64 {
-        let changed = for p in prefixes {
-            if cur.starts_with(p) && cur.len() > p.len() {
-                let next_b = cur.byte(p.len())
-                if next_b == ' ' || next_b == ',' || next_b == ':' {
-                    let tail: view str = cur[p.len()..cur.len()]
-                    let stripped = strip_leading_punct_ws(tail.to_owned())
-                    if !stripped.is_empty() {
-                        cur = stripped
-                        break true
-                    }
-                }
-            }
-        } else {
-            false
-        }
-        if !changed { break }
-    }
-    cur
+    strip_prefix_passes(norm, prefixes, false)
 }
 
 priv fn parse_calendar_command(norm: str) -> Option<i64> {

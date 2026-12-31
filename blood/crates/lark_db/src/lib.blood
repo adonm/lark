@@ -1,6 +1,5 @@
 namespace lark_db
 
-pub const DB_VERSION: u64 = 4
 pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
 pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
@@ -18,7 +17,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-pub const SCHEMA_TABLES: [str; 18] = [
+priv const SCHEMA_TABLES: [str; 18] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -406,6 +405,9 @@ priv fn init_schema(mut ldb: LarkDb, is_file: bool) needs { std.sys.Fs } fails {
         db_exec(mut ldb, "PRAGMA busy_timeout = 5000")?
     }
     db_exec(mut ldb, "PRAGMA foreign_keys = ON")?
+    if SCHEMA_TABLES.len() == 0u64 {
+        fail DbError.Sql { msg: "empty schema table list" }
+    }
     for stmt in SCHEMA_STATEMENTS {
         db_exec(mut ldb, stmt)?
     }
@@ -474,11 +476,6 @@ pub fn LarkDb.transaction<T>(
 /// Executes a raw SQL query or PRAGMA (primarily for schema introspection and diagnostics).
 pub fn LarkDb.query_raw(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
     db_returning(mut ldb, sql)?
-}
-
-/// Executes a raw SQL statement.
-pub fn LarkDb.exec_raw(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } {
-    db_exec(mut ldb, sql)?
 }
 
 /// Runs a SQLite WAL checkpoint (`PASSIVE` for non-blocking background flushes,

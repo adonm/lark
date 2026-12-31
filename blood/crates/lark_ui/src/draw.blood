@@ -122,6 +122,30 @@ pub fn measure_text(text: str, scale: u32) -> u32 {
     total
 }
 
+priv fn draw_bitmap_row_clipped(
+    mut fb: [u16],
+    clip_x0: i32,
+    clip_x1: i32,
+    x: i32,
+    py0: i32,
+    sc: i32,
+    cols: u32,
+    bits: u16,
+    top_bit: u16,
+    fg: u16,
+) {
+    for col in 0u32..cols {
+        if (bits & (top_bit >> col.to_u16())) != 0u16 {
+            let px0 = x + col.to_i32() * sc
+            let rx0 = if px0 < clip_x0 { clip_x0 } else { px0 }
+            let rx1 = if px0 + sc > clip_x1 { clip_x1 } else { px0 + sc }
+            if rx1 > rx0 {
+                fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg)
+            }
+        }
+    }
+}
+
 /// Draws a single `EMOJI_ATLAS` 11x11 monochrome glyph at `(x, y)` clipped to `[clip_x0..clip_x1)`.
 priv fn draw_emoji_clipped(
     mut fb: [u16],
@@ -140,17 +164,7 @@ priv fn draw_emoji_clipped(
     for row in 0u64..EMOJI_CELL_H.to_u64() {
         let bits = EMOJI_ATLAS[base_off + row]
         if bits == 0u16 { continue }
-        let py0 = y + row.to_i32() * sc
-        for col in 0u32..EMOJI_CELL_W {
-            if (bits & (0x400u16 >> col.to_u16())) != 0u16 {
-                let px0 = x + col.to_i32() * sc
-                let rx0 = if px0 < clip_x0 { clip_x0 } else { px0 }
-                let rx1 = if px0 + sc > clip_x1 { clip_x1 } else { px0 + sc }
-                if rx1 > rx0 {
-                    fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg)
-                }
-            }
-        }
+        draw_bitmap_row_clipped(mut fb, clip_x0, clip_x1, x, y + row.to_i32() * sc, sc, EMOJI_CELL_W, bits, 0x400u16, fg)
     }
 }
 
@@ -172,17 +186,7 @@ priv fn draw_glyph_clipped(
     for row in 0u64..ATLAS_CELL_H.to_u64() {
         let bits = DEPARTURE_ATLAS[base_off + row]
         if bits == 0u8 { continue }
-        let py0 = y + row.to_i32() * sc
-        for col in 0u32..ATLAS_CELL_W {
-            if (bits & (0x80u8 >> col.to_u8())) != 0u8 {
-                let px0 = x + col.to_i32() * sc
-                let rx0 = if px0 < clip_x0 { clip_x0 } else { px0 }
-                let rx1 = if px0 + sc > clip_x1 { clip_x1 } else { px0 + sc }
-                if rx1 > rx0 {
-                    fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg)
-                }
-            }
-        }
+        draw_bitmap_row_clipped(mut fb, clip_x0, clip_x1, x, y + row.to_i32() * sc, sc, ATLAS_CELL_W, bits.to_u16(), 0x80u16, fg)
     }
 }
 

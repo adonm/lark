@@ -130,13 +130,8 @@ priv fn dispatch_listen_queue(
         }
         return r.start_vocat_listening(vt, queue, resolved.position_secs)?
     }
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
-    let cast_target = resolve_cast_target(cfg.clone(), target, station_id, protocol)?
+    let cfg = load_media_config_or_err(r)?
+    let cast_target = resolve_cast_target(cfg, target, station_id, protocol)?
     cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
 }
 

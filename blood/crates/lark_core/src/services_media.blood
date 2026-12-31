@@ -41,25 +41,7 @@ pub fn Router.audio_metronome(
     }
     let sid = alloc_stream_id(r)
     let caption = "METRONOME · ${bpm} BPM (${beats}/4)"
-    let now_ms = wall_now_ms()
-    let effects: Vec<UiEffect> = []
-    Shared.with_mutex(r.state) { mut st =>
-        if st.terminals.remove(tid) is .Some(t) {
-            let was_sp = t.mode is .Speaking { .. }
-            transition_mode(
-                mut t,
-                TerminalMode.Speaking { stream_id: sid, audio: .Some(AudioKind.Metronome), caption: caption.clone(), active_turn: false },
-                "",
-                mut effects,
-            )
-            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
-            let env = build_ui_env(st, now_ms)
-            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
-            st.terminals.insert(tid.clone(), move t)
-            effects.push(UiEffect.Notify)
-        }
-    }
-    apply_ui_effects(r, effects)
+    begin_audio_tool_speaking(r, tid, sid, AudioKind.Metronome, caption)
     let edge_opt = share_edge(r)
     defer {
         if move edge_opt is .Some(e) {
@@ -82,6 +64,34 @@ pub fn Router.audio_metronome(
 }
 
 /// Plays a short melody (`hum`, `chime`, `pluck`) on `station_id`'s online terminal.
+priv fn begin_audio_tool_speaking(
+    r: Router,
+    tid: str,
+    sid: u32,
+    audio: AudioKind,
+    caption: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            let was_sp = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking { stream_id: sid, audio: .Some(audio), caption: caption.clone(), active_turn: false },
+                "",
+                mut effects,
+            )
+            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+            let env = build_ui_env(st, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+            st.terminals.insert(tid.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+}
+
 pub fn Router.audio_tune(
     r: Router,
     station_id: str,
@@ -99,25 +109,7 @@ pub fn Router.audio_tune(
         _ => "TUNE · ${eff_style}",
     }
     let sid = alloc_stream_id(r)
-    let now_ms = wall_now_ms()
-    let effects: Vec<UiEffect> = []
-    Shared.with_mutex(r.state) { mut st =>
-        if st.terminals.remove(tid) is .Some(t) {
-            let was_sp = t.mode is .Speaking { .. }
-            transition_mode(
-                mut t,
-                TerminalMode.Speaking { stream_id: sid, audio: .Some(AudioKind.Tune), caption: caption.clone(), active_turn: false },
-                "",
-                mut effects,
-            )
-            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
-            let env = build_ui_env(st, now_ms)
-            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
-            st.terminals.insert(tid.clone(), move t)
-            effects.push(UiEffect.Notify)
-        }
-    }
-    apply_ui_effects(r, effects)
+    begin_audio_tool_speaking(r, tid, sid, AudioKind.Tune, caption)
     let edge_opt = share_edge(r)
     defer {
         if move edge_opt is .Some(e) {
@@ -388,18 +380,7 @@ pub fn Router.display_checklist(
         if (try st.db.get_memory(list.scope, list.memory_key)).ok() is .Some(Some(row)) {
             if (try std.json.decode<std.json.Value>(row.value_json)).ok() is .Some(val) && val.is_array() {
                 for i in 0u64..val.len() {
-                    let raw_s = match val.at_view(i) {
-                        .Some(v) => v.as_str() ?? v.encode(),
-                        .None => "",
-                    }
-                    let cur_s = raw_s.trim()
-                    let is_done = cur_s.starts_with("[x] ") || cur_s.starts_with("[X] ")
-                    let clean = if is_done || cur_s.starts_with("[ ] ") {
-                        let cv: view str = cur_s[4u64..cur_s.len()]
-                        cv.trim()
-                    } else {
-                        cur_s
-                    }
+                    let (is_done, clean) = parse_checklist_item_value(val, i)
                     out.push(lark_edge.ListItem {
                         id: "${i}",
                         label: clean,

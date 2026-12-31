@@ -226,42 +226,12 @@ pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
     w.begin_object()
 
     w.key("household")
-    w.begin_object()
-    w.field_str("voice", snap.household.voice)
-    w.field_str("weather_location", snap.household.weather_location)
-    w.field_str("weather_lat", snap.household.weather_lat)
-    w.field_str("weather_lon", snap.household.weather_lon)
-    w.field_i64("dc_account_id", snap.household.dc_account_id)
-    if !snap.household.dc_address.is_empty() {
-        w.field_str("dc_address", snap.household.dc_address)
-    }
-    if snap.household.weather is .Some(wx) {
-        w.field("weather", wx)
-    }
-    w.end_object()
+    write_household_json(mut w, snap.household)
 
     w.key("stations")
     w.begin_array()
     for s in snap.stations {
-        w.begin_object()
-        w.field_str("id", s.id)
-        w.field_str("name", s.name)
-        w.field_str("owner_name", s.owner_name)
-        w.field_str("voice", s.voice)
-        w.field_str("effective_voice", s.effective_voice)
-        w.field_bool("auto_listen", s.auto_listen)
-        w.field_bool("online", s.online)
-        w.field_str("live_state", s.live_state)
-        if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }
-        if s.volume is .Some(v) { w.field_i64("volume", v) }
-        if s.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
-        if s.charging is .Some(c) { w.field_bool("charging", c) }
-        if s.capabilities is .Some(caps) { w.field("capabilities", caps) }
-        if s.sensors is .Some(sens) {
-            w.key("sensors")
-            write_sensors_json(mut w, sens)
-        }
-        w.end_object()
+        write_station_json(mut w, s, true)
     }
     w.end_array()
 
@@ -691,4 +661,46 @@ pub fn synth_ambient_pcm16(kind: str, duration_s: i64) -> Vec<u8> {
         out[i * 2u64 + 1u64] = (u >> 8u16).to_u8()
     }
     out
+}
+
+/// Writes the household section of a snapshot or admin payload as a JSON object.
+pub fn write_household_json(mut w: std.json.Writer, hh: RemoteHousehold) {
+    w.begin_object()
+    w.field_str("voice", hh.voice)
+    w.field_str("weather_location", hh.weather_location)
+    w.field_str("weather_lat", hh.weather_lat)
+    w.field_str("weather_lon", hh.weather_lon)
+    w.field_i64("dc_account_id", hh.dc_account_id)
+    if !hh.dc_address.is_empty() {
+        w.field_str("dc_address", hh.dc_address)
+    }
+    if hh.weather is .Some(wx) {
+        w.field("weather", wx)
+    }
+    w.end_object()
+}
+
+/// Writes one station snapshot entry as a JSON object.
+pub fn write_station_json(mut w: std.json.Writer, s: RemoteStation, include_hw: bool) {
+    w.begin_object()
+    w.field_str("id", s.id)
+    w.field_str("name", s.name)
+    w.field_str("owner_name", s.owner_name)
+    w.field_str("voice", s.voice)
+    w.field_str("effective_voice", s.effective_voice)
+    w.field_bool("auto_listen", s.auto_listen)
+    w.field_bool("online", s.online)
+    w.field_str("live_state", s.live_state)
+    if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }
+    if s.volume is .Some(v) { w.field_i64("volume", v) }
+    if s.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
+    if s.charging is .Some(c) { w.field_bool("charging", c) }
+    if include_hw {
+        if s.capabilities is .Some(caps) { w.field("capabilities", caps) }
+        if s.sensors is .Some(sens) {
+            w.key("sensors")
+            write_sensors_json(mut w, sens)
+        }
+    }
+    w.end_object()
 }

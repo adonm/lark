@@ -145,7 +145,11 @@ priv fn handle_handshake_envelope(
             old_cid = .Some(old_st.conn_id)
         }
 
-        let round = hello.shape == lark_proto.SHAPE_ROUND && hello.width == hello.height
+        let round = match hello.shape {
+            lark_proto.SHAPE_ROUND => hello.width == hello.height
+            lark_proto.SHAPE_RECT => false
+            _ => false
+        }
         let info = TerminalInfo {
             id: hello.id.clone(),
             board: hello.board.clone(),
@@ -417,12 +421,7 @@ priv fn handle_device_envelope(
                             return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         if step.decision.stops() {
-                            save_capture_stats(mut st, cap)
-                            let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
-                                op: lark_proto.REC_OP_STOP,
-                                session: cap.session,
-                            })
-                            let _ = push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, stop_payload.view_of())
+                            stop_capture_on_terminal(mut st, cap)
                             if step.decision.discards() {
                                 let out_tag = if step.decision is .DiscardIdle { "discard_idle" } else { "discard_noise" }
                                 record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, out_tag, "")
@@ -475,32 +474,13 @@ priv fn handle_device_envelope(
                                     Option<CaptureJob>.None,
                                 )
                             }
-                            let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
-                            let sess_id = cap.session
-                            let v_ms = cap.voiced_ms()
-                            let s_rms = cap.speech_rms()
-                            let r_fl = cap.room_floor() ?? 0.0
-                            let st_p = cap.last_smart_turn_prob()
+                            let snap = snapshot_capture(cap)
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (
                                 true,
                                 Option<EdgeEvent>.None,
-                                .Some(.FinalTranscribe {
-                                    terminal_id: terminal_id.clone(),
-                                    conn_id,
-                                    session: sess_id,
-                                    pcm: move pcm_copy,
-                                    speech_at_ms: sp_at,
-                                    audio_ms: aud_ms,
-                                    voiced_ms: v_ms,
-                                    speech_rms: s_rms,
-                                    room_floor: r_fl,
-                                    smart_turn_prob: st_p,
-                                    turn_seq,
-                                    had_speech,
-                                    follow_up: is_follow_up,
-                                }),
+                                .Some(make_final_transcribe_job(terminal_id, conn_id, move snap, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
                             )
                         }
 
@@ -636,13 +616,8 @@ priv fn handle_device_envelope(
                                 Option<CaptureJob>.None,
                             )
                         }
-                        let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
-                        let sess_id = cap.session
-                        let v_ms = cap.voiced_ms()
-                        let s_rms = cap.speech_rms()
-                        let r_fl = cap.room_floor() ?? 0.0
-                        let st_p = cap.last_smart_turn_prob()
-                        if pcm_copy.is_empty() || !has_stt_ready {
+                        let snap = snapshot_capture(cap)
+                        if snap.pcm.is_empty() || !has_stt_ready {
                             record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "not_caught_rec_end", "")
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
@@ -659,21 +634,7 @@ priv fn handle_device_envelope(
                         r.terminals.insert(terminal_id.clone(), move st)
                         (
                             Option<EdgeEvent>.None,
-                            .Some(.FinalTranscribe {
-                                terminal_id: terminal_id.clone(),
-                                conn_id,
-                                session: sess_id,
-                                pcm: move pcm_copy,
-                                speech_at_ms: sp_at,
-                                audio_ms: aud_ms,
-                                voiced_ms: v_ms,
-                                speech_rms: s_rms,
-                                room_floor: r_fl,
-                                smart_turn_prob: st_p,
-                                turn_seq,
-                                had_speech,
-                                follow_up: is_follow_up,
-                            }),
+                            .Some(make_final_transcribe_job(terminal_id, conn_id, move snap, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
                         )
                     }
                 emit_event(events, .RecEnd {

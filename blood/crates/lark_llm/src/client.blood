@@ -164,18 +164,23 @@ pub fn build_openai_request_json(
 }
 
 /// Serializes an Anthropic Messages streaming request body with ephemeral prompt cache directives.
-pub fn build_anthropic_request_json(
-    model: ModelRef,
-    messages: [ChatMessage],
-    include_tools: bool,
-    max_tokens: u64 = DEFAULT_MAX_TOKENS,
-) -> str {
+priv fn collect_system_parts(messages: [ChatMessage]) -> Vec<str> {
     let sys_parts: Vec<str> = []
     for i in 0u64..messages.len() {
         if messages[i] is .System { text } && !text.is_empty() {
             sys_parts.push(text.clone())
         }
     }
+    sys_parts
+}
+
+pub fn build_anthropic_request_json(
+    model: ModelRef,
+    messages: [ChatMessage],
+    include_tools: bool,
+    max_tokens: u64 = DEFAULT_MAX_TOKENS,
+) -> str {
+    let sys_parts = collect_system_parts(messages)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model.id)
@@ -280,12 +285,7 @@ pub fn build_gemini_request_json(
     messages: [ChatMessage],
     tools_mode: GeminiToolsMode = .Functions,
 ) -> str {
-    let sys_parts: Vec<str> = []
-    for i in 0u64..messages.len() {
-        if messages[i] is .System { text } && !text.is_empty() {
-            sys_parts.push(text.clone())
-        }
-    }
+    let sys_parts = collect_system_parts(messages)
     let w = std.json.Writer.new()
     w.begin_object()
     if !sys_parts.is_empty() {
@@ -498,14 +498,15 @@ pub struct AnthropicSseAcc {
 
 pub fn AnthropicSseAcc.new() -> AnthropicSseAcc { AnthropicSseAcc {} }
 
+priv fn parse_sse_json_data(ev: http.SseEvent) -> Option<std.json.Value> {
+    let data = ev.data.trim()
+    if data.is_empty() { return .None }
+    (try std.json.Value.parse(data)).ok()
+}
+
 /// Processes one SSE event from an Anthropic Messages stream, emitting text deltas via `on_delta`.
 pub fn AnthropicSseAcc.feed_event(mut acc: AnthropicSseAcc, ev: http.SseEvent, on_delta: str -> ()) {
-    let data = ev.data.trim()
-    if data.is_empty() { return }
-    let val = match (try std.json.Value.parse(data)) {
-        .Ok(v) => v,
-        .Err(_) => return,
-    }
+    let .Some(val) = parse_sse_json_data(ev) else { return }
     let kind: str = match val.get_view("type") {
         .Some(tv) => tv.as_str() ?? ev.event.clone(),
         .None => ev.event.clone(),
@@ -611,12 +612,7 @@ pub fn GeminiSseAcc.new() -> GeminiSseAcc { GeminiSseAcc {} }
 
 /// Processes one SSE event from a Gemini stream, emitting text deltas via `on_delta`.
 pub fn GeminiSseAcc.feed_event(mut acc: GeminiSseAcc, ev: http.SseEvent, on_delta: str -> ()) {
-    let data = ev.data.trim()
-    if data.is_empty() { return }
-    let val = match (try std.json.Value.parse(data)) {
-        .Ok(v) => v,
-        .Err(_) => return,
-    }
+    let .Some(val) = parse_sse_json_data(ev) else { return }
     let .Some(cands) = val.get_view("candidates") else { return }
     let .Some(c0) = cands.at_view(0u64) else { return }
     let .Some(content) = c0.get_view("content") else { return }

@@ -5,6 +5,7 @@ public_packages = ["lark_ui", "lark_wasm"]
 
 [rules]
 unused-file = "error"
+unused-export = "error"
 unused-function = "error"
 unused-type = "error"
 unused-const = "error"
@@ -15,6 +16,7 @@ unlisted-dependency = "error"
 package-cycle = "error"
 boundary-violation = "error"
 duplicate-function = "error"
+code-duplication = "error"
 stale-suppression = "error"
 missing-suppression-reason = "error"
 test-only-definition = "error"
@@ -22,7 +24,7 @@ new-access = "warn"
 untested-change = "warn"
 
 [duplication]
-threshold = 4.0
+threshold = 1.0
 
 [[boundary]]
 to = "bsqlite"

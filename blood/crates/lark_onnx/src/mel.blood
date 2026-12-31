@@ -249,23 +249,6 @@ priv fn load_pcm16_into_wave(mut wave: [f64], pcm16: [u8]) {
     }
 }
 
-priv fn load_samples_into_wave(mut wave: [f64], samples: [f32]) {
-    let total_samples: u64 = samples.len()
-    let start_sample: u64 = if total_samples > SMART_TURN_SAMPLES {
-        total_samples - SMART_TURN_SAMPLES
-    } else {
-        0
-    }
-    let n_avail: u64 = total_samples - start_sample
-    let pad_samples: u64 = SMART_TURN_SAMPLES - n_avail
-
-    for i in 0..pad_samples {
-        wave[i] = 0.0
-    }
-    for i in 0..n_avail {
-        wave[pad_samples + i] = samples[start_sample + i].to_f64()
-    }
-}
 
 /// Extracts an 80x800 Whisper log-mel spectrogram from little-endian 16-bit PCM bytes
 /// into `out` (length must be `SMART_TURN_MEL_LEN` = 64000).
@@ -290,33 +273,6 @@ pub fn WhisperMelExtractor.extract_pcm16(
 ) -> Vec<f32> {
     let out: Vec<f32> = make_zero_f32_vec(SMART_TURN_MEL_LEN)
     load_pcm16_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), pcm16)
-    extract_wave_into(mut ext, mut out.slice_mut(0, SMART_TURN_MEL_LEN))
-    out
-}
-
-/// Extracts an 80x800 Whisper log-mel spectrogram from normalized `f32` audio samples
-/// into `out` (length must be `SMART_TURN_MEL_LEN` = 64000).
-pub fn WhisperMelExtractor.extract_samples_into(
-    mut ext: WhisperMelExtractor,
-    samples: [f32],
-    mut out: [f32],
-) -> () fails { OnnxError } {
-    if out.len() != SMART_TURN_MEL_LEN {
-        fail OnnxError.InvalidInput {
-            message: "mel output slice must have length 64000 (80x800)",
-        }
-    }
-    load_samples_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), samples)
-    extract_wave_into(mut ext, mut out)
-}
-
-/// Convenience wrapper allocating a fresh 64000-element `Vec<f32>` from `f32` samples.
-pub fn WhisperMelExtractor.extract_samples(
-    mut ext: WhisperMelExtractor,
-    samples: [f32],
-) -> Vec<f32> {
-    let out: Vec<f32> = make_zero_f32_vec(SMART_TURN_MEL_LEN)
-    load_samples_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), samples)
     extract_wave_into(mut ext, mut out.slice_mut(0, SMART_TURN_MEL_LEN))
     out
 }
@@ -499,43 +455,8 @@ priv fn fft400_power_slices(
     for k1 in 0..16 {
         for m2 in 0..5 {
             let g0: u64 = m2 * 16 + k1
-            let g1: u64 = (5 + m2) * 16 + k1
-            let g2: u64 = (10 + m2) * 16 + k1
-            let g3: u64 = (15 + m2) * 16 + k1
-            let g4: u64 = (20 + m2) * 16 + k1
-            let x0r: f64 = grid_re[g0]
-            let x0i: f64 = grid_im[g0]
-            let x1r: f64 = grid_re[g1]
-            let x1i: f64 = grid_im[g1]
-            let x2r: f64 = grid_re[g2]
-            let x2i: f64 = grid_im[g2]
-            let x3r: f64 = grid_re[g3]
-            let x3i: f64 = grid_im[g3]
-            let x4r: f64 = grid_re[g4]
-            let x4i: f64 = grid_im[g4]
-
             for r1 in 0..5 {
-                let w_base: u64 = r1 * 5
-                let w1r: f64 = tw5_re[w_base + 1]
-                let w1i: f64 = tw5_im[w_base + 1]
-                let w2r: f64 = tw5_re[w_base + 2]
-                let w2i: f64 = tw5_im[w_base + 2]
-                let w3r: f64 = tw5_re[w_base + 3]
-                let w3i: f64 = tw5_im[w_base + 3]
-                let w4r: f64 = tw5_re[w_base + 4]
-                let w4i: f64 = tw5_im[w_base + 4]
-
-                let sr: f64 = x0r
-                    + (x1r * w1r - x1i * w1i)
-                    + (x2r * w2r - x2i * w2i)
-                    + (x3r * w3r - x3i * w3i)
-                    + (x4r * w4r - x4i * w4i)
-                let si: f64 = x0i
-                    + (x1r * w1i + x1i * w1r)
-                    + (x2r * w2i + x2i * w2r)
-                    + (x3r * w3i + x3i * w3r)
-                    + (x4r * w4i + x4i * w4r)
-
+                let (sr, si) = dft5_combine_strided(grid_re, grid_im, g0, 80, tw5_re, tw5_im, r1)
                 let tw25_idx: u64 = r1 * 25 + m2
                 let tr: f64 = tw25_re[tw25_idx]
                 let ti: f64 = tw25_im[tw25_idx]
@@ -546,47 +467,40 @@ priv fn fft400_power_slices(
         }
 
         for r2 in 0..3 {
-            let w_base: u64 = r2 * 5
-            let w1r: f64 = tw5_re[w_base + 1]
-            let w1i: f64 = tw5_im[w_base + 1]
-            let w2r: f64 = tw5_re[w_base + 2]
-            let w2i: f64 = tw5_im[w_base + 2]
-            let w3r: f64 = tw5_re[w_base + 3]
-            let w3i: f64 = tw5_im[w_base + 3]
-            let w4r: f64 = tw5_re[w_base + 4]
-            let w4i: f64 = tw5_im[w_base + 4]
-
             for r1 in 0..5 {
                 let k2: u64 = r1 + 5 * r2
                 let k: u64 = k1 + 16 * k2
                 if k < SMART_TURN_BINS {
-                    let d_base: u64 = r1 * 5
-                    let d0r: f64 = dft5_re[d_base]
-                    let d0i: f64 = dft5_im[d_base]
-                    let d1r: f64 = dft5_re[d_base + 1]
-                    let d1i: f64 = dft5_im[d_base + 1]
-                    let d2r: f64 = dft5_re[d_base + 2]
-                    let d2i: f64 = dft5_im[d_base + 2]
-                    let d3r: f64 = dft5_re[d_base + 3]
-                    let d3i: f64 = dft5_im[d_base + 3]
-                    let d4r: f64 = dft5_re[d_base + 4]
-                    let d4i: f64 = dft5_im[d_base + 4]
-
-                    let acc_re: f64 = d0r
-                        + (d1r * w1r - d1i * w1i)
-                        + (d2r * w2r - d2i * w2i)
-                        + (d3r * w3r - d3i * w3i)
-                        + (d4r * w4r - d4i * w4i)
-                    let acc_im: f64 = d0i
-                        + (d1r * w1i + d1i * w1r)
-                        + (d2r * w2i + d2i * w2r)
-                        + (d3r * w3i + d3i * w3r)
-                        + (d4r * w4i + d4i * w4r)
+                    let (acc_re, acc_im) = dft5_combine_strided(dft5_re, dft5_im, r1 * 5, 1, tw5_re, tw5_im, r2)
                     power[k] = acc_re * acc_re + acc_im * acc_im
                 }
             }
         }
     }
+}
+
+priv fn dft5_combine_strided(
+    in_re: [f64],
+    in_im: [f64],
+    base: u64,
+    stride: u64,
+    tw5_re: [f64],
+    tw5_im: [f64],
+    row: u64,
+) -> (f64, f64) {
+    let w_base: u64 = row * 5
+    let acc_re: f64 = in_re[base]
+    let acc_im: f64 = in_im[base]
+    for j in 1u64..5u64 {
+        let idx: u64 = base + j * stride
+        let xr: f64 = in_re[idx]
+        let xi: f64 = in_im[idx]
+        let wr: f64 = tw5_re[w_base + j]
+        let wi: f64 = tw5_im[w_base + j]
+        acc_re += xr * wr - xi * wi
+        acc_im += xr * wi + xi * wr
+    }
+    (acc_re, acc_im)
 }
 
 priv fn fft16_in_place_slices(

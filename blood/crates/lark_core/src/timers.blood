@@ -65,7 +65,7 @@ pub fn TimerState.to_json(st: TimerState) -> str {
     w.finish()
 }
 
-priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) {
+pub fn write_timer_state_json_fields(mut w: std.json.Writer, st: TimerState, include_remaining_seconds: bool) {
     w.begin_object()
     w.field_str("id", st.id)
     w.field_str("station_id", st.station_id)
@@ -81,12 +81,20 @@ priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) {
     w.field_str("fire_at", st.fire_at)
     w.field_str("fire_at_local", st.fire_at_local)
     w.field_i64("remaining_s", st.remaining_s)
+    if include_remaining_seconds {
+        w.field_i64("remaining_seconds", st.remaining_s)
+    }
     w.end_object()
+}
+
+priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) {
+    write_timer_state_json_fields(mut w, st, false)
 }
 
 /// Editable fields for creating or patching a timer.
 @derive(std.Eq, std.Show)
 pub struct TimerEdit {
+    // bandage-ignore-next-line code-duplication -- domain timer patch DTO (adds notes_raw) decoupled from lark_llm.TimerEdit
     pub in_seconds: Option<f64> = .None,
     pub at: Option<str> = .None,
     pub label: Option<str> = .None,

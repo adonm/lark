@@ -56,13 +56,7 @@ pub fn handle_remote_media_status_get(router: lark_core.Router) -> HttpResponse 
 
 /// Handles `GET /remote/api/media/history` (recent playback checkpoints newest-first).
 pub fn handle_remote_media_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
-    let history = router.media_history_snapshot()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field("history", history)
-    w.end_object()
-    HttpResponse.json(200u16, w.finish())
+    ok_history_response(router.media_history_snapshot())
 }
 
 /// Handles `POST` and `DELETE` under `/remote/api/media/*` (after CSRF token & JSON guard).

@@ -517,6 +517,23 @@ priv fn fetch_wiki_summary_exact(
     parse_wiki_summary_json(body)
 }
 
+priv fn encode_wiki_summary_json(title: str, summary: str, url: str, related: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("source", "wikipedia")
+    w.field_str("title", title)
+    w.field_str("summary", summary)
+    if !url.is_empty() {
+        w.field_str("url", url)
+    }
+    if related.len() > 1u64 {
+        w.field("related", related)
+    }
+    w.end_object()
+    w.finish()
+}
+
 /// Looks up a topic via Wikipedia REST Summary API with MediaWiki OpenSearch fallback,
 /// backed by `web_cache` (10-minute TTL LRU).
 pub fn web_wiki(
@@ -535,17 +552,7 @@ pub fn web_wiki(
     }
 
     if fetch_wiki_summary_exact(base_url, trimmed) is .Some((title, summary, url)) {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("source", "wikipedia")
-        w.field_str("title", title)
-        w.field_str("summary", summary)
-        if !url.is_empty() {
-            w.field_str("url", url)
-        }
-        w.end_object()
-        let out = w.finish()
+        let out = encode_wiki_summary_json(title, summary, url, [])
         web_cache.put(cache_key, out, now_ns)
         return out
     }
@@ -576,20 +583,7 @@ pub fn web_wiki(
 
     if !related.is_empty() {
         if fetch_wiki_summary_exact(base_url, related[0]) is .Some((title, summary, url)) {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("source", "wikipedia")
-            w.field_str("title", title)
-            w.field_str("summary", summary)
-            if !url.is_empty() {
-                w.field_str("url", url)
-            }
-            if related.len() > 1u64 {
-                w.field("related", related)
-            }
-            w.end_object()
-            let out = w.finish()
+            let out = encode_wiki_summary_json(title, summary, url, related)
             web_cache.put(cache_key, out, now_ns)
             return out
         }

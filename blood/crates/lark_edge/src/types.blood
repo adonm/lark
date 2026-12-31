@@ -4,7 +4,7 @@ namespace lark_edge
 // ---- Protocol, audio, and local speech constants ---------------------------
 
 /// Default TCP port for ESP32-S3 Lark terminal connections (wire protocol v2).
-pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
+pub const DEFAULT_DEVICE_PORT: u16 = lark_proto.DEFAULT_DEVICE_PORT
 
 /// Maximum lead time (ms) that server-paced TTS audio may run ahead of playback.
 /// Firmware holds a 12 s PSRAM ring buffer (`media.c`), so 5 s absorbs Wi-Fi fades
@@ -15,7 +15,7 @@ pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 pub const TTS_BUFFER_MS: u64 = 12000u64
 
 /// Canonical 20 ms mono s16le PCM frame length in bytes (320 * 2).
-pub const TTS_FRAME_BYTES: u64 = 640u64
+pub const TTS_FRAME_BYTES: u64 = lark_proto.REC_PCM_BYTES
 
 /// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS),
 /// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
@@ -482,47 +482,21 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             heading: remaining.clone(),
             ringing,
         }
-        .Menu { title, items, page, active_id } => {
-            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
-            for it in items {
-                ui_items.push(lark_ui.UiItem {
-                    id: it.id.clone(),
-                    label: it.label.clone(),
-                    detail: it.detail.clone(),
-                    action: it.action.clone(),
-                    arg: it.arg.clone(),
-                    tag: it.tag.clone(),
-                })
-            }
-            lark_ui.UiState {
-                screen: "menu",
-                rev,
-                title: title.clone(),
-                page,
-                active_id: active_id.clone(),
-                items: move ui_items,
-            }
+        .Menu { title, items, page, active_id } => lark_ui.UiState {
+            screen: "menu",
+            rev,
+            title: title.clone(),
+            page,
+            active_id: active_id.clone(),
+            items: to_ui_items(items.view_of()),
         }
-        .List { title, items, empty_text, page } => {
-            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
-            for it in items {
-                ui_items.push(lark_ui.UiItem {
-                    id: it.id.clone(),
-                    label: it.label.clone(),
-                    detail: it.detail.clone(),
-                    action: it.action.clone(),
-                    arg: it.arg.clone(),
-                    tag: it.tag.clone(),
-                })
-            }
-            lark_ui.UiState {
-                screen: "list",
-                rev,
-                title: title.clone(),
-                empty_text: empty_text.clone(),
-                page,
-                items: move ui_items,
-            }
+        .List { title, items, empty_text, page } => lark_ui.UiState {
+            screen: "list",
+            rev,
+            title: title.clone(),
+            empty_text: empty_text.clone(),
+            page,
+            items: to_ui_items(items.view_of()),
         }
         .Detail { title, body, page } => lark_ui.UiState {
             screen: "card",
@@ -603,26 +577,13 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
                 items: move ui_items,
             }
         }
-        .Checklist { title, scope, key, items, page } => {
-            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
-            for it in items {
-                ui_items.push(lark_ui.UiItem {
-                    id: it.id.clone(),
-                    label: it.label.clone(),
-                    detail: it.detail.clone(),
-                    action: it.action.clone(),
-                    arg: it.arg.clone(),
-                    tag: it.tag.clone(),
-                })
-            }
-            lark_ui.UiState {
-                screen: "checklist",
-                rev,
-                title: title.clone(),
-                active_id: "${scope}|${key}",
-                page,
-                items: move ui_items,
-            }
+        .Checklist { title, scope, key, items, page } => lark_ui.UiState {
+            screen: "checklist",
+            rev,
+            title: title.clone(),
+            active_id: "${scope}|${key}",
+            page,
+            items: to_ui_items(items.view_of()),
         }
         .Canvas { title, ops_text } => lark_ui.UiState {
             screen: "canvas",
@@ -631,6 +592,21 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             body: ops_text.clone(),
         }
     }
+}
+
+priv fn to_ui_items(items: [ListItem]) -> Vec<lark_ui.UiItem> {
+    let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
+    for it in items {
+        ui_items.push(lark_ui.UiItem {
+            id: it.id.clone(),
+            label: it.label.clone(),
+            detail: it.detail.clone(),
+            action: it.action.clone(),
+            arg: it.arg.clone(),
+            tag: it.tag.clone(),
+        })
+    }
+    ui_items
 }
 
 // ---- Events emitted by the edge to lark_core -------------------------------

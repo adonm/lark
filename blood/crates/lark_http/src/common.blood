@@ -468,23 +468,7 @@ pub fn validate_station_id(raw: str) -> str fails { HttpError } {
 
 /// Slugifies a human room/station name into a safe lowercase ID (max 48 chars).
 pub fn slugify_station_name(name: str, now_ms: i64) -> str {
-    let out = std.bytes.Bytes.with_capacity(48u64)
-    let prev_dash = false
-    for i in 0u64..name.len() {
-        if out.len() >= 48u64 { break }
-        let b = std.text.ascii_lower(name.byte(i))
-        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-            out.push_byte(b)
-            prev_dash = false
-        } else if !prev_dash && !out.is_empty() {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    while !out.is_empty() && out.view_of()[out.len() - 1u64] == '-' {
-        out.truncate(out.len() - 1u64)
-    }
-    let s = out.to_str() ?? ""
+    let s = lark_core.slugify_ascii_kebab(name, 48u64)
     if s.is_empty() {
         let ts = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
         "station-${ts}"
@@ -526,23 +510,7 @@ pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
 
 /// Writes a `lark_core.TimerState` JSON object carrying both `remaining_s` and `remaining_seconds`.
 pub fn write_timer_state_json(mut w: std.json.Writer, st: lark_core.TimerState) {
-    w.begin_object()
-    w.field_str("id", st.id)
-    w.field_str("station_id", st.station_id)
-    w.field_str("label", st.label)
-    w.field_str("say", st.say)
-    w.field("notes", st.notes)
-    if st.r#recur is .Some(rc) && !rc.is_empty() {
-        w.field_str("recur", rc)
-    }
-    w.field_bool("wake_agent", st.wake_agent)
-    w.field_str("created_at", st.created_at)
-    w.field_str("chime", st.chime)
-    w.field_str("fire_at", st.fire_at)
-    w.field_str("fire_at_local", st.fire_at_local)
-    w.field_i64("remaining_s", st.remaining_s)
-    w.field_i64("remaining_seconds", st.remaining_s)
-    w.end_object()
+    lark_core.write_timer_state_json_fields(mut w, st, true)
 }
 
 /// Maps a `lark_db.DbError` to an `HttpError` (`409` on `VersionConflict`, `400` on size/JSON).
@@ -713,3 +681,173 @@ pub fn resolve_contained_file(base_dir: str, rel_raw: str) -> str needs { std.sy
     }
     real_file
 }
+
+priv fn ok_history_response<T: std.Json>(history: T) -> HttpResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("history", history)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn run_bound_server_or_shutdown(
+    move bound: http.BoundServer,
+    handle: http.ServerHandle,
+) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        bound.run()?
+    } catch {
+        std.sys.IoError { .. } => handle.shutdown(),
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => handle.shutdown(),
+    }
+}
+
+priv fn update_household_weather(
+    router: lark_core.Router,
+    loc: Option<str>,
+    lat: Option<str>,
+    lon: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+  fails { HttpError } {
+    let eff_loc = loc.clone()
+    let eff_lat = lat.clone()
+    let eff_lon = lon.clone()
+    if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
+        if lark_core.geocode_weather_location(q) is .Some((g_name, g_lat, g_lon)) {
+            eff_loc = .Some(if !g_name.is_empty() { g_name } else { q.trim() })
+            eff_lat = .Some(g_lat)
+            eff_lon = .Some(g_lon)
+        }
+    }
+    let updated = match (try router.patch_household_settings(lark_db.HouseholdPatch {
+        voice: .None,
+        weather_location: eff_loc,
+        weather_lat: eff_lat,
+        weather_lon: eff_lon,
+    })) {
+        .Ok(hh) => hh,
+        .Err(e) => fail map_db_error(e),
+    }
+    if loc.is_some() || lat.is_some() || lon.is_some() {
+        if lark_core.fetch_open_meteo_current(updated.weather_location, updated.weather_lat, updated.weather_lon) is .Some(wx) {
+            router.set_weather(.Some(wx))
+        }
+    }
+}
+
+priv fn execute_memory_post(
+    router: lark_core.Router,
+    body: std.json.Value,
+    updated_by: str,
+    include_remote_state: bool,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { HttpError } {
+    let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "shared").trim()
+    let resolved_scope = normalize_memory_scope(raw_scope, "")
+    let key = json_required_text(body, "key", 128u64, "Key is required")?
+    let .Some(val_v) = body.get_view("value") else {
+        fail http_error(400u16, "value is required")
+    }
+    let val_json = val_v.encode()
+    if val_json.len() > MEMORY_MAX_BYTES {
+        fail http_error(400u16, "value is too large")
+    }
+    let op_raw = (json_optional_text(body, "op", 16u64)? ?? "set").trim()
+    let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
+    if op != "set" && op != "append" && op != "remove" {
+        fail http_error(400u16, "Unknown memory op")
+    }
+    let expected_version = json_optional_i64(body, "expected_version")?
+    if op == "remove" {
+        let res = match (try router.remove_memory_item(lark_db.MemoryRemove {
+            scope: resolved_scope,
+            key,
+            value_json: val_json,
+            expected_version,
+            updated_by: updated_by.clone(),
+        })) {
+            .Ok(r) => r,
+            .Err(e) => fail map_db_error(e),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
+        w.field_u64("removed", res.removed)
+        if res.row is .Some(row) {
+            w.key("memory")
+            write_memory_row_json(mut w, row)
+        }
+        if include_remote_state {
+            let snap = build_remote_snapshot(router)
+            lark_core.write_raw_json_field(mut w, "state", snap.to_json())
+        }
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+    let saved = if op == "append" {
+        match (try router.append_memory(lark_db.MemoryAppend {
+            scope: resolved_scope,
+            key,
+            value_json: val_json,
+            expected_version,
+            updated_by: updated_by.clone(),
+            max_bytes: .Some(MEMORY_MAX_BYTES),
+        })) {
+            .Ok(r) => r,
+            .Err(e) => fail map_db_error(e),
+        }
+    } else {
+        match (try router.put_memory(lark_db.MemoryPut {
+            scope: resolved_scope,
+            key,
+            value_json: val_json,
+            expected_version,
+            updated_by: updated_by.clone(),
+        })) {
+            .Ok(r) => r,
+            .Err(e) => fail map_db_error(e),
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("message", "Note saved.")
+    w.key("memory")
+    write_memory_row_json(mut w, saved)
+    if include_remote_state {
+        let snap = build_remote_snapshot(router)
+        lark_core.write_raw_json_field(mut w, "state", snap.to_json())
+    }
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn delete_memory_by_path_tail(router: lark_core.Router, rest: str)
+    needs { std.sys.Fs }
+    fails { HttpError } {
+    let pair = match (try std.text.split_once(rest, "/")) {
+        .Ok(p) => p,
+        .Err(_) => fail http_error(400u16, "Expected scope and key"),
+    }
+    if pair.before.is_empty() || pair.after.is_empty() {
+        fail http_error(400u16, "Expected scope and key")
+    }
+    let resolved_scope = normalize_memory_scope(percent_decode(pair.before)?, "")
+    let key = percent_decode(pair.after)?
+    if key.trim().is_empty() {
+        fail http_error(400u16, "Key is required")
+    }
+    match (try router.delete_memory(resolved_scope, key)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(e),
+    }
+}
+

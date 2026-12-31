@@ -284,24 +284,12 @@ pub fn run_check_fw(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     let stage_ws = std.path.join(resolve_cache_home(), "lark-check-fw-ws")
     let ui_crate = std.path.join(std.path.join(std.path.join(repo, "blood"), "crates"), "lark_ui")
     let fw_crate = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
-    try {
-        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_ui"))?
-        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_fw"))?
-        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
-        std.sys.Fs.write_atomic(std.path.join(stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
-        let _ = std.sys.Fs.copy_file(
-            std.path.join(ui_crate, "package.blood"),
-            std.path.join(std.path.join(stage_ws, "lark_ui"), "package.blood"),
-        )?
-        let _ = std.sys.Fs.copy_file(
-            std.path.join(fw_crate, "package.blood"),
-            std.path.join(std.path.join(stage_ws, "lark_fw"), "package.blood"),
-        )?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to stage firmware check workspace: ${kind.message()}" },
-    }
-    sync_blood_src_dir(std.path.join(ui_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_ui"), "src"))?
-    sync_blood_src_dir(std.path.join(fw_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_fw"), "src"))?
+    stage_fw_blood_workspace(FwWorkspaceStage {
+        stage_ws: stage_ws.clone(),
+        ui_crate,
+        fw_crate,
+        err_prefix: "unable to stage firmware check workspace",
+    })?
 
     let lib_out = std.path.join(stage_ws, "liblark_fw_host.a")
     let hdr_out = std.path.join(stage_ws, "lark_fw_blood.h")

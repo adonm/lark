@@ -3,14 +3,32 @@
 namespace lark_http
 
 /// Handles `GET /remote/api/listen/history`.
-pub fn handle_remote_listen_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
-    let history = router.listen_history()
+priv fn listen_device_play_response<T: std.Json>(router: lark_core.Router, pb: T) -> HttpResponse needs { std.sys.Fs } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
-    w.field("history", history)
+    w.field_bool("browser", false)
+    w.field("tv", pb)
+    w.field("playbacks", router.media_playback_snapshot())
+    w.field("history", router.media_history_snapshot())
+    w.field("listen_history", router.listen_history())
     w.end_object()
     HttpResponse.json(200u16, w.finish())
+}
+
+priv fn listen_browser_play_response<T: std.Json>(router: lark_core.Router, resolved: T) -> HttpResponse needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("browser", true)
+    w.field("playback", resolved)
+    w.field("listen_history", router.listen_history())
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+pub fn handle_remote_listen_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    ok_history_response(router.listen_history())
 }
 
 /// Handles `POST` under `/remote/api/listen/*` (after CSRF token & JSON guard).
@@ -49,45 +67,20 @@ pub fn handle_remote_listen_mutation(
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_bool("browser", false)
-            w.field("tv", pb)
-            w.field("playbacks", router.media_playback_snapshot())
-            w.field("history", router.media_history_snapshot())
-            w.field("listen_history", router.listen_history())
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return listen_device_play_response(router, pb)
         }
         if device == "tv" || (device.is_empty() && !target.is_empty()) {
             let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_bool("browser", false)
-            w.field("tv", pb)
-            w.field("playbacks", router.media_playback_snapshot())
-            w.field("history", router.media_history_snapshot())
-            w.field("listen_history", router.listen_history())
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return listen_device_play_response(router, pb)
         }
         let resolved = match (try router.listen_browser_podcast(query, mode)) {
             .Ok(p) => p,
             .Err(e) => fail http_error(e.status(), e.message()),
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_bool("browser", true)
-        w.field("playback", resolved)
-        w.field("listen_history", router.listen_history())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        return listen_browser_play_response(router, resolved)
     }
 
     if subpath == "play_audiobook" {
@@ -108,45 +101,20 @@ pub fn handle_remote_listen_mutation(
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_bool("browser", false)
-            w.field("tv", pb)
-            w.field("playbacks", router.media_playback_snapshot())
-            w.field("history", router.media_history_snapshot())
-            w.field("listen_history", router.listen_history())
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return listen_device_play_response(router, pb)
         }
         if device == "tv" || (device.is_empty() && !target.is_empty()) {
             let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_bool("browser", false)
-            w.field("tv", pb)
-            w.field("playbacks", router.media_playback_snapshot())
-            w.field("history", router.media_history_snapshot())
-            w.field("listen_history", router.listen_history())
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return listen_device_play_response(router, pb)
         }
         let resolved = match (try router.listen_browser_audiobook(query, work_id, lark_core.AudiobookOptions { restart, allow_release_change: allow_change })) {
             .Ok(p) => p,
             .Err(e) => fail http_error(e.status(), e.message()),
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_bool("browser", true)
-        w.field("playback", resolved)
-        w.field("listen_history", router.listen_history())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        return listen_browser_play_response(router, resolved)
     }
 
     if subpath == "progress" {

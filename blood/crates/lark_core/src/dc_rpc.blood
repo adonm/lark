@@ -261,6 +261,18 @@ priv fn decode_f32_to_wav16(
     lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE)
 }
 
+priv fn downmix_interleaved_to_mono(buf: [f32], n: u64, ch: u64, max_mono: u64, mut mono: Vec<f32>) {
+    let frames = n / ch
+    for f in 0u64..frames {
+        if mono.len() >= max_mono { break }
+        let sum: f32 = 0.0f32
+        for c in 0u64..ch {
+            sum += buf[f * ch + c]
+        }
+        mono.push(sum / ch.to_f32())
+    }
+}
+
 priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>, DeltaChatError> {
     let is_mp4 = raw_bytes.len() >= 12u64 && raw_bytes[4u64..8u64].eq(b"ftyp")
     let mono: Vec<f32> = []
@@ -278,15 +290,7 @@ priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>,
             buf.clear()
             let n = dec.next_buffered(mut buf)
             if n == 0u64 { break }
-            let frames = n / ch
-            for f in 0u64..frames {
-                if mono.len() >= max_mono { break }
-                let sum: f32 = 0.0f32
-                for c in 0u64..ch {
-                    sum += buf[f * ch + c]
-                }
-                mono.push(sum / ch.to_f32())
-            }
+            downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
         }
     } else {
         let track = match lark_media.AudioTrack.open_bytes(move raw_bytes) {
@@ -299,15 +303,7 @@ priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>,
         while mono.len() < max_mono {
             let n = track.next(mut buf)
             if n == 0u64 { break }
-            let frames = n / ch
-            for f in 0u64..frames {
-                if mono.len() >= max_mono { break }
-                let sum: f32 = 0.0f32
-                for c in 0u64..ch {
-                    sum += buf[f * ch + c]
-                }
-                mono.push(sum / ch.to_f32())
-            }
+            downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
         }
     }
     if rate == 0u32 || mono.is_empty() {

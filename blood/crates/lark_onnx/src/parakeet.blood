@@ -109,7 +109,7 @@ priv fn nemo_reflect_idx(idx: i64, n: i64) -> u64 {
     i.to_u64()
 }
 
-priv fn NemoMelExtractor.extract_f32_impl(
+priv fn nemo_extract_f32_impl(
     ext: NemoMelExtractor,
     samples: [f32],
     drop_trailing_pad_frame: bool,
@@ -219,14 +219,10 @@ priv fn NemoMelExtractor.extract_f32_impl(
 
 /// Extracts exact NeMo per-feature normalized `[128, T]` log-mel features from `f32` audio samples
 /// (including the raw center-padded frame count `floor(n/160) + 1`).
-pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
-    ext.extract_f32_impl(samples, false)
-}
-
 /// Extracts NeMo `[128, valid_frames]` log-mel features with the trailing STFT center-pad frame dropped
 /// (`valid_frames = floor(n/160)`), preventing attention leakage on 1-in-8 clip lengths.
 pub fn NemoMelExtractor.extract_f32_valid(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
-    ext.extract_f32_impl(samples, true)
+    nemo_extract_f32_impl(ext, samples, true)
 }
 
 // ---- SentencePiece `tokenizer.model` Protobuf Decoder -----------------------
@@ -434,15 +430,6 @@ priv fn advance_hotword_seqs(mut seqs: Vec<HotwordSeq>, emitted_tok: u64) {
 
 // ---- Parakeet Unified EN 0.6B Engine ----------------------------------------
 
-priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
-    match move err {
-        onnx.Error.DecodeFailed { message }
-        | onnx.Error.CompileFailed { message } => OnnxError.SessionFailed { message }
-        onnx.Error.InvalidInput { message } => OnnxError.InvalidInput { message }
-        onnx.Error.InferenceFailed { message } => OnnxError.InferenceFailed { message }
-    }
-}
-
 /// Pure-Blood NVIDIA Parakeet Unified EN 0.6B (INT8 RNN-T) STT engine.
 /// Immutable after open (thread-safe and `Shareable` across concurrent voice turns).
 /// Uses `blood-onnx` `SplitPlan` to project all encoder frames once, cache the 2-layer
@@ -515,50 +502,6 @@ pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs
     }
 }
 
-/// Compiles Parakeet Unified EN 0.6B from explicit paths without SHA-256 verification.
-pub fn ParakeetEngine.open_paths_unverified(
-    encoder_path: str,
-    decoder_joint_path: str,
-    tokenizer_path: str,
-) -> ParakeetEngine needs { std.sys.Fs, onnx.GpuAccel } fails { OnnxError } {
-    let encoder = load_compiled_onnx(encoder_path)?
-    let decoder_joint = load_compiled_onnx(decoder_joint_path)?
-    let tok_raw = try {
-        std.sys.Fs.read(tokenizer_path)?
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
-            fail OnnxError.MissingModel { path: tokenizer_path.clone(), message: "cannot read Parakeet tokenizer.model" }
-        }
-        std.sys.IoError { kind, .. } => {
-            fail OnnxError.IoFailed { path: tokenizer_path.clone(), message: kind.message() }
-        }
-    }
-    let pieces = load_sentencepiece_pieces(tok_raw.view_of())?
-    if pieces.len() < 100u64 {
-        fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
-    }
-    let decoder_split = try_split_decoder_joint(decoder_joint)
-    encoder.prewarm_gpu()
-    if decoder_split is .Some(plan) {
-        plan.branch_a.prewarm_gpu()
-    }
-    ParakeetEngine {
-        encoder: move encoder,
-        decoder_joint: move decoder_joint,
-        decoder_split: move decoder_split,
-        pieces: move pieces,
-        extractor: NemoMelExtractor.new(),
-    }
-}
-
-/// Transcribes mono 16 kHz signed 16-bit little-endian PCM bytes into English text.
-pub fn ParakeetEngine.transcribe_pcm16(
-    engine: ParakeetEngine,
-    pcm16: [u8],
-) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
-    engine.transcribe_pcm16_biased(pcm16, [])?
-}
-
 /// Transcribes mono 16 kHz signed 16-bit little-endian PCM bytes with optional household hotword biasing.
 pub fn ParakeetEngine.transcribe_pcm16_biased(
     engine: ParakeetEngine,
@@ -583,14 +526,6 @@ pub fn ParakeetEngine.transcribe_pcm16_biased(
     engine.transcribe_f32_biased(wav.view_of(), hotwords)?
 }
 
-/// Transcribes mono 16 kHz normalized `f32` samples (`[-1.0, 1.0]`) into English text.
-pub fn ParakeetEngine.transcribe_f32(
-    engine: ParakeetEngine,
-    samples: [f32],
-) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
-    engine.transcribe_f32_biased(samples, [])?
-}
-
 priv fn run_split_predictor(
     plan: onnx.SplitPlan,
     tok: i64,
@@ -605,7 +540,7 @@ priv fn run_split_predictor(
             ("input_states_2", c_state.clone()),
         ])?
     } catch {
-        e => fail map_parakeet_err(e)
+        e => fail map_onnx_error(e)
     }
     let h_idx: u64 = std.u64.MAX
     let c_idx: u64 = std.u64.MAX
@@ -654,7 +589,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
             ("length", onnx.Tensor.from_i64([1u64], [n_frames.to_i64()])),
         ])?
     } catch {
-        e => fail map_parakeet_err(e)
+        e => fail map_onnx_error(e)
     }
     if enc_outs.len() < 2u64 || enc_outs[0].shape.len() != 3u64 {
         fail OnnxError.InferenceFailed { message: "unexpected Parakeet encoder output shape" }
@@ -696,7 +631,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
                 ("encoder_outputs", move enc_for_proj),
             ])?
         } catch {
-            e => fail map_parakeet_err(e)
+            e => fail map_onnx_error(e)
         }
         if enc_proj_outs.is_empty() || enc_proj_outs[0].f32s.len() < enc_t_valid * PARAKEET_PRED_HIDDEN {
             fail OnnxError.InferenceFailed { message: "unexpected split Parakeet enc_proj output" }
@@ -731,7 +666,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
                     (b_in_name.clone(), pred_proj.clone()),
                 ])?
             } catch {
-                e => fail map_parakeet_err(e)
+                e => fail map_onnx_error(e)
             }
             if tail_outs.is_empty() || tail_outs[0].f32s.is_empty() {
                 fail OnnxError.InferenceFailed { message: "unexpected split Parakeet joint tail output" }
@@ -791,7 +726,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
                     ("input_states_2", c_state.clone()),
                 ])?
             } catch {
-                e => fail map_parakeet_err(e)
+                e => fail map_onnx_error(e)
             }
             if dec_outs.len() < 4u64 || dec_outs[0].f32s.is_empty() {
                 fail OnnxError.InferenceFailed { message: "unexpected Parakeet decoder_joint output" }

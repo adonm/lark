@@ -465,7 +465,8 @@ pub fn AuthStore.load_from_paths(
     store
 }
 
-priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+/// Returns the trimmed value of environment variable `name`, or `.None` if unset or blank.
+pub fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => {
             let t = v.trim()

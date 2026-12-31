@@ -256,12 +256,7 @@ priv fn run_capture_job(
                     // Re-evaluate endpointing immediately now that Smart Turn & STT finished.
                     let post = cap.poll_silence(0)
                     if post.decision.stops() {
-                        save_capture_stats(mut st, cap)
-                        let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
-                            op: lark_proto.REC_OP_STOP,
-                            session: cap.session,
-                        })
-                        let _ = push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, stop_payload.view_of())
+                        stop_capture_on_terminal(mut st, cap)
                         let is_follow_up = cap.follow_up()
                         let had_speech = cap.voiced_ms() >= 500
                         let sp_at = cap.speech_at_ms()
@@ -306,12 +301,7 @@ priv fn run_capture_job(
                                 .None,
                             )
                         }
-                        let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
-                        let sess_id = cap.session
-                        let v_ms = cap.voiced_ms()
-                        let s_rms = cap.speech_rms()
-                        let r_fl = cap.room_floor() ?? 0.0
-                        let st_p = cap.last_smart_turn_prob()
+                        let snap = snapshot_capture(cap)
                         cap.close()
                         r.terminals.insert(terminal_id.clone(), move st)
                         return (
@@ -319,14 +309,14 @@ priv fn run_capture_job(
                             move emitted_spec,
                             Option<EdgeEvent>.None,
                             .Some(FallbackTranscribeData {
-                                session: sess_id,
-                                pcm: move pcm_copy,
+                                session: snap.session,
+                                pcm: move snap.pcm,
                                 speech_at_ms: sp_at,
                                 audio_ms: aud_ms,
-                                voiced_ms: v_ms,
-                                speech_rms: s_rms,
-                                room_floor: r_fl,
-                                smart_turn_prob: st_p,
+                                voiced_ms: snap.voiced_ms,
+                                speech_rms: snap.speech_rms,
+                                room_floor: snap.room_floor,
+                                smart_turn_prob: snap.smart_turn_prob,
                                 turn_seq,
                                 had_speech,
                                 follow_up: is_follow_up,
@@ -454,25 +444,13 @@ priv fn capture_worker_shared(
 
 priv fn conn_worker_shared(
     move ch: Shared<std.sync.Channel<std.os.Fd>>,
-    move reg: Shared<Mutex<ServerRegistry>>,
-    move silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
-    move wakers: Shared<Mutex<WakerTable>>,
-    move cancels: Shared<Mutex<PlaybackCancelTable>>,
-    move events: std.sync.Sink<EdgeEvent>,
-    move jobs: std.sync.Sink<CaptureJob>,
+    move deps: ConnDeps,
     move cancel_src: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close_drain(move c) { move fd => std.sys.Net.close_quiet(move fd) }
     }
-    defer Shared.release_mutex(move reg)
-    defer Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
-    }
-    defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
-    defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
-    defer std.sync.Sink.release(move events)
-    defer std.sync.Sink.release(move jobs)
+    defer release_conn_deps(move deps)
     defer std.tasks.CancelSource.close(move cancel_src)
 
     let tok = cancel_src.token()
@@ -485,11 +463,11 @@ priv fn conn_worker_shared(
         }
         match move recv_res {
             .Ok(fd) => {
-                let conn_id = Shared.with_mutex(reg) { mut r =>
+                let conn_id = Shared.with_mutex(deps.reg) { mut r =>
                     r.next_conn_id += 1
                     r.next_conn_id
                 }
-                serve_one_connection(move fd, conn_id, reg, silero, wakers, cancels, events, jobs, tok)
+                serve_one_connection(move fd, conn_id, deps, tok)
             }
             .Err(.Timeout) => continue
             .Err(.Closed) => break

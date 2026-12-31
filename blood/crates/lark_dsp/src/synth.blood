@@ -169,6 +169,16 @@ pub fn synth_chime(kind: str, sample_rate: u32) -> Vec<u8> {
     }
 }
 
+priv fn trapezoid_envelope(t: f64, dur: f64, attack: f64, release: f64) -> f64 {
+    let env = if attack > 0.0 && t < attack { t / attack } else { 1.0 }
+    let remain = dur - t
+    if release > 0.0 && remain < release {
+        env.min(remain / release)
+    } else {
+        env
+    }
+}
+
 priv fn render_hum(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
     let dur = n.to_f64() / sr
     let attack: f64 = (0.025f64).min(dur * 0.3)
@@ -179,15 +189,7 @@ priv fn render_hum(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
     let alpha: f64 = (std.f64.TAU * (4000.0f64).min(freq * 3.0) / sr).min(1.0)
 
     for i in 0..n {
-        let t = i.to_f64() / sr
-        let env = 1.0
-        if attack > 0.0 && t < attack {
-            env = t / attack
-        }
-        let remain = dur - t
-        if release > 0.0 && remain < release {
-            env = env.min(remain / release)
-        }
+        let env = trapezoid_envelope(i.to_f64() / sr, dur, attack, release)
         lfo += (std.f64.TAU * 5.5) / sr
         phase += (std.f64.TAU * freq * (1.0 + 0.006 * lfo.sin())) / sr
         let u = phase / std.f64.TAU
@@ -272,15 +274,7 @@ priv fn render_whistle(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f6
     let seed: u32 = ((freq * 1000.0).trunc().to_i64().to_u32()) ^ 0x5a5a_1234u32
 
     for i in 0..n {
-        let t = i.to_f64() / sr
-        let env = 1.0
-        if attack > 0.0 && t < attack {
-            env = t / attack
-        }
-        let remain = dur - t
-        if release > 0.0 && remain < release {
-            env = env.min(remain / release)
-        }
+        let env = trapezoid_envelope(i.to_f64() / sr, dur, attack, release)
         lfo += (std.f64.TAU * 5.2) / sr
         phase += (std.f64.TAU * freq * (1.0 + 0.008 * lfo.sin())) / sr
         seed = lcg_next(seed)

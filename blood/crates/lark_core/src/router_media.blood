@@ -299,6 +299,15 @@ pub fn Router.media_search(
 
 /// Resolves a title, query, or direct URL across prioritized household debrid/Stremio sources
 /// and starts playback on the selected (or room-bound / top-priority) TV.
+priv fn load_media_config_or_err(r: Router) -> lark_db.MediaConfigRecord needs { std.sys.Fs } fails { CoreError } {
+    Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(c) => c,
+            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
+        }
+    }
+}
+
 pub fn Router.media_play(
     r: Router,
     req: MediaPlayRequest,
@@ -306,7 +315,11 @@ pub fn Router.media_play(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let restart = req.restart
-    if bs_youtube.parse_youtube_url(req.url.trim()) is .Some(yt) {
+    let yt_opt = bs_youtube.parse_youtube_url(req.url.trim())
+    if yt_opt.is_none() && req.url.trim().is_empty() {
+        yt_opt = bs_youtube.parse_youtube_url(req.query.trim())
+    }
+    if yt_opt is .Some(yt) {
         return r.youtube_play(YouTubePlayRequest {
             video_id: yt.video_id,
             title: req.title.clone(),
@@ -318,25 +331,8 @@ pub fn Router.media_play(
             restart,
         })?
     }
-    if req.url.trim().is_empty() && bs_youtube.parse_youtube_url(req.query.trim()) is .Some(yt) {
-        return r.youtube_play(YouTubePlayRequest {
-            video_id: yt.video_id,
-            title: req.title.clone(),
-            list_id: yt.list_id,
-            start_secs: yt.start_secs,
-            target: req.target.clone(),
-            station_id: req.station_id.clone(),
-            protocol: req.protocol.clone(),
-            restart,
-        })?
-    }
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
-    let target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
+    let cfg = load_media_config_or_err(r)?
+    let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol)?
     let bundle = resolve_media_for_request(req, cfg, target.device)?
     let media_key = playback_media_key(
         bundle.kind,
@@ -477,12 +473,7 @@ pub fn Router.media_control(
         let pb = r.vocat_listen_control(vt, act, value)?
         return pb
     }
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
+    let cfg = load_media_config_or_err(r)?
     let target = pick_control_target(r, cfg, target_query, station_id)?
     let prev = Shared.with_mutex(r.media_playback) { mut m =>
         match m.lookup(target.target_id) {

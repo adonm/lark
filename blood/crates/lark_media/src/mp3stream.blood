@@ -158,6 +158,20 @@ priv fn mp3_parse_vbr_frames(buf: [u8], frame_off: u64, frame_size: u64) -> Opti
     .None
 }
 
+priv fn id3_syncsafe_u32(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 21u64)
+        | (bytes[off + 1u64].to_u64() << 14u64)
+        | (bytes[off + 2u64].to_u64() << 7u64)
+        | bytes[off + 3u64].to_u64()
+}
+
+priv fn id3_header_sizes(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 10u64 || !bytes[0u64..3u64].eq(b"ID3") { return .None }
+    let tag_size = id3_syncsafe_u32(bytes, 6u64)
+    let footer: u64 = if (bytes[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    .Some((tag_size, 10u64 + tag_size + footer))
+}
+
 pub fn Mp3Stream.open(
     url: str,
     start_secs: f64,
@@ -171,15 +185,9 @@ pub fn Mp3Stream.open(
     }
     if probe.body.is_empty() { return .Err(MediaCodecError.BadGateway { msg: "Empty MP3 audio response" }) }
     let total: u64 = if probe.total > 0u64 { probe.total } else { probe.body.len() }
-    let id3_len: u64 = if probe.body.len() >= 10u64 && probe.body[0u64..3u64].eq(b"ID3") {
-        let sz = (probe.body[6u64].to_u64() << 21u64)
-            | (probe.body[7u64].to_u64() << 14u64)
-            | (probe.body[8u64].to_u64() << 7u64)
-            | probe.body[9u64].to_u64()
-        let footer: u64 = if (probe.body[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
-        10u64 + sz + footer
-    } else {
-        0u64
+    let id3_len: u64 = match id3_header_sizes(probe.body.view_of()) {
+        .Some((_, total_len)) => total_len
+        .None => 0u64
     }
     let (buf_start, buf_body) = if id3_len >= probe.body.len() && id3_len < total {
         match media_source_range(trimmed, id3_len, id3_len + 262_143u64) {
@@ -367,14 +375,9 @@ pub fn probe_mp3_file(path: str) -> Result<Mp3Metadata, MediaCodecError> needs {
     }
     let total = probe.total
     let id3_len: u64 = 0u64
-    if probe.body.len() >= 10u64 && probe.body[0u64..3u64].eq(b"ID3") {
+    if id3_header_sizes(probe.body.view_of()) is .Some((sz, total_len)) {
         let ver = probe.body[3u64]
-        let sz = (probe.body[6u64].to_u64() << 21u64)
-            | (probe.body[7u64].to_u64() << 14u64)
-            | (probe.body[8u64].to_u64() << 7u64)
-            | probe.body[9u64].to_u64()
-        let footer: u64 = if (probe.body[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
-        id3_len = 10u64 + sz + footer
+        id3_len = total_len
         let limit = if 10u64 + sz < probe.body.len() { 10u64 + sz } else { probe.body.len() }
         let p = 10u64
         if ver == 3u8 || ver == 4u8 {
@@ -382,10 +385,7 @@ pub fn probe_mp3_file(path: str) -> Result<Mp3Metadata, MediaCodecError> needs {
                 if probe.body[p] == 0u8 { break }
                 let fid = std.text.from_utf8_lossy(probe.body[p..p + 4u64])
                 let fsz: u64 = if ver == 4u8 {
-                    (probe.body[p + 4u64].to_u64() << 21u64)
-                        | (probe.body[p + 5u64].to_u64() << 14u64)
-                        | (probe.body[p + 6u64].to_u64() << 7u64)
-                        | probe.body[p + 7u64].to_u64()
+                    id3_syncsafe_u32(probe.body.view_of(), p + 4u64)
                 } else {
                     m4a_u32(probe.body.view_of(), p + 4u64).to_u64()
                 }

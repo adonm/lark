@@ -8,27 +8,16 @@ priv const OTA_UPLOAD_TIMEOUT_MS: u64 = 90_000u64
 priv const OTA_VERIFY_DEADLINE_MS: u64 = 55_000u64
 priv const OTA_POLL_INTERVAL_NS: i64 = 1_500_000_000i64
 
-priv fn hex_val(b: u8) -> Option<u32> {
-    if b >= '0' && b <= '9' {
-        .Some((b - '0').to_u32())
-    } else if b >= 'a' && b <= 'f' {
-        .Some((b - 'a' + 10u8).to_u32())
-    } else if b >= 'A' && b <= 'F' {
-        .Some((b - 'A' + 10u8).to_u32())
-    } else {
-        .None
-    }
-}
-
 priv fn parse_hex_u32(s: str) -> Option<u32> {
+    // bandage-ignore-next-line code-duplication -- lark_cli is boundary-forbidden from importing lark_daemon (bandage.toml)
     if s.is_empty() || s.len() > 8u64 {
         return .None
     }
     let acc: u32 = 0u32
     let bs: [u8] = s
     for i in 0u64..bs.len() {
-        let d = hex_val(bs[i])?
-        acc = (acc << 4u32) | d
+        let d = std.enc.hex_nibble(bs[i])?
+        acc = (acc << 4u32) | d.to_u32()
     }
     .Some(acc)
 }
@@ -38,6 +27,7 @@ priv fn parse_hex_u32(s: str) -> Option<u32> {
 pub fn parse_proc_net_tcp_peers(proc_text: str, local_port: u16) -> Vec<str> {
     let ips: Vec<str> = []
     for raw_line in proc_text.lines() {
+        // bandage-ignore-next-line code-duplication -- lark_cli is boundary-forbidden from importing lark_daemon (bandage.toml)
         let line = raw_line.trim()
         if line.is_empty() || line.starts_with("sl") {
             continue
@@ -379,25 +369,17 @@ pub fn run_fw_blood() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     let out_lib = std.path.join(out_dir, "liblark_fw.a")
     let out_hdr = std.path.join(out_dir, "lark_fw_blood.h")
 
+    stage_fw_blood_workspace(FwWorkspaceStage {
+        stage_ws: stage_ws.clone(),
+        ui_crate,
+        fw_crate,
+        err_prefix: "unable to stage Blood firmware workspace",
+    })?
     try {
-        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_ui"))?
-        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_fw"))?
         std.sys.Fs.make_dir_all(out_dir)?
-        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
-        std.sys.Fs.write_atomic(std.path.join(stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
-        let _ = std.sys.Fs.copy_file(
-            std.path.join(ui_crate, "package.blood"),
-            std.path.join(std.path.join(stage_ws, "lark_ui"), "package.blood"),
-        )?
-        let _ = std.sys.Fs.copy_file(
-            std.path.join(fw_crate, "package.blood"),
-            std.path.join(std.path.join(stage_ws, "lark_fw"), "package.blood"),
-        )?
     } catch {
         std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to stage Blood firmware workspace: ${kind.message()}" },
     }
-    sync_blood_src_dir(std.path.join(ui_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_ui"), "src"))?
-    sync_blood_src_dir(std.path.join(fw_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_fw"), "src"))?
 
     let drop_keys: [str; 3] = ["CC", "BLOOD_CC", "BLOOD_LLVM_BIN"]
     run_process_env(blood_esp, ["test"], stage_ws, [("BLOOD_STD_STORE", std_store.clone())], drop_keys)?
@@ -656,14 +638,46 @@ pub fn select_usb_serial_port(dev_names: [str], explicit_port: Option<str>) -> s
     fail CliError.Usage { msg: "Specify the USB port for esp-vocat (detected: ${std.text.join(all, ", ")})" }
 }
 
-/// Flashes `firmware/build/lark.bin` over USB serial using `esptool` via `uvx` or `esptool`.
-pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+priv struct FwWorkspaceStage {
+    stage_ws: str,
+    ui_crate: str,
+    fw_crate: str,
+    err_prefix: str,
+}
+
+priv fn stage_fw_blood_workspace(spec: FwWorkspaceStage) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_ui"))?
+        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_fw"))?
+        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
+        std.sys.Fs.write_atomic(std.path.join(spec.stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(spec.ui_crate, "package.blood"),
+            std.path.join(std.path.join(spec.stage_ws, "lark_ui"), "package.blood"),
+        )?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(spec.fw_crate, "package.blood"),
+            std.path.join(std.path.join(spec.stage_ws, "lark_fw"), "package.blood"),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "${spec.err_prefix}: ${kind.message()}" },
+    }
+    sync_blood_src_dir(std.path.join(spec.ui_crate, "src"), std.path.join(std.path.join(spec.stage_ws, "lark_ui"), "src"))?
+    sync_blood_src_dir(std.path.join(spec.fw_crate, "src"), std.path.join(std.path.join(spec.stage_ws, "lark_fw"), "src"))?
+}
+
+priv fn resolve_usb_serial_port(port_opt: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
     let entries = (try std.sys.Fs.list("/dev")).ok() ?? []
     let dev_names: Vec<str> = []
     for e in entries {
         dev_names.push(e.name.clone())
     }
-    let port = select_usb_serial_port(dev_names.view_of(), port_opt)?
+    select_usb_serial_port(dev_names.view_of(), port_opt)?
+}
+
+/// Flashes `firmware/build/lark.bin` over USB serial using `esptool` via `uvx` or `esptool`.
+pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let port = resolve_usb_serial_port(port_opt)?
     let repo = resolve_repo_dir()?
     let build_dir = std.path.join(std.path.join(repo, "firmware"), "build")
     let bin_path = std.path.join(build_dir, "lark.bin")
@@ -690,12 +704,7 @@ pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.F
 
 /// Attaches a 115200-baud serial console to an ESP-VoCat board (`lark fw monitor [port]`).
 pub fn run_fw_monitor(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
-    let entries = (try std.sys.Fs.list("/dev")).ok() ?? []
-    let dev_names: Vec<str> = []
-    for e in entries {
-        dev_names.push(e.name.clone())
-    }
-    let port = select_usb_serial_port(dev_names.view_of(), port_opt)?
+    let port = resolve_usb_serial_port(port_opt)?
     write_stdout("Monitoring esp-vocat on ${port} (115200 baud)...\n")?
     let home = std.sys.Env.var("HOME") ?? ""
     let uvx_fallbacks: [str; 2] = [

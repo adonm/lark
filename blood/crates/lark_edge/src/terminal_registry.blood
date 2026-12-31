@@ -137,6 +137,18 @@ priv fn release_playback_cancel_table(move tbl: PlaybackCancelTable) {
     }
 }
 
+priv fn drain_playback_cancels_locked(mut tbl: PlaybackCancelTable, match_all: bool, terminal_id: str) {
+    let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+    old.drain_with { move e =>
+        if match_all || e.terminal_id == terminal_id {
+            e.source.cancel()
+            std.tasks.CancelSource.close(move e.source)
+        } else {
+            tbl.entries.push_linear(move e)
+        }
+    }
+}
+
 priv fn install_playback_cancel(
     tbl_shared: view Shared<Mutex<PlaybackCancelTable>>,
     terminal_id: str,
@@ -145,15 +157,7 @@ priv fn install_playback_cancel(
     let src = std.tasks.CancelSource.new()
     let handle = src.share()
     Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            if e.terminal_id == terminal_id {
-                e.source.cancel()
-                std.tasks.CancelSource.close(move e.source)
-            } else {
-                tbl.entries.push_linear(move e)
-            }
-        }
+        drain_playback_cancels_locked(mut tbl, false, terminal_id)
         tbl.entries.push_linear(PlaybackCancelEntry {
             terminal_id: terminal_id.clone(),
             stream_id,
@@ -180,25 +184,13 @@ priv fn share_playback_cancel(
 
 priv fn cancel_playback_for(tbl_shared: view Shared<Mutex<PlaybackCancelTable>>, terminal_id: str) {
     Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            if e.terminal_id == terminal_id {
-                e.source.cancel()
-                std.tasks.CancelSource.close(move e.source)
-            } else {
-                tbl.entries.push_linear(move e)
-            }
-        }
+        drain_playback_cancels_locked(mut tbl, false, terminal_id)
     }
 }
 
 priv fn cancel_all_playback(tbl_shared: view Shared<Mutex<PlaybackCancelTable>>) {
     Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            e.source.cancel()
-            std.tasks.CancelSource.close(move e.source)
-        }
+        drain_playback_cancels_locked(mut tbl, true, "")
     }
 }
 
@@ -311,6 +303,101 @@ priv struct FallbackTranscribeData {
     pub turn_seq: u64
     pub had_speech: bool
     pub follow_up: bool
+}
+
+priv linear struct ConnDeps {
+    pub reg: Shared<Mutex<ServerRegistry>>
+    pub silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
+    pub wakers: Shared<Mutex<WakerTable>>
+    pub cancels: Shared<Mutex<PlaybackCancelTable>>
+    pub events: std.sync.Sink<EdgeEvent>
+    pub jobs: std.sync.Sink<CaptureJob>
+}
+
+priv fn release_conn_deps(move deps: ConnDeps) {
+    let ConnDeps { reg, silero, wakers, cancels, events, jobs } = deps
+    Shared.release_mutex(move reg)
+    Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
+    Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+    std.sync.Sink.release(move events)
+    std.sync.Sink.release(move jobs)
+}
+
+priv fn release_edge_shared_handles(
+    move reg: Shared<Mutex<ServerRegistry>>,
+    move silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move wakers: Shared<Mutex<WakerTable>>,
+    move cancels: Shared<Mutex<PlaybackCancelTable>>,
+) {
+    Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+    }
+    Shared.release_mutex(move reg)
+    Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
+    Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+}
+
+priv struct CaptureSnapshot {
+    pub session: u16
+    pub pcm: Vec<u8>
+    pub voiced_ms: u64
+    pub speech_rms: f64
+    pub room_floor: f64
+    pub smart_turn_prob: f32
+}
+
+priv fn snapshot_capture(cap: CaptureSession) -> CaptureSnapshot {
+    CaptureSnapshot {
+        session: cap.session,
+        pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
+        voiced_ms: cap.voiced_ms(),
+        speech_rms: cap.speech_rms(),
+        room_floor: cap.room_floor() ?? 0.0,
+        smart_turn_prob: cap.last_smart_turn_prob(),
+    }
+}
+
+priv fn make_final_transcribe_job(
+    terminal_id: str,
+    conn_id: u64,
+    move snap: CaptureSnapshot,
+    speech_at_ms: u64,
+    audio_ms: u64,
+    turn_seq: u64,
+    had_speech: bool,
+    follow_up: bool,
+) -> CaptureJob {
+    .FinalTranscribe {
+        terminal_id: terminal_id.clone(),
+        conn_id,
+        session: snap.session,
+        pcm: move snap.pcm,
+        speech_at_ms,
+        audio_ms,
+        voiced_ms: snap.voiced_ms,
+        speech_rms: snap.speech_rms,
+        room_floor: snap.room_floor,
+        smart_turn_prob: snap.smart_turn_prob,
+        turn_seq,
+        had_speech,
+        follow_up,
+    }
+}
+
+priv fn stop_capture_on_terminal(mut st: TerminalState, cap: CaptureSession) {
+    save_capture_stats(mut st, cap)
+    let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
+        op: lark_proto.REC_OP_STOP,
+        session: cap.session,
+    })
+    let _ = push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, stop_payload.view_of())
 }
 
 priv fn save_capture_stats(mut st: TerminalState, cap: CaptureSession) {
@@ -565,49 +652,50 @@ priv fn next_rec_session(mut st: TerminalState) -> u16 {
     eff
 }
 
+priv fn encode_wire_packet(msg_type: u8, seq: u16, payload: [u8]) -> Option<Vec<u8>> {
+    if msg_type == lark_proto.MSG_TTS_PCM {
+        let buf = std.bytes.Bytes.with_capacity(lark_proto.PROTO_HDR_LEN + payload.len())
+        if (try lark_proto.encode_tts_pcm_frame_into(seq, payload, mut buf)) is .Ok(_) {
+            return .Some(std.bytes.Bytes.into_vec(move buf))
+        }
+        return .None
+    }
+    match (try lark_proto.encode_envelope(msg_type, seq, payload)) {
+        .Ok(bytes) => .Some(move bytes)
+        .Err(_) => .None
+    }
+}
+
 priv fn push_ctrl_packet(mut st: TerminalState, msg_type: u8, payload: [u8]) -> bool {
     if st.closed || st.ctrl_out.len() >= CTRL_QUEUE_CAP {
         return false
     }
     let seq = next_tx_seq(mut st)
-    let wire = try lark_proto.encode_envelope(msg_type, seq, payload)
-    match move wire {
-        .Ok(bytes) => {
-            st.ctrl_out.push(move bytes)
-            true
-        }
-        .Err(_) => false
+    if encode_wire_packet(msg_type, seq, payload) is .Some(bytes) {
+        st.ctrl_out.push(move bytes)
+        return true
     }
+    false
+}
+
+priv fn push_pcm_queued(mut st: TerminalState, cap: u64, msg_type: u8, payload: [u8]) -> bool {
+    if st.closed || st.pcm_out.len() >= cap {
+        return false
+    }
+    let seq = next_tx_seq(mut st)
+    if encode_wire_packet(msg_type, seq, payload) is .Some(bytes) {
+        st.pcm_out.push(move bytes)
+        return true
+    }
+    false
 }
 
 priv fn push_pcm_packet(mut st: TerminalState, msg_type: u8, payload: [u8]) -> bool {
-    if st.closed || st.pcm_out.len() >= PCM_QUEUE_CAP {
-        return false
-    }
-    let seq = next_tx_seq(mut st)
-    let wire = try lark_proto.encode_envelope(msg_type, seq, payload)
-    match move wire {
-        .Ok(bytes) => {
-            st.pcm_out.push(move bytes)
-            true
-        }
-        .Err(_) => false
-    }
+    push_pcm_queued(mut st, PCM_QUEUE_CAP, msg_type, payload)
 }
 
 priv fn push_pcm_end_packet(mut st: TerminalState, msg_type: u8, payload: [u8]) -> bool {
-    if st.closed || st.pcm_out.len() >= PCM_QUEUE_CAP + 1 {
-        return false
-    }
-    let seq = next_tx_seq(mut st)
-    let wire = try lark_proto.encode_envelope(msg_type, seq, payload)
-    match move wire {
-        .Ok(bytes) => {
-            st.pcm_out.push(move bytes)
-            true
-        }
-        .Err(_) => false
-    }
+    push_pcm_queued(mut st, PCM_QUEUE_CAP + 1, msg_type, payload)
 }
 
 priv fn emit_event(sink: view std.sync.Sink<EdgeEvent>, move ev: EdgeEvent) {

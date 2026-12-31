@@ -229,14 +229,42 @@ pub fn DaemonHandle.wait_timeout(h: DaemonHandle, timeout_ns: u64) -> bool {
     }
 }
 
-/// Releases this `DaemonHandle`, freeing resources on the final reference.
-pub fn DaemonHandle.release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Net } {
-    let DaemonHandle { flags, http_handle, proxy_handle, router, edge } = move h
+priv fn release_daemon_flags_shared(move flags: Shared<DaemonFlags>) {
+    Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+}
+
+priv fn release_daemon_handles(
+    move http_handle: lark_http.HttpHandle,
+    move proxy_handle: lark_http.MediaProxyHandle,
+    move router: lark_core.Router,
+    move edge: lark_edge.Edge,
+    move flags: Shared<DaemonFlags>,
+) needs { std.sys.Fs, std.sys.Net } {
     lark_http.HttpHandle.release(move http_handle)
     lark_http.MediaProxyHandle.release(move proxy_handle)
     lark_core.Router.release(move router)
     lark_edge.Edge.release(move edge)
-    Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    release_daemon_flags_shared(move flags)
+}
+
+priv fn mark_daemon_done_and_release(
+    move http_handle: lark_http.HttpHandle,
+    move proxy_handle: lark_http.MediaProxyHandle,
+    move router: lark_core.Router,
+    move edge: lark_edge.Edge,
+    move flags: Shared<DaemonFlags>,
+) needs { std.sys.Fs, std.sys.Net } {
+    Shared.with(flags) { f =>
+        f.done.store(true, .Release)
+        f.done_flag.notify_all()
+    }
+    release_daemon_handles(move http_handle, move proxy_handle, move router, move edge, move flags)
+}
+
+/// Releases this `DaemonHandle`, freeing resources on the final reference.
+pub fn DaemonHandle.release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Net } {
+    let DaemonHandle { flags, http_handle, proxy_handle, router, edge } = move h
+    release_daemon_handles(move http_handle, move proxy_handle, move router, move edge, move flags)
 }
 
 // ---- Brain / AuthStore / Subsystem initialization ---------------------------
@@ -549,15 +577,7 @@ pub fn Daemon.close(move d: Daemon) needs { std.sys.Net, std.sys.Fs } {
     if move edge_runner is .Some(r) {
         lark_edge.EdgeRunner.close(move r)
     }
-    Shared.with(flags) { f =>
-        f.done.store(true, .Release)
-        f.done_flag.notify_all()
-    }
-    lark_http.HttpHandle.release(move http_handle)
-    lark_http.MediaProxyHandle.release(move proxy_handle)
-    lark_core.Router.release(move router)
-    lark_edge.Edge.release(move edge)
-    Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    mark_daemon_done_and_release(move http_handle, move proxy_handle, move router, move edge, move flags)
 }
 
 /// Releases a shared `Daemon` slot, closing any unrun `Daemon` still inside.
@@ -604,6 +624,43 @@ priv fn release_router_slot(move slot: Shared<Mutex<Option<lark_core.Router>>>)
             lark_core.Router.release(move r)
         }
     }
+}
+
+priv linear struct EdgeRouterPair {
+    edge: lark_edge.Edge,
+    router: lark_core.Router,
+}
+
+priv fn take_router_slot(move router_slot: Shared<Mutex<Option<lark_core.Router>>>) -> Option<lark_core.Router>
+    needs { std.sys.Fs, std.sys.Net } {
+    let opt = Shared.with_mutex(router_slot) { mut slot => std.mem.replace(mut slot, .None) }
+    release_router_slot(move router_slot)
+    move opt
+}
+
+priv fn take_edge_and_router_slots(
+    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+) -> Option<EdgeRouterPair> needs { std.sys.Fs, std.sys.Net } {
+    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_edge_slot(move edge_slot)
+    release_router_slot(move router_slot)
+    let .Some(edge) = move edge_opt else {
+        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
+        return .None
+    }
+    let .Some(router) = move router_opt else {
+        lark_edge.Edge.release(move edge)
+        return .None
+    }
+    .Some(EdgeRouterPair { edge: move edge, router: move router })
+}
+
+priv fn release_edge_and_router(move edge: lark_edge.Edge, move router: lark_core.Router)
+    needs { std.sys.Fs, std.sys.Net } {
+    lark_edge.Edge.release(move edge)
+    lark_core.Router.release(move router)
 }
 
 priv enum TurnJob {
@@ -708,22 +765,9 @@ priv fn run_edge_event_pump(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-
-    let .Some(router) = move router_opt else {
-        return
-    }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
 
     let turn_chan: std.sync.Channel<TurnJob> = std.sync.Channel.new(TURN_JOB_CHAN_CAP)
     let turn_sink = turn_chan.sink()
@@ -883,18 +927,9 @@ priv fn warmup_speech_models_task(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Net, std.tasks.Tasks, onnx.GpuAccel } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-    let .Some(router) = move router_opt else { return }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
 
     // Load Phonon TTS first (fast, ~120 MB) then Parakeet STT (~624 MB) sequentially so
     // their temporary ONNX protobuf decode buffers never peak concurrently in RAM.
@@ -938,18 +973,9 @@ priv fn warmup_silero_task(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Net } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-    let .Some(router) = move router_opt else { return }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
     if flags_stopping(flags) { return }
     let silero_path = std.path.join(cfg.stt_models_dir, lark_onnx.SILERO_MODEL)
     match (try lark_onnx.SileroEngine.open(silero_path)) {
@@ -971,18 +997,9 @@ priv fn warmup_smart_turn_task(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Net } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-    let .Some(router) = move router_opt else { return }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
     if flags_stopping(flags) { return }
     let st_path = std.path.join(cfg.stt_models_dir, lark_onnx.SMART_TURN_MODEL)
     match (try lark_onnx.SmartTurnEngine.open(st_path)) {
@@ -1004,22 +1021,9 @@ priv fn run_speech_warmup(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Net, std.tasks.Tasks, onnx.GpuAccel } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-
-    let .Some(router) = move router_opt else {
-        return
-    }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
 
     if cfg.skip_speech || flags_stopping(flags) {
         return
@@ -1062,13 +1066,8 @@ priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(router) = move router_opt else {
-        return
-    }
+    defer release_daemon_flags_shared(move flags)
+    let .Some(router) = take_router_slot(move router_slot) else { return }
     defer lark_core.Router.release(move router)
 
     let last_ckpt_ns = std.sys.Clock.now()
@@ -1100,11 +1099,8 @@ priv fn run_weather_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(router) = move router_opt else { return }
+    defer release_daemon_flags_shared(move flags)
+    let .Some(router) = take_router_slot(move router_slot) else { return }
     defer lark_core.Router.release(move router)
 
     // Skip outbound Open-Meteo calls during offline test runs (`skip_speech && skip_dc`).
@@ -1304,22 +1300,9 @@ priv fn run_dc_supervisor(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-
-    let .Some(router) = move router_opt else {
-        return
-    }
-    defer lark_core.Router.release(move router)
+    defer release_daemon_flags_shared(move flags)
+    let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
+    defer release_edge_and_router(move edge, move router)
 
     if cfg.skip_dc { return }
 
@@ -1359,17 +1342,7 @@ priv fn run_dc_supervisor(
 pub fn Daemon.run(move d: Daemon)
     needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, proxy_srv, proxy_handle, flags } = move d
-    defer {
-        Shared.with(flags) { f =>
-            f.done.store(true, .Release)
-            f.done_flag.notify_all()
-        }
-        lark_http.HttpHandle.release(move http_handle)
-        lark_http.MediaProxyHandle.release(move proxy_handle)
-        lark_core.Router.release(move router)
-        lark_edge.Edge.release(move edge)
-        Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    }
+    defer mark_daemon_done_and_release(move http_handle, move proxy_handle, move router, move edge, move flags)
 
     let .Some(srv) = move http_srv else {
         if move proxy_srv is .Some(p) { lark_http.MediaProxyServer.close(move p) }

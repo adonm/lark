@@ -351,6 +351,34 @@ priv fn strip_bullet_prefix(raw: str) -> str {
     s
 }
 
+priv fn parse_month_day_date(
+    words: [str],
+    mut idx: u64,
+    day_token: str,
+    month: i64,
+    today_year: i64,
+    today_month: i64,
+) -> Option<str> {
+    let d_s = strip_day_ordinal(day_token)
+    let .Some(d) = (try std.num.parse_i64(d_s)).ok() else { return .None }
+    if d < 1i64 || d > 31i64 { return .None }
+    let y = today_year
+    idx += 2u64
+    if idx < words.len() {
+        if (try std.num.parse_i64(words[idx].replace(",", "").replace(":", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
+            y = yy
+            idx += 1u64
+        } else if month < today_month {
+            y = today_year + 1i64
+        }
+    }
+    if d <= days_in_month(y, month) {
+        .Some(format_ymd(y, month, d))
+    } else {
+        .None
+    }
+}
+
 /// Fast deterministic parser for structured calendar lines (such as clean lists from Gemini Mobile):
 /// Supports `YYYY-MM-DD [HH:MM[-HH:MM]] Title [(Who)] [@Location] [weekly|daily|weekdays|monthly|yearly]`,
 /// `Dec 28 10:00 Dentist`, `28 Dec - Dentist`, or `Thu 3:30pm Lyra swimming [weekly]`.
@@ -442,39 +470,14 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
                 idx += 1u64
             } else if idx + 2u64 < words.len() && month_name_to_num(tok0) is .Some(m) {
                 // Pattern B: `Dec 28` or `Dec 28, 2026`
-                let d_s = strip_day_ordinal(words[idx + 1u64].replace(",", "").replace(":", ""))
-                if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
-                    let y = ty
-                    idx += 2u64
-                    if idx < words.len() {
-                        if (try std.num.parse_i64(words[idx].replace(",", "").replace(":", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
-                            y = yy
-                            idx += 1u64
-                        } else if m < tm {
-                            y = ty + 1i64
-                        }
-                    }
-                    if d <= days_in_month(y, m) {
-                        start_date = format_ymd(y, m, d)
-                    }
+                let day_tok = words[idx + 1u64].replace(",", "").replace(":", "")
+                if parse_month_day_date(words.view_of(), mut idx, day_tok, m, ty, tm) is .Some(ymd) {
+                    start_date = ymd
                 }
             } else if idx + 2u64 < words.len() && month_name_to_num(words[idx + 1u64].replace(",", "").replace(":", "")) is .Some(m) {
                 // Pattern C: `28 Dec` or `28 Dec 2026`
-                let d_s = strip_day_ordinal(tok0)
-                if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
-                    let y = ty
-                    idx += 2u64
-                    if idx < words.len() {
-                        if (try std.num.parse_i64(words[idx].replace(",", "").replace(":", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
-                            y = yy
-                            idx += 1u64
-                        } else if m < tm {
-                            y = ty + 1i64
-                        }
-                    }
-                    if d <= days_in_month(y, m) {
-                        start_date = format_ymd(y, m, d)
-                    }
+                if parse_month_day_date(words.view_of(), mut idx, tok0, m, ty, tm) is .Some(ymd) {
+                    start_date = ymd
                 }
             } else if weekday_name_to_dow(tok0) is .Some(wd) {
                 // Pattern D: `Thu 3:30pm Swimming` or `Every Tue 6pm Bins out`

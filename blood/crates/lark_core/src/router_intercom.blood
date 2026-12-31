@@ -10,14 +10,7 @@ priv struct IntercomJob {
     pub pcm: Vec<u8>,
 }
 
-priv fn deliver_intercom_worker(
-    move ch: Shared<std.sync.Channel<IntercomJob>>,
-    move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
-) needs { std.sys.Clock, std.tasks.Tasks } {
-    defer Shared.release_with(move ch) { move c =>
-        std.sync.Channel.close(c)
-        std.sync.Channel.release(move c)
-    }
+priv fn take_shared_edge_box(move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>) -> Option<lark_edge.Edge> {
     let edge_opt: Option<lark_edge.Edge> = Shared.with_mutex(edge_box) { mut opt =>
         match opt {
             .Some(e) => .Some(e.share()),
@@ -27,6 +20,18 @@ priv fn deliver_intercom_worker(
     Shared.release_mutex_with(move edge_box) { move opt =>
         if move opt is .Some(e) { lark_edge.Edge.release(move e) }
     }
+    move edge_opt
+}
+
+priv fn deliver_intercom_worker(
+    move ch: Shared<std.sync.Channel<IntercomJob>>,
+    move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    defer Shared.release_with(move ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let edge_opt = take_shared_edge_box(move edge_box)
     let .Some(e) = move edge_opt else { return }
     defer lark_edge.Edge.release(move e)
     loop {

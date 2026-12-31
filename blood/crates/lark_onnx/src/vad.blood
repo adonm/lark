@@ -56,17 +56,13 @@ pub fn SileroVadState.with_config(config: VadConfig) -> SileroVadState {
 
 pub fn SileroVadState.config(vad: SileroVadState) -> VadConfig { vad.config }
 pub fn SileroVadState.is_voiced(vad: SileroVadState) -> bool { vad.voiced }
-pub fn SileroVadState.is_closed(vad: SileroVadState) -> bool { vad.closed }
 pub fn SileroVadState.speech_windows(vad: SileroVadState) -> u64 { vad.speech_windows }
 pub fn SileroVadState.silence_windows(vad: SileroVadState) -> u64 { vad.silence_windows }
 pub fn SileroVadState.segment_windows(vad: SileroVadState) -> u64 { vad.segment_windows }
 pub fn SileroVadState.window_pos(vad: SileroVadState) -> u64 { vad.window_pos }
-pub fn SileroVadState.context_view(vad: SileroVadState) -> [f32] { vad.context.view_of() }
-pub fn SileroVadState.state_view(vad: SileroVadState) -> [f32] { vad.state.view_of() }
-pub fn SileroVadState.input_view(vad: SileroVadState) -> [f32] { vad.input576.view_of() }
 
 /// Applies one hysteresis step from a speech probability in `[0.0, 1.0]`.
-pub fn SileroVadState.step_prob(mut vad: SileroVadState, prob: f32) -> bool {
+priv fn vad_step_prob(mut vad: SileroVadState, prob: f32) -> bool {
     vad.step_hysteresis(prob >= vad.config.threshold)
 }
 
@@ -144,7 +140,7 @@ pub fn SileroVadState.detect_pcm16_with(
             if vad.closed {
                 return false
             }
-            let _ = vad.step_hysteresis(prob >= vad.config.threshold)
+            let _ = vad_step_prob(mut vad, prob)
         }
         i += 2
     }

@@ -333,17 +333,7 @@ priv fn run_bound_proxy_loop(
         MediaProxyTicker(handle),
         http.PipeLane.None,
     } {
-        try {
-            bound.run()?
-        } catch {
-            std.sys.IoError { .. } => handle.shutdown(),
-            http.RouteConflict.Duplicate { .. }
-            | http.RouteConflict.AmbiguousParam { .. }
-            | http.RouteConflict.AmbiguousAffix { .. }
-            | http.RouteConflict.DuplicateRouteId { .. }
-            | http.RouteConflict.InvalidPattern { .. }
-            | http.RouteConflict.BacktrackLimitExceeded { .. } => handle.shutdown(),
-        }
+        run_bound_server_or_shutdown(move bound, handle)
     }
 }
 

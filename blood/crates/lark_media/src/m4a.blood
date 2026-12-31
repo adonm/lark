@@ -167,6 +167,30 @@ pub fn M4aDecoder.open(move data: Vec<u8>, start_secs: f64) -> Result<M4aDecoder
     m4a_open_from_moov(moov_payload, start_secs, move data, "")
 }
 
+priv struct M4aTopBox {
+    pub typ: str
+    pub hdr_len: u64
+    pub size: u64
+    pub extends_to_eof: bool
+}
+
+priv fn parse_m4a_box_header(hdr_bytes: [u8], pos: u64, total: u64) -> Option<M4aTopBox> {
+    if hdr_bytes.len() < 8u64 { return .None }
+    let size32 = m4a_u32(hdr_bytes, 0u64).to_u64()
+    let typ = m4a_type(hdr_bytes, 4u64)
+    let hdr_len: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+    if hdr_bytes.len() < hdr_len { return .None }
+    let size: u64 = if size32 == 1u64 {
+        m4a_u64(hdr_bytes, 8u64)
+    } else if size32 == 0u64 {
+        total - pos
+    } else {
+        size32
+    }
+    if size < hdr_len || pos + size > total + 64u64 { return .None }
+    .Some(M4aTopBox { typ, hdr_len, size, extends_to_eof: size32 == 0u64 })
+}
+
 /// Reads the `moov` box payload from an MP4/M4A/M4B source (local file or HTTP(S) URL),
 /// following top-level boxes across `mdat` so non-faststart M4B audiobooks of any size succeed.
 priv fn m4a_fetch_moov_from_source(source: str) -> Result<Vec<u8>, MediaCodecError> needs { std.sys.Fs, http.Client } {
@@ -192,22 +216,12 @@ priv fn m4a_fetch_moov_from_source(source: str) -> Result<Vec<u8>, MediaCodecErr
                 .Err(_) => break,
             }
         }
-        if hdr_bytes.len() < 8u64 { break }
-        let size32 = m4a_u32(hdr_bytes.view_of(), 0u64).to_u64()
-        let typ = m4a_type(hdr_bytes.view_of(), 4u64)
-        let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
-        if hdr_bytes.len() < hdr { break }
-        let size: u64 = if size32 == 1u64 {
-            m4a_u64(hdr_bytes.view_of(), 8u64)
-        } else if size32 == 0u64 {
-            total - p
-        } else {
-            size32
-        }
-        if size < hdr || p + size > total + 64u64 { break }
-        if typ == "moov" {
-            let payload_abs = p + hdr
-            let payload_len = size - hdr
+        let .Some(box_hdr) = parse_m4a_box_header(hdr_bytes.view_of(), p, total) else { break }
+        let size32: u64 = if box_hdr.extends_to_eof { 0u64 } else { box_hdr.size }
+        let size = box_hdr.size
+        if box_hdr.typ == "moov" {
+            let payload_abs = p + box_hdr.hdr_len
+            let payload_len = box_hdr.size - box_hdr.hdr_len
             if payload_len > 32_000_000u64 { break }
             if payload_abs + payload_len <= pref_len {
                 return .Ok(prefix.body[payload_abs..payload_abs + payload_len].to_vec())
@@ -678,22 +692,10 @@ pub fn probe_m4b_file(path: str) -> Result<M4bMetadata, MediaCodecError> needs {
                 .Err(_) => break,
             }
         }
-        if hdr_bytes.len() < 8u64 { break }
-        let size32 = m4a_u32(hdr_bytes.view_of(), 0u64).to_u64()
-        let typ = m4a_type(hdr_bytes.view_of(), 4u64)
-        let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
-        if hdr_bytes.len() < hdr { break }
-        let size: u64 = if size32 == 1u64 {
-            m4a_u64(hdr_bytes.view_of(), 8u64)
-        } else if size32 == 0u64 {
-            total - p
-        } else {
-            size32
-        }
-        if size < hdr || p + size > total + 64u64 { break }
-        if typ == "moov" {
-            let payload_abs = p + hdr
-            let payload_len = size - hdr
+        let .Some(box_hdr) = parse_m4a_box_header(hdr_bytes.view_of(), p, total) else { break }
+        if box_hdr.typ == "moov" {
+            let payload_abs = p + box_hdr.hdr_len
+            let payload_len = box_hdr.size - box_hdr.hdr_len
             if payload_len > 32_000_000u64 { break }
             let moov_bytes: Vec<u8> = if payload_abs + payload_len <= pref_len {
                 prefix.body[payload_abs..payload_abs + payload_len].to_vec()
@@ -705,8 +707,8 @@ pub fn probe_m4b_file(path: str) -> Result<M4bMetadata, MediaCodecError> needs {
             }
             return .Ok(parse_m4b_metadata(moov_bytes.view_of()))
         }
-        if size32 == 0u64 { break }
-        p += size
+        if box_hdr.extends_to_eof { break }
+        p += box_hdr.size
     }
     .Err(.BadRequest { msg: "M4B/M4A file '${path}' is missing moov box" })
 }

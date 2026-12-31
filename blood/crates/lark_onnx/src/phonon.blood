@@ -613,15 +613,6 @@ priv fn mimi_state_names() -> Vec<str> {
     ]
 }
 
-priv fn map_phonon_err(move err: onnx.Error) -> OnnxError {
-    match move err {
-        onnx.Error.DecodeFailed { message }
-        | onnx.Error.CompileFailed { message } => OnnxError.SessionFailed { message }
-        onnx.Error.InvalidInput { message } => OnnxError.InvalidInput { message }
-        onnx.Error.InferenceFailed { message } => OnnxError.InferenceFailed { message }
-    }
-}
-
 /// Pure-Blood Gradium Phonon 31M EN streaming TTS engine.
 /// Thread-safe across concurrent synthesis calls; caches per-voice KV-cache prefills.
 /// Structurally linear (via `Mutex`): release with `PhononEngine.close(move engine)`.
@@ -725,7 +716,7 @@ priv fn PhononEngine.get_or_prefill_voice(
     let outs = try {
         engine.flow_lm.run_owned_with_gpu(move inp)?
     } catch {
-        e => fail map_phonon_err(e)
+        e => fail map_onnx_error(e)
     }
     if outs.len() < 4u64 + PHONON_NUM_LAYERS * 2u64 {
         fail OnnxError.InferenceFailed { message: "unexpected flow_lm prefill output count" }
@@ -768,7 +759,7 @@ priv fn PhononEngine.decode_mimi_block(
     let outs = try {
         engine.mimi_decoder.run_owned_with_gpu(move inp)?
     } catch {
-        e => fail map_phonon_err(e)
+        e => fail map_onnx_error(e)
     }
     let names = mimi_state_names()
     if outs.len() < 1u64 + names.len() {
@@ -832,7 +823,7 @@ pub fn PhononEngine.stream_pcm16(
         let cur_out = try {
             engine.flow_lm.run_owned_with_gpu(move step0_in)?
         } catch {
-            e => fail map_phonon_err(e)
+            e => fail map_onnx_error(e)
         }
 
         let mimi_state = initial_mimi_state()
@@ -903,7 +894,7 @@ pub fn PhononEngine.stream_pcm16(
             cur_out = try {
                 engine.flow_lm.run_owned_parallel(move step_in)?
             } catch {
-                e => fail map_phonon_err(e)
+                e => fail map_onnx_error(e)
             }
         }
 
@@ -933,20 +924,6 @@ pub fn PhononEngine.stream_pcm16(
         }
     }
     total_bytes
-}
-
-/// Synthesizes complete 16 kHz mono s16le PCM bytes for `text` using `voice_name`.
-pub fn PhononEngine.synthesize_pcm16(
-    engine: PhononEngine,
-    text: str,
-    voice_name: str,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
-    let out: Vec<u8> = []
-    let _ = engine.stream_pcm16(text, voice_name, false) { chunk =>
-        for b in chunk { out.push(b) }
-        true
-    }?
-    move out
 }
 
 /// Consumes and releases the pure-Blood Phonon engine handle.

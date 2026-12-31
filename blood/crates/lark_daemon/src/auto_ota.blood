@@ -8,25 +8,13 @@ priv const AUTO_OTA_INITIAL_DELAY_NS: u64 = 10_000_000_000u64 // let daemon & te
 priv const AUTO_OTA_RETRY_COOLDOWN_NS: u64 = 1_800_000_000_000u64 // 30 min anti-loop cooldown per device@ver
 priv const AUTO_OTA_UPLOAD_TIMEOUT_MS: u64 = 90_000u64
 
-priv fn ota_hex_digit(b: u8) -> Option<u32> {
-    if b >= '0' && b <= '9' {
-        .Some((b - '0').to_u32())
-    } else if b >= 'a' && b <= 'f' {
-        .Some((b - 'a' + 10u8).to_u32())
-    } else if b >= 'A' && b <= 'F' {
-        .Some((b - 'A' + 10u8).to_u32())
-    } else {
-        .None
-    }
-}
-
 priv fn ota_parse_hex_u32(s: str) -> Option<u32> {
     if s.is_empty() || s.len() > 8u64 { return .None }
     let acc: u32 = 0u32
     let bs: [u8] = s
     for i in 0u64..bs.len() {
-        let d = ota_hex_digit(bs[i])?
-        acc = (acc << 4u32) | d
+        let d = std.enc.hex_nibble(bs[i])?
+        acc = (acc << 4u32) | d.to_u32()
     }
     .Some(acc)
 }
@@ -202,11 +190,8 @@ priv fn run_auto_ota_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-
-    let .Some(router) = move router_opt else { return }
+    defer release_daemon_flags_shared(move flags)
+    let .Some(router) = take_router_slot(move router_slot) else { return }
     defer lark_core.Router.release(move router)
 
     // Skip in offline unit/e2e test daemons or when explicitly opted out (`LARK_AUTO_OTA=0`).

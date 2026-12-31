@@ -316,6 +316,17 @@ priv fn media_reply_complete(head: http.ReplyHead, rx_len: u64) -> bool {
     }
 }
 
+priv fn media_response_error(method: http.Method, url: str, move kind: http.ResponseError) -> http.ClientError {
+    http.ClientError.Response {
+        method,
+        url: url.clone(),
+        status: 0u16,
+        headers: http.ClientHeaders.new(),
+        body: [],
+        kind,
+    }
+}
+
 priv fn media_tls12_fetch_once(
     req: http.ClientRequest,
     u: http.Url,
@@ -397,22 +408,16 @@ priv fn media_tls12_fetch_once(
                 Result.Ok(head) => {
                     if media_reply_complete(head, plain.len()) || conn.state() is .Closed {
                         let r = http.parse_reply_bounded(plain.view_of(), head_only, max_body) catch {
-                            http.BadReply { .. } => fail http.ClientError.Response {
+                            http.BadReply { .. } => fail media_response_error(
                                 method,
-                                url: url.clone(),
-                                status: 0u16,
-                                headers: http.ClientHeaders.new(),
-                                body: [],
-                                kind: http.ResponseError.Malformed { detail: "malformed upstream reply" },
-                            },
-                            http.BodyTooLarge { len, max } => fail http.ClientError.Response {
+                                url,
+                                move http.ResponseError.Malformed { detail: "malformed upstream reply" },
+                            ),
+                            http.BodyTooLarge { len, max } => fail media_response_error(
                                 method,
-                                url: url.clone(),
-                                status: 0u16,
-                                headers: http.ClientHeaders.new(),
-                                body: [],
-                                kind: http.ResponseError.BodyTooLarge { seen: len, max },
-                            },
+                                url,
+                                move http.ResponseError.BodyTooLarge { seen: len, max },
+                            ),
                         }
                         break r
                     }
@@ -421,14 +426,11 @@ priv fn media_tls12_fetch_once(
                             Option.Some { value: http.parse_reply_bounded(plain.view_of(), head_only, max_body)? }
                         } catch {
                             http.BadReply { .. } => Option.None,
-                            http.BodyTooLarge { len, max } => fail http.ClientError.Response {
+                            http.BodyTooLarge { len, max } => fail media_response_error(
                                 method,
-                                url: url.clone(),
-                                status: 0u16,
-                                headers: http.ClientHeaders.new(),
-                                body: [],
-                                kind: http.ResponseError.BodyTooLarge { seen: len, max },
-                            },
+                                url,
+                                move http.ResponseError.BodyTooLarge { seen: len, max },
+                            ),
                         }
                         if chunked is .Some { value: done } { break done }
                     }

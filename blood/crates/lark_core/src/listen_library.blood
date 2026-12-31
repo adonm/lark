@@ -165,18 +165,17 @@ priv struct ScanBookTarget {
     folder_cover: str,
 }
 
-priv fn scan_book_files(
-    target: ScanBookTarget,
-    file_paths: [str],
-    now_ms: i64,
-    prev_opt: Option<lark_db.LocalAudiobook>,
-) -> Option<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_api.LocalAudiobookChapter>)> needs { std.sys.Fs } {
-    let audiobook_dir = target.audiobook_dir
-    let book_id = target.book_id
-    let dir_path = target.dir_path
-    let fallback_title = target.fallback_title.clone()
-    let folder_cover = target.folder_cover
-    if file_paths.is_empty() { return .None }
+priv struct BookScanAccum {
+    book_title: str,
+    book_author: str,
+    cover_path: str,
+    tracks: Vec<lark_db.LocalAudiobookTrack>,
+    chapters: Vec<lark_api.LocalAudiobookChapter>,
+    total_dur: f64,
+    chap_idx: i64,
+}
+
+priv fn stat_book_files(file_paths: [str]) -> (Vec<i64>, i64, i64) needs { std.sys.Fs } {
     let total_bytes: i64 = 0i64
     let max_mtime_ms: i64 = 0i64
     let sizes: Vec<i64> = Vec.with_capacity(file_paths.len())
@@ -192,6 +191,132 @@ priv fn scan_book_files(
             .Err(_) => sizes.push(0i64),
         }
     }
+    (sizes, total_bytes, max_mtime_ms)
+}
+
+priv fn apply_track_tag_metadata(
+    mut acc: BookScanAccum,
+    album: str,
+    title: str,
+    author: str,
+    duration_secs: f64,
+    fallback_title: str,
+    idx: u64,
+    total_files: u64,
+    default_track_title: str,
+) -> (str, f64) {
+    if !album.is_empty() && (idx == 0u64 || acc.book_title == fallback_title) {
+        acc.book_title = album.clone()
+    } else if !title.is_empty() && total_files == 1u64 {
+        acc.book_title = title.clone()
+    }
+    let track_title = if !title.is_empty() { title.clone() } else { default_track_title }
+    if !author.is_empty() && acc.book_author.is_empty() {
+        acc.book_author = author.clone()
+    }
+    let track_dur = if duration_secs > 0.0 { duration_secs } else { 0.0 }
+    (track_title, track_dur)
+}
+
+priv fn scan_single_audio_track(
+    mut acc: BookScanAccum,
+    target: ScanBookTarget,
+    fp: str,
+    idx: u64,
+    total_files: u64,
+    size_bytes: i64,
+) needs { std.sys.Fs } {
+    let base_name = std.path.file_name(fp) ?? fp.clone()
+    let low = std.text.ascii_lower_str(base_name)
+    let mime = mime_for_audio_ext(low)
+    let track_title = humanize_filename(base_name)
+    let track_dur: f64 = 0.0
+
+    if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") {
+        if lark_media.probe_m4b_file(fp) is .Ok(meta) {
+            let (tt, td) = apply_track_tag_metadata(
+                mut acc,
+                meta.album,
+                meta.title,
+                meta.author,
+                meta.duration_secs,
+                target.fallback_title,
+                idx,
+                total_files,
+                track_title,
+            )
+            track_title = tt
+            track_dur = td
+            if acc.cover_path.is_empty() && !meta.cover_bytes.is_empty() {
+                acc.cover_path = write_extracted_cover(target.audiobook_dir, target.book_id, meta.cover_mime, meta.cover_bytes.view_of())
+            }
+            for ch in meta.chapters {
+                let ch_dur = if ch.end_secs > ch.start_secs { ch.end_secs - ch.start_secs } else { 0.0 }
+                acc.chapters.push(lark_api.LocalAudiobookChapter {
+                    book_id: target.book_id.clone(),
+                    chapter_index: acc.chap_idx,
+                    track_index: idx.to_i64(),
+                    title: if ch.title.is_empty() { "Chapter ${acc.chap_idx + 1i64}" } else { ch.title.clone() },
+                    start_secs: ch.start_secs,
+                    duration_secs: ch_dur,
+                })
+                acc.chap_idx += 1i64
+            }
+        }
+    } else if low.ends_with(".mp3") {
+        if lark_media.probe_mp3_file(fp) is .Ok(meta) {
+            let (tt, td) = apply_track_tag_metadata(
+                mut acc,
+                meta.album,
+                meta.title,
+                meta.author,
+                meta.duration_secs,
+                target.fallback_title,
+                idx,
+                total_files,
+                track_title,
+            )
+            track_title = tt
+            track_dur = td
+        }
+    }
+
+    acc.tracks.push(lark_db.LocalAudiobookTrack {
+        book_id: target.book_id.clone(),
+        track_index: idx.to_i64(),
+        title: track_title,
+        file_path: fp.clone(),
+        mime,
+        duration_secs: track_dur,
+        size_bytes,
+    })
+    acc.total_dur += track_dur
+}
+
+priv fn synthesize_track_chapters(book_id: str, tracks: [lark_db.LocalAudiobookTrack], mut chapters: Vec<lark_api.LocalAudiobookChapter>) {
+    if !chapters.is_empty() || tracks.len() <= 1u64 {
+        return ()
+    }
+    for i in 0u64..tracks.len() {
+        chapters.push(lark_api.LocalAudiobookChapter {
+            book_id: book_id.clone(),
+            chapter_index: i.to_i64(),
+            track_index: i.to_i64(),
+            title: tracks[i].title.clone(),
+            start_secs: 0.0,
+            duration_secs: tracks[i].duration_secs,
+        })
+    }
+}
+
+priv fn scan_book_files(
+    target: ScanBookTarget,
+    file_paths: [str],
+    now_ms: i64,
+    prev_opt: Option<lark_db.LocalAudiobook>,
+) -> Option<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_api.LocalAudiobookChapter>)> needs { std.sys.Fs } {
+    if file_paths.is_empty() { return .None }
+    let (sizes, total_bytes, max_mtime_ms) = stat_book_files(file_paths)
     if prev_opt is .Some(prev) {
         if prev.mtime_ms == max_mtime_ms
             && prev.total_bytes == total_bytes
@@ -201,109 +326,41 @@ priv fn scan_book_files(
         }
     }
 
-    let book_title = fallback_title.clone()
-    let book_author: str = ""
-    let cover_path = folder_cover.clone()
-    let tracks: Vec<lark_db.LocalAudiobookTrack> = []
-    let chapters: Vec<lark_api.LocalAudiobookChapter> = []
-    let total_dur: f64 = 0.0
-    let chap_idx: i64 = 0i64
-
+    let acc = BookScanAccum {
+        book_title: target.fallback_title.clone(),
+        book_author: "",
+        cover_path: target.folder_cover.clone(),
+        tracks: [],
+        chapters: [],
+        total_dur: 0.0,
+        chap_idx: 0i64,
+    }
     for idx in 0u64..file_paths.len() {
-        let fp = file_paths[idx].clone()
-        let base_name = std.path.file_name(fp) ?? fp.clone()
-        let low = std.text.ascii_lower_str(base_name)
-        let mime = mime_for_audio_ext(low)
-        let track_title = humanize_filename(base_name)
-        let track_dur: f64 = 0.0
-
-        if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") {
-            if lark_media.probe_m4b_file(fp) is .Ok(meta) {
-                if !meta.album.is_empty() && (idx == 0u64 || book_title == fallback_title) {
-                    book_title = meta.album.clone()
-                } else if !meta.title.is_empty() && file_paths.len() == 1u64 {
-                    book_title = meta.title.clone()
-                }
-                if !meta.title.is_empty() { track_title = meta.title.clone() }
-                if !meta.author.is_empty() && book_author.is_empty() { book_author = meta.author.clone() }
-                if meta.duration_secs > 0.0 { track_dur = meta.duration_secs }
-                if cover_path.is_empty() && !meta.cover_bytes.is_empty() {
-                    cover_path = write_extracted_cover(audiobook_dir, book_id, meta.cover_mime, meta.cover_bytes.view_of())
-                }
-                for ch in meta.chapters {
-                    let ch_dur = if ch.end_secs > ch.start_secs { ch.end_secs - ch.start_secs } else { 0.0 }
-                    chapters.push(lark_api.LocalAudiobookChapter {
-                        book_id: book_id.clone(),
-                        chapter_index: chap_idx,
-                        track_index: idx.to_i64(),
-                        title: if ch.title.is_empty() { "Chapter ${chap_idx + 1i64}" } else { ch.title.clone() },
-                        start_secs: ch.start_secs,
-                        duration_secs: ch_dur,
-                    })
-                    chap_idx += 1i64
-                }
-            }
-        } else if low.ends_with(".mp3") {
-            if lark_media.probe_mp3_file(fp) is .Ok(meta) {
-                if !meta.album.is_empty() && (idx == 0u64 || book_title == fallback_title) {
-                    book_title = meta.album.clone()
-                } else if !meta.title.is_empty() && file_paths.len() == 1u64 {
-                    book_title = meta.title.clone()
-                }
-                if !meta.title.is_empty() { track_title = meta.title.clone() }
-                if !meta.author.is_empty() && book_author.is_empty() { book_author = meta.author.clone() }
-                if meta.duration_secs > 0.0 { track_dur = meta.duration_secs }
-            }
-        }
-
-        tracks.push(lark_db.LocalAudiobookTrack {
-            book_id: book_id.clone(),
-            track_index: idx.to_i64(),
-            title: track_title,
-            file_path: fp,
-            mime,
-            duration_secs: track_dur,
-            size_bytes: sizes[idx],
-        })
-        total_dur += track_dur
+        scan_single_audio_track(mut acc, target, file_paths[idx].clone(), idx, file_paths.len(), sizes[idx])
     }
-
-    // Synthesize 1 chapter per track when no embedded M4B chapters exist and there are multiple tracks.
-    if chapters.is_empty() && tracks.len() > 1u64 {
-        for i in 0u64..tracks.len() {
-            chapters.push(lark_api.LocalAudiobookChapter {
-                book_id: book_id.clone(),
-                chapter_index: i.to_i64(),
-                track_index: i.to_i64(),
-                title: tracks[i].title.clone(),
-                start_secs: 0.0,
-                duration_secs: tracks[i].duration_secs,
-            })
-        }
-    }
+    synthesize_track_chapters(target.book_id, acc.tracks.view_of(), mut acc.chapters)
 
     let added = match prev_opt {
         .Some(p) if p.added_at_ms > 0i64 => p.added_at_ms,
         _ => now_ms,
     }
     let book = lark_db.LocalAudiobook {
-        id: book_id.clone(),
-        title: if book_title.trim().is_empty() { fallback_title } else { book_title.trim() },
-        author: book_author.trim(),
+        id: target.book_id.clone(),
+        title: if acc.book_title.trim().is_empty() { target.fallback_title.clone() } else { acc.book_title.trim() },
+        author: acc.book_author.trim(),
         narrator: "",
-        dir_path: dir_path.clone(),
-        cover_path,
-        total_duration_secs: total_dur,
-        track_count: tracks.len().to_i64(),
-        chapter_count: chapters.len().to_i64(),
+        dir_path: target.dir_path.clone(),
+        cover_path: acc.cover_path,
+        total_duration_secs: acc.total_dur,
+        track_count: acc.tracks.len().to_i64(),
+        chapter_count: acc.chapters.len().to_i64(),
         total_bytes,
         mtime_ms: max_mtime_ms,
         added_at_ms: added,
         updated_at_ms: now_ms,
     }
-    .Some((book, tracks, chapters))
+    .Some((book, acc.tracks, acc.chapters))
 }
-
 /// Scans `Router.audiobook_dir()` and synchronizes `local_audiobooks`, tracks, and chapters in SQLite.
 /// Returns the number of local audiobooks currently indexed.
 pub fn Router.scan_local_audiobooks(r: Router) -> u64 needs { std.sys.Fs, std.sys.Clock } {

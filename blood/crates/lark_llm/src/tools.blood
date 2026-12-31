@@ -330,14 +330,14 @@ pub struct ClockParts {
     pub timezone: str,
 }
 
-priv fn pad2_u64(n: u64) -> str {
+pub fn pad2_u64(n: u64) -> str {
     let s: str = ""
     if n < 10u64 { s.push("0") }
     std.text.push_u64(mut s, n)
     s
 }
 
-priv fn pad4_i32(y: i32) -> str {
+pub fn pad4_i32(y: i32) -> str {
     let neg = y < 0i32
     let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
     let s: str = ""
@@ -349,33 +349,37 @@ priv fn pad4_i32(y: i32) -> str {
     s
 }
 
-priv fn resolve_local_timezone(
-    ts: std.time.Timestamp,
-    tz_offset_secs: Option<i32>,
-    tz_name: Option<str>,
-) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
-    if tz_offset_secs is .Some(off) {
-        let label = match tz_name {
-            .Some(n) => n.clone(),
-            .None => "local",
-        }
-        return (time.TimeZone.fixed(off, label), label)
-    }
-    if tz_name is .Some(name) {
-        if !name.is_empty() && time.is_valid_zone_name(name) {
-            if (try time.load_system(name)).ok() is .Some(tz) {
-                return (tz, name.clone())
-            }
-        }
-    }
-    let etc_tz: Option<time.TimeZone> = try {
+priv fn load_etc_localtime() -> Option<time.TimeZone> needs { std.sys.Fs } {
+    try {
         let bytes = std.sys.Fs.read("/etc/localtime")?
         .Some(time.TimeZone.parse(bytes.view_of())?)
     } catch {
         std.sys.IoError { .. } => .None,
         time.TzError { .. } => .None,
     }
-    if etc_tz is .Some(tz) {
+}
+
+pub fn resolve_local_timezone(
+    ts: std.time.Timestamp,
+    tz_offset_secs: Option<i32>,
+    tz_name: Option<str>,
+) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
+    if tz_offset_secs is .Some(off) {
+        let label = match tz_name {
+            .Some(n) if !n.trim().is_empty() => n.trim(),
+            _ => "local",
+        }
+        return (time.TimeZone.fixed(off, label), label)
+    }
+    if tz_name is .Some(name) {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() && time.is_valid_zone_name(trimmed) {
+            if (try time.load_system(trimmed)).ok() is .Some(tz) {
+                return (tz, trimmed)
+            }
+        }
+    }
+    if load_etc_localtime() is .Some(tz) {
         let info = tz.offset_at_timestamp(ts)
         let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
         return (tz, label)
@@ -395,14 +399,7 @@ priv fn resolve_local_timezone(
 /// so repeated clock and timer formatting avoids re-reading `/etc/localtime` from disk.
 pub fn detect_local_timezone(epoch_ms: i64) -> (Option<i32>, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
     let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
-    let etc_tz: Option<time.TimeZone> = try {
-        let bytes = std.sys.Fs.read("/etc/localtime")?
-        .Some(time.TimeZone.parse(bytes.view_of())?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        time.TzError { .. } => .None,
-    }
-    if etc_tz is .Some(tz) {
+    if load_etc_localtime() is .Some(tz) {
         let info = tz.offset_at_timestamp(ts)
         let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
         return (.Some(info.offset_secs), .Some(label))

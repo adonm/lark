@@ -11,6 +11,17 @@ priv const STATE_INCLUDES: [str; 10] = ["station", "stations", "household", "ter
 priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
+priv fn resolve_tool_station_id(obj: std.json.Value, ctx: ToolContext, tool_name: str) -> str fails { LlmError } {
+    let sid_opt = opt_str_field(obj, "station_id", tool_name, 0u64, 64u64)?
+    match sid_opt {
+        .Some(v) => std.text.lower(v),
+        .None => match ctx.station_id {
+            .Some(v) => std.text.lower(v),
+            .None => lark_db.HOUSEHOLD_SCOPE,
+        },
+    }
+}
+
 priv fn run_state_tool(
     args_json: str,
     ctx: ToolContext,
@@ -19,14 +30,7 @@ priv fn run_state_tool(
     let obj = expect_json_object(args_json, "state")?
     check_only_keys(obj, STATE_KEYS, "state")?
 
-    let sid_opt = opt_str_field(obj, "station_id", "state", 0u64, 64u64)?
-    let station_id = match sid_opt {
-        .Some(v) => std.text.lower(v),
-        .None => match ctx.station_id {
-            .Some(v) => std.text.lower(v),
-            .None => lark_db.HOUSEHOLD_SCOPE,
-        },
-    }
+    let station_id = resolve_tool_station_id(obj, ctx, "state")?
 
     let memory_query = opt_str_field(obj, "memory_query", "state", 0u64, 200u64)?
     let memory_scope = opt_str_field(obj, "memory_scope", "state", 0u64, 16u64)?

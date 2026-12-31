@@ -52,6 +52,18 @@ test "audio constants match Lark edge specification" {
     assert SILERO_WINDOW == 512
 }
 
+priv fn pcm16_to_f32(pcm: [u8]) -> Vec<f32>
+    ensures { out => out.len() == pcm.len() / 2 }
+{
+    let n = pcm.len() / 2
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(pcm, i * 2)
+        out.push(s.to_f32() / 32768.0)
+    }
+    out
+}
+
 test "pcm16_to_f32 and f32_to_pcm16 saturation and exact round-trip" {
     // Saturation & non-finite safety
     let edge: Vec<f32> = [

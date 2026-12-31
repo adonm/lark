@@ -373,7 +373,6 @@ pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig)
 }
 
 pub fn CaptureSession.is_voiced(s: CaptureSession) -> bool { s.voiced }
-pub fn CaptureSession.is_closed(s: CaptureSession) -> bool { s.closed }
 pub fn CaptureSession.follow_up(s: CaptureSession) -> bool { s.config.follow_up }
 pub fn CaptureSession.speech_at_ms(s: CaptureSession) -> u64 { s.speech_at_ms }
 pub fn CaptureSession.speech_frames(s: CaptureSession) -> u64 { s.speech_frames }

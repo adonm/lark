@@ -19,11 +19,6 @@ priv fn parse_json_value(raw: str) -> std.json.Value fails { DbError } {
     }
 }
 
-/// Parses `row.value_json` into a `std.json.Value`.
-pub fn MemoryRow.parse_value(row: MemoryRow) -> std.json.Value fails { DbError } {
-    parse_json_value(row.value_json)?
-}
-
 priv fn check_expected_version(scope: str, key: str, expected: Option<i64>, existing: Option<MemoryRow>) fails { DbError } {
     let .Some(exp) = expected else { return () }
     match existing {

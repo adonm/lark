@@ -26,6 +26,11 @@ priv fn make_sine_pcm16(n_samples: u64, freq_hz: f64, amplitude: f64) -> Vec<u8>
     out
 }
 
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
 test "sha256_hex matches standard vectors" {
     let empty: Vec<u8> = []
     assert sha256_hex(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -278,37 +283,37 @@ test "silero vad speech onset, silence offset, max duration, and close hysteresi
     let vad: SileroVadState = SileroVadState.new()
 
     // 3 speech windows (< min 4) followed by silence must NOT trigger voiced
-    assert !vad.step_prob(0.8)
-    assert !vad.step_prob(0.9)
-    assert !vad.step_prob(0.5) // exact threshold counts as speech
+    assert !vad_step_prob(mut vad, 0.8)
+    assert !vad_step_prob(mut vad, 0.9)
+    assert !vad_step_prob(mut vad, 0.5) // exact threshold counts as speech
     assert vad.speech_windows() == 3
-    assert !vad.step_prob(0.49)
+    assert !vad_step_prob(mut vad, 0.49)
     assert vad.speech_windows() == 0
     assert !vad.is_voiced()
 
     // 4 consecutive speech windows trigger voiced with segment_windows == 4
-    assert !vad.step_prob(0.6)
-    assert !vad.step_prob(0.6)
-    assert !vad.step_prob(0.6)
-    assert vad.step_prob(0.6)
+    assert !vad_step_prob(mut vad, 0.6)
+    assert !vad_step_prob(mut vad, 0.6)
+    assert !vad_step_prob(mut vad, 0.6)
+    assert vad_step_prob(mut vad, 0.6)
     assert vad.is_voiced()
     assert vad.segment_windows() == 4
     assert vad.silence_windows() == 0
 
     // 9 silence windows keep voiced true; a speech window resets silence_windows to 0
     for _ in 0..9 {
-        assert vad.step_prob(0.1)
+        assert vad_step_prob(mut vad, 0.1)
     }
     assert vad.silence_windows() == 9
-    assert vad.step_prob(0.75)
+    assert vad_step_prob(mut vad, 0.75)
     assert vad.silence_windows() == 0
     assert vad.is_voiced()
 
     // 10 consecutive silence windows end the voiced segment and reset counters
     for _ in 0..9 {
-        assert vad.step_prob(0.05)
+        assert vad_step_prob(mut vad, 0.05)
     }
-    assert !vad.step_prob(0.05)
+    assert !vad_step_prob(mut vad, 0.05)
     assert !vad.is_voiced()
     assert vad.speech_windows() == 0
     assert vad.silence_windows() == 0
@@ -316,13 +321,13 @@ test "silero vad speech onset, silence offset, max duration, and close hysteresi
 
     // Max speech duration forces unvoiced at window 1875
     for _ in 0..SILERO_MIN_SPEECH_WINDOWS {
-        let _ = vad.step_prob(0.9)
+        let _ = vad_step_prob(mut vad, 0.9)
     }
     assert vad.is_voiced()
     assert vad.segment_windows() == SILERO_MIN_SPEECH_WINDOWS
     let remaining: u64 = SILERO_MAX_SPEECH_WINDOWS - SILERO_MIN_SPEECH_WINDOWS
     for i in 0..remaining {
-        let v: bool = vad.step_prob(0.9)
+        let v: bool = vad_step_prob(mut vad, 0.9)
         if i + 1 < remaining {
             assert v
         } else {
@@ -334,11 +339,11 @@ test "silero vad speech onset, silence offset, max duration, and close hysteresi
 
     // Closing zeros state and makes subsequent calls inert
     for _ in 0..SILERO_MIN_SPEECH_WINDOWS {
-        let _ = vad.step_prob(0.9)
+        let _ = vad_step_prob(mut vad, 0.9)
     }
     assert vad.is_voiced()
     vad.close()
-    assert vad.is_closed()
+    assert vad.closed
     assert !vad.is_voiced()
     let pcm: Vec<u8> = make_silence_pcm16(SILERO_WINDOW)
     let called: bool = false
@@ -425,10 +430,10 @@ priv fn hot_path_onnx_vad_step(mut vad: SileroVadState, pcm: [u8]) -> bool {
     let s0 = read_i16_le(pcm, 0u64)
     let mel = hz_to_mel_slaney(440.0)
     let hz = mel_to_hz_slaney(mel)
-    let v1 = vad.step_prob(0.85)
-    let v2 = vad.step_prob(0.85)
-    let v3 = vad.step_prob(0.85)
-    let v4 = vad.step_prob(0.85)
+    let v1 = vad_step_prob(mut vad, 0.85)
+    let v2 = vad_step_prob(mut vad, 0.85)
+    let v3 = vad_step_prob(mut vad, 0.85)
+    let v4 = vad_step_prob(mut vad, 0.85)
     s0 == 0i16 && hz > 439.9 && hz < 440.1 && !v1 && !v2 && !v3 && v4
 }
 
@@ -450,7 +455,7 @@ test "phonon_normalize_text, voice IDs, and NemoMelExtractor match reference" {
         let t = i.to_f64() / 16000.0
         wav.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32())
     }
-    let (feat, n_frames) = ext.extract_f32(wav.view_of())
+    let (feat, n_frames) = nemo_extract_f32_impl(ext, wav.view_of(), false)
     assert n_frames == 101u64
     assert feat.len() == 128u64 * 101u64
     // Match NeMo preprocessor.onnx golden values (feat[0, 0..3, 10] ≈ -0.5263, -0.5472, -0.5620)
@@ -552,7 +557,7 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
                 assert total_bytes > 16000u64 && chunk_count >= 2u64
 
                 let t_stt0 = std.sys.Clock.now()
-                let transcript = parakeet.transcribe_pcm16(pcm.view_of())?
+                let transcript = parakeet.transcribe_pcm16_biased(pcm.view_of(), [])?
                 let t_stt1 = std.sys.Clock.now()
 
                 let lower = std.text.ascii_lower_str(transcript)
@@ -587,9 +592,9 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
                 let enc5_t = enc5[0].shape[2]
 
                 let td0 = std.sys.Clock.now()
-                let tr_80640 = parakeet.transcribe_pcm16(pcm_80640.view_of())?
+                let tr_80640 = parakeet.transcribe_pcm16_biased(pcm_80640.view_of(), [])?
                 let total5_ms = (std.sys.Clock.now() - td0) / 1_000_000u64
-                let tr_80639 = parakeet.transcribe_pcm16(pcm_80640.view_of()[0u64..(80_639u64 * 2u64)])?
+                let tr_80639 = parakeet.transcribe_pcm16_biased(pcm_80640.view_of()[0u64..(80_639u64 * 2u64)], [])?
                 let dec5_est_ms = if total5_ms > mel5_ms + enc5_ms { total5_ms - mel5_ms - enc5_ms } else { 0u64 }
 
                 // NeMo padding-frame fix: 80,640 (floor(n/160)=504, multiple of 8) matches 80,639 identically!

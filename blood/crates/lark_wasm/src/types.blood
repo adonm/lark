@@ -219,37 +219,13 @@ pub struct VoiceReplyView {
 
 /// Editable preview row in the calendar bulk-paste table.
 pub struct PreviewItem {
-    pub title: str = ""
-    pub start_date: str = ""
-    pub start_time: str = ""
-    pub end_time: str = ""
-    pub r#recur: str = ""
-    pub recur_days: str = ""
-    pub until_date: str = ""
-    pub who: str = ""
-    pub location: str = ""
-    pub notes: str = ""
-    pub duplicate: bool = false
+    pub ev: ParsedEventView = ParsedEventView {}
     pub keep: bool = true
 }
 
 @derive(Eq, Show, std.Json)
-pub struct ImportEventPayload {
-    pub title: str = ""
-    pub start_date: str = ""
-    pub start_time: str = ""
-    pub end_time: str = ""
-    pub r#recur: str = ""
-    pub recur_days: str = ""
-    pub until_date: str = ""
-    pub who: str = ""
-    pub location: str = ""
-    pub notes: str = ""
-}
-
-@derive(Eq, Show, std.Json)
 pub struct ImportRequestView {
-    pub events: Vec<ImportEventPayload> = []
+    pub events: Vec<ParsedEventView> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -324,19 +300,6 @@ pub struct IdOnlyPayload {
     pub id: str = ""
 }
 
-@derive(Eq, Show, std.Json)
-pub struct TargetSavePayload {
-    pub id: str = ""
-    pub name: str = ""
-    pub protocol: str = ""
-    pub host: str = ""
-    pub port: u16 = 0u16
-    pub location_url: str = ""
-    pub model: str = ""
-    pub device_id: str = ""
-    pub station_id: str = ""
-    pub airplay_requires_pin: bool = false
-}
 
 @derive(Eq, Show, std.Json)
 pub struct ProtocolMovePayload {

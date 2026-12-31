@@ -23,6 +23,7 @@ pub struct MediaSearchResult {
 /// Request payload for `Router.media_play` (natural query, explicit IMDb title/episode, or direct URL).
 @derive(std.Eq, std.Show, std.Json)
 pub struct MediaPlayRequest {
+    // bandage-ignore-next-line code-duplication -- domain playback DTO (adds restart + std.Json) decoupled from lark_llm.MediaToolPlayRequest
     pub query: str = "",
     pub imdb_id: str = "",
     pub kind: str = "",
@@ -432,42 +433,19 @@ pub fn Router.checkpoint_media_playback(
             if track_due || listen_due {
                 let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(target_id) }
                 if prev_opt is .Some(prev) {
-                    let status_opt: Option<bs_core.PlaybackStatus> = try {
-                        .Some(handle.status()?)
-                    } catch {
-                        bs_core.StreamError.InvalidInput(_)
-                        | bs_core.StreamError.NotFound(_)
-                        | bs_core.StreamError.NotCached(_)
-                        | bs_core.StreamError.Unsupported(_)
-                        | bs_core.StreamError.Auth(_)
-                        | bs_core.StreamError.Network(_)
-                        | bs_core.StreamError.Protocol(_)
-                        | bs_core.StreamError.Timeout(_) => .None,
-                    }
+                    let status_opt: Option<bs_core.PlaybackStatus> = (try handle.status()).ok()
                     if status_opt is .Some(st) {
                         let next = apply_bs_status(prev.clone(), st, now_ms)
                         let save_pos = if next.position_secs > 0.5 { next.position_secs } else { prev.position_secs }
                         let save_dur = if next.duration_secs > 0.0 { next.duration_secs } else { prev.duration_secs }
                         if lq_opt is .Some(q) {
                             if next.state == "stopped" || next.state == "idle" {
-                                if q.index + 1u64 < q.files.len() {
-                                    let adv = advance_listening_queue(r, target_id, mut handle, now_ms)
-                                    if adv is .Some(_) {
-                                        changed.push(1u64)
-                                        saved.push(1u64)
-                                    } else {
-                                        let _ = persist_listening_queue_progress(r, q, save_pos, save_dur, true, now_ms)
-                                        listening_queue_remove(r, target_id)
-                                        let stopped_pb = next.clone()
-                                        stopped_pb.state = "stopped"
-                                        stopped_pb.position_secs = 0.0
-                                        Shared.with_mutex(r.media_playback) { mut m =>
-                                            m.insert(target_id.clone(), stopped_pb.clone())
-                                        }
-                                        changed.push(1u64)
-                                        saved.push(1u64)
-                                    }
+                                let advanced = if q.index + 1u64 < q.files.len() {
+                                    advance_listening_queue(r, target_id, mut handle, now_ms).is_some()
                                 } else {
+                                    false
+                                }
+                                if !advanced {
                                     let _ = persist_listening_queue_progress(r, q, save_pos, save_dur, true, now_ms)
                                     listening_queue_remove(r, target_id)
                                     let stopped_pb = next.clone()
@@ -476,9 +454,9 @@ pub fn Router.checkpoint_media_playback(
                                     Shared.with_mutex(r.media_playback) { mut m =>
                                         m.insert(target_id.clone(), stopped_pb.clone())
                                     }
-                                    changed.push(1u64)
-                                    saved.push(1u64)
                                 }
+                                changed.push(1u64)
+                                saved.push(1u64)
                             } else {
                                 Shared.with_mutex(r.media_playback) { mut m =>
                                     m.insert(target_id.clone(), next.clone())
@@ -642,16 +620,7 @@ priv fn keepalive_live_cast_sessions(
         let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
         old.drain_with { move entry =>
             let LiveCastSession { target_id, handle } = move entry
-            let _ = try { handle.keepalive()?; true } catch {
-                bs_core.StreamError.InvalidInput(_)
-                | bs_core.StreamError.NotFound(_)
-                | bs_core.StreamError.NotCached(_)
-                | bs_core.StreamError.Unsupported(_)
-                | bs_core.StreamError.Auth(_)
-                | bs_core.StreamError.Network(_)
-                | bs_core.StreamError.Protocol(_)
-                | bs_core.StreamError.Timeout(_) => false,
-            }
+            let _ = (try handle.keepalive()).is_ok()
             tbl.entries.push_linear(LiveCastSession { target_id, handle: move handle })
         }
     }

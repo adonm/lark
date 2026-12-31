@@ -44,15 +44,7 @@ priv fn install_turn_cancel(
     let src = std.tasks.CancelSource.new()
     let handle = src.share()
     Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            if e.terminal_id == terminal_id {
-                e.source.cancel()
-                std.tasks.CancelSource.close(move e.source)
-            } else {
-                tbl.entries.push_linear(move e)
-            }
-        }
+        cancel_turn_entries_locked(mut tbl, terminal_id)
         tbl.entries.push_linear(TurnCancelEntry {
             terminal_id: terminal_id.clone(),
             source: move src,
@@ -61,18 +53,43 @@ priv fn install_turn_cancel(
     handle
 }
 
-priv fn cancel_turn_for(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) {
-    Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            if e.terminal_id == terminal_id {
-                e.source.cancel()
-                std.tasks.CancelSource.close(move e.source)
-            } else {
-                tbl.entries.push_linear(move e)
-            }
+priv fn cancel_turn_entries_locked(mut tbl: TurnCancelTable, terminal_id: str) {
+    let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+    old.drain_with { move e =>
+        if e.terminal_id == terminal_id {
+            e.source.cancel()
+            std.tasks.CancelSource.close(move e.source)
+        } else {
+            tbl.entries.push_linear(move e)
         }
     }
+}
+
+priv fn cancel_turn_for(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) {
+    Shared.with_mutex(tbl_shared) { mut tbl =>
+        cancel_turn_entries_locked(mut tbl, terminal_id)
+    }
+}
+
+/// Converts `input` into a lowercase ASCII kebab-case slug capped at `max_len` bytes.
+pub fn slugify_ascii_kebab(input: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let prev_dash = false
+    for i in 0u64..input.len() {
+        if out.len() >= max_len { break }
+        let b = std.text.ascii_lower(input.byte(i))
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while !out.is_empty() && out.view_of()[out.len() - 1u64] == '-' {
+        out.truncate(out.len() - 1u64)
+    }
+    (try out.to_str()).ok() ?? ""
 }
 
 priv fn cancel_all_turns(tbl_shared: view Shared<Mutex<TurnCancelTable>>) {
@@ -577,24 +594,7 @@ priv fn station_slug_for_terminal(terminal_id: str) -> (str, str) {
     } else {
         low
     }
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    let prev_dash = false
-    for i in 0u64..body.len() {
-        if out.len() >= 24u64 { break }
-        let b = body.byte(i)
-        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-            out.push_byte(b)
-            prev_dash = false
-        } else if !prev_dash && !out.is_empty() {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    let cleaned = (try out.to_str()).ok() ?? ""
-    while cleaned.ends_with("-") {
-        let sub: view str = cleaned[0u64..(cleaned.len() - 1u64)]
-        cleaned = sub.to_owned()
-    }
+    let cleaned = slugify_ascii_kebab(body, 24u64)
     if cleaned.is_empty() {
         return ("station-1", "Station 1")
     }
@@ -747,38 +747,27 @@ pub fn Router.snapshot(
                 }
             }
             let eff_voice = if !s.voice.trim().is_empty() { s.voice.trim() } else { hh.voice.clone() }
-            match primary_term {
-                .Some(pt) => {
-                    stations.push(RemoteStation {
-                        id: s.id.clone(),
-                        name: s.name.clone(),
-                        owner_name: s.owner_name.clone(),
-                        voice: s.voice.clone(),
-                        effective_voice: eff_voice,
-                        auto_listen: s.auto_listen,
-                        online: pt.online,
-                        live_state: live_state_locked(st, s.id),
-                        terminal_id: .Some(pt.id),
-                        volume: .Some(pt.volume),
-                        battery_pct: pt.battery_pct,
-                        charging: pt.charging,
-                        capabilities: pt.capabilities,
-                        sensors: pt.sensors,
-                    })
-                }
-                .None => {
-                    stations.push(RemoteStation {
-                        id: s.id.clone(),
-                        name: s.name.clone(),
-                        owner_name: s.owner_name.clone(),
-                        voice: s.voice.clone(),
-                        effective_voice: eff_voice,
-                        auto_listen: s.auto_listen,
-                        online: false,
-                        live_state: "offline",
-                    })
-                }
+            let row = RemoteStation {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                owner_name: s.owner_name.clone(),
+                voice: s.voice.clone(),
+                effective_voice: eff_voice,
+                auto_listen: s.auto_listen,
+                online: false,
+                live_state: "offline",
             }
+            if primary_term is .Some(pt) {
+                row.online = pt.online
+                row.live_state = live_state_locked(st, s.id)
+                row.terminal_id = .Some(pt.id)
+                row.volume = .Some(pt.volume)
+                row.battery_pct = pt.battery_pct
+                row.charging = pt.charging
+                row.capabilities = pt.capabilities
+                row.sensors = pt.sensors
+            }
+            stations.push(row)
         }
 
         let timer_rows = (try st.db.list_timers(.None)).ok() ?? []

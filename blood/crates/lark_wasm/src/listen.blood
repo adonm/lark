@@ -604,20 +604,29 @@ priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool 
     true
 }
 
+priv fn listen_reply_decode_failed(mut s: State, status: u32) -> bool {
+    s.listen.status = "Listening request failed (HTTP ${status})."
+    true
+}
+
+priv fn listen_reply_ok(
+    mut s: State,
+    status: u32,
+    ok: bool,
+    error: str,
+    message: str,
+) -> bool {
+    if status >= 400u32 || !ok {
+        s.listen.status = listen_err_msg(ListenErrInfo { status, error: error.clone(), message: message.clone() })
+        return false
+    }
+    true
+}
+
 priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     let parsed: Option<ListenPlayReplyView> = decode_reply<ListenPlayReplyView>(reply)
-    let .Some(rep) = parsed else {
-        s.listen.status = "Listening request failed (HTTP ${reply.status})."
-        return true
-    }
-    if reply.status >= 400u32 || !rep.ok {
-        s.listen.status = listen_err_msg(ListenErrInfo {
-            status: reply.status,
-            error: rep.error,
-            message: rep.message,
-        })
-        return true
-    }
+    let .Some(rep) = parsed else { return listen_reply_decode_failed(mut s, reply.status) }
+    if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
     let ListenPlayReplyView {
         browser,
         playback,
@@ -738,18 +747,8 @@ priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> boo
 
 priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool {
     let parsed: Option<ListenRemoveReplyView> = decode_reply<ListenRemoveReplyView>(reply)
-    let .Some(rep) = parsed else {
-        s.listen.status = "Listening request failed (HTTP ${reply.status})."
-        return true
-    }
-    if reply.status >= 400u32 || !rep.ok {
-        s.listen.status = listen_err_msg(ListenErrInfo {
-            status: reply.status,
-            error: rep.error,
-            message: rep.message,
-        })
-        return true
-    }
+    let .Some(rep) = parsed else { return listen_reply_decode_failed(mut s, reply.status) }
+    if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
     if rep.listen_history is .Some(lh) {
         s.listen.history = move lh
         s.listen.history_error = ""

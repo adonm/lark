@@ -77,39 +77,14 @@ priv fn write_household_object(
     router: lark_core.Router,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let snap = router.snapshot()
-    w.begin_object()
-    w.field_str("voice", snap.household.voice)
-    w.field_str("weather_location", snap.household.weather_location)
-    w.field_str("weather_lat", snap.household.weather_lat)
-    w.field_str("weather_lon", snap.household.weather_lon)
-    w.field_i64("dc_account_id", snap.household.dc_account_id)
-    if !snap.household.dc_address.is_empty() {
-        w.field_str("dc_address", snap.household.dc_address)
-    }
-    if snap.household.weather is .Some(wx) {
-        w.field("weather", wx)
-    }
-    w.end_object()
+    lark_core.write_household_json(mut w, snap.household)
 }
 
 priv fn write_station_entry(
     mut w: std.json.Writer,
     s: lark_core.RemoteStation,
 ) {
-    w.begin_object()
-    w.field_str("id", s.id)
-    w.field_str("name", s.name)
-    w.field_str("owner_name", s.owner_name)
-    w.field_str("voice", s.voice)
-    w.field_str("effective_voice", s.effective_voice)
-    w.field_bool("auto_listen", s.auto_listen)
-    w.field_bool("online", s.online)
-    w.field_str("live_state", s.live_state)
-    if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }
-    if s.volume is .Some(v) { w.field_i64("volume", v) }
-    if s.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
-    if s.charging is .Some(c) { w.field_bool("charging", c) }
-    w.end_object()
+    lark_core.write_station_json(mut w, s, false)
 }
 
 priv fn write_station_from_db(
@@ -394,6 +369,29 @@ pub fn handle_ota(config: HttpConfig, req: HttpRequest) -> HttpResponse needs { 
 // ---- Main Admin API router (/api/*) -----------------------------------------
 
 /// Dispatches an authenticated `/api/*` request against `Router`.
+priv fn ok_reply_response(router: lark_core.Router, reply: str) -> HttpResponse {
+    let _ = router.notify()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("reply", reply)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn attach_terminal_to_station(router: lark_core.Router, tid: str, sid: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { HttpError } {
+    let st = match (try router.get_station(sid)) {
+        .Ok(s) => s,
+        .Err(e) => fail map_db_error(e),
+    }
+    if st.is_none() {
+        fail http_error(404u16, "Station not found")
+    }
+    router.attach_terminal(tid, sid)
+}
+
 pub fn handle_admin(
     config: HttpConfig,
     router: lark_core.Router,
@@ -485,30 +483,7 @@ pub fn handle_admin(
                 }
             }
 
-            let eff_loc = loc.clone()
-            let eff_lat = lat.clone()
-            let eff_lon = lon.clone()
-            if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
-                if lark_core.geocode_weather_location(q) is .Some((g_name, g_lat, g_lon)) {
-                    eff_loc = .Some(if !g_name.is_empty() { g_name } else { q.trim() })
-                    eff_lat = .Some(g_lat)
-                    eff_lon = .Some(g_lon)
-                }
-            }
-            let updated = match (try router.patch_household_settings(lark_db.HouseholdPatch {
-                voice: .None,
-                weather_location: eff_loc,
-                weather_lat: eff_lat,
-                weather_lon: eff_lon,
-            })) {
-                .Ok(hh) => hh,
-                .Err(e) => fail map_db_error(e),
-            }
-            if loc.is_some() || lat.is_some() || lon.is_some() {
-                if lark_core.fetch_open_meteo_current(updated.weather_location, updated.weather_lat, updated.weather_lon) is .Some(wx) {
-                    router.set_weather(.Some(wx))
-                }
-            }
+            update_household_weather(router, loc, lat, lon)?
             let w = std.json.Writer.new()
             write_household_object(mut w, router)
             return HttpResponse.json(200u16, w.finish())
@@ -527,13 +502,7 @@ pub fn handle_admin(
                 .Err(e) => fail map_llm_error(e),
             }
         }
-        let _ = router.notify()
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("reply", reply)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        return ok_reply_response(router, reply)
     }
 
     if path == "/api/household/reset" && method == "POST" {
@@ -794,101 +763,15 @@ pub fn handle_admin(
         }
         if method == "POST" {
             let body = parse_json_object(req)?
-            let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "shared").trim()
-            let resolved_scope = normalize_memory_scope(raw_scope, "")
-            let key = json_required_text(body, "key", 128u64, "Key is required")?
-            let .Some(val_v) = body.get_view("value") else {
-                fail http_error(400u16, "value is required")
-            }
-            let val_json = val_v.encode()
-            if val_json.len() > MEMORY_MAX_BYTES {
-                fail http_error(400u16, "value is too large")
-            }
-            let op_raw = (json_optional_text(body, "op", 16u64)? ?? "set").trim()
-            let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
-            if op != "set" && op != "append" && op != "remove" {
-                fail http_error(400u16, "Unknown memory op")
-            }
-            let expected_version = json_optional_i64(body, "expected_version")?
             let updated_by = (json_optional_text(body, "updated_by", 80u64)? ?? "admin").trim()
-            if op == "remove" {
-                let res = match (try router.remove_memory_item(lark_db.MemoryRemove {
-                    scope: resolved_scope,
-                    key,
-                    value_json: val_json,
-                    expected_version,
-                    updated_by,
-                })) {
-                    .Ok(r) => r,
-                    .Err(e) => fail map_db_error(e),
-                }
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
-                w.field_u64("removed", res.removed)
-                if res.row is .Some(row) {
-                    w.key("memory")
-                    write_memory_row_json(mut w, row)
-                }
-                w.end_object()
-                return HttpResponse.json(200u16, w.finish())
-            }
-            let saved = if op == "append" {
-                match (try router.append_memory(lark_db.MemoryAppend {
-                    scope: resolved_scope,
-                    key,
-                    value_json: val_json,
-                    expected_version,
-                    updated_by,
-                    max_bytes: .Some(MEMORY_MAX_BYTES),
-                })) {
-                    .Ok(r) => r,
-                    .Err(e) => fail map_db_error(e),
-                }
-            } else {
-                match (try router.put_memory(lark_db.MemoryPut {
-                    scope: resolved_scope,
-                    key,
-                    value_json: val_json,
-                    expected_version,
-                    updated_by,
-                })) {
-                    .Ok(r) => r,
-                    .Err(e) => fail map_db_error(e),
-                }
-            }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("message", "Note saved.")
-            w.key("memory")
-            write_memory_row_json(mut w, saved)
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return execute_memory_post(router, body, updated_by, false)?
         }
         fail http_error(404u16, "Not found")
     }
 
     if path.starts_with("/api/memories/") && method == "DELETE" {
         let rest_view: view str = path[14u64..path.len()]
-        let rest = rest_view.to_owned()
-        let pair = match (try std.text.split_once(rest, "/")) {
-            .Ok(p) => p,
-            .Err(_) => fail http_error(400u16, "Expected scope and key"),
-        }
-        if pair.before.is_empty() || pair.after.is_empty() {
-            fail http_error(400u16, "Expected scope and key")
-        }
-        let scope_dec = normalize_memory_scope(percent_decode(pair.before)?, "")
-        let key_dec = percent_decode(pair.after)?
-        if key_dec.trim().is_empty() {
-            fail http_error(400u16, "Key is required")
-        }
-        match (try router.delete_memory(scope_dec, key_dec)) {
-            .Ok(_) => (),
-            .Err(e) => fail map_db_error(e),
-        }
+        delete_memory_by_path_tail(router, rest_view.to_owned())?
         return HttpResponse.json(200u16, "{\"ok\":true,\"message\":\"Note deleted.\"}")
     }
 
@@ -1058,13 +941,7 @@ priv fn handle_station_item(
                     .Err(e) => fail map_llm_error(e),
                 }
             }
-            let _ = router.notify()
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("reply", reply)
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
+            return ok_reply_response(router, reply)
         }
         fail http_error(404u16, "Not found")
     }
@@ -1146,14 +1023,7 @@ priv fn handle_terminal_item(
         let tid = percent_decode(tid_raw.to_owned())?
         let body = parse_json_object(req)?
         let sid = validate_station_id(json_text(body, "station_id", 64u64)?)?
-        let st = match (try router.get_station(sid)) {
-            .Ok(s) => s,
-            .Err(e) => fail map_db_error(e),
-        }
-        if st.is_none() {
-            fail http_error(404u16, "Station not found")
-        }
-        router.attach_terminal(tid, sid)
+        attach_terminal_to_station(router, tid, sid)?
         return HttpResponse.json(200u16, terminal_entry_json(router, tid))
     }
 
@@ -1270,14 +1140,7 @@ priv fn handle_terminal_item(
             }
             if json_optional_text(body, "station_id", 64u64)? is .Some(raw_sid) {
                 let sid = validate_station_id(raw_sid)?
-                let st = match (try router.get_station(sid)) {
-                    .Ok(s) => s,
-                    .Err(e) => fail map_db_error(e),
-                }
-                if st.is_none() {
-                    fail http_error(404u16, "Station not found")
-                }
-                router.attach_terminal(tid, sid)
+                attach_terminal_to_station(router, tid, sid)?
             }
             return HttpResponse.json(200u16, terminal_entry_json(router, tid, vol_opt))
         }

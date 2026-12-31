@@ -104,23 +104,13 @@ pub fn usage_text() -> str {
 
 // ---- Environment & file helpers ---------------------------------------------
 
-priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => {
-            let t = v.trim()
-            if t.is_empty() { .None } else { .Some(t) }
-        }
-        .None => .None,
-    }
-}
-
 priv fn parse_bool_str(v: str) -> bool {
     let low = std.text.ascii_lower_str(v.trim())
     low == "1" || low == "true" || low == "yes" || low == "on"
 }
 
 priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
-    let .Some(v) = env_non_empty(name) else { return false }
+    let .Some(v) = lark_llm.non_empty_env(name) else { return false }
     parse_bool_str(v)
 }
 
@@ -144,7 +134,7 @@ priv fn parse_port_str(raw: str, flag_name: str) -> u16 fails { ConfigError } {
 }
 
 priv fn env_port(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
-    let .Some(raw) = env_non_empty(name) else { return fallback }
+    let .Some(raw) = lark_llm.non_empty_env(name) else { return fallback }
     (try parse_port_str(raw, name)).ok() ?? fallback
 }
 
@@ -185,10 +175,10 @@ pub fn parse_env_file_value(content: str, key: str) -> Option<str> {
 }
 
 priv fn read_lark_env_value(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let config_dir: str = match env_non_empty("XDG_CONFIG_HOME") {
+    let config_dir: str = match lark_llm.non_empty_env("XDG_CONFIG_HOME") {
         .Some(v) => v,
         .None => {
-            let .Some(home) = env_non_empty("HOME") else { return .None }
+            let .Some(home) = lark_llm.non_empty_env("HOME") else { return .None }
             std.path.join(home, ".config")
         }
     }
@@ -213,20 +203,20 @@ priv fn resolve_abs_dir(raw: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn resolve_repo_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    if env_non_empty("LARK_REPO_DIR") is .Some(d) {
+    if lark_llm.non_empty_env("LARK_REPO_DIR") is .Some(d) {
         return resolve_abs_dir(d)
     }
-    if env_non_empty("LARK_DIRECTORY") is .Some(d) {
+    if lark_llm.non_empty_env("LARK_DIRECTORY") is .Some(d) {
         return resolve_abs_dir(d)
     }
     resolve_abs_dir(".")
 }
 
 priv fn resolve_default_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    if env_non_empty("LARK_DATA_DIR") is .Some(d) {
+    if lark_llm.non_empty_env("LARK_DATA_DIR") is .Some(d) {
         return resolve_abs_dir(d)
     }
-    if env_non_empty("HOME") is .Some(home) {
+    if lark_llm.non_empty_env("HOME") is .Some(home) {
         let base = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "lark")
         return resolve_abs_dir(base)
     }
@@ -250,7 +240,7 @@ priv fn generate_random_hex_token() -> str needs { std.sys.Random } fails { Conf
 pub fn load_or_create_admin_token(data_dir: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { ConfigError } {
-    if env_non_empty("LARK_TOKEN") is .Some(tok) {
+    if lark_llm.non_empty_env("LARK_TOKEN") is .Some(tok) {
         return tok
     }
     let token_path = std.path.join(data_dir, "token")
@@ -277,7 +267,7 @@ pub fn load_or_create_admin_token(data_dir: str) -> str
 /// 3. `$XDG_CONFIG_HOME/lark/lark.env` (`LARK_DEVICE_TOKEN=...`)
 /// 4. `admin_token` (matching `brain/src/main.ts`)
 pub fn load_device_token(data_dir: str, admin_token: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if env_non_empty("LARK_DEVICE_TOKEN") is .Some(tok) {
+    if lark_llm.non_empty_env("LARK_DEVICE_TOKEN") is .Some(tok) {
         return tok
     }
     let dev_path = std.path.join(data_dir, "device-token")
@@ -294,14 +284,14 @@ priv fn resolve_opentunnel_bin(data_dir: str) -> Option<str> needs { std.sys.Env
     if env_bool("LARK_DISABLE_TUNNELS") {
         return .None
     }
-    if env_non_empty("LARK_OPENTUNNEL_BIN") is .Some(explicit) {
+    if lark_llm.non_empty_env("LARK_OPENTUNNEL_BIN") is .Some(explicit) {
         return .Some(explicit)
     }
     let in_data = std.path.join(std.path.join(data_dir, "bin"), "opentunnel")
     if path_exists(in_data) {
         return .Some(in_data)
     }
-    if env_non_empty("HOME") is .Some(home) {
+    if lark_llm.non_empty_env("HOME") is .Some(home) {
         let local_ot = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "opentunnel")
         if path_exists(local_ot) {
             return .Some(local_ot)
@@ -440,11 +430,11 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
 
     let db_path = match flags.db_path {
         .Some(p) => p.clone(),
-        .None => env_non_empty("LARK_DB_PATH") ?? std.path.join(data_dir, "lark.db"),
+        .None => lark_llm.non_empty_env("LARK_DB_PATH") ?? std.path.join(data_dir, "lark.db"),
     }
-    let agent_file = env_non_empty("LARK_AGENT_FILE")
+    let agent_file = lark_llm.non_empty_env("LARK_AGENT_FILE")
         ?? std.path.join(std.path.join(repo_dir, "agents"), "lark.md")
-    let stt_models_dir = env_non_empty("LARK_STT_MODELS_DIR")
+    let stt_models_dir = lark_llm.non_empty_env("LARK_STT_MODELS_DIR")
         ?? std.path.join(data_dir, "stt-models")
 
     let admin_token = load_or_create_admin_token(data_dir)?
@@ -452,14 +442,14 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
 
     let host = match flags.host {
         .Some(h) => h.clone(),
-        .None => env_non_empty("LARK_HOST") ?? DEFAULT_HTTP_HOST,
+        .None => lark_llm.non_empty_env("LARK_HOST") ?? DEFAULT_HTTP_HOST,
     }
     let port = flags.port ?? env_port("LARK_PORT", DEFAULT_HTTP_PORT)
     let edge_host = match flags.edge_host {
         .Some(eh) => eh.clone(),
-        .None => env_non_empty("LARK_EDGE_HOST") ?? DEFAULT_EDGE_HOST,
+        .None => lark_llm.non_empty_env("LARK_EDGE_HOST") ?? DEFAULT_EDGE_HOST,
     }
-    let default_edge_port = if env_non_empty("LARK_DEVICE_PORT").is_some() {
+    let default_edge_port = if lark_llm.non_empty_env("LARK_DEVICE_PORT").is_some() {
         env_port("LARK_DEVICE_PORT", DEFAULT_EDGE_PORT)
     } else {
         env_port("LARK_EDGE_PORT", DEFAULT_EDGE_PORT)
@@ -467,17 +457,17 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     let edge_port = flags.edge_port ?? default_edge_port
     let media_proxy_port = env_port("LARK_MEDIA_PROXY_PORT", DEFAULT_MEDIA_PROXY_PORT)
 
-    let relay = env_non_empty("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
+    let relay = lark_llm.non_empty_env("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
     let skip_speech = flags.skip_speech ?? (env_bool("LARK_SKIP_SPEECH") || env_bool("LARK_DISABLE_SPEECH"))
     let skip_dc = flags.skip_dc ?? (env_bool("LARK_SKIP_DC") || env_bool("LARK_DISABLE_DC"))
-    let debug_audio_ring = match env_non_empty("LARK_DEBUG_AUDIO_RING") {
+    let debug_audio_ring = match lark_llm.non_empty_env("LARK_DEBUG_AUDIO_RING") {
         .Some(v) => parse_bool_str(v),
         .None => lark_env_bool("LARK_DEBUG_AUDIO_RING"),
     }
-    let otel_endpoint = env_non_empty("OTEL_EXPORTER_OTLP_ENDPOINT")
-        ?? env_non_empty("LARK_OTEL_ENDPOINT")
+    let otel_endpoint = lark_llm.non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT")
+        ?? lark_llm.non_empty_env("LARK_OTEL_ENDPOINT")
         ?? ""
-    let auto_ota = match env_non_empty("LARK_AUTO_OTA") {
+    let auto_ota = match lark_llm.non_empty_env("LARK_AUTO_OTA") {
         .Some(v) => parse_bool_str(v),
         .None => true,
     }
@@ -485,7 +475,7 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     RuntimeConfig {
         repo_dir,
         data_dir: data_dir.clone(),
-        audiobook_dir: match env_non_empty("LARK_AUDIOBOOK_DIR") {
+        audiobook_dir: match lark_llm.non_empty_env("LARK_AUDIOBOOK_DIR") {
             .Some(d) => resolve_abs_dir(d),
             .None => resolve_abs_dir(std.path.join(data_dir, "audiobooks")),
         },
@@ -501,12 +491,12 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         media_proxy_port,
         relay,
         opentunnel_bin: resolve_opentunnel_bin(data_dir),
-        model_primary: env_non_empty("LARK_MODEL_PRIMARY"),
-        model_fallback: env_non_empty("LARK_MODEL_FALLBACK"),
-        model_deep: env_non_empty("LARK_MODEL_DEEP"),
-        llm_base_url: env_non_empty("LARK_LLM_BASE_URL"),
-        llm_model: env_non_empty("LARK_LLM_MODEL"),
-        weather_location: match env_non_empty("LARK_WEATHER_LOCATION") {
+        model_primary: lark_llm.non_empty_env("LARK_MODEL_PRIMARY"),
+        model_fallback: lark_llm.non_empty_env("LARK_MODEL_FALLBACK"),
+        model_deep: lark_llm.non_empty_env("LARK_MODEL_DEEP"),
+        llm_base_url: lark_llm.non_empty_env("LARK_LLM_BASE_URL"),
+        llm_model: lark_llm.non_empty_env("LARK_LLM_MODEL"),
+        weather_location: match lark_llm.non_empty_env("LARK_WEATHER_LOCATION") {
             .Some(v) => .Some(v),
             .None => read_lark_env_value("LARK_WEATHER_LOCATION"),
         },

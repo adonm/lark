@@ -135,15 +135,7 @@ pub fn Edge.release(move edge: Edge) {
     release_stt_slot(move stt)
     release_phonon_slot(move tts_phonon)
     Shared.release_mutex(move tts_synthetic)
-    Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
-    }
-    Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
-    }
-    Shared.release_mutex(move reg)
-    Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
-    Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+    release_edge_shared_handles(move reg, move silero, move smart_turn, move wakers, move cancels)
     std.tasks.CancelSource.close(move cancel_src)
     Shared.release(move stream_ids)
 }
@@ -363,17 +355,76 @@ pub fn Edge.rec_cancel(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
 
 /// Starts a TTS playback stream on `terminal_id` (`TTS_OP_START`), allocating a monotonic
 /// `stream_id` if `0` is passed. Returns the active `stream_id`.
+priv fn take_terminal_locked(mut r: ServerRegistry, terminal_id: str) -> Result<TerminalState, EdgeError> {
+    if r.closed {
+        return .Err(.Closed)
+    }
+    let .Some(st) = r.terminals.remove(terminal_id) else {
+        return .Err(.NotFound { id: terminal_id.clone() })
+    }
+    .Ok(move st)
+}
+
+priv fn active_stream_info(
+    reg: view Shared<Mutex<ServerRegistry>>,
+    terminal_id: str,
+    stream_id: u32,
+) -> (str, bool) fails { EdgeError } {
+    let info_res: Result<(str, bool), EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.get_view(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if stream_id != 0 && st.active_stream_id != stream_id {
+            return .Err(.Cancelled)
+        }
+        .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
+    }
+    unwrap_edge(move info_res)?
+}
+
+priv struct SpeakMeter {
+    pub pcm: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub frames: u64 = 0u64
+    pub last_ns: u64 = 0u64
+}
+
+priv fn SpeakMeter.push_frame(
+    mut meter: SpeakMeter,
+    frame: [u8],
+    sink: view std.sync.Sink<EdgeEvent>,
+    terminal_id: str,
+) needs { std.sys.Clock } {
+    meter.pcm.push_bytes(frame)
+    meter.frames += 1u64
+    if meter.frames >= 2u64 {
+        let now_ns = std.sys.Clock.now()
+        if meter.last_ns == 0u64 || now_ns.saturating_sub(meter.last_ns) >= 120_000_000u64 {
+            meter.last_ns = now_ns
+            let bars = pcm16_audio_bars(meter.pcm.view_of())
+            emit_event(sink, .AudioLevel {
+                terminal_id: terminal_id.clone(),
+                speaking: true,
+                bars: move bars,
+                voiced: true,
+            })
+        }
+        meter.pcm.clear()
+        meter.frames = 0u64
+    }
+}
+
 pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str) -> u32 fails { EdgeError } {
     let sid = if stream_id == 0 { edge.next_stream_id() } else { stream_id }
     let cancel_handle = install_playback_cancel(edge.cancels, terminal_id, sid)
     std.tasks.CancelSource.close(move cancel_handle)
 
     let res: Result<u64, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        let .Some(st) = r.terminals.remove(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
+        let st = match take_terminal_locked(mut r, terminal_id) {
+            .Ok(st) => move st
+            .Err(e) => return .Err(e)
         }
         st.active_stream_id = sid
         st.active_voice = if voice.trim().is_empty() { lark_dsp.DEFAULT_VOICE } else { voice.trim() }
@@ -487,19 +538,7 @@ pub fn Edge.speak_pcm_paced(
     if pcm16.is_empty() {
         return 0u64
     }
-    let info_res: Result<bool, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        let .Some(st) = r.terminals.get_view(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
-        }
-        if stream_id != 0 && st.active_stream_id != stream_id {
-            return .Err(.Cancelled)
-        }
-        .Ok(st.info.capabilities.local_anim)
-    }
-    let local_anim = unwrap_edge(move info_res)?
+    let (_, local_anim) = active_stream_info(edge.reg, terminal_id, stream_id)?
 
     let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
     let .Some(cancel_src) = cancel_opt else {
@@ -510,9 +549,7 @@ pub fn Edge.speak_pcm_paced(
 
     let sent_bytes: u64 = 0u64
     let off: u64 = 0u64
-    let meter_frames: u64 = 0u64
-    let meter_pcm = std.bytes.Bytes.new()
-    let last_meter_ns: u64 = 0u64
+    let meter = SpeakMeter {}
 
     while off < pcm16.len() {
         let end = if off + TTS_WIRE_CHUNK_BYTES > pcm16.len() { pcm16.len() } else { off + TTS_WIRE_CHUNK_BYTES }
@@ -524,23 +561,7 @@ pub fn Edge.speak_pcm_paced(
             fail .Cancelled
         }
         if !local_anim {
-            meter_pcm.push_bytes(frame)
-            meter_frames += 1u64
-            if meter_frames >= 2u64 {
-                let now_ns = std.sys.Clock.now()
-                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
-                    last_meter_ns = now_ns
-                    let bars = pcm16_audio_bars(meter_pcm.view_of())
-                    emit_event(edge.event_sink, .AudioLevel {
-                        terminal_id: terminal_id.clone(),
-                        speaking: true,
-                        bars: move bars,
-                        voiced: true,
-                    })
-                }
-                meter_pcm.clear()
-                meter_frames = 0u64
-            }
+            meter.push_frame(frame, edge.event_sink, terminal_id)
         }
         sent_bytes += frame.len()
         off = end
@@ -562,19 +583,7 @@ pub fn Edge.speak_chunk_paced(
     if !has_speakable_text(text.trim()) {
         return 0
     }
-    let info_res: Result<(str, bool), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        let .Some(st) = r.terminals.get_view(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
-        }
-        if stream_id != 0 && st.active_stream_id != stream_id {
-            return .Err(.Cancelled)
-        }
-        .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
-    }
-    let (voice_id, local_anim) = unwrap_edge(move info_res)?
+    let (voice_id, local_anim) = active_stream_info(edge.reg, terminal_id, stream_id)?
 
     let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
     let .Some(cancel_src) = cancel_opt else {
@@ -585,9 +594,7 @@ pub fn Edge.speak_chunk_paced(
 
     let pending = std.bytes.Bytes.new()
     let sent_bytes: u64 = 0
-    let meter_frames: u64 = 0
-    let meter_pcm = std.bytes.Bytes.new()
-    let last_meter_ns: u64 = 0u64
+    let meter = SpeakMeter {}
 
     let _ = stream_tts_with_backend(
         edge.tts_phonon,
@@ -606,23 +613,7 @@ pub fn Edge.speak_chunk_paced(
                 return false
             }
             if !local_anim {
-                meter_pcm.push_bytes(frame)
-                meter_frames += 1
-                if meter_frames >= 2u64 {
-                    let now_ns = std.sys.Clock.now()
-                    if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
-                        last_meter_ns = now_ns
-                        let bars = pcm16_audio_bars(meter_pcm.view_of())
-                        emit_event(edge.event_sink, .AudioLevel {
-                            terminal_id: terminal_id.clone(),
-                            speaking: true,
-                            bars: move bars,
-                            voiced: true,
-                        })
-                    }
-                    meter_pcm.clear()
-                    meter_frames = 0
-                }
+                meter.push_frame(frame, edge.event_sink, terminal_id)
             }
             pending.consume(TTS_WIRE_CHUNK_BYTES)
             sent_bytes += TTS_WIRE_CHUNK_BYTES
@@ -702,11 +693,9 @@ pub fn Edge.play_pcm(
     defer std.tasks.CancelSource.close(move cancel_src)
 
     let mark_res: Result<(), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        let .Some(st) = r.terminals.remove(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
+        let st = match take_terminal_locked(mut r, terminal_id) {
+            .Ok(st) => move st
+            .Err(e) => return .Err(e)
         }
         st.active_stream_id = sid
         r.terminals.insert(terminal_id.clone(), move st)

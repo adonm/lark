@@ -101,14 +101,7 @@ priv fn run_patch_tool(
     let obj = expect_json_object(args_json, "patch")?
     check_only_keys(obj, PATCH_KEYS, "patch")?
 
-    let sid_opt = opt_str_field(obj, "station_id", "patch", 0u64, 64u64)?
-    let station_id = match sid_opt {
-        .Some(v) => std.text.lower(v),
-        .None => match ctx.station_id {
-            .Some(v) => std.text.lower(v),
-            .None => lark_db.HOUSEHOLD_SCOPE,
-        },
-    }
+    let station_id = resolve_tool_station_id(obj, ctx, "patch")?
 
     let has_station = obj.get_view("station").is_some()
     let has_hh = obj.get_view("household").is_some()

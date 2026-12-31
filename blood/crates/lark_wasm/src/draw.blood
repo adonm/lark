@@ -965,7 +965,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                             v.input { v =>
                                                 v.type_attr("checkbox")
                                                 v.class("check-native")
-                                                v.aria_label("Import ${it.title}")
+                                                v.aria_label("Import ${it.ev.title}")
                                                 v.checked_prop(it.keep)
                                                 v.on_change(.PreviewKeep(row_idx))
                                             }
@@ -973,16 +973,16 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                         v.td { v =>
                                             v.input { v =>
                                                 v.type_attr("date")
-                                                v.aria_label("Date for ${it.title}")
-                                                v.prop_str("value", it.start_date.clone())
+                                                v.aria_label("Date for ${it.ev.title}")
+                                                v.prop_str("value", it.ev.start_date.clone())
                                                 v.on_input(.PreviewDate(row_idx))
                                             }
                                         }
                                         v.td { v =>
                                             v.input { v =>
                                                 v.type_attr("time")
-                                                v.aria_label("Time for ${it.title}")
-                                                v.prop_str("value", it.start_time.clone())
+                                                v.aria_label("Time for ${it.ev.title}")
+                                                v.prop_str("value", it.ev.start_time.clone())
                                                 v.on_input(.PreviewTime(row_idx))
                                             }
                                         }
@@ -990,13 +990,13 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                             v.input { v =>
                                                 v.type_attr("text")
                                                 v.aria_label("Title for row ${row_idx + 1u32}")
-                                                v.prop_str("value", it.title.clone())
+                                                v.prop_str("value", it.ev.title.clone())
                                                 v.on_input(.PreviewTitle(row_idx))
                                             }
                                         }
                                         v.td { v =>
                                             v.select { v =>
-                                                v.aria_label("Repeat for ${it.title}")
+                                                v.aria_label("Repeat for ${it.ev.title}")
                                                 v.on_change(.PreviewRecur(row_idx))
                                                 let opts: [(str, str); 7] = [
                                                     ("", "None"),
@@ -1010,7 +1010,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                                 for (val, lbl) in opts {
                                                     v.option { v =>
                                                         v.attr("value", val.clone())
-                                                        v.prop_bool("selected", it.r#recur == val)
+                                                        v.prop_bool("selected", it.ev.r#recur == val)
                                                         v.text(lbl)
                                                     }
                                                 }
@@ -1019,13 +1019,13 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                         v.td { v =>
                                             v.input { v =>
                                                 v.type_attr("text")
-                                                v.aria_label("Who for ${it.title}")
-                                                v.prop_str("value", it.who.clone())
+                                                v.aria_label("Who for ${it.ev.title}")
+                                                v.prop_str("value", it.ev.who.clone())
                                                 v.on_input(.PreviewWho(row_idx))
                                             }
                                         }
                                         v.td { v =>
-                                            v.text(if it.duplicate { "Duplicate" } else { "New" })
+                                            v.text(if it.ev.duplicate { "Duplicate" } else { "New" })
                                         }
                                     }
                                 }

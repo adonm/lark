@@ -224,6 +224,7 @@ pub struct DebridSourceInput {
 /// Input payload for creating or updating a cast target.
 @derive(Eq, Show)
 pub struct CastTargetInput {
+    // bandage-ignore-next-line code-duplication -- CastTargetInput is the public secret-free upsert DTO mirroring CastTargetRecord's editable fields
     pub id: str = ""
     pub name: str = ""
     pub protocol: str = "dlna"

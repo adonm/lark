@@ -24,7 +24,7 @@ test "fixture: envelope + tap wire bytes" {
     assert got[0].msg_type == MSG_TAP
     assert got[0].seq == 0x1234
     assert got[0].payload == want_tap
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 }
 
 test "fixture: hello wire bytes" {
@@ -205,11 +205,14 @@ test "round-trip: clamping, absent sentinels, and tts_pcm" {
     }
     assert decode_telemetry(encode_telemetry(neg_t).view_of())? == neg_t
 
-    // TTS PCM (raw bytes, including empty and odd-length chunks)
-    let empty_tts = TtsPcmMsg { pcm: [] }
-    assert decode_tts_pcm(encode_tts_pcm(empty_tts).view_of()) == empty_tts
-    let odd_tts = TtsPcmMsg { pcm: [0x11, 0x22, 0x33] }
-    assert decode_tts_pcm(encode_tts_pcm(odd_tts).view_of()) == odd_tts
+    // TTS PCM zero-alloc frame encoding (empty and odd-length chunks)
+    let tts_buf = std.bytes.Bytes.with_capacity(64u64)
+    let empty_pcm: Vec<u8> = []
+    encode_tts_pcm_frame_into(1u16, empty_pcm.view_of(), mut tts_buf)?
+    assert tts_buf.len() == PROTO_HDR_LEN
+    let odd_pcm: Vec<u8> = [0x11, 0x22, 0x33]
+    encode_tts_pcm_frame_into(2u16, odd_pcm.view_of(), mut tts_buf)?
+    assert tts_buf.len() == PROTO_HDR_LEN + 3u64
 
     // RecEnd false and TtsAck false
     let re_false = RecEndMsg { session: 0xffff, cancelled: false }
@@ -309,45 +312,45 @@ test "envelope decoder: incremental buffered_len, empty chunks, clear, and error
     assert env.len() == 14
 
     let dec = EnvelopeDecoder.new()
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 
     // Empty chunk keeps state empty
     let empty: Vec<u8> = []
     assert dec.push(empty.view_of())?.len() == 0
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 
     // Partial header (3 bytes)
     assert dec.push(env.view_of()[0..3])?.len() == 0
-    assert dec.buffered_len() == 3
+    assert dec.buf.len() == 3
 
     // Complete header (8 bytes total), still missing 6 payload bytes
     assert dec.push(env.view_of()[3..8])?.len() == 0
-    assert dec.buffered_len() == 8
+    assert dec.buf.len() == 8
 
     // Partial payload (11 bytes total)
     assert dec.push(env.view_of()[8..11])?.len() == 0
-    assert dec.buffered_len() == 11
+    assert dec.buf.len() == 11
 
     // Final 3 bytes complete the envelope
     let done = dec.push(env.view_of()[11..14])?
     assert done.len() == 1
     assert done[0] == WireEnvelope { msg_type: MSG_TAP, seq: 0x1234, payload }
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 
     // Partial bytes followed by clear() resets cleanly
     assert dec.push(env.view_of()[0..5])?.len() == 0
-    assert dec.buffered_len() == 5
+    assert dec.buf.len() == 5
     dec.clear()
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 
     // Coalesced valid frame + trailing bad magic consumes the valid frame before failing
     let bad_stream = std.bytes.Bytes.with_capacity(env.len() + 1)
     bad_stream.push_bytes(env.view_of())
     bad_stream.push_byte(0x99)
     assert (try dec.push(bad_stream.view_of())) == .Err(.BadMagic { byte: 0x99 })
-    assert dec.buffered_len() == 1
+    assert dec.buf.len() == 1
     dec.clear()
-    assert dec.buffered_len() == 0
+    assert dec.buf.len() == 0
 }
 
 test "errors: truncated payloads and invalid utf8" {
@@ -417,7 +420,7 @@ test "property: random chunk splits across concatenated envelopes match single-s
         let single_dec = EnvelopeDecoder.new()
         let single = single_dec.push(wire)?
         assert single == expected
-        assert single_dec.buffered_len() == 0
+        assert single_dec.buf.len() == 0
 
         // Random chunk splits (including 0-byte and 1-byte chunks)
         let split_dec = EnvelopeDecoder.new()
@@ -432,7 +435,7 @@ test "property: random chunk splits across concatenated envelopes match single-s
             off += step
         }
         assert streamed == expected
-        assert split_dec.buffered_len() == 0
+        assert split_dec.buf.len() == 0
 
         // Strict 1-byte-at-a-time streaming decode
         let byte_dec = EnvelopeDecoder.new()
@@ -442,7 +445,7 @@ test "property: random chunk splits across concatenated envelopes match single-s
             byte_streamed.append_move(move batch)
         }
         assert byte_streamed == expected
-        assert byte_dec.buffered_len() == 0
+        assert byte_dec.buf.len() == 0
     }
 }
 
@@ -512,8 +515,12 @@ test "property: every message struct round-trips over random inputs" (seed: u64)
         let tc = TtsCtrlMsg { op: t.draw<u8>(), audio_id: t.draw<u32>() }
         assert decode_tts_ctrl(encode_tts_ctrl(tc).view_of())? == tc
 
-        let tts_pcm = TtsPcmMsg { pcm: t.bytes(128) }
-        assert decode_tts_pcm(encode_tts_pcm(tts_pcm).view_of()) == tts_pcm
+        let tts_pcm = t.bytes(128)
+        let tts_fbuf = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + tts_pcm.len())
+        encode_tts_pcm_frame_into(7u16, tts_pcm.view_of(), mut tts_fbuf)?
+        let tts_fdec = EnvelopeDecoder.new()
+        let tts_frames = tts_fdec.push(tts_fbuf.view_of())?
+        assert tts_frames.len() == 1u64 && tts_frames[0].msg_type == MSG_TTS_PCM && tts_frames[0].payload == tts_pcm
 
         let chime = ChimeMsg { kind: t.draw<u8>() }
         assert decode_chime(encode_chime(chime).view_of())? == chime
@@ -580,25 +587,19 @@ test "hot-path fixed-size wire decoders perform zero heap allocations" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hot_path_frame_pcm_chunks(
+priv fn hot_path_frame_tts_pcm_chunk(
     pcm: [u8],
-    mut rec_buf: std.bytes.Bytes,
     mut tts_buf: std.bytes.Bytes,
-) -> (u64, u64) fails { ProtoError } {
-    encode_rec_pcm_frame_into(11u16, 3u16, pcm, mut rec_buf)?
+) -> u64 fails { ProtoError } {
     encode_tts_pcm_frame_into(12u16, pcm, mut tts_buf)?
-    (rec_buf.len(), tts_buf.len())
+    tts_buf.len()
 }
 
-test "hot-path REC_PCM and TTS_PCM chunk framing performs zero heap allocations" {
-    let pcm: Vec<u8> = Vec.filled(640u64, 0x5au8)
-    let rec_buf = std.bytes.Bytes.with_capacity(1024u64)
+test "hot-path TTS_PCM chunk framing performs zero heap allocations" {
+    let pcm: Vec<u8> = Vec.filled(REC_PCM_BYTES, 0x5au8)
     let tts_buf = std.bytes.Bytes.with_capacity(1024u64)
-    let (rec_len, tts_len) = hot_path_frame_pcm_chunks(pcm.view_of(), mut rec_buf, mut tts_buf)?
-    assert rec_len == PROTO_HDR_LEN + 2u64 + 640u64
-    assert tts_len == PROTO_HDR_LEN + 640u64
-    let expected_rec = encode_envelope(MSG_REC_PCM, 11u16, encode_rec_pcm(RecPcmMsg { session: 3u16, pcm: pcm.clone() }).view_of())?
-    let expected_tts = encode_envelope(MSG_TTS_PCM, 12u16, encode_tts_pcm(TtsPcmMsg { pcm }).view_of())?
-    assert rec_buf.view_of().eq(expected_rec.view_of())
+    let tts_len = hot_path_frame_tts_pcm_chunk(pcm.view_of(), mut tts_buf)?
+    assert tts_len == PROTO_HDR_LEN + REC_PCM_BYTES
+    let expected_tts = encode_envelope(MSG_TTS_PCM, 12u16, pcm.view_of())?
     assert tts_buf.view_of().eq(expected_tts.view_of())
 }

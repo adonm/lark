@@ -208,8 +208,6 @@ test "sessions, meta, and timers round trip" {
             context_after_ms: 999i64,
         }
         assert db.get_session(HOUSEHOLD_SCOPE)? == .Some(want.clone())
-        assert db.get_session_by_session_id("ses_123")? == .Some(want)
-        assert db.list_sessions()?.len() == 1u64
         db.delete_session(HOUSEHOLD_SCOPE)?
         assert db.get_session(HOUSEHOLD_SCOPE)? is .None
 
@@ -255,7 +253,7 @@ test "sessions, meta, and timers round trip" {
             id: "tm3", station_id: "office", label: "B", say: "B", chime: "c",
             created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:02:00Z",
         })?
-        db.delete_all_timers(.Some("kitchen"))?
+        db.delete_timer("tm2")?
         assert db.count_timers(.None)? == 1i64
         db.delete_timer("tm3")?
         assert db.count_timers(.None)? == 0i64
@@ -354,7 +352,7 @@ test "messages unify household history across stations and isolate remote peers"
         assert only_office.messages.len() == 3u64
 
         // Remote peer isolation across household history
-        db.delete_messages(.None)?
+        let _ = db_exec(mut db, "DELETE FROM messages")?
         db.append_message(Message { id: "room1", station_id: "kitchen", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 })?
         db.append_message(Message { id: "room2", station_id: "kitchen", role: "assistant", sender: "Lark", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 })?
         db.append_message(Message { id: "virt1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "virtual timer", source: "voice", channel: "remote", ts_ms: 3001i64 })?

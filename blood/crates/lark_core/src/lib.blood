@@ -57,24 +57,9 @@ priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000i64
 }
 
-priv fn pad2_u64(n: u64) -> str {
-    let s: str = ""
-    if n < 10u64 { s.push("0") }
-    std.text.push_u64(mut s, n)
-    s
-}
+priv fn pad2_u64(n: u64) -> str { lark_llm.pad2_u64(n) }
 
-priv fn pad4_i32(y: i32) -> str {
-    let neg = y < 0i32
-    let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
-    let s: str = ""
-    if neg { s.push("-") }
-    if mag < 1000u64 { s.push("0") }
-    if mag < 100u64 { s.push("0") }
-    if mag < 10u64 { s.push("0") }
-    std.text.push_u64(mut s, mag)
-    s
-}
+priv fn pad4_i32(y: i32) -> str { lark_llm.pad4_i32(y) }
 
 /// Resolves the active local `time.TimeZone` and human-readable zone name.
 pub fn resolve_local_timezone(
@@ -82,42 +67,7 @@ pub fn resolve_local_timezone(
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
 ) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
-    if tz_offset_secs is .Some(off) {
-        let label = match tz_name {
-            .Some(n) if !n.trim().is_empty() => n.trim(),
-            _ => "local",
-        }
-        return (time.TimeZone.fixed(off, label), label)
-    }
-    if tz_name is .Some(name) {
-        let trimmed = name.trim()
-        if !trimmed.is_empty() && time.is_valid_zone_name(trimmed) {
-            if (try time.load_system(trimmed)).ok() is .Some(tz) {
-                return (tz, trimmed)
-            }
-        }
-    }
-    let etc_tz: Option<time.TimeZone> = try {
-        let bytes = std.sys.Fs.read("/etc/localtime")?
-        .Some(time.TimeZone.parse(bytes.view_of())?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        time.TzError { .. } => .None,
-    }
-    if etc_tz is .Some(tz) {
-        let info = tz.offset_at_timestamp(ts)
-        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
-        return (tz, label)
-    }
-    let off_opt: Option<i64> = try {
-        .Some(std.sys.Clock.zone_offset(ts)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if off_opt is .Some(off) {
-        return (time.TimeZone.fixed(off.to_i32(), "local"), "local")
-    }
-    (time.TimeZone.utc(), "UTC")
+    lark_llm.resolve_local_timezone(ts, tz_offset_secs, tz_name)
 }
 
 /// Formats an epoch millisecond timestamp as RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ` or fractional).

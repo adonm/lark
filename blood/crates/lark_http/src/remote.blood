@@ -305,13 +305,7 @@ priv fn serve_embedded_asset(
     if req.header("if-none-match") is .Some(inm) {
         let trimmed = inm.trim()
         if trimmed == etag || trimmed == tag || trimmed == "W/${etag}" {
-            return HttpResponse.empty(304u16, [
-                HttpHeader { name: "ETag", value: etag },
-                HttpHeader { name: "Cache-Control", value: cache_ctrl },
-                HttpHeader { name: "Vary", value: "Accept-Encoding" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-            ])
+            return HttpResponse.empty(304u16, remote_asset_headers(etag, cache_ctrl))
         }
     }
     let want_gz = accepts_gzip(req)
@@ -331,17 +325,21 @@ priv fn serve_embedded_asset(
     let .Some((body, is_gz)) = move payload else {
         fail http_error(404u16, "Remote asset not installed")
     }
-    let hdrs: Vec<HttpHeader> = [
-        HttpHeader { name: "ETag", value: etag },
-        HttpHeader { name: "Cache-Control", value: cache_ctrl },
-        HttpHeader { name: "Vary", value: "Accept-Encoding" },
-        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-    ]
+    let hdrs = remote_asset_headers(etag, cache_ctrl)
     if is_gz {
         hdrs.push(HttpHeader { name: "Content-Encoding", value: "gzip" })
     }
     HttpResponse.bytes(200u16, ct, move body, move hdrs)
+}
+
+priv fn remote_asset_headers(etag: str, cache_ctrl: str) -> Vec<HttpHeader> {
+    [
+        HttpHeader { name: "ETag", value: etag.clone() },
+        HttpHeader { name: "Cache-Control", value: cache_ctrl.clone() },
+        HttpHeader { name: "Vary", value: "Accept-Encoding" },
+        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ]
 }
 
 priv fn serve_pwa(
@@ -722,29 +720,7 @@ priv fn handle_remote_api_mutation(
         let loc = json_optional_text(body, "weather_location", 120u64)?
         let lat = json_optional_text(body, "weather_lat", 32u64)?
         let lon = json_optional_text(body, "weather_lon", 32u64)?
-        let eff_loc = loc.clone()
-        let eff_lat = lat.clone()
-        let eff_lon = lon.clone()
-        if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
-            if lark_core.geocode_weather_location(q) is .Some((gn, glat, glon)) {
-                eff_loc = .Some(if !gn.is_empty() { gn } else { q.trim() })
-                eff_lat = .Some(glat)
-                eff_lon = .Some(glon)
-            }
-        }
-        let updated = match (try router.patch_household_settings(lark_db.HouseholdPatch {
-            weather_location: eff_loc,
-            weather_lat: eff_lat,
-            weather_lon: eff_lon,
-        })) {
-            .Ok(hh) => hh,
-            .Err(e) => fail map_db_error(e),
-        }
-        if loc.is_some() || lat.is_some() || lon.is_some() {
-            if lark_core.fetch_open_meteo_current(updated.weather_location, updated.weather_lat, updated.weather_lon) is .Some(wx) {
-                router.set_weather(.Some(wx))
-            }
-        }
+        update_household_weather(router, loc, lat, lon)?
         return ok_state_response(router, "Weather updated.")
     }
 
@@ -805,108 +781,15 @@ priv fn handle_remote_api_mutation(
     // --- POST /remote/api/memories ---
     if name == "memories" && method == "POST" {
         let body = parse_json_object(req, true)?
-        let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "shared").trim()
-        let resolved_scope = normalize_memory_scope(raw_scope, "")
-        let key = json_required_text(body, "key", 128u64, "Key is required")?
-        let .Some(val_v) = body.get_view("value") else {
-            fail http_error(400u16, "value is required")
-        }
-        let val_json = val_v.encode()
-        if val_json.len() > MEMORY_MAX_BYTES {
-            fail http_error(400u16, "value is too large")
-        }
-        let op_raw = (json_optional_text(body, "op", 16u64)? ?? "set").trim()
-        let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
-        if op != "set" && op != "append" && op != "remove" {
-            fail http_error(400u16, "Unknown memory op")
-        }
-        let expected_version = json_optional_i64(body, "expected_version")?
         let cn = scope.contact_name.trim()
         let updated_by = if cn.is_empty() { scope.contact.clone() } else { cn }
-
-        if op == "remove" {
-            let res = match (try router.remove_memory_item(lark_db.MemoryRemove {
-                scope: resolved_scope,
-                key,
-                value_json: val_json,
-                expected_version,
-                updated_by,
-            })) {
-                .Ok(r) => r,
-                .Err(e) => fail map_db_error(e),
-            }
-            let snap = build_remote_snapshot(router)
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
-            w.field_u64("removed", res.removed)
-            if res.row is .Some(row) {
-                w.key("memory")
-                write_memory_row_json(mut w, row)
-            }
-            lark_core.write_raw_json_field(mut w, "state", snap.to_json())
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
-        }
-
-        let saved = if op == "append" {
-            match (try router.append_memory(lark_db.MemoryAppend {
-                scope: resolved_scope,
-                key,
-                value_json: val_json,
-                expected_version,
-                updated_by,
-                max_bytes: .Some(MEMORY_MAX_BYTES),
-            })) {
-                .Ok(r) => r,
-                .Err(e) => fail map_db_error(e),
-            }
-        } else {
-            match (try router.put_memory(lark_db.MemoryPut {
-                scope: resolved_scope,
-                key,
-                value_json: val_json,
-                expected_version,
-                updated_by,
-            })) {
-                .Ok(r) => r,
-                .Err(e) => fail map_db_error(e),
-            }
-        }
-        let snap = build_remote_snapshot(router)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", "Note saved.")
-        w.key("memory")
-        write_memory_row_json(mut w, saved)
-        lark_core.write_raw_json_field(mut w, "state", snap.to_json())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        return execute_memory_post(router, body, updated_by, true)?
     }
 
     // --- DELETE /remote/api/memories/:scope/:key ---
     if name.starts_with("memories/") && method == "DELETE" {
         let rest_view: view str = name[9u64..name.len()]
-        let rest = rest_view.to_owned()
-        let pair = match (try std.text.split_once(rest, "/")) {
-            .Ok(p) => p,
-            .Err(_) => fail http_error(400u16, "Expected scope and key"),
-        }
-        if pair.before.is_empty() || pair.after.is_empty() {
-            fail http_error(400u16, "Expected scope and key")
-        }
-        let raw_scope = percent_decode(pair.before)?
-        let key = percent_decode(pair.after)?
-        let resolved_scope = normalize_memory_scope(raw_scope, "")
-        if key.trim().is_empty() {
-            fail http_error(400u16, "Key is required")
-        }
-        match (try router.delete_memory(resolved_scope, key)) {
-            .Ok(_) => (),
-            .Err(e) => fail map_db_error(e),
-        }
+        delete_memory_by_path_tail(router, rest_view.to_owned())?
         return ok_state_response(router, "Note deleted.")
     }
 

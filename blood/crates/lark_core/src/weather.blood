@@ -134,6 +134,15 @@ pub fn fetch_open_meteo_current(
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let url = "https://api.open-meteo.com/v1/forecast?latitude=${url_encode_component(lat)}&longitude=${url_encode_component(lon)}&current=temperature_2m,weather_code&timezone=auto"
     let now_ms = wall_now_ms()
+    let .Some(body) = open_meteo_get_text(url) else { return .None }
+    parse_open_meteo_current(body, location, now_ms)
+}
+
+/// Resolves a city name (or `"lat,lon"`) via Open-Meteo geocoding into `(display_name, lat, lon)`.
+priv fn open_meteo_get_text(
+    url: str,
+) -> Option<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
             connect_ms: 5_000,
@@ -146,12 +155,10 @@ pub fn fetch_open_meteo_current(
             .Err(_) => return .None,
         }
         if resp.status < 200u16 || resp.status >= 300u16 { return .None }
-        let body = std.text.from_utf8_slice(resp.bytes()) ?? ""
-        parse_open_meteo_current(body, location, now_ms)
+        .Some(std.text.from_utf8_slice(resp.bytes()) ?? "")
     }
 }
 
-/// Resolves a city name (or `"lat,lon"`) via Open-Meteo geocoding into `(display_name, lat, lon)`.
 pub fn geocode_weather_location(
     query: str,
 ) -> Option<(str, str, str)>
@@ -171,19 +178,6 @@ pub fn geocode_weather_location(
         }
     }
     let url = "https://geocoding-api.open-meteo.com/v1/search?name=${url_encode_component(trimmed)}&count=1&language=en&format=json"
-    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
-            connect_ms: 5_000,
-            headers_ms: 8_000,
-            total_ms: 8_000,
-            idle_ms: 8_000,
-        })
-        let resp = match (try http.Client.execute(req)) {
-            .Ok(r) => r,
-            .Err(_) => return .None,
-        }
-        if resp.status < 200u16 || resp.status >= 300u16 { return .None }
-        let body = std.text.from_utf8_slice(resp.bytes()) ?? ""
-        parse_open_meteo_geocode(body)
-    }
+    let .Some(body) = open_meteo_get_text(url) else { return .None }
+    parse_open_meteo_geocode(body)
 }

@@ -286,14 +286,15 @@ pub fn LarkDb.list_terminals_with_volume(mut ldb: LarkDb, station_id: str) -> Ve
     )?
     let out: Vec<TerminalWithVolume> = Vec.with_capacity(rows.len())
     for row in rows.rows {
+        let Terminal { id, kind, station_id: term_station_id, ip, port, last_seen, created_at } = terminal_from_row(row)
         out.push(TerminalWithVolume {
-            id: col_str(row, 0u64),
-            kind: col_str(row, 1u64),
-            station_id: col_opt_str(row, 2u64),
-            ip: col_str(row, 3u64),
-            port: col_i64(row, 4u64),
-            last_seen: col_i64(row, 5u64),
-            created_at: col_str(row, 6u64),
+            id,
+            kind,
+            station_id: term_station_id,
+            ip,
+            port,
+            last_seen,
+            created_at,
             volume: col_i64(row, 7u64),
         })
     }
@@ -337,22 +338,6 @@ pub fn LarkDb.get_session(mut ldb: LarkDb, scope_id: str) -> Option<SessionRow> 
     let rows = db_query_params(mut ldb, "SELECT ${SESSION_COLS} FROM sessions WHERE scope_id = ?", params.view_of())?
     if rows.is_empty() { return .None }
     .Some(session_from_row(rows.rows[0]))
-}
-
-pub fn LarkDb.get_session_by_session_id(mut ldb: LarkDb, session_id: str) -> Option<SessionRow> needs { std.sys.Fs } fails { DbError } {
-    let params: Vec<bsqlite.OwnedVal> = [val_text(session_id)]
-    let rows = db_query_params(mut ldb, "SELECT ${SESSION_COLS} FROM sessions WHERE session_id = ?", params.view_of())?
-    if rows.is_empty() { return .None }
-    .Some(session_from_row(rows.rows[0]))
-}
-
-pub fn LarkDb.list_sessions(mut ldb: LarkDb) -> Vec<SessionRow> needs { std.sys.Fs } fails { DbError } {
-    let rows = db_query(mut ldb, "SELECT ${SESSION_COLS} FROM sessions ORDER BY scope_id")?
-    let out: Vec<SessionRow> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
-        out.push(session_from_row(row))
-    }
-    out
 }
 
 pub fn LarkDb.put_session(mut ldb: LarkDb, input: SessionRow) needs { std.sys.Fs } fails { DbError } {
@@ -447,17 +432,22 @@ priv fn paginate_messages(
     MessagePage { messages: move page, has_more, next_cursor }
 }
 
-pub fn LarkDb.list_messages(mut ldb: LarkDb, query: MessageQuery) -> MessagePage needs { std.sys.Fs } fails { DbError } {
-    let limit = if query.limit < 1i64 { 1i64 } else if query.limit > 1000i64 { 1000i64 } else { query.limit }
+priv fn begin_messages_query(station_id: Option<str>) -> (str, Vec<bsqlite.OwnedVal>) {
     let sql: str = "SELECT ${MESSAGE_COLS} FROM messages WHERE 1 = 1"
     let params: Vec<bsqlite.OwnedVal> = []
-    if query.station_id is .Some(sid) {
+    if station_id is .Some(sid) {
         let low = std.text.lower(sid.trim())
         if !low.is_empty() && low != HOUSEHOLD_SCOPE {
             sql.push(" AND station_id = ?")
             params.push(val_text(low))
         }
     }
+    (sql, move params)
+}
+
+pub fn LarkDb.list_messages(mut ldb: LarkDb, query: MessageQuery) -> MessagePage needs { std.sys.Fs } fails { DbError } {
+    let limit = if query.limit < 1i64 { 1i64 } else if query.limit > 1000i64 { 1000i64 } else { query.limit }
+    let (sql, params) = begin_messages_query(query.station_id)
     if query.channel is .Some(ch) {
         sql.push(" AND channel = ?")
         params.push(val_text(ch))
@@ -469,34 +459,9 @@ pub fn LarkDb.list_messages(mut ldb: LarkDb, query: MessageQuery) -> MessagePage
     paginate_messages(mut ldb, sql, mut params, limit, query.cursor)?
 }
 
-pub fn LarkDb.delete_messages(mut ldb: LarkDb, station_id: Option<str>) needs { std.sys.Fs } fails { DbError } {
-    match station_id {
-        .None => {
-            let _ = db_exec(mut ldb, "DELETE FROM messages")?
-        }
-        .Some(sid) => {
-            let low = std.text.lower(sid.trim())
-            if low.is_empty() || low == HOUSEHOLD_SCOPE {
-                let _ = db_exec(mut ldb, "DELETE FROM messages")?
-            } else {
-                let params: Vec<bsqlite.OwnedVal> = [val_text(low)]
-                let _ = db_exec_params(mut ldb, "DELETE FROM messages WHERE station_id = ?", params.view_of())?
-            }
-        }
-    }
-}
-
 pub fn LarkDb.list_remote_messages(mut ldb: LarkDb, query: RemoteHistoryQuery) -> MessagePage needs { std.sys.Fs } fails { DbError } {
     let limit = if query.limit < 1i64 { 1i64 } else if query.limit > 50i64 { 50i64 } else { query.limit }
-    let sql: str = "SELECT ${MESSAGE_COLS} FROM messages WHERE 1 = 1"
-    let params: Vec<bsqlite.OwnedVal> = []
-    if query.station_id is .Some(sid) {
-        let low = std.text.lower(sid.trim())
-        if !low.is_empty() && low != HOUSEHOLD_SCOPE {
-            sql.push(" AND station_id = ?")
-            params.push(val_text(low))
-        }
-    }
+    let (sql, params) = begin_messages_query(query.station_id)
     let contact = std.text.lower(query.contact)
     match query.channel {
         .InPerson => {
@@ -668,19 +633,3 @@ pub fn LarkDb.delete_timer(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fails 
     let _ = db_exec_params(mut ldb, "DELETE FROM timers WHERE id = ?", params.view_of())?
 }
 
-pub fn LarkDb.delete_all_timers(mut ldb: LarkDb, station_id: Option<str>) needs { std.sys.Fs } fails { DbError } {
-    match station_id {
-        .None => {
-            let _ = db_exec(mut ldb, "DELETE FROM timers")?
-        }
-        .Some(sid) => {
-            let low = std.text.lower(sid.trim())
-            if low.is_empty() || low == HOUSEHOLD_SCOPE {
-                let _ = db_exec(mut ldb, "DELETE FROM timers")?
-            } else {
-                let params: Vec<bsqlite.OwnedVal> = [val_text(low)]
-                let _ = db_exec_params(mut ldb, "DELETE FROM timers WHERE station_id = ?", params.view_of())?
-            }
-        }
-    }
-}

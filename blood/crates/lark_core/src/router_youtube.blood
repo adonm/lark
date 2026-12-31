@@ -391,12 +391,7 @@ pub fn Router.youtube_play(
         }
     }
 
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
+    let cfg = load_media_config_or_err(r)?
     let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol, .YouTubePreferred)?
 
     let handle = connect_cast_target_clean(r, target, .ClearListening)?

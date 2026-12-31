@@ -1,0 +1,256 @@
+/// System tab reducers, activity log, weather, link revocation, UI action replies, and hook port.
+namespace lark_wasm
+
+priv fn fetch_history(mut s: State, mut cmds: web.Cmds<Msg>, cursor_opt: Option<str>) {
+    let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
+    if !s.history_q.trim().is_empty() {
+        url.push("&q=${web.percent_encode(s.history_q.trim())}")
+    }
+    if cursor_opt is .Some(cur) && !cur.is_empty() {
+        url.push("&cursor=${web.percent_encode(cur)}")
+        let _ = start_fetch(mut s, mut cmds, .HistMore, "GET", url, "")
+    } else {
+        if s.hist_req != 0u32 { return }
+        let _ = start_fetch(mut s, mut cmds, .HistRefresh, "GET", url, "")
+    }
+}
+
+priv fn refresh_history(mut s: State, mut cmds: web.Cmds<Msg>) {
+    fetch_history(mut s, mut cmds, .None)
+}
+
+
+priv fn on_system(
+    mut s: State,
+    msg: Msg,
+    ev: web.Event,
+    mut cmds: web.Cmds<Msg>,
+    mut handled: bool,
+) -> bool {
+    handled = true
+    match msg {
+        .SysSubTab(idx) => {
+            let next = if idx == 1u8 { "log" } else { "settings" }
+            if s.sys_sub == next { return false }
+            s.sys_sub = next.clone()
+            if next == "log" { refresh_history(mut s, mut cmds) }
+            true
+        }
+        .LogQueryInput => {
+            s.history_q = ev.value.clone()
+            false
+        }
+        .LogChannelInput => {
+            s.history_channel = ev.value.clone()
+            false
+        }
+        .LogSortInput => {
+            s.history_sort = if ev.value.trim() == "oldest" { "oldest" } else { "latest" }
+            s.history_rev += 1u64
+            true
+        }
+        .LogFilterSubmit => {
+            cmds.prevent_default()
+            refresh_history(mut s, mut cmds)
+            true
+        }
+        .LogLoadMore => {
+            cmds.prevent_default()
+            if !s.history.has_more || s.hist_more_req != 0u32 { return false }
+            if s.history.next_cursor is .Some(cur) && !cur.is_empty() {
+                fetch_history(mut s, mut cmds, .Some(cur.clone()))
+                return true
+            }
+            false
+        }
+        .WeatherInput => {
+            s.weather_draft = ev.value.clone()
+            false
+        }
+        .WeatherSubmit => {
+            cmds.prevent_default()
+            let loc = s.weather_draft.trim()
+            if loc.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a city or coordinates."
+                return true
+            }
+            s.ui_busy = true
+            let payload = std.json.encode(WeatherUpdatePayload { weather_location: loc })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/household", payload)
+            true
+        }
+        .RevokeClick => {
+            cmds.prevent_default()
+            if !s.confirm_revoke {
+                s.confirm_revoke = true
+                return true
+            }
+            s.ui_busy = true
+            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}")
+            true
+        }
+        _ => {
+            handled = false
+            false
+        }
+    }
+}
+
+priv fn handle_hist_reply(mut s: State, reply: web.FetchReply) -> bool {
+    if reply.status != 200u32 { return false }
+    let parsed: Option<HistoryView> = decode_reply<HistoryView>(reply)
+    let .Some(hist) = parsed else { return false }
+    s.history = move hist
+    s.history_rev += 1u64
+    true
+}
+
+
+priv fn handle_ui_action_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.ui_busy = false
+    let parsed: Option<ActionStateReplyView> = decode_reply<ActionStateReplyView>(reply)
+    let .Some(res) = parsed else {
+        s.flash_tone = "error"
+        s.flash_msg = "Request failed (HTTP ${reply.status})."
+        return true
+    }
+    if res.state is .Some(snap) {
+        s.volume_drafts = []
+        s.timer_elapsed_s = 0i64
+        s.weather_draft = snap.household.weather_location.clone()
+        s.snapshot = move snap
+        s.snapshot_rev += 1u64
+        schedule_timer_ui(mut s, mut cmds)
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.flash_tone = "error"
+        s.flash_msg = if !res.error.is_empty() { res.error } else { "Action failed." }
+        return true
+    }
+    s.flash_tone = "ok"
+    s.flash_msg = if !res.message.is_empty() { res.message } else { "Done." }
+    true
+}
+
+
+priv fn handle_hist_more_reply(mut s: State, reply: web.FetchReply) -> bool {
+    if reply.status != 200u32 { return false }
+    let parsed: Option<HistoryView> = decode_reply<HistoryView>(reply)
+    let .Some(page) = parsed else { return false }
+    for item in page.items {
+        s.history.items.push(item.clone())
+    }
+    s.history.has_more = page.has_more
+    s.history.next_cursor = page.next_cursor
+    s.history_rev += 1u64
+    true
+}
+
+priv fn handle_revoke_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.ui_busy = false
+    s.confirm_revoke = false
+    if reply.status == 200u32 {
+        s.revoked = true
+        s.flash_tone = "ok"
+        s.flash_msg = "Remote controls off."
+        return true
+    }
+    s.flash_tone = "error"
+    s.flash_msg = "Could not revoke link (HTTP ${reply.status})."
+    true
+}
+
+priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if pe.event == "state" {
+        let parsed: Option<SnapshotView> = try {
+            .Some(std.json.decode<SnapshotView>(pe.data)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(snap) = parsed else { return false }
+        if !s.prefs_dirty {
+            s.pref_quality = if snap.media.max_quality.is_empty() { "2160p" } else { snap.media.max_quality.clone() }
+            s.pref_cached_only = snap.media.prefer_cached_only
+        }
+        s.volume_drafts = []
+        s.timer_elapsed_s = 0i64
+        s.snapshot = move snap
+        s.snapshot_rev += 1u64
+        s.metrics_rev += 1u64
+        schedule_timer_ui(mut s, mut cmds)
+        return true
+    }
+    if pe.event == "ui_states" {
+        for line in pe.data.split("\n") {
+            if line.is_empty() { continue }
+            let pair = match (try std.text.split_once(line, "\t")) {
+                .Ok(p) => p,
+                .Err(_) => continue,
+            }
+            set_ui_state(mut s, pair.before.trim(), pair.after.trim())
+        }
+        if s.phase == "idle" {
+            let b64 = ui_state_for(s, s.target)
+            if !b64.is_empty() {
+                vocat_apply_state_b64(mut s.vocat, b64)
+                let _ = redraw_vocat(mut s, mut cmds, true)
+            }
+        }
+        return false
+    }
+    if pe.event == "pcm" {
+        if s.phase != "recording" { return false }
+        s.phase = "thinking"
+        s.caption = "Transcribing with Parakeet..."
+        vocat_set_local_status(mut s.vocat, 2u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        send_voice(mut s, mut cmds, pe.data)
+        return true
+    }
+    if pe.event == "speak-done" {
+        if s.phase != "speaking" { return false }
+        s.phase = "idle"
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    if pe.event == "vu" {
+        vocat_set_vu_text(mut s.vocat, pe.data)
+        return false
+    }
+    if pe.event == "error" {
+        s.phase = "idle"
+        s.caption = pe.data.clone()
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    if pe.event.starts_with("listen-") {
+        return handle_listen_port(mut s, pe, mut cmds)
+    }
+    false
+}
+
+priv fn notify_system_fetch_ok(
+    mut s: State,
+    id: u32,
+    reply: web.FetchReply,
+    mut cmds: web.Cmds<Msg>,
+) -> Option<bool> {
+    if take_req(mut s.hist_req, id) { return .Some(handle_hist_reply(mut s, reply)) }
+    if take_req(mut s.hist_more_req, id) { return .Some(handle_hist_more_reply(mut s, reply)) }
+    if take_req(mut s.ui_action_req, id) { return .Some(handle_ui_action_reply(mut s, reply, mut cmds)) }
+    if take_req(mut s.revoke_req, id) { return .Some(handle_revoke_reply(mut s, reply)) }
+    .None
+}
+
+priv fn notify_system_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
+    if take_req(mut s.ui_action_req, id) || take_req(mut s.revoke_req, id) {
+        s.ui_busy = false
+        s.flash_tone = "error"
+        s.flash_msg = "Network error: ${why}"
+        return .Some(true)
+    }
+    .None
+}
