@@ -4,10 +4,10 @@ Package {
     deps: [
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
-        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/audio_dsp" }, caps: [] }
-        Dep { name: "mel", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/mel" }, caps: [.Scheduler] }
-        Dep { name: "vad", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/vad" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/audio_dsp" }, caps: [] }
+        Dep { name: "mel", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/mel" }, caps: [.Scheduler] }
+        Dep { name: "vad", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/vad" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
         Dep { name: "ears", source: .Git { url: "https://github.com/adonm/blood-stt.git", rev: "56a6aae7b8ee0fd61ebabb48f54b0a9368da6eb7", path: "pkg/ears" }, caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.1" } }

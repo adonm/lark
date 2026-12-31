@@ -30,8 +30,8 @@ Lock {
       name: "audio_dsp"
       url: "https://github.com/adonm/blood-voice.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "d49e8faea0a9ae24f215b5c4ed8adabed8475e59"
+      ref: "refs/tags/v0.2.0"
+      commit: "c4daf90bb8783d4a23a1ae71795975392a4c0dac"
       hash: "blake3:566c0cd17f64550371cb0082cead87bf3665ffebd99b0ab6bcdc91521d7fa8a1"
       path: "pkg/audio_dsp"
       deps: ["audio", "pool"]
@@ -403,8 +403,8 @@ Lock {
       name: "mel"
       url: "https://github.com/adonm/blood-voice.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "d49e8faea0a9ae24f215b5c4ed8adabed8475e59"
+      ref: "refs/tags/v0.2.0"
+      commit: "c4daf90bb8783d4a23a1ae71795975392a4c0dac"
       hash: "blake3:3dadd24420311c0187ab91affb0e04db704f03e5a8a405b385a501f45f63b324"
       path: "pkg/mel"
       deps: ["onnx", "pool"]
@@ -505,8 +505,8 @@ Lock {
       name: "phonon"
       url: "https://github.com/adonm/blood-voice.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "d49e8faea0a9ae24f215b5c4ed8adabed8475e59"
+      ref: "refs/tags/v0.2.0"
+      commit: "c4daf90bb8783d4a23a1ae71795975392a4c0dac"
       hash: "blake3:2409e7c61aa09d41ff8dad60c4ea6aa418150cb833100a29d9bb4397d76b6d13"
       path: "pkg/phonon"
       deps: ["onnx"]
@@ -669,10 +669,10 @@ Lock {
     LockedDep {
       name: "vad"
       url: "https://github.com/adonm/blood-voice.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "d49e8faea0a9ae24f215b5c4ed8adabed8475e59"
-      hash: "blake3:00eb4aa8fc94f834f99f96a64656d9c8b1093aca0fc283cc68d827b974e370bd"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "c4daf90bb8783d4a23a1ae71795975392a4c0dac"
+      hash: "blake3:0fb3e71ab66103061442a6bbcd6d9f7b76cf79edfa53ce1646c0495e7aadabb9"
       path: "pkg/vad"
       deps: ["mel", "onnx"]
       caps: [.Fs, .Scheduler]

@@ -5,8 +5,8 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
-        Dep { name: "vad", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/vad" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "vad", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/vad" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "mdns", source: .Git { url: "https://github.com/adonm/blood-net.git", tag: "v0.6.1", path: "pkg/mdns" }, caps: [.Net, .Scheduler] }
         Dep { name: "open_meteo", source: .Git { url: "https://github.com/adonm/blood-net.git", tag: "v0.6.1", path: "pkg/open_meteo" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "onnx_vk", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx_vk" }, allow_ffi: true, caps: [.Env, .Scheduler] }

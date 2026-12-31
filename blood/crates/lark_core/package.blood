@@ -5,8 +5,8 @@ Package {
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
-        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/audio_dsp" }, caps: [] }
-        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/audio_dsp" }, caps: [] }
+        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.2.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "date", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/date" }, caps: [] }
         Dep { name: "ics", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/ics" }, caps: [] }
         Dep { name: "open_meteo", source: .Git { url: "https://github.com/adonm/blood-net.git", tag: "v0.6.1", path: "pkg/open_meteo" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
