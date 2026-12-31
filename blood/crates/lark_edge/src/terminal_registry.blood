@@ -356,7 +356,7 @@ priv struct CaptureSnapshot {
 priv fn snapshot_capture(cap: CaptureSession) -> CaptureSnapshot {
     let raw = cap.pcm_bytes()
     // For long monologue captures (>20 s), align the end boundary to the quietest 200 ms valley
-    // within the final second so Parakeet STT never truncates mid-word.
+    // within the final second so STT never truncates mid-word.
     let pcm = if raw.len() > 640_000u64 {
         let total_frames = (raw.len() / lark_dsp.FRAME_10MS_BYTES).to_u32()
         let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }

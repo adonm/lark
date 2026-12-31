@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-labelledby="voice-title voice-desc">
   <title id="voice-title">One voice turn and endpointing clock</title>
-  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 from ESP-VoCat into the native Blood host's Silero VAD v6.3 and Smart Turn v3.2 endpointing, pure-Blood Parakeet Unified EN 0.6B INT8 STT, fast-path or direct lark_llm SSE turn, lock-free pure-Blood Gradium Phonon 31M EN TTS with 32-tap Blackman-sinc 24 to 16 kHz resampling, and paced TCP speaker playback. Fast-path commands and intercom bypass the LLM entirely. The endpoint clock probes once at 180 ms of silence, commits at 400 ms when Smart Turn is at least 0.90, and caps at 1.2 s or 2.2 s for hesitant fragments.</desc>
+  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 from ESP-VoCat into the native Blood host's Silero VAD v6.3 and Smart Turn v3.2 endpointing, pure-Blood blood-stt Cohere Transcribe 2.0 Nano Q4 STT, fast-path or direct lark_llm SSE turn, lock-free pure-Blood Gradium Phonon 31M EN TTS with 32-tap Blackman-sinc 24 to 16 kHz resampling, and paced TCP speaker playback. Fast-path commands and intercom bypass the LLM entirely. The endpoint clock probes once at 180 ms of silence, commits at 400 ms when Smart Turn is at least 0.90, and caps at 1.2 s or 2.2 s for hesitant fragments.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -93,7 +93,7 @@
 
   <rect x="328" y="118" width="136" height="82" class="box speech"/>
   <text x="396" y="142" text-anchor="middle" class="label">3 · STT</text>
-  <text x="396" y="160" text-anchor="middle" class="body">Parakeet 0.6B</text>
+  <text x="396" y="160" text-anchor="middle" class="body">blood-stt Q4</text>
   <text x="396" y="178" text-anchor="middle" class="tiny mono">INT8 · ~5.7× RT</text>
 
   <rect x="484" y="118" width="134" height="82" class="box core"/>

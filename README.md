@@ -11,7 +11,7 @@ media and streams podcasts & audiobooks, and talks to round 360 × 360
 ## Why Lark
 
 - **100% local speech, zero external daemons.** Silero VAD v6.3, Smart Turn
-  v3.2, NVIDIA Parakeet Unified EN 0.6B (INT8 STT), and Gradium Phonon 31M EN
+  v3.2, Cohere Transcribe 2.0 Nano Q4 (`blood-stt`), and Gradium Phonon 31M EN
   (streaming TTS with 32-tap Blackman-sinc resampling) all run inside `larkd`
   via pure-Blood `blood-onnx` (~915 MB steady RAM, ~43 ms TTS time-to-first-audio),
   with optional Vulkan 1.3 GPU acceleration (`lark_vk` + `bnaga`).
@@ -68,7 +68,7 @@ Rebuild and restart anytime with:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `LARK_WEATHER_LOCATION` | `Perth` | Household weather city or `"lat,lon"`. |
-| `LARK_STT_MODEL` / `LARK_STT_LANG` | `parakeet_unified_en` / `en` | In-process Parakeet STT configuration. |
+| `LARK_STT_MODEL` / `LARK_STT_LANG` | `cohere-transcribe-2.0-nano-q4` / `en` | In-process `blood-stt` STT configuration. |
 | `LARK_TTS_MODEL` / `LARK_TTS_LANG` | `phonon-31m-en` / `en` | In-process Phonon TTS configuration (default voice `edwin`). |
 | `LARK_MODEL_PRIMARY` / `FALLBACK` / `DEEP` | See [Models](#models) | Override LLM model roles (also hot-swappable via `lark models set`). |
 | `LARK_REPO_DIR` | Set by `lark.service` | Locates `agents/lark.md` and bundled assets. |
@@ -154,7 +154,7 @@ in-repo Bloody docs validation (`bloody check --strict` when installed), and
 
 All off-device traffic stays text-only: incoming voice notes are decoded
 100% locally in pure Blood (`lark_dsp` + `lark_media`/`korotkoff`), transcribed
-locally with **Parakeet**, and discarded. Lark never sends audio attachments.
+locally with **`blood-stt`**, and discarded. Lark never sends audio attachments.
 
 | Command | Effect |
 | --- | --- |

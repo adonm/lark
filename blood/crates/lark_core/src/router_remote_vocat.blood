@@ -301,7 +301,7 @@ pub fn Router.remote_vocat_tap(
 }
 
 /// Phase 3: runs a complete voice turn from raw 16 kHz mono s16le browser microphone PCM
-/// through in-process Parakeet STT -> local fast-path or household LLM + 7 tools -> in-process Phonon TTS.
+/// through in-process blood-stt -> local fast-path or household LLM + 7 tools -> in-process Phonon TTS.
 priv struct RemoteFastContext {
     now_ms: i64,
     tz_off: Option<i32>,

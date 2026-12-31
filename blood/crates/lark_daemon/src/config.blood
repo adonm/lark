@@ -97,7 +97,7 @@ pub fn usage_text() -> str {
           --edge-port <PORT>    Device TCP v2 port (default: 8766; env: LARK_EDGE_PORT)
           --data-dir <PATH>     Persistent data directory (default: ~/.local/share/lark; env: LARK_DATA_DIR)
           --db-path <PATH>      SQLite database path (default: <data-dir>/lark.db; env: LARK_DB_PATH)
-          --skip-speech         Skip local Parakeet STT, Phonon TTS, and ONNX warmup (env: LARK_SKIP_SPEECH=1)
+          --skip-speech         Skip local blood-stt, Phonon TTS, and ONNX warmup (env: LARK_SKIP_SPEECH=1)
           --skip-dc             Skip Delta Chat RPC supervisor (env: LARK_SKIP_DC=1)
     """
 }

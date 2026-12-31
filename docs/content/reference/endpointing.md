@@ -1,23 +1,23 @@
 ---
 title: Endpointing
-description: Pure-Blood Silero VAD v6.3, Smart Turn v3.2, speculative Parakeet STT, and guarded hands-free follow-up policy.
+description: Pure-Blood Silero VAD v6.3, Smart Turn v3.2, speculative blood-stt transcription, and guarded hands-free follow-up policy.
 tags: [reference]
-keywords: [vad, silero, smart-turn, parakeet, endpointing, follow-up, speech]
+keywords: [vad, silero, smart-turn, blood-stt, cohere, endpointing, follow-up, speech]
 ---
 
-Lark keeps the mic open through natural thinking pauses, gates speech locally in pure Blood with Silero VAD v6.3 + Smart Turn v3.2 (`lark_onnx` over `blood-onnx`), and transcribes normalized clips in-process with Parakeet Unified EN 0.6B INT8. Tap **Send** to commit immediately or **Cancel** to discard. Firmware `v0.38.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`; the host owns all endpoint decisions.
+Lark keeps the mic open through natural thinking pauses, gates speech locally in pure Blood with Silero VAD v6.3 + Smart Turn v3.2 (`lark_onnx` over `blood-onnx`), and transcribes normalized clips in-process with Cohere Transcribe 2.0 Nano Q4 (`blood-stt` / `ears`). Tap **Send** to commit immediately or **Cancel** to discard. Firmware `v0.38.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`; the host owns all endpoint decisions.
 
 ![One voice turn and endpointing clock](/lark/diagrams/voice-turn.svg)
 
 ## Policy
 
-`lark setup` installs and SHA-256-verifies `silero_vad_v6.3.onnx`, `smart-turn-v3.2-gpu.onnx`, Parakeet Unified EN 0.6B INT8, and Gradium Phonon 31M EN under `$XDG_DATA_HOME/lark/stt-models/` (default `~/.local/share/lark/stt-models/`). `larkd` never downloads models at runtime.
+`lark setup` installs and SHA-256-verifies `silero_vad_v6.3.onnx`, `smart-turn-v3.2-gpu.onnx`, `cohere-transcribe-2.0-nano-Q4_K_M.gguf`, and Gradium Phonon 31M EN under `$XDG_DATA_HOME/lark/stt-models/` (default `~/.local/share/lark/stt-models/`). `larkd` never downloads models at runtime.
 
-Silero v6.3 runs on 512-sample windows (+64-sample context) with a `0.50` speech threshold, `120 ms` minimum speech, and `320 ms` silence tail. A frame counts as speech only when Silero is positive **and** its RMS clears an adaptive room floor (`blood/crates/lark_dsp/src/dsp.blood`, anchored to the 10th percentile of the first second of non-speech, rising slowly and dropping instantly during silence). Before Parakeet STT runs, `normalize_pcm16_for_stt` strips DC offset and normalizes quiet clips against `min(overallRMS, p75RMS)`.
+Silero v6.3 runs on 512-sample windows (+64-sample context) with a `0.50` speech threshold, `120 ms` minimum speech, and `320 ms` silence tail. A frame counts as speech only when Silero is positive **and** its RMS clears an adaptive room floor (`blood/crates/lark_dsp/src/dsp.blood`, anchored to the 10th percentile of the first second of non-speech, rising slowly and dropping instantly during silence). Before STT runs, `normalize_pcm16_for_stt` strips DC offset and normalizes quiet clips against `min(overallRMS, p75RMS)`.
 
 | Rule | Default | Behaviour |
 | --- | ---: | --- |
-| Quiet probe & speculation | 180 ms | Launch one Parakeet STT probe on silence; emit `turn.speculate` on non-filler text; cancel if speech resumes |
+| Quiet probe & speculation | 180 ms | Launch one speculative STT probe on silence; emit `turn.speculate` on non-filler text; cancel if speech resumes |
 | Quiet commit | 400 ms | Gated silence; Smart Turn ≥ 0.90 and complete trailing word |
 | Standard cap | 1,200 ms | Gated silence; commits regardless of completeness (reuses in-flight quiet probe if current) |
 | Hesitation cap | 2,200 ms | Short or incomplete text with Smart Turn < 0.25 waits this long |

@@ -931,7 +931,7 @@ priv fn warmup_speech_models_task(
     let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
     defer release_edge_and_router(move edge, move router)
 
-    // Load Phonon TTS first (fast, ~120 MB) then Parakeet STT (~624 MB) sequentially so
+    // Load Phonon TTS first (fast, ~120 MB) then blood-stt (~319 MB) sequentially so
     // their temporary ONNX protobuf decode buffers never peak concurrently in RAM.
     if flags_stopping(flags) { return }
     match (try lark_onnx.PhononEngine.open(cfg.stt_models_dir)) {
@@ -1030,7 +1030,7 @@ priv fn run_speech_warmup(
         return
     }
 
-    // Boot Phonon TTS then Parakeet STT sequentially (avoiding overlapping peak load RAM)
+    // Boot Phonon TTS then blood-stt sequentially (avoiding overlapping peak load RAM)
     // alongside lightweight Silero VAD and Smart Turn in parallel.
     let speech_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
     defer release_edge_slot(move speech_edge_slot)

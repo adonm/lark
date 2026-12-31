@@ -206,7 +206,7 @@ pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
     registry_disconnect_terminal(edge.reg, edge.wakers, edge.cancels, terminal_id)
 }
 
-/// Updates the household hotword phrases gently boosted during Parakeet RNN-T decoding
+/// Updates the household hotword phrases gently boosted during blood-stt decoding
 /// (room station names, owner names, and household terms).
 pub fn Edge.set_stt_hotwords(edge: Edge, move hotwords: Vec<str>) {
     Shared.with_mutex(edge.reg) { mut r =>
@@ -214,7 +214,7 @@ pub fn Edge.set_stt_hotwords(edge: Edge, move hotwords: Vec<str>) {
     }
 }
 
-/// Attaches an in-process STT backend (Parakeet Unified EN 0.6B or synthetic test backend).
+/// Attaches an in-process STT backend (blood-stt Cohere Transcribe 2.0 Nano Q4 or synthetic test backend).
 pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
     let wrapped: Shared<SttBackend> = Shared.new(move backend)
     Shared.with_mutex(edge.stt) { mut opt =>

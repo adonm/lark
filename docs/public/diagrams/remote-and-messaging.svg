@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 606" width="920" height="606" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
-  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with Parakeet STT, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
+  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with blood-stt, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -101,7 +101,7 @@
 
   <rect x="462" y="254" width="176" height="48" class="box core"/>
   <text x="550" y="274" text-anchor="middle" class="body">larkd Delta Chat</text>
-  <text x="550" y="290" text-anchor="middle" class="tiny">local Parakeet STT</text>
+  <text x="550" y="290" text-anchor="middle" class="tiny">local blood-stt</text>
 
   <rect x="676" y="254" width="194" height="48" class="box device"/>
   <text x="773" y="274" text-anchor="middle" class="body">Room stations</text>
@@ -116,7 +116,7 @@
   <rect x="224" y="326" width="236" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
   <text x="342" y="341" text-anchor="middle" class="tiny">text-only reply (zero audio attachments)</text>
 
-  <text x="50" y="378" class="small">In: text queries the shared household assistant or speaks aloud via <tspan class="mono">/say</tspan>. Voice notes transcribe locally via Parakeet, then discard.</text>
+  <text x="50" y="378" class="small">In: text queries the shared household assistant or speaks aloud via <tspan class="mono">/say</tspan>. Voice notes transcribe locally via blood-stt, then discard.</text>
 
   <!-- SECTION 3: REMOTE -->
   <rect x="32" y="420" width="856" height="164" class="panel"/>

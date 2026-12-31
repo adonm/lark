@@ -50,7 +50,7 @@ graph TD
 | `lark_ui` | `[]` | None | `allow = ["std"]`: shared Braun/TE 360 × 360 instrument UI for host, Xtensa LX7, and WASM. |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` | Freestanding `wasm32-unknown-unknown` `blood-web` `/remote` island (`vocat.wasm`, 5 tabs). |
 | `lark_dsp` | `[.Fs]` | None | `pkg/audio` WAV/resampler, adaptive room floor, speech chunking, synth, Phonon catalog. |
-| `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet 0.6B INT8 STT, Phonon 31M TTS. |
+| `lark_onnx` | `[.Clock, .Fs, .Random, .Scheduler]` | None | Pure-Blood Cohere Transcribe 2.0 Nano Q4 STT (`blood-stt`), Silero VAD v6.3, Smart Turn v3.2, Phonon 31M TTS (`blood-onnx`). |
 | `lark_vk` | `[.Env, .Scheduler]` | `dlopen` (`libvulkan.so.1`) | Sole `bnaga` consumer; WGSL → SPIR-V GPU GEMM accelerator, only imported by `lark_daemon`. |
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns 18-table `pkg/bsqlite` WAL v2 store with periodic/shutdown checkpointing. |
 | `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | TCP `:8766` terminal registry, `MSG_UI_STATE` + `blood-qr`, VAD/STT/TTS streaming, debug ring. Denies higher crates. |
@@ -66,7 +66,7 @@ graph TD
 ![One voice turn and endpointing clock](/lark/diagrams/voice-turn.svg)
 
 1. **Tap → mic:** Firmware starts capture on `REC_CTRL(Start)` and streams 20 ms (640 B) 16 kHz mono s16le `REC_PCM` frames strictly FIFO over TCP from a 32-slot PSRAM ring, ending with `REC_END`.
-2. **Endpointing:** Silero VAD v6.3 must agree with an adaptive room energy floor before a frame counts as speech. One quiet speculative Parakeet STT probe launches after **180 ms** of silence; commit fires at **400 ms** when Smart Turn ≥ 0.90 and the transcript is complete, otherwise at **1.2 s** (**2.2 s** for hesitant fragments) or **20 s** monologue cap. See [Endpointing](./reference/endpointing.md).
+2. **Endpointing:** Silero VAD v6.3 must agree with an adaptive room energy floor before a frame counts as speech. One quiet speculative STT probe launches after **180 ms** of silence; commit fires at **400 ms** when Smart Turn ≥ 0.90 and the transcript is complete, otherwise at **1.2 s** (**2.2 s** for hesitant fragments) or **20 s** monologue cap. See [Endpointing](./reference/endpointing.md).
 3. **Zero-LLM fast-paths:** 1-tap **Call** intercom, spoken intercom, time, date, weather, timers, volume, TV/listening playback controls (pause/resume/stop, chapter skip, sleep timer, speed, Up Next queue, room handoff), ambient soundscapes, routines, and stop execute locally without touching an LLM.
 4. **Model turn:** General speech routes to the shared `"household"` session in `lark_llm`. Live tool calls update the screen phase (`WEB`, `TIMER`, `NOTE`, `INTERCOM`, `CARD`). An 8 s stall or `429`/`503`/`403` before output retries once on fallback.
 5. **Speech & playback:** Streaming sentences go to lock-free `Shared` Phonon TTS (43 ms TTFB, 4× real-time, 32-tap Blackman-sinc 24 → 16 kHz) with 1-ahead sentence prefetch and 250 ms prefill.
@@ -126,7 +126,7 @@ State lives in `~/.local/share/lark/lark.db` (`pkg/bsqlite` WAL v2, `0700` dir, 
 ![Pairing, messaging, and remote links](/lark/diagrams/remote-and-messaging.svg)
 
 - **Pure-Blood `/remote` UI:** Served from `larkd` HTTP `:8765` as a `blood-web` SSR + WASM island (`lark_wasm` → `vocat.wasm`, hydrated via `blood-dom.js` + `blood-canvas2d.js`) over JSON API + SSE with **5 primary tabs**: **Home** (stations, virtual VoCat dial, intercom, volume, timers), **Listen** (podcasts, audiobooks, local library upload, chapters, bookmarks, Up Next queue, mini-player + native `<dialog>` audio player), **Watch** (movies/TV/YouTube, debrid, TV cast/AirPlay PIN, Up Next queue, 1-tap TV transfer, history), **Plan** (Calendar with `.ics` bulk paste & Notes), and **System** (Daemon & Voice settings, pairing QR, auth, latency waterfall, and Activity Log).
-- **Single household Delta Chat bot:** Pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`); voice notes decode 100% locally in pure Blood (`lark_media` / `korotkoff` + M4A), transcribe via Parakeet, and reply text-only.
+- **Single household Delta Chat bot:** Pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`); voice notes decode 100% locally in pure Blood (`lark_media` / `korotkoff` + M4A), transcribe locally via `blood-stt`, and reply text-only.
 - **Scoped `/remote` links:** `/remote` rotates a SHA-256-hashed per-contact token behind OpenTunnel HTTPS; `/remote off` or **Revoke** stops the tunnel and invalidates every token.
 
 ## Embedded ESP32-S3 firmware (`blood-esp` + ESP-IDF 5.5)

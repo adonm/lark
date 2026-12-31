@@ -10,8 +10,10 @@ Speech & Endpointing:
 * Smart Turn v3.2 — BSD-2-Clause.
   https://github.com/pipecat-ai/smart-turn
   https://huggingface.co/pipecat-ai/smart-turn-v3
-* NVIDIA Parakeet Unified EN 0.6B (`parakeet_unified_en`, INT8 ONNX) — CC-BY-4.0.
-  https://huggingface.co/nvidia/parakeet-unified-en-0.6b
+* Cohere Transcribe 2.0 Nano (`cohere-transcribe-2.0-nano-Q4_K_M.gguf`) — Apache-2.0.
+  https://huggingface.co/CohereLabs/cohere-transcribe-03-2026
+* blood-stt (`ears`, forked from `forktheseguys/blood-stt`) — Apache-2.0.
+  https://github.com/adonm/blood-stt
 * Gradium Phonon 31M EN (`phonon-31m-en`, ONNX + `phonon-voices`) — local neural TTS.
   https://huggingface.co/gradium/phonon-31m-en
 
