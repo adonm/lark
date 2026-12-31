@@ -509,27 +509,11 @@ priv fn handle_remote_api_get(
     }
 
     if name == "listen/stream" {
-        return handle_remote_listen_stream_get(router, req)?
+        return handle_remote_listen_stream_get(req)?
     }
 
     if name == "listen/cover" {
-        return handle_remote_listen_cover_get(router, req)?
-    }
-
-    if name == "listen/library" {
-        return handle_remote_listen_library_get(router)
-    }
-
-    if name == "listen/library/book" {
-        return handle_remote_listen_library_book_get(router, req)?
-    }
-
-    if name == "listen/bookmarks" {
-        return handle_remote_listen_bookmarks_get(router, req)
-    }
-
-    if name == "listen/subscriptions" {
-        return handle_remote_listen_subscriptions_get(router)
+        return handle_remote_listen_cover_get(req)?
     }
 
     if name == "playback/history" {
@@ -610,17 +594,6 @@ priv fn handle_remote_api_mutation(
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
-    if name == "listen/upload" && req.method == "POST" {
-        let raw_tok = extract_remote_token(req, true)
-        if router.remote_verify_token(raw_tok).is_none() {
-            fail http_error(401u16, "Unauthorized")
-        }
-        let ct = std.text.ascii_lower_str((req.header("content-type") ?? "").trim())
-        if !ct.starts_with("application/octet-stream") {
-            fail http_error(415u16, "Unsupported media type; expected application/octet-stream")
-        }
-        return handle_remote_listen_upload(router, req)?
-    }
     let scope = enforce_remote_mutation(router, req)?
     let method = req.method
 

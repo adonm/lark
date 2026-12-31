@@ -17,21 +17,22 @@ test "lark_api: shared DTOs round-trip JSON cleanly" {
     assert std.json.decode<MediaConfigPublic>(std.json.encode(cfg))? == cfg
 
     let lp = ListenPlayback {
-        media_key: "audiobook:local:dune",
-        kind: "audiobook",
-        title: "Dune",
-        author: "Frank Herbert",
-        files: [ListenAudioFile { url: "/remote/api/listen/stream?book=dune&track=0", title: "Part 1", mime: "audio/mp4" }],
-        chapters: [LocalAudiobookChapter { book_id: "dune", chapter_index: 0i64, title: "Chapter 1", duration_secs: 600.0 }],
+        media_key: "podcast:https://feeds.example/show.xml|ep-1",
+        kind: "podcast",
+        title: "Lark Radio",
+        author: "Ada",
+        feed_url: "https://feeds.example/show.xml",
+        episode_guid: "ep-1",
+        files: [ListenAudioFile { url: "https://cdn.example/ep1.mp3", title: "Episode 1", mime: "audio/mpeg" }],
     }
     assert std.json.decode<ListenPlayback>(std.json.encode(lp))? == lp
 
     let out = PlaybackPlayOutcome {
-        kind: "audiobook",
+        kind: "podcast",
         device: "browser",
-        title: "Dune",
+        title: "Lark Radio",
         target_name: "Browser",
-        media_key: "audiobook:local:dune",
+        media_key: "podcast:https://feeds.example/show.xml|ep-1",
         listen: .Some(lp),
     }
     assert std.json.decode<PlaybackPlayOutcome>(std.json.encode(out))? == out

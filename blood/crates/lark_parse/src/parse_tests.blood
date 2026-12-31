@@ -1,4 +1,4 @@
-/// Pure zero-cap unit tests for `lark_parse` (RSS, LLM calendar JSON, audio filename helpers).
+/// Pure zero-cap unit tests for `lark_parse` (RSS and LLM calendar JSON).
 namespace lark_parse
 
 test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" {
@@ -19,20 +19,10 @@ test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" 
 }
 
 test "parse_llm_calendar_json normalizes fenced dates, times, and rrules" {
-    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-05-01T14:15\",\"who\":[\"Sam\",\"Jo\"]}]\n```"
+    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-05-01T14:15\",\"recur\":\"weekly\",\"who\":[\"Sam\",\"Jo\"]}]\n```"
     let parsed = parse_llm_calendar_json(fenced)
-    assert parsed is .Some(list) && list.len() == 1u64 && list[0].start_time == "14:15" && list[0].who == "Sam, Jo"
+    assert parsed is .Some(list) && list.len() == 1u64 && list[0].start_time == "14:15" && list[0].r#recur == "weekly" && list[0].who == "Sam, Jo"
     assert parse_llm_calendar_json("not json").is_none()
-}
-
-test "audio_meta helpers work purely on strings" {
-    assert is_audio_ext("chapter_01.m4b")
-    assert mime_for_audio_ext("track.mp3") == "audio/mpeg"
-    assert is_cover_filename("cover.jpg")
-    assert humanize_filename("01_Dune_Part_One.m4b") == "01 Dune Part One"
-    assert slugify_library_id("Dune: Messiah (1969)") == "dune-messiah-1969"
-    assert sanitize_audio_filename("../books/My Book!.mp3") == .Some("My Book_.mp3")
-    assert sanitize_audio_filename("readme.txt").is_none()
 }
 
 test "adversarial: malformed RSS never panics" {

@@ -32,7 +32,6 @@ pub enum FastPathCommand {
     Calendar { days_offset: i64 },
     MediaControl { action: str, target: str, value: f64, require_active: bool = false },
     ListenResume { kind: str },
-    ListenSleep { minutes: u32 },
     ListenTransfer { target: str },
     PlaybackQueueNext,
     RunRoutine { name: str },
@@ -916,10 +915,6 @@ priv fn parse_listen_resume_command(norm: str) -> Option<str> {
         || norm == "continue my podcast" || norm == "continue the podcast" || norm == "play my podcast" {
         return .Some("podcast")
     }
-    if norm == "resume my audiobook" || norm == "resume audiobook" || norm == "resume the audiobook"
-        || norm == "continue my audiobook" || norm == "resume my book" || norm == "continue my book" {
-        return .Some("audiobook")
-    }
     if norm == "resume listening" || norm == "continue listening" {
         return .Some("")
     }
@@ -1124,31 +1119,6 @@ priv fn parse_media_control_command(norm: str) -> Option<FastPathCommand> {
     .None
 }
 
-priv fn parse_listen_sleep_command(norm: str) -> Option<u32> {
-    if norm == "cancel sleep timer" || norm == "stop sleep timer" || norm == "turn off sleep timer" || norm == "clear sleep timer" {
-        return .Some(0u32)
-    }
-    let prefs: [str; 4] = ["set sleep timer for ", "set a sleep timer for ", "sleep timer for ", "sleep timer "]
-    for p in prefs {
-        if norm.starts_with(p) {
-            let tail = norm[p.len()..norm.len()].trim()
-            if tail == "off" || tail == "cancel" { return .Some(0u32) }
-            if tail == "an hour" || tail == "one hour" || tail == "1 hour" { return .Some(60u32) }
-            if tail == "half an hour" || tail == "half hour" { return .Some(30u32) }
-            let words = std.text.split_whitespace(tail)
-            if !words.is_empty() {
-                let n_opt: Option<i64> = try std.num.parse_i64(words[0u64])
-                if n_opt is .Some(n) && n > 0i64 && n <= 240i64 {
-                    let is_hr = words.len() >= 2u64 && (words[1u64] == "hour" || words[1u64] == "hours" || words[1u64] == "hr")
-                    let mins = if is_hr { n * 60i64 } else { n }
-                    if mins <= 480i64 { return .Some(mins.to_u32()) }
-                }
-            }
-        }
-    }
-    .None
-}
-
 priv fn parse_listen_transfer_command(norm: str) -> Option<str> {
     let prefs: [str; 7] = [
         "move playback to ",
@@ -1190,9 +1160,6 @@ pub fn match_fast_path(
             return .Some(FastPathCommand.Calendar { days_offset: off })
         }
         if is_timers_command(normalized) { return .Some(FastPathCommand.Timers) }
-        if parse_listen_sleep_command(normalized) is .Some(mins) {
-            return .Some(FastPathCommand.ListenSleep { minutes: mins })
-        }
         if parse_timer_cancel(normalized) is .Some(tcmd) { return .Some(tcmd) }
         if parse_timer_set(normalized) is .Some(tcmd) { return .Some(tcmd) }
         if parse_ambient_command(normalized) is .Some(kind) {

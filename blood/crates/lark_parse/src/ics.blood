@@ -1,115 +1,65 @@
 /// Pure zero-cap LLM calendar JSON extractor (RFC 5545 `.ics` parsing lives in `blood-cal/pkg/ics`).
 namespace lark_parse
 
+@derive(std.Json)
+priv struct LlmCalendarEventDto {
+    pub title: std.json.Value = .Null, pub start_date: std.json.Value = .Null,
+    pub start_time: std.json.Value = .Null, pub end_time: std.json.Value = .Null,
+    pub r#recur: std.json.Value = .Null, pub recur_days: std.json.Value = .Null,
+    pub until_date: std.json.Value = .Null, pub who: std.json.Value = .Null,
+    pub location: std.json.Value = .Null, pub notes: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+priv struct LlmCalendarWrapperDto { pub events: Vec<LlmCalendarEventDto> }
+
 priv fn strip_code_fences(raw: str) -> str {
     let s = raw.trim()
     if !s.starts_with("```") { return s }
-    let first_nl = match (try s.find("\n")) {
-        .Ok(idx) => idx,
-        .Err(_) => return s,
-    }
-    let inner_v: view str = s[(first_nl + 1u64)..s.len()]
-    let inner = inner_v.trim()
-    if inner.ends_with("```") && inner.len() >= 3u64 {
-        let cut: view str = inner[0u64..(inner.len() - 3u64)]
-        return cut.trim()
-    }
-    inner
+    let Ok(nl) = (try s.find("\n")) else { return s }
+    let inner = s[(nl + 1u64)..s.len()].trim()
+    if inner.ends_with("```") && inner.len() >= 3u64 { inner[0u64..(inner.len() - 3u64)].trim() } else { inner }
 }
 
-priv fn extract_json_array_slice(raw: str) -> Option<str> {
-    let trimmed = strip_code_fences(raw)
-    let Ok(start) = (try trimmed.find("[")) else { return .None }
-    let end_opt: Option<u64> = .None
-    let i = trimmed.len()
-    while i > start {
-        i -= 1u64
-        if trimmed.byte(i) == ']' {
-            end_opt = .Some(i)
-            break
+priv fn json_val_str_or_join(v: view std.json.Value, sep: str) -> str {
+    if v.as_str() is .Some(s) { return s.trim() }
+    if !v.is_array() { return "" }
+    let parts: Vec<str> = []
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(el) && el.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { parts.push(t) }
         }
     }
-    let .Some(end) = end_opt else { return .None }
-    if end < start { return .None }
-    let sub: view str = trimmed[start..(end + 1u64)]
-    .Some(sub.to_owned())
+    std.text.join(parts, sep)
 }
 
-priv fn json_field_str_or_join(item: view std.json.Value, key: str, sep: str) -> str {
-    let .Some(v) = item.get_view(key) else { return "" }
-    if v.as_str() is .Some(s) {
-        return s.trim()
-    }
-    if v.is_array() {
-        let parts: Vec<str> = []
-        for i in 0u64..v.len() {
-            if v.at_view(i) is .Some(el) {
-                if el.as_str() is .Some(s) {
-                    let t = s.trim()
-                    if !t.is_empty() { parts.push(t) }
-                }
-            }
-        }
-        return std.text.join(parts, sep)
-    }
-    ""
-}
-
-priv fn parse_llm_calendar_array(arr_view: view std.json.Value) -> Vec<ics.ParsedCalendarEvent> {
+priv fn normalize_llm_calendar_dtos(items: [LlmCalendarEventDto]) -> Vec<ics.ParsedCalendarEvent> {
     let out: Vec<ics.ParsedCalendarEvent> = []
-    for i in 0u64..arr_view.len() {
+    for item in items {
         if out.len() >= 64u64 { break }
-        let .Some(item) = arr_view.at_view(i) else { continue }
-        if !item.is_object() { continue }
-        let title = json_field_str_or_join(item, "title", " ")
-        let raw_date = json_field_str_or_join(item, "start_date", "")
-        let start_date: str = ""
-        let inferred_time: str = ""
-        if date.parse_ymd(raw_date).is_some() {
-            start_date = raw_date.clone()
-        } else if raw_date.len() > 10u64 {
-            let dv: view str = raw_date[0u64..10u64]
-            let d_part = dv.to_owned()
-            if date.parse_ymd(d_part).is_some() {
-                start_date = d_part
-                let sep = raw_date.byte(10u64)
-                if (sep == 'T' || sep == ' ') && raw_date.len() >= 16u64 {
-                    let tv: view str = raw_date[11u64..16u64]
-                    inferred_time = date.normalize_hhmm(tv.to_owned()) ?? ""
-                }
-            }
-        }
+        let title = json_val_str_or_join(item.title, " ")
+        let raw_date = json_val_str_or_join(item.start_date, "")
+        let (start_date, inferred_time) = if date.parse_ymd(raw_date).is_some() {
+            (raw_date, "")
+        } else if raw_date.len() > 10u64 && date.parse_ymd(raw_date[0u64..10u64].clone()).is_some() {
+            let sep = raw_date.byte(10u64)
+            let t = if (sep == 'T' || sep == ' ') && raw_date.len() >= 16u64 { date.normalize_hhmm(raw_date[11u64..16u64].clone()) ?? "" } else { "" }
+            (raw_date[0u64..10u64].clone(), t)
+        } else { ("", "") }
         if title.is_empty() || start_date.is_empty() { continue }
-        let raw_time = json_field_str_or_join(item, "start_time", "")
-        let start_time = match date.normalize_hhmm(raw_time) {
-            .Some(t) => t,
-            .None => inferred_time,
-        }
-        let raw_end = json_field_str_or_join(item, "end_time", "")
-        let end_time = date.normalize_hhmm(raw_end) ?? ""
-        let rec_raw = std.text.lower(json_field_str_or_join(item, "recur", ""))
-        let r#recur = if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
-            rec_raw
-        } else {
-            ""
-        }
-        let recur_days = json_field_str_or_join(item, "recur_days", ",")
-        let until_raw = json_field_str_or_join(item, "until_date", "")
-        let until_date = if date.parse_ymd(until_raw).is_some() { until_raw } else { "" }
-        let who = json_field_str_or_join(item, "who", ", ")
-        let location = json_field_str_or_join(item, "location", ", ")
-        let notes = json_field_str_or_join(item, "notes", " ")
+        let rec = std.text.lower(json_val_str_or_join(item.r#recur, ""))
+        let until_raw = json_val_str_or_join(item.until_date, "")
         out.push(ics.ParsedCalendarEvent {
-            title,
-            start_date,
-            start_time,
-            end_time,
-            r#recur,
-            recur_days,
-            until_date,
-            who,
-            location,
-            notes,
+            title, start_date,
+            start_time: date.normalize_hhmm(json_val_str_or_join(item.start_time, "")) ?? inferred_time,
+            end_time: date.normalize_hhmm(json_val_str_or_join(item.end_time, "")) ?? "",
+            r#recur: match rec { "daily" | "weekly" | "weekdays" | "weekends" | "monthly" | "yearly" => rec, _ => "" },
+            recur_days: json_val_str_or_join(item.recur_days, ","),
+            until_date: if date.parse_ymd(until_raw).is_some() { until_raw } else { "" },
+            who: json_val_str_or_join(item.who, ", "),
+            location: json_val_str_or_join(item.location, ", "),
+            notes: json_val_str_or_join(item.notes, " "),
             source: "import",
         })
     }
@@ -120,22 +70,18 @@ priv fn parse_llm_calendar_array(arr_view: view std.json.Value) -> Vec<ics.Parse
 /// wrapper) into normalized `CalendarEvent` entries.
 pub fn parse_llm_calendar_json(raw: str) -> Option<Vec<ics.ParsedCalendarEvent>> {
     let cleaned = strip_code_fences(raw)
-    let root_opt: Option<std.json.Value> = match (try std.json.Value.parse(cleaned)) {
-        .Ok(v) => .Some(v),
-        .Err(_) => match extract_json_array_slice(cleaned) {
-            .Some(arr_str) => (try std.json.Value.parse(arr_str)).ok(),
-            .None => .None,
-        },
-    }
-    let .Some(root) = root_opt else { return .None }
-    if root.is_array() {
-        return .Some(parse_llm_calendar_array(root))
-    }
-    if root.is_object() {
-        let .Some(ev_v) = root.get_view("events") else { return .None }
-        if !ev_v.is_array() { return .None }
-        return .Some(parse_llm_calendar_array(ev_v))
+    if (try std.json.decode<Vec<LlmCalendarEventDto>>(cleaned)) is .Ok(list) { return .Some(normalize_llm_calendar_dtos(list.view_of())) }
+    if (try std.json.decode<LlmCalendarWrapperDto>(cleaned)) is .Ok(wrap) { return .Some(normalize_llm_calendar_dtos(wrap.events.view_of())) }
+    let Ok(start) = (try cleaned.find("[")) else { return .None }
+    let i = cleaned.len()
+    while i > start {
+        i -= 1u64
+        if cleaned.byte(i) == ']' {
+            if (try std.json.decode<Vec<LlmCalendarEventDto>>(cleaned[start..(i + 1u64)].clone())) is .Ok(list) {
+                return .Some(normalize_llm_calendar_dtos(list.view_of()))
+            }
+            break
+        }
     }
     .None
 }
-

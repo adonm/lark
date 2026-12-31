@@ -836,11 +836,11 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                     .Some("GET /remote/api/media leaked secret or missing mask: ${get_txt}")
                 } else if r_html.status != 200u16 || !html_txt.contains("Stream &amp; Debrid Sources") || html_txt.contains("secret_pm_5555") {
                     .Some("SSR /remote?tab=watch failed or leaked secret")
-                } else if !html_txt.contains("Open Listening Player") {
-                    .Some("SSR /remote?tab=watch missing listening player trigger")
+                } else if !html_txt.contains("Listen") {
+                    .Some("SSR /remote?tab=watch missing Listen tab")
                 } else if r_lh.status != 200u16 || !lh_txt.contains(r#""ok":true"#) || !lh_txt.contains(r#""history":[]"#) {
                     .Some("GET /remote/api/listen/history failed: ${r_lh.status} ${lh_txt}")
-                } else if r_ls.status != 200u16 || !ls_txt.contains(r#""ok":true"#) || !ls_txt.contains(r#""collision":false"#) {
+                } else if r_ls.status != 200u16 || !ls_txt.contains(r#""ok":true"#) || !ls_txt.contains(r#""items":[]"#) {
                     .Some("POST /remote/api/listen/search failed: ${r_ls.status} ${ls_txt}")
                 } else if r_lp.status != 200u16 || !lp_txt.contains(r#""saved":false"#) {
                     .Some("POST /remote/api/listen/progress failed: ${r_lp.status} ${lp_txt}")

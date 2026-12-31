@@ -1,5 +1,5 @@
 /// Unified Playback Session, Persistent Up Next Queue, History Facade, and Universal
-/// Cross-Device Handoff Engine across Movies/TV, YouTube, Podcasts, and Audiobooks.
+/// Cross-Device Handoff Engine across Movies/TV, YouTube, and Podcasts.
 namespace lark_core
 
 /// Normalized media category across all household playback pipelines.
@@ -9,7 +9,6 @@ pub enum PlaybackKind {
     Series,
     Youtube,
     Podcast,
-    Audiobook,
 }
 
 pub fn PlaybackKind.parse(raw: str) -> Option<PlaybackKind> {
@@ -18,7 +17,6 @@ pub fn PlaybackKind.parse(raw: str) -> Option<PlaybackKind> {
     if k == "series" || k == "tv" || k == "show" || k == "episode" { return .Some(.Series) }
     if k == "youtube" || k == "yt" { return .Some(.Youtube) }
     if k == "podcast" || k == "episode_audio" { return .Some(.Podcast) }
-    if k == "audiobook" || k == "book" { return .Some(.Audiobook) }
     .None
 }
 
@@ -28,7 +26,6 @@ pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
         .Series => "series",
         .Youtube => "youtube",
         .Podcast => "podcast",
-        .Audiobook => "audiobook",
     }
 }
 
@@ -36,7 +33,6 @@ pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
 @derive(std.Eq, std.Show)
 pub enum PlaybackTarget {
     Browser,
-    Vocat { station_id: str, target: str },
     Tv { target: str, station_id: str, protocol: str },
 }
 
@@ -47,23 +43,6 @@ pub fn parse_playback_target(hint: lark_api.PlaybackTargetHint) -> PlaybackTarge
     let tgt = std.text.ascii_lower_str(hint.target.trim())
     if dev == "browser" || proto == "browser" || tgt == "browser" || tgt == "this browser" || tgt == "phone" {
         return PlaybackTarget.Browser
-    }
-    if dev == "vocat"
-        || dev == "voice"
-        || dev == "speaker"
-        || dev == "room"
-        || proto == "vocat"
-        || proto == "voice"
-        || proto == "speaker"
-        || tgt == "vocat"
-        || tgt.starts_with("vocat:")
-        || tgt == "room"
-        || tgt == "local"
-        || tgt == "this"
-        || tgt == "voice"
-        || tgt == "speaker"
-    {
-        return PlaybackTarget.Vocat { station_id: hint.station_id.trim(), target: hint.target.trim() }
     }
     PlaybackTarget.Tv {
         target: hint.target.trim(),
@@ -111,7 +90,7 @@ priv fn connect_cast_target_clean(
     }
 }
 
-/// Shared listening target dispatcher consolidating podcast and audiobook VoCat/TV playback.
+/// Dispatches a resolved podcast playback queue onto a Cast/DLNA/AirPlay TV target.
 priv fn dispatch_listen_queue(
     r: Router,
     resolved: lark_api.ListenPlayback,
@@ -122,14 +101,6 @@ priv fn dispatch_listen_queue(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let queue = listen_playback_to_queue(resolved)
-    let pt = parse_playback_target(lark_api.PlaybackTargetHint { target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })
-    if pt is .Vocat { station_id: sid, target: tgt } {
-        let vt_opt = r.resolve_vocat_target(sid, tgt)
-        let .Some(vt) = vt_opt else {
-            fail CoreError.NotFound { msg: "No online VoCat station found for listening playback" }
-        }
-        return r.start_vocat_listening(vt, queue, resolved.position_secs)?
-    }
     let cfg = load_media_config_or_err(r)?
     let cast_target = resolve_cast_target(cfg, target, station_id, protocol)?
     cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
@@ -150,7 +121,6 @@ priv fn playback_item_from_row(row: lark_db.PlaybackQueueRow) -> lark_api.Playba
         video_id: row.video_id.clone(),
         feed_url: row.feed_url.clone(),
         episode_guid: row.episode_guid.clone(),
-        book_id: row.book_id.clone(),
         artwork_url: row.artwork_url.clone(),
         duration_secs: row.duration_secs,
         target_hint: row.target_hint.clone(),
@@ -165,8 +135,6 @@ priv fn playback_item_to_row(item: lark_api.PlaybackItem, fallback_id: str, now_
         .Some(k) => k.as_str(),
         .None => if !item.video_id.trim().is_empty() {
             "youtube"
-        } else if !item.book_id.trim().is_empty() {
-            "audiobook"
         } else if !item.feed_url.trim().is_empty() {
             "podcast"
         } else if item.season > 0u32 || item.episode > 0u32 {
@@ -189,7 +157,7 @@ priv fn playback_item_to_row(item: lark_api.PlaybackItem, fallback_id: str, now_
         video_id: item.video_id.trim(),
         feed_url: item.feed_url.trim(),
         episode_guid: item.episode_guid.trim(),
-        book_id: item.book_id.trim(),
+        book_id: "",
         artwork_url: item.artwork_url.trim(),
         duration_secs: item.duration_secs,
         target_hint: item.target_hint.trim(),
@@ -303,7 +271,6 @@ pub fn Router.playback_queue_add(
         || !item.imdb_id.trim().is_empty()
         || !item.video_id.trim().is_empty()
         || !item.source_url.trim().is_empty()
-        || !item.book_id.trim().is_empty()
         || !item.feed_url.trim().is_empty()
     if !has_ref {
         fail CoreError.BadRequest { msg: "queue item requires a title, media_key, or media reference" }
@@ -382,8 +349,6 @@ pub fn Router.playback_play_item(
     let kind = PlaybackKind.parse(item.kind) ?? (
         if !item.video_id.trim().is_empty() {
             PlaybackKind.Youtube
-        } else if !item.book_id.trim().is_empty() {
-            PlaybackKind.Audiobook
         } else if !item.feed_url.trim().is_empty() {
             PlaybackKind.Podcast
         } else if item.season > 0u32 || item.episode > 0u32 {
@@ -396,7 +361,6 @@ pub fn Router.playback_play_item(
         .Youtube => {
             let (tgt, sid, proto) = match target {
                 .Tv { target: t, station_id: s, protocol: p } => (t.clone(), s.clone(), p.clone()),
-                .Vocat { station_id: s, target: t } => (t.clone(), s.clone(), ""),
                 .Browser => fail CoreError.BadRequest { msg: "YouTube playback targets household TVs; choose a TV target" },
             }
             let pb = r.youtube_play(YouTubePlayRequest {
@@ -421,7 +385,6 @@ pub fn Router.playback_play_item(
         .Movie | .Series => {
             let (tgt, sid, proto) = match target {
                 .Tv { target: t, station_id: s, protocol: p } => (t.clone(), s.clone(), p.clone()),
-                .Vocat { station_id: s, target: t } => (t.clone(), s.clone(), ""),
                 .Browser => fail CoreError.BadRequest { msg: "Movies and TV shows play on a household TV target" },
             }
             let pb = r.media_play(MediaPlayRequest {
@@ -461,23 +424,6 @@ pub fn Router.playback_play_item(
                         listen: .Some(lp),
                     }
                 }
-                .Vocat { station_id: sid, target: tgt } => {
-                    let pb = r.listen_play_podcast(PodcastPlayReq {
-                        query: q,
-                        target: if tgt.is_empty() { "vocat" } else { tgt.clone() },
-                        station_id: sid.clone(),
-                        protocol: "vocat",
-                    })?
-                    lark_api.PlaybackPlayOutcome {
-                        kind: "podcast",
-                        device: "vocat",
-                        title: pb.title.clone(),
-                        target_name: pb.target_name.clone(),
-                        media_key: item.media_key.clone(),
-                        tv: .Some(pb),
-                        listen: .None,
-                    }
-                }
                 .Tv { target: tgt, station_id: sid, protocol: proto } => {
                     let pb = r.listen_play_podcast(PodcastPlayReq {
                         query: q,
@@ -487,59 +433,6 @@ pub fn Router.playback_play_item(
                     })?
                     lark_api.PlaybackPlayOutcome {
                         kind: "podcast",
-                        device: "tv",
-                        title: pb.title.clone(),
-                        target_name: pb.target_name.clone(),
-                        media_key: item.media_key.clone(),
-                        tv: .Some(pb),
-                        listen: .None,
-                    }
-                }
-            }
-        }
-        .Audiobook => {
-            let wid = if !item.book_id.trim().is_empty() { item.book_id.trim() } else { "" }
-            match target {
-                .Browser => {
-                    let lp = r.listen_browser_audiobook(item.title.trim(), wid)?
-                    lark_api.PlaybackPlayOutcome {
-                        kind: "audiobook",
-                        device: "browser",
-                        title: lp.title.clone(),
-                        target_name: "Browser",
-                        media_key: lp.media_key.clone(),
-                        tv: .None,
-                        listen: .Some(lp),
-                    }
-                }
-                .Vocat { station_id: sid, target: tgt } => {
-                    let pb = r.listen_play_audiobook(AudiobookPlayReq {
-                        query: item.title.trim(),
-                        work_id: wid,
-                        target: if tgt.is_empty() { "vocat" } else { tgt.clone() },
-                        station_id: sid.clone(),
-                        protocol: "vocat",
-                    })?
-                    lark_api.PlaybackPlayOutcome {
-                        kind: "audiobook",
-                        device: "vocat",
-                        title: pb.title.clone(),
-                        target_name: pb.target_name.clone(),
-                        media_key: item.media_key.clone(),
-                        tv: .Some(pb),
-                        listen: .None,
-                    }
-                }
-                .Tv { target: tgt, station_id: sid, protocol: proto } => {
-                    let pb = r.listen_play_audiobook(AudiobookPlayReq {
-                        query: item.title.trim(),
-                        work_id: wid,
-                        target: tgt.clone(),
-                        station_id: sid.clone(),
-                        protocol: proto.clone(),
-                    })?
-                    lark_api.PlaybackPlayOutcome {
-                        kind: "audiobook",
                         device: "tv",
                         title: pb.title.clone(),
                         target_name: pb.target_name.clone(),
@@ -673,54 +566,44 @@ pub fn Router.playback_handoff(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let mk = req.media_key.trim()
-    let explicit_video = !req.from_target_id.trim().is_empty()
-        || mk.starts_with("movie:")
-        || mk.starts_with("series:")
-        || mk.starts_with("youtube:")
+    let dev = std.text.ascii_lower_str(req.device.trim())
+    let proto = std.text.ascii_lower_str(req.protocol.trim())
 
-    // 1. If an active TV video/YouTube session matches (explicitly or as the only live session), transfer TV -> TV.
-    let active_audio = Shared.with_mutex(r.vocat_listening) { mut m => !m.is_empty() }
-        || Shared.with_mutex(r.listening_queues) { mut m => !m.is_empty() }
-    if explicit_video || (mk.is_empty() && !active_audio) {
+    // 1. If there is no explicit audio media_key and a TV is actively playing video/YouTube
+    //    (and no podcast is actively casting), transfer the TV video to the destination TV.
+    let active_audio = Shared.with_mutex(r.listening_queues) { mut m => !m.is_empty() }
+    if mk.is_empty() && !active_audio && dev != "browser" {
         if find_active_video_playback(r, req.from_target_id) is .Some(src_pb) {
             return handoff_video_to_tv(r, src_pb, req)?
         }
-        if !req.from_target_id.trim().is_empty() {
-            fail CoreError.NotFound { msg: "No active video playback found on target ${req.from_target_id}" }
-        }
     }
 
-    // 2. Otherwise transfer audio (podcast / audiobook) across Browser, VoCat rooms, and TVs.
-    //    When `device` is empty (e.g. voice "move this to living room"), prefer an online VoCat
-    //    matching `target` first, and fall back to a saved TV target if no VoCat matches!
-    let dev = std.text.ascii_lower_str(req.device.trim())
-    let resolved_device = if !dev.is_empty() {
+    // 2. Otherwise transfer podcast audio between Browser and TV.
+    let effective_dev = if !dev.is_empty() {
         dev
-    } else if r.resolve_vocat_target(req.station_id, req.target).is_some() {
-        "vocat"
     } else {
         "tv"
     }
     let lp = r.listen_handoff(ListenHandoffReq {
         media_key: mk,
-        device: resolved_device.clone(),
+        device: effective_dev.clone(),
         target: req.target.clone(),
         station_id: req.station_id.clone(),
-        protocol: req.protocol.clone(),
+        protocol: proto,
     })?
-    let tname = if resolved_device == "browser" {
+    let to_label = if effective_dev == "browser" {
         "Browser"
     } else if !req.target.trim().is_empty() {
         req.target.trim()
     } else {
-        resolved_device.clone()
+        "TV"
     }
     lark_api.PlaybackHandoffOutcome {
         kind: lp.kind.clone(),
         title: lp.title.clone(),
         from_device: req.from_target_id.trim(),
-        to_device: resolved_device,
-        target_name: tname,
+        to_device: effective_dev,
+        target_name: to_label,
         position_secs: lp.position_secs,
         tv: .None,
         listen: .Some(lp),

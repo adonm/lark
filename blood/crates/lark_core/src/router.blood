@@ -7,7 +7,6 @@ namespace lark_core
 @derive(std.Eq, std.Show)
 pub struct RouterConfig {
     pub data_dir: str = "",
-    pub audiobook_dir: str = "",
     pub http_port: u16 = 8765u16,
     pub opentunnel_bin: Option<str> = .None,
     pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
@@ -124,7 +123,6 @@ priv struct RouterState {
     next_stream: u32,
     tz_offset_secs: Option<i32>,
     tz_name: Option<str>,
-    audiobook_dir: str,
     closed: bool,
 }
 
@@ -140,8 +138,6 @@ pub linear struct Router {
     priv media_playback: Shared<Mutex<Map<str, lark_api.ActiveMediaPlayback>>>,
     priv playback_tracks: Shared<Mutex<Map<str, TrackedPlayback>>>,
     priv listening_queues: Shared<Mutex<Map<str, ListeningQueue>>>,
-    priv vocat_listening: Shared<Mutex<Map<str, VocatListenSession>>>,
-    priv pending_vocat_resumes: Shared<Mutex<Map<str, PersistedVocatResume>>>,
     priv media_proxy: Shared<Mutex<MediaProxyState>>,
     priv youtube_login: Shared<Mutex<Option<YouTubePendingLogin>>>,
     priv notifier: ChangeNotifier,
@@ -198,7 +194,6 @@ pub fn Router.new(
         next_stream: 1u32,
         tz_offset_secs: config.tz_offset_secs,
         tz_name: config.tz_name.clone(),
-        audiobook_dir: resolve_audiobook_dir(config.audiobook_dir, config.data_dir),
         closed: false,
     }
     let bslot = BrainSlot {
@@ -215,8 +210,6 @@ pub fn Router.new(
         media_playback: Shared.new_mutex(Map.new()),
         playback_tracks: Shared.new_mutex(Map.new()),
         listening_queues: Shared.new_mutex(Map.new()),
-        vocat_listening: Shared.new_mutex(Map.new()),
-        pending_vocat_resumes: Shared.new_mutex(Map.new()),
         media_proxy: Shared.new_mutex(new_media_proxy_state()),
         youtube_login: Shared.new_mutex(.None),
         notifier: ChangeNotifier.new(),
@@ -236,8 +229,6 @@ pub fn Router.share(r: Router) -> Router {
         media_playback: r.media_playback.share(),
         playback_tracks: r.playback_tracks.share(),
         listening_queues: r.listening_queues.share(),
-        vocat_listening: r.vocat_listening.share(),
-        pending_vocat_resumes: r.pending_vocat_resumes.share(),
         media_proxy: r.media_proxy.share(),
         youtube_login: r.youtube_login.share(),
         notifier: r.notifier.share(),
@@ -271,14 +262,12 @@ pub fn Router.close(r: Router) {
 
 /// Releases this `Router` handle, cleanly closing linear resources on the last reference.
 pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Net } {
-    let Router { state, brain_slot, turn_cancels, edge, media_sessions, media_playback, playback_tracks, listening_queues, vocat_listening, pending_vocat_resumes, media_proxy, youtube_login, notifier, metrics, tracer } = move r
+    let Router { state, brain_slot, turn_cancels, edge, media_sessions, media_playback, playback_tracks, listening_queues, media_proxy, youtube_login, notifier, metrics, tracer } = move r
     Shared.release_mutex_with(move turn_cancels) { move tbl => release_turn_cancel_table(move tbl) }
     Shared.release_mutex_with(move media_sessions) { move tbl => release_live_cast_session_table(move tbl) }
     Shared.release_mutex(move media_playback)
     Shared.release_mutex(move playback_tracks)
     Shared.release_mutex(move listening_queues)
-    Shared.release_mutex(move vocat_listening)
-    Shared.release_mutex(move pending_vocat_resumes)
     Shared.release_mutex_with(move media_proxy) { move ps => release_media_proxy_state(move ps) }
     Shared.release_mutex(move youtube_login)
     Shared.release_mutex_with(move edge) { move edge_opt =>
@@ -1182,7 +1171,6 @@ pub fn Router.on_terminal_disconnected(
             r.metrics.terminals_online.set(st.terminals.len().to_i64())
         }
     }
-    let _ = r.vocat_stop_for_terminal(terminal_id)
     let _ = r.notifier.notify()
 }
 

@@ -17,7 +17,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-priv const SCHEMA_TABLES: [str; 18] = [
+priv const SCHEMA_TABLES: [str; 13] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -30,15 +30,10 @@ priv const SCHEMA_TABLES: [str; 18] = [
     "meta",
     "playback_checkpoints",
     "listening_progress",
-    "local_audiobooks",
-    "local_audiobook_tracks",
-    "local_audiobook_chapters",
-    "listening_bookmarks",
-    "podcast_subscriptions",
     "playback_queue",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 24] = [
+priv const SCHEMA_STATEMENTS: [str; 18] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -55,12 +50,6 @@ priv const SCHEMA_STATEMENTS: [str; 24] = [
     "CREATE INDEX IF NOT EXISTS playback_checkpoints_updated_at ON playback_checkpoints (updated_at_ms, media_key)",
     "CREATE TABLE IF NOT EXISTS listening_progress (media_key TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '', episode_guid TEXT NOT NULL DEFAULT '', work_id TEXT NOT NULL DEFAULT '', release_key TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]', file_index INTEGER NOT NULL DEFAULT 0, file_count INTEGER NOT NULL DEFAULT 1, position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS listening_progress_updated_at ON listening_progress (updated_at_ms, media_key)",
-    "CREATE TABLE IF NOT EXISTS local_audiobooks (id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', narrator TEXT NOT NULL DEFAULT '', dir_path TEXT NOT NULL DEFAULT '', cover_path TEXT NOT NULL DEFAULT '', total_duration_secs REAL NOT NULL DEFAULT 0, track_count INTEGER NOT NULL DEFAULT 0, chapter_count INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0, mtime_ms INTEGER NOT NULL DEFAULT 0, added_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS local_audiobook_tracks (book_id TEXT NOT NULL, track_index INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '', duration_secs REAL NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (book_id, track_index), FOREIGN KEY (book_id) REFERENCES local_audiobooks(id) ON DELETE CASCADE)",
-    "CREATE TABLE IF NOT EXISTS local_audiobook_chapters (book_id TEXT NOT NULL, chapter_index INTEGER NOT NULL, track_index INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', start_secs REAL NOT NULL DEFAULT 0, duration_secs REAL NOT NULL DEFAULT 0, PRIMARY KEY (book_id, chapter_index), FOREIGN KEY (book_id) REFERENCES local_audiobooks(id) ON DELETE CASCADE)",
-    "CREATE TABLE IF NOT EXISTS listening_bookmarks (id TEXT PRIMARY KEY, media_key TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', file_index INTEGER NOT NULL DEFAULT 0, position_secs REAL NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL DEFAULT 0)",
-    "CREATE INDEX IF NOT EXISTS listening_bookmarks_media_key ON listening_bookmarks (media_key, position_secs)",
-    "CREATE TABLE IF NOT EXISTS podcast_subscriptions (feed_url TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', artwork_url TEXT NOT NULL DEFAULT '', added_at_ms INTEGER NOT NULL DEFAULT 0, last_checked_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS playback_queue (id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', media_key TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', subtitle TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', imdb_id TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, video_id TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '', episode_guid TEXT NOT NULL DEFAULT '', book_id TEXT NOT NULL DEFAULT '', artwork_url TEXT NOT NULL DEFAULT '', duration_secs REAL NOT NULL DEFAULT 0, target_hint TEXT NOT NULL DEFAULT '', added_by TEXT NOT NULL DEFAULT '', added_at_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS playback_queue_order ON playback_queue (position, added_at_ms)",
 ]

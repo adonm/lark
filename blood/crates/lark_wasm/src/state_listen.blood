@@ -1,4 +1,4 @@
-/// Listen tab reducers, podcast/audiobook/library/upload actions, and playback queue dispatch.
+/// Listen tab reducers, podcast search/episode/history actions, and playback queue dispatch.
 namespace lark_wasm
 
 priv fn on_listen(
@@ -10,8 +10,6 @@ priv fn on_listen(
 ) -> bool {
     handled = true
     match msg {
-        .ListenOpen => open_listen_overlay(mut s, mut cmds),
-        .ListenClose => close_listen_overlay(mut s, mut cmds),
         .ListenQueryInput => {
             s.listen.query = ev.value.clone()
             false
@@ -40,28 +38,6 @@ priv fn on_listen(
             start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
             true
         }
-        .ListenResultAudiobookPlay(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.results.len() { return false }
-            let item = s.listen.results[i]
-            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                query: item.title.clone(),
-                work_id: item.id.clone(),
-                start: .Resume,
-            })
-            true
-        }
-        .ListenResultAudiobookRestart(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.results.len() { return false }
-            let item = s.listen.results[i]
-            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                query: item.title.clone(),
-                work_id: item.id.clone(),
-                start: .Restart,
-            })
-            true
-        }
         .ListenQueuePrev => listen_step_queue(mut s, -1i64, mut cmds),
         .ListenQueueNext => listen_step_queue(mut s, 1i64, mut cmds),
         .ListenHistoryResume(idx) => {
@@ -73,17 +49,10 @@ priv fn on_listen(
                     media_key: entry.media_key.clone(),
                     device: s.listen.device.clone(),
                     target: s.listen.target.clone(),
-                    station_id: s.listen.station_id.clone(),
                 })
-            } else if entry.kind == "podcast" {
+            } else {
                 let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
                 start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
-            } else {
-                start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                    query: entry.title.clone(),
-                    work_id: entry.work_id.clone(),
-                    start: .Resume,
-                })
             }
             true
         }
@@ -91,16 +60,8 @@ priv fn on_listen(
             let i = idx.to_u64()
             if i >= s.listen.history.len() { return false }
             let entry = s.listen.history[i]
-            if entry.kind == "podcast" {
-                let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
-                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
-            } else {
-                start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                    query: entry.title.clone(),
-                    work_id: entry.work_id.clone(),
-                    start: .Restart,
-                })
-            }
+            let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
+            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
             true
         }
         .ListenHistoryRemove(idx) => {
@@ -111,33 +72,13 @@ priv fn on_listen(
             let _ = start_fetch(mut s, mut cmds, .ListenRemove, "POST", "/remote/api/listen/history/remove", payload)
             true
         }
-        .ListenSubTab(idx) => {
-            let next = if idx == 1u8 { "continue" } else if idx == 2u8 { "discover" } else { "library" }
-            if s.listen.sub_tab == next { return false }
-            s.listen.sub_tab = next.clone()
-            if next == "library" { refresh_listen_library(mut s, mut cmds) }
-            else if next == "continue" { refresh_listen_history(mut s, mut cmds) }
-            else { refresh_listen_subscriptions(mut s, mut cmds) }
-            true
-        }
-        .ListenSheetTab(idx) => {
-            let next = if idx == 1u8 { "chapters" } else if idx == 2u8 { "bookmarks" } else { "controls" }
-            if s.listen.sheet_tab == next { return false }
-            s.listen.sheet_tab = next.clone()
-            if next == "bookmarks" {
-                if s.listen.queue is .Some(q) && !q.media_key.is_empty() {
-                    refresh_listen_bookmarks(mut s, mut cmds, q.media_key.clone())
-                }
-            }
-            true
-        }
         .ListenHandoffNow => {
             let mk = match s.listen.queue {
-                .Some(q) if !q.media_key.is_empty() => q.media_key.clone(),
-                _ => if !s.listen.history.is_empty() { s.listen.history[0u64].media_key.clone() } else { "" },
+                .Some(q) => q.media_key.clone(),
+                .None => if !s.listen.history.is_empty() { s.listen.history[0u64].media_key.clone() } else { "" },
             }
             if mk.is_empty() {
-                s.listen.status = "Start an audiobook or podcast first to transfer."
+                s.listen.status = "Start a podcast first to transfer."
                 return true
             }
             if s.listen.queue.is_some() && !s.listen.finished {
@@ -147,7 +88,6 @@ priv fn on_listen(
                 media_key: mk,
                 device: s.listen.device.clone(),
                 target: s.listen.target.clone(),
-                station_id: s.listen.station_id.clone(),
             })
             true
         }
@@ -186,129 +126,6 @@ priv fn on_listen(
             }
             true
         }
-        .ListenChapterJump(idx) => {
-            let i = idx.to_u64()
-            let .Some(q) = s.listen.queue else { return false }
-            if i >= q.chapters.len() { return false }
-            let ch = q.chapters[i]
-            let ti = if ch.track_index >= 0i64 { ch.track_index.to_u64() } else { 0u64 }
-            let _ = listen_jump_track(mut s, ti, ch.start_secs, mut cmds)
-            s.listen.sheet_tab = "controls"
-            true
-        }
-        .ListenTrackJump(idx) => {
-            let _ = listen_jump_track(mut s, idx.to_u64(), 0.0, mut cmds)
-            s.listen.sheet_tab = "controls"
-            true
-        }
-        .ListenLibraryScan => {
-            s.listen.status = "Scanning local audiobook folder…"
-            let _ = start_fetch(mut s, mut cmds, .ListenLibrary, "POST", "/remote/api/listen/library/scan", "{}")
-            true
-        }
-        .ListenLibraryPlay(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.library.len() { return false }
-            let b = s.listen.library[i]
-            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                query: b.title.clone(),
-                work_id: "local:${b.id}",
-                start: .Resume,
-            })
-            true
-        }
-        .ListenLibraryRestart(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.library.len() { return false }
-            let b = s.listen.library[i]
-            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                query: b.title.clone(),
-                work_id: "local:${b.id}",
-                start: .Restart,
-            })
-            true
-        }
-        .ListenLibraryRemove(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.library.len() { return false }
-            let bid = s.listen.library[i].id.clone()
-            let payload = std.json.encode(ListenLibraryRemovePayload { id: bid, delete_files: true })
-            let _ = start_fetch(mut s, mut cmds, .ListenLibrary, "POST", "/remote/api/listen/library/remove", payload)
-            true
-        }
-        .ListenUploadTitleInput => {
-            s.listen.upload_title = ev.value.clone()
-            false
-        }
-        .ListenUploadAuthorInput => {
-            s.listen.upload_author = ev.value.clone()
-            false
-        }
-        .ListenBookmarkNoteInput => {
-            s.listen.bookmark_note = ev.value.clone()
-            false
-        }
-        .ListenBookmarkAdd => {
-            let .Some(q) = s.listen.queue else { return false }
-            if q.media_key.is_empty() { return false }
-            let note = s.listen.bookmark_note.trim()
-            let label = if !note.is_empty() { note.clone() } else { "At ${format_mmss(s.listen.current_time_secs)}" }
-            let payload = std.json.encode(ListenBookmarkAddPayload {
-                media_key: q.media_key.clone(),
-                title: label,
-                note,
-                file_index: q.index.to_i64(),
-                position_secs: s.listen.current_time_secs,
-            })
-            s.listen.bookmark_note = ""
-            let _ = start_fetch(mut s, mut cmds, .ListenBookmarks, "POST", "/remote/api/listen/bookmarks/add", payload)
-            true
-        }
-        .ListenBookmarkJump(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.bookmarks.len() { return false }
-            let bm = s.listen.bookmarks[i]
-            let ti = if bm.file_index >= 0i64 { bm.file_index.to_u64() } else { 0u64 }
-            let _ = listen_jump_track(mut s, ti, bm.position_secs, mut cmds)
-            s.listen.sheet_tab = "controls"
-            true
-        }
-        .ListenBookmarkRemove(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.bookmarks.len() { return false }
-            let bid = s.listen.bookmarks[i].id.clone()
-            let remaining: Vec<lark_api.ListeningBookmark> = []
-            for k in 0u64..s.listen.bookmarks.len() {
-                if k != i { remaining.push(s.listen.bookmarks[k].clone()) }
-            }
-            s.listen.bookmarks = remaining
-            let payload = std.json.encode(ListenBookmarkRemovePayload { id: bid })
-            let _ = start_fetch(mut s, mut cmds, .ListenBookmarks, "POST", "/remote/api/listen/bookmarks/remove", payload)
-            true
-        }
-        .ListenSubscribeResult(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.results.len() { return false }
-            let item = s.listen.results[i]
-            let url = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
-            let payload = std.json.encode(ListenSubscribePayload {
-                feed_url: url,
-                title: item.title.clone(),
-                author: item.author.clone(),
-                artwork_url: item.cover_url.clone(),
-            })
-            let _ = start_fetch(mut s, mut cmds, .ListenSubscriptions, "POST", "/remote/api/listen/subscriptions/add", payload)
-            s.listen.status = "Subscribed to ${item.title}."
-            true
-        }
-        .ListenUnsubscribe(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.subscriptions.len() { return false }
-            let url = s.listen.subscriptions[i].feed_url.clone()
-            let payload = std.json.encode(ListenUnsubscribePayload { feed_url: url })
-            let _ = start_fetch(mut s, mut cmds, .ListenSubscriptions, "POST", "/remote/api/listen/subscriptions/remove", payload)
-            true
-        }
         .ListenBrowseEpisodesResult(idx) => {
             let i = idx.to_u64()
             if i >= s.listen.results.len() { return false }
@@ -318,24 +135,39 @@ priv fn on_listen(
             let _ = start_fetch(mut s, mut cmds, .ListenEpisodes, "GET", "/remote/api/listen/episodes?q=${listen_url_encode(q)}&limit=30", "")
             true
         }
-        .ListenBrowseEpisodesSub(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.subscriptions.len() { return false }
-            let sub = s.listen.subscriptions[i]
-            s.listen.status = "Loading episodes for ${sub.title}…"
-            let _ = start_fetch(mut s, mut cmds, .ListenEpisodes, "GET", "/remote/api/listen/episodes?q=${listen_url_encode(sub.feed_url)}&limit=30", "")
-            true
-        }
         .ListenPlayEpisode(idx) => {
             let i = idx.to_u64()
             if i >= s.listen.episodes.len() { return false }
             let ep = s.listen.episodes[i]
             if ep.url.is_empty() { return false }
-            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
-                query: ep.url.clone(),
-                work_id: "",
-                start: .Resume,
-            })
+            if s.listen.device == "tv" {
+                let q = if !s.listen.episodes_feed_url.is_empty() { s.listen.episodes_feed_url.clone() } else { ep.url.clone() }
+                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
+            } else {
+                let feed = s.listen.episodes_feed_url.clone()
+                let guid = if !ep.guid.is_empty() { ep.guid.clone() } else { ep.url.clone() }
+                let mk = if !feed.is_empty() { "podcast:${feed}|${guid}" } else { "podcast:${ep.url}" }
+                let pb = lark_api.ListenPlayback {
+                    media_key: mk,
+                    kind: "podcast",
+                    title: if ep.title.is_empty() { s.listen.episodes_title.clone() } else { ep.title.clone() },
+                    author: s.listen.episodes_title.clone(),
+                    feed_url: feed,
+                    episode_guid: guid,
+                    files: [lark_api.ListenAudioFile {
+                        url: ep.url.clone(),
+                        title: ep.title.clone(),
+                        mime: ep.mime.clone(),
+                        duration_secs: ep.duration_secs,
+                    }],
+                    index: 0u64,
+                    position_secs: 0.0,
+                    duration_secs: ep.duration_secs,
+                    source_label: "Podcast RSS",
+                    artwork_url: s.listen.episodes_artwork.clone(),
+                }
+                load_listen_browser_playback(mut s, move pb, mut cmds)
+            }
             true
         }
         .ListenCloseEpisodes => {
@@ -353,7 +185,7 @@ priv fn on_listen(
                 std.json.encode(PlaybackQueueNextPayload {
                     device: s.listen.device.clone(),
                     target: s.listen.target.clone(),
-                    station_id: s.listen.station_id.clone(),
+                    station_id: "",
                 })
             } else {
                 std.json.encode(PlaybackQueueNextPayload {
@@ -410,24 +242,6 @@ priv fn on_listen(
             let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/add", payload)
             true
         }
-        .PlaybackQueueAddListenLibrary(idx) => {
-            cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.listen.library.len() { return false }
-            let b = s.listen.library[i]
-            s.pb_queue_busy = true
-            s.pb_queue_status = "Queued '${b.title}'."
-            let payload = std.json.encode(PlaybackQueueAddPayload {
-                kind: "audiobook",
-                title: b.title.clone(),
-                subtitle: b.author.clone(),
-                book_id: b.id.clone(),
-                duration_secs: b.total_duration_secs,
-                play_next: false,
-            })
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/add", payload)
-            true
-        }
         _ => {
             handled = false
             false
@@ -446,10 +260,7 @@ priv fn notify_listen_fetch_ok(
     if take_req(mut s.listen.hist_req, id) { return .Some(handle_listen_history_reply(mut s, reply)) }
     if take_req(mut s.listen.progress_req, id) { return .Some(handle_listen_progress_reply(mut s, reply)) }
     if take_req(mut s.listen.remove_req, id) { return .Some(handle_listen_remove_reply(mut s, reply)) }
-    if take_req(mut s.listen.lib_req, id) { return .Some(handle_listen_library_reply(mut s, reply)) }
     if take_req(mut s.listen.ep_req, id) { return .Some(handle_listen_episodes_reply(mut s, reply)) }
-    if take_req(mut s.listen.bm_req, id) { return .Some(handle_listen_bookmarks_reply(mut s, reply)) }
-    if take_req(mut s.listen.sub_req, id) { return .Some(handle_listen_subscriptions_reply(mut s, reply)) }
     if take_req(mut s.pb_queue_req, id) { return .Some(handle_playback_queue_reply(mut s, reply, mut cmds)) }
     if take_req(mut s.pb_handoff_req, id) { return .Some(handle_playback_handoff_reply(mut s, reply)) }
     .None

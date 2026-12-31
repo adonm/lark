@@ -1,4 +1,4 @@
-/// Podcast, audiobook, and direct audio resolution for Lark listening.
+/// Podcast search, RSS resolution, browser/Cast playback, progress resume, and browser<->TV handoff.
 namespace lark_core
 
 @derive(Eq, Show, std.Json)
@@ -9,8 +9,6 @@ priv struct ListeningQueue {
     pub author: str = ""
     pub feed_url: str = ""
     pub episode_guid: str = ""
-    pub work_id: str = ""
-    pub release_key: str = ""
     pub files: Vec<lark_api.ListenAudioFile> = []
     pub index: u64 = 0u64
     pub duration_secs: f64 = 0.0
@@ -19,37 +17,32 @@ priv struct ListeningQueue {
     pub last_checkpoint_ms: i64 = 0i64
 }
 
-@derive(Eq, Show)
-priv struct ListenBookMeta {
-    pub work_id: str = ""
-    pub title: str = ""
-    pub author: str = ""
-    pub year: u16 = 0u16
-    pub cover_url: str = ""
-    pub source: str = ""
+@derive(std.Json)
+priv struct ApplePodcastItem {
+    pub collectionId: i64 = 0i64
+    pub collectionName: str = ""
+    pub artistName: str = ""
+    pub artworkUrl600: str = ""
+    pub feedUrl: str = ""
 }
 
-priv fn listen_url_encode(s: str) -> str {
-    bs_core.url_encode_component(s)
+@derive(std.Json)
+priv struct ApplePodcastResponse {
+    pub results: Vec<ApplePodcastItem> = []
 }
 
-priv fn listen_http_get_limited(url: str, accept: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { CoreError } {
+priv fn listen_http_get(url: str, accept: str) -> Vec<u8> needs { http.Client } fails { CoreError } {
     let trimmed = url.trim()
-    if trimmed.is_empty() {
-        fail CoreError.BadRequest { msg: "URL is required" }
-    }
+    if trimmed.is_empty() { fail CoreError.BadRequest { msg: "URL is required" } }
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         fail CoreError.BadRequest { msg: "Only http(s) URLs are supported" }
     }
-    let req0 = match (try http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.41 (household listening)")) {
-        .Ok(r) => r,
-        .Err(e) => fail CoreError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" },
+    let req0 = http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.41 (household listening)") catch {
+        e => fail CoreError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }
     }
-    let req1 = match (try req0.with_header("Accept", accept.clone())) {
-        .Ok(r) => r,
-        .Err(e) => fail CoreError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" },
+    let req = req0.with_header("Accept", accept) catch {
+        e => fail CoreError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }
     }
-    let req = if max_bytes > 0u64 { req1.with_max_response_bytes(max_bytes) } else { req1 }
     let resp = http.execute_with_redirects(req, http.RedirectConfig {}) catch {
         e => fail CoreError.BadGateway { msg: "request failed for '${trimmed}': ${e.describe()}" }
     }
@@ -59,280 +52,37 @@ priv fn listen_http_get_limited(url: str, accept: str, max_bytes: u64) -> Vec<u8
     ok.body
 }
 
-
-
-priv fn listen_http_get(url: str, accept: str) -> Vec<u8> needs { http.Client } fails { CoreError } {
-    listen_http_get_limited(url, accept, 0u64)?
-}
-
-priv fn listen_json_str(obj: std.json.Value, key: str) -> str {
-    match obj.get_view(key) {
-        .Some(v) => match v {
-            .Str { value } => value.clone(),
-            .Number { value } => value.text.clone(),
-            _ => "",
-        },
-        .None => "",
-    }
-}
-
-priv fn listen_json_i64(obj: std.json.Value, key: str) -> i64 {
-    match obj.get_view(key) {
-        .Some(v) => match v {
-            .Number { value } => (try std.num.parse_i64(value.text.trim())).ok() ?? 0i64,
-            .Str { value } => (try std.num.parse_i64(value.trim())).ok() ?? 0i64,
-            _ => 0i64,
-        },
-        .None => 0i64,
-    }
-}
-
-priv fn listen_parse_json(body: Vec<u8>) -> Option<std.json.Value> {
-    match (try std.json.Value.parse_bytes(body.view_of())) {
-        .Ok(v) => .Some(v),
-        .Err(_) => .None,
-    }
-}
-
 priv fn search_podcasts_apple(query: str) -> Vec<lark_api.ListenSearchItem> needs { http.Client } {
-    let url = "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=6&term=${listen_url_encode(query)}"
+    let url = "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=8&term=${bs_core.url_encode_component(query)}"
+    let body = try { listen_http_get(url, "application/json")? } catch {
+        CoreError.BadGateway(_) | CoreError.Timeout(_) | CoreError.BadRequest(_) | CoreError.NotFound(_) | CoreError.Internal(_) | CoreError.Conflict(_) | CoreError.Forbidden(_) | CoreError.Unavailable(_) => []
+    }
     let out: Vec<lark_api.ListenSearchItem> = []
-    let body = try { listen_http_get(url, "application/json")? } catch { CoreError.BadGateway(_) | CoreError.Timeout(_) | CoreError.BadRequest(_) | CoreError.NotFound(_) | CoreError.Internal(_) | CoreError.Conflict(_) | CoreError.Forbidden(_) | CoreError.Unavailable(_) => [] }
     if body.is_empty() { return out }
-    let .Some(root) = listen_parse_json(body) else { return out }
-    let .Some(results) = root.get_view("results") else { return out }
-    if !results.is_array() { return out }
-    for i in 0..results.len() {
-        let .Some(item) = results.at_view(i) else { continue }
-        if !item.is_object() { continue }
-        let feed_url = listen_json_str(item, "feedUrl").trim()
+    let Ok(text) = (try std.text.from_utf8_slice(body.view_of())) else { return out }
+    let Ok(parsed) = (try std.json.decode<ApplePodcastResponse>(text)) else { return out }
+    for item in parsed.results {
+        let feed_url = item.feedUrl.trim()
         if feed_url.is_empty() { continue }
-        let title = listen_json_str(item, "collectionName").trim()
-        let author = listen_json_str(item, "artistName").trim()
-        let artwork = listen_json_str(item, "artworkUrl600").trim()
-        let coll_num = listen_json_i64(item, "collectionId")
-        let coll_id = "${coll_num}"
+        let title = item.collectionName.trim()
         out.push(lark_api.ListenSearchItem {
             media_type: "podcast",
-            id: if coll_num > 0i64 { coll_id } else { feed_url.clone() },
-            title: if title.is_empty() { feed_url.clone() } else { title.clone() },
-            author: author.clone(),
-            year: 0u16,
-            cover_url: artwork.clone(),
-            feed_url: feed_url.clone(),
-            source: "apple",
+            id: if item.collectionId > 0i64 { "${item.collectionId}" } else { feed_url.clone() },
+            title: if title.is_empty() { feed_url.clone() } else { title },
+            author: item.artistName.trim(),
+            cover_url: item.artworkUrl600.trim(),
+            feed_url,
+            source: "apple_podcasts",
         })
     }
     out
 }
 
-priv fn search_books_openlibrary(query: str) -> Vec<lark_api.ListenSearchItem> needs { http.Client } {
-    let url = "https://openlibrary.org/search.json?title=${listen_url_encode(query)}&limit=4&fields=key,title,author_name,first_publish_year,cover_i"
-    let out: Vec<lark_api.ListenSearchItem> = []
-    let body = try { listen_http_get(url, "application/json")? } catch { CoreError.BadGateway(_) | CoreError.Timeout(_) | CoreError.BadRequest(_) | CoreError.NotFound(_) | CoreError.Internal(_) | CoreError.Conflict(_) | CoreError.Forbidden(_) | CoreError.Unavailable(_) => [] }
-    if body.is_empty() { return out }
-    let .Some(root) = listen_parse_json(body) else { return out }
-    let .Some(docs) = root.get_view("docs") else { return out }
-    if !docs.is_array() { return out }
-    for i in 0..docs.len() {
-        let .Some(doc) = docs.at_view(i) else { continue }
-        if !doc.is_object() { continue }
-        let key = listen_json_str(doc, "key").trim()
-        let title = listen_json_str(doc, "title").trim()
-        if key.is_empty() || title.is_empty() { continue }
-        let author = ""
-        if doc.get_view("author_name") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
-            if arr.at_view(0u64) is .Some(a) {
-                match a { .Str { value } => author = value.trim(), _ => () }
-            }
-        }
-        let year_i = listen_json_i64(doc, "first_publish_year")
-        let year: u16 = if year_i >= 0i64 && year_i <= 65535i64 { year_i.to_u16() } else { 0u16 }
-        let cover_i = listen_json_i64(doc, "cover_i")
-        let cover_url = if cover_i > 0i64 { "https://covers.openlibrary.org/b/id/${cover_i}-M.jpg" } else { "" }
-        out.push(lark_api.ListenSearchItem {
-            media_type: "audiobook",
-            id: key.clone(),
-            title: title.clone(),
-            author: author.clone(),
-            year,
-            cover_url: cover_url.clone(),
-            feed_url: "",
-            source: "openlibrary",
-        })
-    }
-    out
-}
-
-priv fn parse_librivox_authors(item: std.json.Value) -> str {
-    let parts: Vec<str> = []
-    let .Some(authors) = item.get_view("authors") else { return "" }
-    if !authors.is_array() { return "" }
-    for i in 0..authors.len() {
-        let .Some(a) = authors.at_view(i) else { continue }
-        if !a.is_object() { continue }
-        let first = listen_json_str(a, "first_name").trim()
-        let last = listen_json_str(a, "last_name").trim()
-        let full = if !first.is_empty() && !last.is_empty() {
-            "${first} ${last}"
-        } else if !first.is_empty() {
-            first.clone()
-        } else {
-            last.clone()
-        }
-        if !full.is_empty() { parts.push(full) }
-    }
-    std.text.join(parts, ", ")
-}
-
-priv fn search_books_librivox(query: str) -> Vec<lark_api.ListenSearchItem> needs { http.Client } {
-    let url = "https://librivox.org/api/feed/audiobooks/?title=${listen_url_encode(query)}&format=json&extended=1&limit=3"
-    let out: Vec<lark_api.ListenSearchItem> = []
-    let body = try { listen_http_get(url, "application/json")? } catch { CoreError.BadGateway(_) | CoreError.Timeout(_) | CoreError.BadRequest(_) | CoreError.NotFound(_) | CoreError.Internal(_) | CoreError.Conflict(_) | CoreError.Forbidden(_) | CoreError.Unavailable(_) => [] }
-    if body.is_empty() { return out }
-    let .Some(root) = listen_parse_json(body) else { return out }
-    let .Some(books) = root.get_view("books") else { return out }
-    if !books.is_array() { return out }
-    for i in 0..books.len() {
-        let .Some(book) = books.at_view(i) else { continue }
-        if !book.is_object() { continue }
-        let id = listen_json_str(book, "id").trim()
-        let title = listen_json_str(book, "title").trim()
-        if id.is_empty() || title.is_empty() { continue }
-        let author = parse_librivox_authors(book)
-        out.push(lark_api.ListenSearchItem {
-            media_type: "audiobook",
-            id: "librivox:${id}",
-            title: title.clone(),
-            author: author.clone(),
-            year: 0u16,
-            cover_url: "",
-            feed_url: "",
-            source: "librivox",
-        })
-    }
-    out
-}
-
-priv fn search_video_cinemeta(query: str) -> Vec<lark_api.ListenSearchItem> needs { http.Client } {
-    let out: Vec<lark_api.ListenSearchItem> = []
-    match (try bs_search.search_titles(query, 6u64)) {
-        .Ok(cards) => {
-            for card in cards {
-                out.push(lark_api.ListenSearchItem {
-                    media_type: if card.kind == .Series { "series" } else { "movie" },
-                    id: card.id.id.clone(),
-                    title: card.name.clone(),
-                    author: "",
-                    year: card.year ?? 0u16,
-                    cover_url: match card.poster { .Some(p) => p.clone(), .None => "" },
-                    feed_url: "",
-                    source: "cinemeta",
-                })
-            }
-        }
-        .Err(_) => (),
-    }
-    out
-}
-
-priv fn search_listen_items(
-    query: str,
-    kind_filter: str,
-) -> lark_api.ListenSearchResult needs { http.Client, std.tasks.Tasks } {
+/// Searches Apple Podcasts by title query.
+pub fn Router.listen_search(_r: Router, query: str) -> lark_api.ListenSearchResult needs { http.Client } {
     let q = query.trim()
-    if q.is_empty() {
-        return lark_api.ListenSearchResult { query: q.clone() }
-    }
-    let filter = std.text.ascii_lower_str(kind_filter.trim())
-    let want_all = filter.is_empty() || filter == "all" || filter == "any" || filter == "auto"
-    let want_video = want_all || filter == "movie" || filter == "film" || filter == "tv" || filter == "series" || filter == "show"
-    let want_book = want_all || filter == "audiobook" || filter == "audiobooks" || filter == "book" || filter == "books"
-    let want_podcast = want_all || filter == "podcast" || filter == "podcasts"
-
-    let (video_items, ol_items, lv_items, pod_items): (
-        Vec<lark_api.ListenSearchItem>,
-        Vec<lark_api.ListenSearchItem>,
-        Vec<lark_api.ListenSearchItem>,
-        Vec<lark_api.ListenSearchItem>,
-    ) = scope {
-        let qv = q.clone()
-        let qol = q.clone()
-        let qlv = q.clone()
-        let qpod = q.clone()
-        let t_vid = fork {
-            if want_video { search_video_cinemeta(qv) } else { [] }
-        }
-        let t_ol = fork {
-            if want_book { search_books_openlibrary(qol) } else { [] }
-        }
-        let t_lv = fork {
-            if want_book { search_books_librivox(qlv) } else { [] }
-        }
-        let t_pod = fork {
-            if want_podcast { search_podcasts_apple(qpod) } else { [] }
-        }
-        (
-            std.tasks.Task.join_ok(move t_vid),
-            std.tasks.Task.join_ok(move t_ol),
-            std.tasks.Task.join_ok(move t_lv),
-            std.tasks.Task.join_ok(move t_pod),
-        )
-    }
-
-    let items: Vec<lark_api.ListenSearchItem> = []
-    for item in video_items { items.push(item.clone()) }
-    for item in ol_items { items.push(item.clone()) }
-    for item in lv_items { items.push(item.clone()) }
-    for item in pod_items { items.push(item.clone()) }
-
-    let media_types: Vec<str> = []
-    for item in items {
-        if !media_types.contains(item.media_type) {
-            media_types.push(item.media_type.clone())
-        }
-    }
-    lark_api.ListenSearchResult {
-        query: q.clone(),
-        items,
-        collision: media_types.len() > 1u64,
-        media_types,
-    }
-}
-
-/// Searches movies/TV, audiobooks, and podcasts for the title query. When results span multiple
-/// media types the caller (agent) must ask the user which media type they meant before playing.
-pub fn Router.listen_search(
-    r: Router,
-    query: str,
-    kind_filter: str = "",
-) -> lark_api.ListenSearchResult needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
-    let res = search_listen_items(query, kind_filter)
-    let kf = std.text.ascii_lower_str(kind_filter.trim())
-    if kf == "podcast" || kf == "podcasts" { return res }
-    let ql = std.text.ascii_lower_str(query.trim())
-    if ql.is_empty() { return res }
-    let locals: Vec<lark_api.ListenSearchItem> = []
-    for b in r.listen_library_list() {
-        let tl = std.text.ascii_lower_str(b.title)
-        let al = std.text.ascii_lower_str(b.author)
-        if tl.contains(ql) || al.contains(ql) {
-            locals.push(lark_api.ListenSearchItem {
-                media_type: "audiobook",
-                id: "local:${b.id}",
-                title: b.title.clone(),
-                author: b.author.clone(),
-                year: 0u16,
-                cover_url: if b.cover_path.is_empty() { "" } else { "/remote/api/listen/cover?book=${b.id}" },
-                feed_url: "",
-                source: "local",
-            })
-        }
-    }
-    if locals.is_empty() { return res }
-    for item in res.items { locals.push(item.clone()) }
-    res.items = locals
-    res
+    if q.is_empty() { return lark_api.ListenSearchResult {} }
+    lark_api.ListenSearchResult { query: q.clone(), items: search_podcasts_apple(q) }
 }
 
 priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> lark_parse.PodcastFeed fails { CoreError } {
@@ -342,35 +92,18 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> lark_parse.PodcastFee
     }
 }
 
-priv struct ResolvedPodcast {
-    pub feed_url: str = ""
-    pub feed: lark_parse.PodcastFeed = lark_parse.PodcastFeed {}
-}
-
-priv struct LibriVoxSection {
-    pub number: i64 = 0i64
-    pub file: lark_api.ListenAudioFile = lark_api.ListenAudioFile {}
-}
-
 priv fn listening_queue_get(r: Router, target_id: str) -> Option<ListeningQueue> {
     Shared.with_mutex(r.listening_queues) { mut m =>
-        match m.lookup(target_id) {
-            .Some(q) => .Some(q.clone()),
-            .None => .None,
-        }
+        match m.lookup(target_id) { .Some(q) => .Some(q.clone()), .None => .None }
     }
 }
 
 priv fn listening_queue_put(r: Router, target_id: str, q: ListeningQueue) {
-    Shared.with_mutex(r.listening_queues) { mut m =>
-        m.insert(target_id.clone(), q.clone())
-    }
+    Shared.with_mutex(r.listening_queues) { mut m => m.insert(target_id.clone(), q.clone()) }
 }
 
 priv fn listening_queue_remove(r: Router, target_id: str) {
-    Shared.with_mutex(r.listening_queues) { mut m =>
-        let _ = m.remove(target_id)
-    }
+    Shared.with_mutex(r.listening_queues) { mut m => let _ = m.remove(target_id) }
 }
 
 priv fn persist_listening_queue_progress(
@@ -381,12 +114,8 @@ priv fn persist_listening_queue_progress(
     finished: bool,
     now_ms: i64,
 ) -> bool needs { std.sys.Fs } {
-    if q.media_key.is_empty() || q.files.is_empty() {
-        return false
-    }
+    if q.media_key.is_empty() || q.files.is_empty() { return false }
     let idx = if q.index < q.files.len() { q.index } else { q.files.len() - 1u64 }
-    let file = q.files[idx].clone()
-    let files_json = std.json.encode(q.files.clone())
     let lp = lark_db.ListeningProgress {
         media_key: q.media_key.clone(),
         kind: q.kind.clone(),
@@ -394,10 +123,10 @@ priv fn persist_listening_queue_progress(
         author: q.author.clone(),
         feed_url: q.feed_url.clone(),
         episode_guid: q.episode_guid.clone(),
-        work_id: q.work_id.clone(),
-        release_key: q.release_key.clone(),
-        source_url: file.url.clone(),
-        files_json,
+        work_id: "",
+        release_key: "",
+        source_url: q.files[idx].url.clone(),
+        files_json: std.json.encode(q.files.clone()),
         file_index: idx.to_i64(),
         file_count: q.files.len().to_i64(),
         position_secs,
@@ -405,10 +134,7 @@ priv fn persist_listening_queue_progress(
         finished,
         updated_at_ms: now_ms,
     }
-    Shared.with_mutex(r.state) { mut st =>
-        let res: Option<()> = (try st.db.save_listening_progress(lp)).ok()
-        res.is_some()
-    }
+    Shared.with_mutex(r.state) { mut st => ((try st.db.save_listening_progress(lp)).ok()).is_some() }
 }
 
 priv const LISTEN_HISTORY_DISPLAY_LIMIT: u64 = 50u64
@@ -418,111 +144,65 @@ priv fn listening_saved_rows(
     r: Router,
     limit: u64 = lark_db.MAX_LISTENING_PROGRESS,
 ) -> Vec<lark_db.ListeningProgress> needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        let rows: Vec<lark_db.ListeningProgress> = ((try st.db.list_listening_progress(limit)).ok() ?? [])
-        rows
-    }
+    Shared.with_mutex(r.state) { mut st => (try st.db.list_listening_progress(limit)).ok() ?? [] }
 }
 
-priv fn listening_row_matches(row: lark_db.ListeningProgress, query: str) -> bool {
+priv fn find_listening_saved(r: Router, kind: str, query: str) -> Option<lark_db.ListeningProgress> needs { std.sys.Fs } {
     let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() { return true }
-    if std.text.ascii_lower_str(row.title).contains(q) { return true }
-    if std.text.ascii_lower_str(row.author).contains(q) { return true }
-    if std.text.ascii_lower_str(row.feed_url).contains(q) { return true }
-    if std.text.ascii_lower_str(row.work_id).contains(q) { return true }
-    false
-}
-
-priv fn find_listening_saved(
-    r: Router,
-    kind: str,
-    query: str,
-    work_id: str,
-) -> Option<lark_db.ListeningProgress> needs { std.sys.Fs } {
-    let rows = listening_saved_rows(r)
-    let wid = work_id.trim()
-    for row in rows {
+    for row in listening_saved_rows(r) {
         if row.kind != kind { continue }
-        if !wid.is_empty() && row.work_id == wid { return .Some(row.clone()) }
-    }
-    for row in rows {
-        if row.kind != kind { continue }
-        if listening_row_matches(row, query) { return .Some(row.clone()) }
+        if q.is_empty()
+            || std.text.ascii_lower_str(row.title).contains(q)
+            || std.text.ascii_lower_str(row.author).contains(q)
+            || std.text.ascii_lower_str(row.feed_url).contains(q) {
+            return .Some(row.clone())
+        }
     }
     .None
 }
 
-priv fn find_saved_episode_progress(
-    r: Router,
-    media_key: str,
-) -> Option<lark_db.ListeningProgress> needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_listening_progress(media_key)) {
-            .Ok(v) => v,
-            .Err(_) => .None,
-        }
-    }
+priv fn find_saved_episode_progress(r: Router, media_key: str) -> Option<lark_db.ListeningProgress> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st => (try st.db.get_listening_progress(media_key)).ok() ?? .None }
 }
 
 priv fn fetch_rss_feed(feed_url: str) -> lark_parse.PodcastFeed needs { http.Client } fails { CoreError } {
     let url = feed_url.trim()
-    if url.is_empty() {
-        fail CoreError.BadRequest { msg: "Podcast feed URL is required" }
-    }
-    if web_lookup.is_private_or_local_url(url) {
-        fail CoreError.BadRequest { msg: "Refusing local/private podcast feed URL" }
-    }
+    if url.is_empty() { fail CoreError.BadRequest { msg: "Podcast feed URL is required" } }
+    if web_lookup.is_private_or_local_url(url) { fail CoreError.BadRequest { msg: "Refusing local/private podcast feed URL" } }
     let body = listen_http_get(url, "application/rss+xml, application/xml, text/xml, */*")?
     parse_podcast_rss(body, url)?
 }
 
-priv fn resolve_podcast_feed(query: str, saved: Option<lark_db.ListeningProgress>) -> ResolvedPodcast needs { http.Client } fails { CoreError } {
+priv fn resolve_podcast_feed(query: str, saved: Option<lark_db.ListeningProgress>) -> (str, lark_parse.PodcastFeed) needs { http.Client } fails { CoreError } {
     let q = query.trim()
-    if q.starts_with("http://") || q.starts_with("https://") {
-        let feed = fetch_rss_feed(q)?
-        return ResolvedPodcast { feed_url: q.clone(), feed }
-    }
+    if q.starts_with("http://") || q.starts_with("https://") { return (q.clone(), fetch_rss_feed(q)?) }
     if saved is .Some(row) && !row.feed_url.trim().is_empty() {
-        let feed = fetch_rss_feed(row.feed_url.trim())?
-        return ResolvedPodcast { feed_url: row.feed_url.trim().clone(), feed }
+        let u = row.feed_url.trim()
+        return (u.clone(), fetch_rss_feed(u)?)
     }
-    let results = search_podcasts_apple(q)
-    for item in results {
-        if item.feed_url.trim().is_empty() { continue }
-        let feed = fetch_rss_feed(item.feed_url.trim())?
-        return ResolvedPodcast { feed_url: item.feed_url.trim().clone(), feed }
+    for item in search_podcasts_apple(q) {
+        let u = item.feed_url.trim()
+        if u.is_empty() { continue }
+        return (u.clone(), fetch_rss_feed(u)?)
     }
     fail CoreError.NotFound { msg: "No podcast found matching '${q}'" }
 }
 
 priv fn choose_podcast_episode(feed: lark_parse.PodcastFeed, saved_opt: Option<lark_db.ListeningProgress>) -> lark_parse.PodcastEpisode fails { CoreError } {
-    if feed.episodes.is_empty() {
-        fail CoreError.NotFound { msg: "Podcast '${feed.title}' has no playable episodes" }
-    }
+    if feed.episodes.is_empty() { fail CoreError.NotFound { msg: "Podcast '${feed.title}' has no playable episodes" } }
     if saved_opt is .Some(saved) && !saved.finished && !saved.episode_guid.trim().is_empty() {
         let want_guid = saved.episode_guid.trim()
         for ep in feed.episodes {
-            if ep.guid == want_guid && !ep.url.trim().is_empty() {
-                return ep.clone()
-            }
+            if ep.guid == want_guid && !ep.url.trim().is_empty() { return ep.clone() }
         }
     }
     let best_full: Option<lark_parse.PodcastEpisode> = .None
     let best_any: Option<lark_parse.PodcastEpisode> = .None
     for ep in feed.episodes {
         if ep.url.trim().is_empty() { continue }
-        let better_any = match best_any.clone() {
-            .Some(cur) => ep.published_epoch > cur.published_epoch,
-            .None => true,
-        }
-        if better_any { best_any = .Some(ep.clone()) }
+        if match best_any.clone() { .Some(cur) => ep.published_epoch > cur.published_epoch, .None => true } { best_any = .Some(ep.clone()) }
         if ep.episode_type == "trailer" { continue }
-        let better_full = match best_full.clone() {
-            .Some(cur) => ep.published_epoch > cur.published_epoch,
-            .None => true,
-        }
-        if better_full { best_full = .Some(ep.clone()) }
+        if match best_full.clone() { .Some(cur) => ep.published_epoch > cur.published_epoch, .None => true } { best_full = .Some(ep.clone()) }
     }
     if best_full is .Some(ep) { return ep.clone() }
     if best_any is .Some(ep) { return ep.clone() }
@@ -530,10 +210,8 @@ priv fn choose_podcast_episode(feed: lark_parse.PodcastFeed, saved_opt: Option<l
 }
 
 priv fn build_podcast_media_key(feed_url: str, guid: str) -> str {
-    let feed = feed_url.trim()
-    let g = guid.trim()
-    if g.is_empty() { return "podcast:${feed}" }
-    "podcast:${feed}|${g}"
+    let (feed, g) = (feed_url.trim(), guid.trim())
+    if g.is_empty() { "podcast:${feed}" } else { "podcast:${feed}|${g}" }
 }
 
 priv fn build_listen_item(
@@ -546,13 +224,9 @@ priv fn build_listen_item(
 ) -> Option<bs_core.MediaItem> needs { std.sys.Net } {
     if file.url.trim().is_empty() { return .None }
     let mime = if !file.mime.trim().is_empty() { file.mime.trim().clone() } else { bs_core.mime_of_path(file.url) }
-    let dur_opt: Option<f64> = if q.duration_secs > 0.0 {
-        .Some(q.duration_secs)
-    } else if file.duration_secs > 0.0 {
-        .Some(file.duration_secs)
-    } else {
-        .None
-    }
+    let dur_opt: Option<f64> = if q.duration_secs > 0.0 { .Some(q.duration_secs) }
+        else if file.duration_secs > 0.0 { .Some(file.duration_secs) }
+        else { .None }
     let item = bs_core.MediaItem {
         url: file.url.clone(),
         title: q.title.clone(),
@@ -563,11 +237,44 @@ priv fn build_listen_item(
         start_position_secs: start_pos,
         subtitles: [],
     }
-    let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, item, target.device, max_quality)
-    .Some(cast_item)
+    .Some(proxy_media_item_for_target(r.media_proxy, target.target_id, item, target.device, max_quality))
 }
 
-/// Advances a cast audio queue to its next file after the current chapter/episode finishes.
+priv fn commit_cast_audio_playback(
+    r: Router,
+    target: ResolvedCastTarget,
+    q: ListeningQueue,
+    pos: f64,
+    now_ms: i64,
+) -> lark_api.ActiveMediaPlayback needs { std.sys.Fs } {
+    listening_queue_put(r, target.target_id, q)
+    let dur = if q.duration_secs > 0.0 { q.duration_secs } else { 0.0 }
+    let _ = persist_listening_queue_progress(r, q, pos, dur, false, now_ms)
+    let (prev_vol, prev_muted) = prev_target_volume_muted(r, target.target_id)
+    let pb = lark_api.ActiveMediaPlayback {
+        target_id: target.target_id.clone(),
+        target_name: target.device.name.clone(),
+        protocol: protocol_slug(target.device.protocol),
+        title: q.title.clone(),
+        kind: q.kind.clone(),
+        imdb_id: "",
+        season: 0u32,
+        episode: 0u32,
+        state: "playing",
+        position_secs: pos,
+        duration_secs: dur,
+        volume: prev_vol,
+        muted: prev_muted,
+        source_label: q.source_label.clone(),
+        quality_label: q.quality_label.clone(),
+        updated_at_ms: now_ms,
+    }
+    Shared.with_mutex(r.media_playback) { mut m => m.insert(target.target_id.clone(), pb.clone()) }
+    let _ = r.notifier.notify()
+    pb
+}
+
+/// Advances a cast audio queue to its next file after the current episode finishes.
 priv fn advance_listening_queue(
     r: Router,
     target_id: str,
@@ -577,19 +284,10 @@ priv fn advance_listening_queue(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } {
     let .Some(q) = listening_queue_get(r, target_id) else { return .None }
     if q.index + 1u64 >= q.files.len() { return .None }
-    let cfg_opt: Option<lark_db.MediaConfigRecord> = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => .Some(c),
-            .Err(_) => .None,
-        }
-    }
-    let .Some(cfg) = cfg_opt else { return .None }
+    let .Some(cfg) = Shared.with_mutex(r.state) { mut st => (try st.db.get_media_config()).ok() } else { return .None }
     let target_opt: Option<ResolvedCastTarget> = .None
     for rec in cfg.cast_targets {
-        if rec.id == target_id {
-            target_opt = .Some(cast_target_record_to_resolved(rec.clone()))
-            break
-        }
+        if rec.id == target_id { target_opt = .Some(cast_target_record_to_resolved(rec.clone())); break }
     }
     let .Some(target) = target_opt else { return .None }
     let next_index = q.index + 1u64
@@ -597,39 +295,11 @@ priv fn advance_listening_queue(
     let q_next = q.clone()
     q_next.index = next_index
     q_next.duration_secs = if file.duration_secs > 0.0 { file.duration_secs } else { 0.0 }
-    let .Some(cast_item) = build_listen_item(r, q_next, file, 0.0, target, cfg.max_quality) else {
-        return .None
-    }
+    q_next.last_checkpoint_ms = now_ms
+    let .Some(cast_item) = build_listen_item(r, q_next, file, 0.0, target, cfg.max_quality) else { return .None }
     let play_res: Result<(), bs_core.StreamError> = try { handle.play(cast_item)? }
     if play_res is .Err(_) { return .None }
-    q_next.last_checkpoint_ms = now_ms
-    listening_queue_put(r, target_id, q_next)
-    let _ = persist_listening_queue_progress(r, q_next, 0.0, q_next.duration_secs, false, now_ms)
-    let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(target_id) }
-    let prev = match prev_opt { .Some(p) => p, .None => lark_api.ActiveMediaPlayback { target_id: target_id.clone(), target_name: target.device.name.clone(), protocol: protocol_slug(target.device.protocol) } }
-    let pb = lark_api.ActiveMediaPlayback {
-        target_id: target_id.clone(),
-        target_name: target.device.name.clone(),
-        protocol: protocol_slug(target.device.protocol),
-        title: q_next.title.clone(),
-        kind: q_next.kind.clone(),
-        imdb_id: q_next.work_id.clone(),
-        season: 0u32,
-        episode: 0u32,
-        state: "playing",
-        position_secs: 0.0,
-        duration_secs: q_next.duration_secs,
-        volume: prev.volume,
-        muted: prev.muted,
-        source_label: q_next.source_label.clone(),
-        quality_label: q_next.quality_label.clone(),
-        updated_at_ms: now_ms,
-    }
-    Shared.with_mutex(r.media_playback) { mut m =>
-        m.insert(target_id.clone(), pb.clone())
-    }
-    let _ = r.notifier.notify()
-    .Some(pb)
+    .Some(commit_cast_audio_playback(r, target, q_next, 0.0, now_ms))
 }
 
 priv fn cast_audio_start(
@@ -641,31 +311,13 @@ priv fn cast_audio_start(
 ) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
-    if queue_in.files.is_empty() {
-        fail CoreError.BadRequest { msg: "No playable audio files" }
+    if queue_in.files.is_empty() { fail CoreError.BadRequest { msg: "No playable audio files" } }
+    let q = queue_in.clone()
+    let idx = if q.index < q.files.len() { q.index } else { 0u64 }
+    let file = q.files[idx].clone()
+    let .Some(cast_item) = build_listen_item(r, q, file, start_pos, target, cfg.max_quality) else {
+        fail CoreError.BadRequest { msg: "Audio file URL is missing" }
     }
-    let queue = queue_in.clone()
-    let idx = if queue.index < queue.files.len() { queue.index } else { 0u64 }
-    let file = queue.files[idx].clone()
-    let mime = if !file.mime.trim().is_empty() { file.mime.trim().clone() } else { bs_core.mime_of_path(file.url) }
-    let dur_opt: Option<f64> = if queue.duration_secs > 0.0 {
-        .Some(queue.duration_secs)
-    } else if file.duration_secs > 0.0 {
-        .Some(file.duration_secs)
-    } else {
-        .None
-    }
-    let item = bs_core.MediaItem {
-        url: file.url.clone(),
-        title: queue.title.clone(),
-        content_type: mime,
-        size_bytes: file.size_bytes,
-        duration_secs: dur_opt,
-        is_film: false,
-        start_position_secs: start_pos,
-        subtitles: [],
-    }
-    let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, item, target.device, cfg.max_quality)
     let handle = connect_cast_target_clean(r, target, .KeepListening)?
     let play_res: Result<(), bs_core.StreamError> = try { handle.play(cast_item)? }
     if play_res is .Err(e) {
@@ -674,57 +326,18 @@ priv fn cast_audio_start(
     }
     put_live_cast_session(r.media_sessions, target.target_id, move handle)
     let now_ms = wall_now_ms()
-    let q = queue.clone()
     q.index = idx
     q.last_checkpoint_ms = now_ms
-    if q.duration_secs <= 0.0 && file.duration_secs > 0.0 {
-        q.duration_secs = file.duration_secs
-    }
-    listening_queue_put(r, target.target_id, q)
-    let dur = if q.duration_secs > 0.0 { q.duration_secs } else { 0.0 }
-    let _ = persist_listening_queue_progress(r, q, start_pos, dur, false, now_ms)
-    let (prev_vol, prev_muted) = prev_target_volume_muted(r, target.target_id)
-    let final_pb = lark_api.ActiveMediaPlayback {
-        target_id: target.target_id.clone(),
-        target_name: target.device.name.clone(),
-        protocol: protocol_slug(target.device.protocol),
-        title: q.title.clone(),
-        kind: q.kind.clone(),
-        imdb_id: q.work_id.clone(),
-        season: 0u32,
-        episode: 0u32,
-        state: "playing",
-        position_secs: start_pos,
-        duration_secs: dur,
-        volume: prev_vol,
-        muted: prev_muted,
-        source_label: q.source_label.clone(),
-        quality_label: q.quality_label.clone(),
-        updated_at_ms: now_ms,
-    }
-    Shared.with_mutex(r.media_playback) { mut m =>
-        m.insert(target.target_id.clone(), final_pb.clone())
-    }
-    let _ = r.notifier.notify()
-    final_pb
+    if q.duration_secs <= 0.0 && file.duration_secs > 0.0 { q.duration_secs = file.duration_secs }
+    commit_cast_audio_playback(r, target, q, start_pos, now_ms)
 }
 
 priv fn listen_playback_to_queue(p: lark_api.ListenPlayback) -> ListeningQueue {
     ListeningQueue {
-        media_key: p.media_key.clone(),
-        kind: p.kind.clone(),
-        title: p.title.clone(),
-        author: p.author.clone(),
-        feed_url: p.feed_url.clone(),
-        episode_guid: p.episode_guid.clone(),
-        work_id: p.work_id.clone(),
-        release_key: p.release_key.clone(),
-        files: p.files.clone(),
-        index: p.index,
-        duration_secs: p.duration_secs,
-        source_label: p.source_label.clone(),
-        quality_label: p.quality_label.clone(),
-        last_checkpoint_ms: 0i64,
+        media_key: p.media_key.clone(), kind: p.kind.clone(), title: p.title.clone(), author: p.author.clone(),
+        feed_url: p.feed_url.clone(), episode_guid: p.episode_guid.clone(), files: p.files.clone(),
+        index: p.index, duration_secs: p.duration_secs, source_label: p.source_label.clone(),
+        quality_label: p.quality_label.clone(), last_checkpoint_ms: 0i64,
     }
 }
 
@@ -736,81 +349,40 @@ pub struct PodcastPlayReq {
     pub protocol: str = "",
 }
 
-@derive(Copy, Eq)
-pub struct AudiobookOptions {
-    pub restart: bool = false,
-    pub allow_release_change: bool = false,
-}
-
-pub struct AudiobookPlayReq {
-    pub query: str = "",
-    pub work_id: str = "",
-    pub options: AudiobookOptions = AudiobookOptions {},
-    pub target: str = "",
-    pub station_id: str = "",
-    pub protocol: str = "",
-}
-
 pub fn Router.listen_resolve_podcast(
     r: Router,
     query: str,
     mode: str = "latest",
-) -> lark_api.ListenPlayback
-    needs { std.sys.Fs, http.Client }
-    fails { CoreError } {
+) -> lark_api.ListenPlayback needs { std.sys.Fs, http.Client } fails { CoreError } {
     let q = query.trim()
-    if q.is_empty() {
-        fail CoreError.BadRequest { msg: "Podcast name, URL, or search query is required" }
-    }
+    if q.is_empty() { fail CoreError.BadRequest { msg: "Podcast name, URL, or search query is required" } }
     let mode_low = std.text.ascii_lower_str(mode.trim())
     let want_resume = mode_low == "resume" || mode_low == "continue"
-    let saved_show: Option<lark_db.ListeningProgress> = if want_resume {
-        find_listening_saved(r, "podcast", q, "")
-    } else {
-        .None
-    }
-    let resolved = resolve_podcast_feed(q, saved_show)?
-    let saved_episode = choose_podcast_episode(resolved.feed.clone(), if want_resume { saved_show.clone() } else { .None })?
-    let media_key = build_podcast_media_key(resolved.feed_url, saved_episode.guid)
+    let saved_show: Option<lark_db.ListeningProgress> = if want_resume { find_listening_saved(r, "podcast", q) } else { .None }
+    let (feed_url, feed) = resolve_podcast_feed(q, saved_show)?
+    let ep = choose_podcast_episode(feed.clone(), if want_resume { saved_show.clone() } else { .None })?
+    let media_key = build_podcast_media_key(feed_url, ep.guid)
     let existing = find_saved_episode_progress(r, media_key)
-    let saved_existing_finished = match existing.clone() {
-        .Some(row) => row.finished,
-        .None => false,
-    }
-    let start_pos = if want_resume && existing is .Some(row) && !saved_existing_finished {
-        if row.position_secs > 0.5 { row.position_secs } else { 0.0 }
-    } else if want_resume && existing is .None && saved_show is .Some(row) && !row.finished && row.episode_guid == saved_episode.guid {
-        if row.position_secs > 0.5 { row.position_secs } else { 0.0 }
-    } else if existing is .Some(row) && !saved_existing_finished && row.position_secs > 1.0 {
+    let start_pos = if existing is .Some(row) && !row.finished {
+        if (want_resume && row.position_secs > 0.5) || row.position_secs > 1.0 { row.position_secs } else { 0.0 }
+    } else if want_resume && saved_show is .Some(row) && !row.finished && row.episode_guid == ep.guid && row.position_secs > 0.5 {
         row.position_secs
-    } else {
-        0.0
-    }
-    let duration = if saved_episode.duration_secs > 0.0 {
-        saved_episode.duration_secs
-    } else if existing is .Some(row) { row.duration_secs } else { 0.0 }
-    let files: Vec<lark_api.ListenAudioFile> = [lark_api.ListenAudioFile {
-        url: saved_episode.url.clone(),
-        title: saved_episode.title.clone(),
-        mime: saved_episode.mime.clone(),
-        size_bytes: saved_episode.size_bytes,
-        duration_secs: duration,
-    }]
+    } else { 0.0 }
+    let duration = if ep.duration_secs > 0.0 { ep.duration_secs } else if existing is .Some(row) { row.duration_secs } else { 0.0 }
     lark_api.ListenPlayback {
         media_key,
         kind: "podcast",
-        title: if saved_episode.title.is_empty() { resolved.feed.title.clone() } else { saved_episode.title.clone() },
-        author: resolved.feed.title.clone(),
-        feed_url: resolved.feed_url.clone(),
-        episode_guid: saved_episode.guid.clone(),
-        work_id: "",
-        release_key: "",
-        files,
+        title: if ep.title.is_empty() { feed.title.clone() } else { ep.title.clone() },
+        author: feed.title.clone(),
+        feed_url,
+        episode_guid: ep.guid.clone(),
+        files: [lark_api.ListenAudioFile { url: ep.url.clone(), title: ep.title.clone(), mime: ep.mime.clone(), size_bytes: ep.size_bytes, duration_secs: duration }],
         index: 0u64,
         position_secs: start_pos,
         duration_secs: duration,
         source_label: "Podcast RSS",
         quality_label: "",
+        artwork_url: feed.artwork_url.clone(),
     }
 }
 
@@ -824,388 +396,15 @@ pub fn Router.listen_play_podcast(
     dispatch_listen_queue(r, resolved, req.target, req.station_id, req.protocol)?
 }
 
-priv fn resolve_librivox_files(book_id: str) -> Option<(str, str, Vec<lark_api.ListenAudioFile>)> needs { http.Client } {
-    let id = book_id.trim()
-    if id.is_empty() { return .None }
-    let url = "https://librivox.org/api/feed/audiobooks/?id=${listen_url_encode(id)}&format=json&extended=1"
-    let body = try { listen_http_get(url, "application/json")? } catch {
-        CoreError.BadGateway(_) | CoreError.Timeout(_) | CoreError.BadRequest(_) | CoreError.NotFound(_) | CoreError.Internal(_) | CoreError.Conflict(_) | CoreError.Forbidden(_) | CoreError.Unavailable(_) => return .None
-    }
-    let .Some(root) = listen_parse_json(body) else { return .None }
-    let .Some(books) = root.get_view("books") else { return .None }
-    if !books.is_array() || books.len() == 0u64 { return .None }
-    let .Some(book) = books.at_view(0u64) else { return .None }
-    if !book.is_object() { return .None }
-    let title = listen_json_str(book, "title").trim().clone()
-    let author = parse_librivox_authors(book)
-    let sections: Vec<LibriVoxSection> = []
-    if book.get_view("sections") is .Some(arr) && arr.is_array() {
-        for i in 0..arr.len() {
-            let .Some(sec) = arr.at_view(i) else { continue }
-            if !sec.is_object() { continue }
-            let listen_url = listen_json_str(sec, "listen_url").trim().clone()
-            if listen_url.is_empty() { continue }
-            let sec_title = listen_json_str(sec, "title").trim().clone()
-            let num_s = listen_json_str(sec, "section_number").trim().clone()
-            let num = (try std.num.parse_i64(num_s)).ok() ?? (i.to_i64() + 1i64)
-            let playtime_s = listen_json_str(sec, "playtime").trim().clone()
-            let dur = lark_parse.parse_duration_secs(playtime_s)
-            let mime = bs_core.mime_of_path(listen_url.split("?")[0u64].clone())
-            sections.push(LibriVoxSection {
-                number: num,
-                file: lark_api.ListenAudioFile {
-                    url: listen_url,
-                    title: if sec_title.is_empty() { "Section ${num}" } else { sec_title },
-                    mime,
-                    size_bytes: 0u64,
-                    duration_secs: dur,
-                },
-            })
-        }
-    }
-    sections.sort_by { a, b =>
-        if a.number < b.number { .Less } else if a.number > b.number { .Greater } else { .Equal }
-    }
-    let files: Vec<lark_api.ListenAudioFile> = []
-    for s in sections { files.push(s.file.clone()) }
-    if files.is_empty() { return .None }
-    .Some((title, author, files))
-}
-
-priv fn strip_url_query_fragment(raw: str) -> str {
-    let t = raw.trim()
-    let end: u64 = t.len()
-    if (try t.find("?")) is .Ok(i) { if i < end { end = i } }
-    if (try t.find("#")) is .Ok(i) { if i < end { end = i } }
-    t[0u64..end].clone()
-}
-
-priv fn librivox_id_from_text(text: str) -> str {
-    let t = text.trim()
-    if t.starts_with("librivox:") { return t[9u64..t.len()].clone() }
-    t.clone()
-}
-
-priv fn resolve_book_meta(query: str, work_id: str) -> ListenBookMeta needs { http.Client } {
-    let q = query.trim()
-    let wid = work_id.trim()
-    if q.starts_with("http://") || q.starts_with("https://") {
-        let clean = strip_url_query_fragment(q)
-        let title = bs_core.basename(clean)
-        let id = if wid.is_empty() { "url:${clean}" } else { wid.clone() }
-        return ListenBookMeta {
-            work_id: id,
-            title: if title.is_empty() { "Direct audio" } else { title },
-            author: "",
-            year: 0u16,
-            cover_url: "",
-            source: "url",
-        }
-    }
-    if wid.starts_with("librivox:") {
-        return ListenBookMeta {
-            work_id: wid.clone(),
-            title: if q.is_empty() { librivox_id_from_text(wid) } else { q.clone() },
-            author: "",
-            year: 0u16,
-            cover_url: "",
-            source: "librivox",
-        }
-    }
-    if !q.is_empty() {
-        let results = search_books_openlibrary(q)
-        let first_ol: Option<lark_api.ListenSearchItem> = .None
-        for item in results {
-            if !wid.is_empty() && item.id == wid { return meta_from_search_item(item) }
-            if first_ol is .None && item.source == "openlibrary" {
-                first_ol = .Some(item.clone())
-            }
-        }
-        if first_ol is .Some(item) { return meta_from_search_item(item) }
-    }
-    ListenBookMeta {
-        work_id: wid.clone(),
-        title: q.clone(),
-        author: "",
-        year: 0u16,
-        cover_url: "",
-        source: "query",
-    }
-}
-
-priv fn meta_from_search_item(item: lark_api.ListenSearchItem) -> ListenBookMeta {
-    ListenBookMeta {
-        work_id: item.id.clone(),
-        title: item.title.clone(),
-        author: item.author.clone(),
-        year: item.year,
-        cover_url: item.cover_url.clone(),
-        source: item.source.clone(),
-    }
-}
-
-priv fn try_debrid_audiobook(
-    cfg: lark_db.MediaConfigRecord,
-    meta: ListenBookMeta,
-    saved: Option<lark_db.ListeningProgress>,
-) -> Option<(Vec<lark_api.ListenAudioFile>, str, str, str)> needs { http.Client } {
-    let sources = enabled_bs_sources(cfg)
-    if sources.is_empty() { return .None }
-    let has_transfer = false
-    for s in sources {
-        if s.provider != .StremioAddon { has_transfer = true }
-    }
-    if !has_transfer { return .None }
-    let query = "audiobook"
-    if !meta.title.trim().is_empty() { query = "${meta.title.trim()} audiobook" }
-    if !meta.author.trim().is_empty() { query = "${meta.title.trim()} ${meta.author.trim()} audiobook" }
-    let releases = match (try bs_search.search_releases(query, bs_search.IndexerConfig {})) {
-        .Ok(rels) => rels,
-        .Err(_) => [],
-    }
-    if releases.is_empty() && !meta.author.is_empty() {
-        let alt = "${meta.title.trim()} audiobook"
-        releases = match (try bs_search.search_releases(alt, bs_search.IndexerConfig {})) {
-            .Ok(rels) => rels,
-            .Err(_) => [],
-        }
-    }
-    if releases.is_empty() { return .None }
-    let preferred: Vec<bs_core.Release> = []
-    if saved is .Some(row) && !row.release_key.trim().is_empty() {
-        let want = row.release_key.trim()
-        for rel in releases.clone() {
-            if bs_core.normalize_info_hash(rel.info_hash) == .Some(want.clone()) || rel.name == want {
-                preferred.push(rel.clone())
-            }
-        }
-    }
-    let audio_opt: Option<bs_debrid.ResolvedAudio> = .None
-    if !preferred.is_empty() {
-        if (try bs_debrid.resolve_audio_prioritized(sources.view_of(), preferred, false)) is .Ok(a) {
-            audio_opt = .Some(a)
-        }
-    }
-    if audio_opt is .None {
-        match (try bs_debrid.resolve_audio_prioritized(sources.view_of(), releases, false)) {
-            .Ok(a) => audio_opt = .Some(a),
-            .Err(_) => return .None,
-        }
-    }
-    let .Some(audio) = audio_opt else { return .None }
-    let files: Vec<lark_api.ListenAudioFile> = []
-    for f in audio.files {
-        let link = if !f.link.is_empty() { f.link.clone() } else { f.stream_link.clone() }
-        if link.is_empty() { continue }
-        let title = bs_core.basename(f.path.clone())
-        let mime = bs_core.mime_of_path(f.path.clone())
-        files.push(lark_api.ListenAudioFile {
-            url: link,
-            title: if title.is_empty() { meta.title.clone() } else { title },
-            mime,
-            size_bytes: f.size,
-            duration_secs: 0.0,
-        })
-    }
-    if files.is_empty() { return .None }
-    let release_key = if audio.release.info_hash.trim().is_empty() {
-        audio.release.name.clone()
-    } else {
-        audio.release.info_hash.trim().clone()
-    }
-    .Some((files, release_key, audio.provider.label(), bs_core.format_quality(audio.release.quality)))
-}
-
-pub fn Router.listen_resolve_audiobook(
-    r: Router,
-    query: str,
-    work_id: str = "",
-    options: AudiobookOptions = AudiobookOptions {},
-) -> lark_api.ListenPlayback
-    needs { std.sys.Fs, http.Client }
-    fails { CoreError } {
-    let restart = options.restart
-    let allow_release_change = options.allow_release_change
-    let q = query.trim()
-    let wid = work_id.trim()
-    if q.is_empty() && wid.is_empty() {
-        fail CoreError.BadRequest { msg: "Book title, URL, or work id is required" }
-    }
-    if (q.starts_with("http://") || q.starts_with("https://")) && web_lookup.is_private_or_local_url(q) {
-        fail CoreError.BadRequest { msg: "Refusing local/private audio URL" }
-    }
-    if find_local_audiobook_match(r, q, wid) is .Some(local_det) {
-        return build_local_audiobook_playback(r, local_det, restart)
-    }
-    let meta = resolve_book_meta(q, wid)
-    let saved = find_listening_saved(r, "audiobook", if q.is_empty() { meta.title.clone() } else { q.clone() }, if wid.is_empty() { meta.work_id.clone() } else { wid.clone() })
-    let cfg = load_media_config_or_err(r)?
-    let files: Vec<lark_api.ListenAudioFile> = []
-    let release_key: str = ""
-    let source_label: str = ""
-    let quality_label: str = ""
-    let work_key: str = ""
-    let title: str = ""
-    let author: str = ""
-    if meta.source == "url" && (q.starts_with("http://") || q.starts_with("https://")) {
-        let clean = strip_url_query_fragment(q)
-        let mime = bs_core.mime_of_path(clean)
-        let fname = bs_core.basename(clean)
-        files.push(lark_api.ListenAudioFile {
-            url: q.clone(),
-            title: if fname.is_empty() { meta.title.clone() } else { fname },
-            mime,
-            size_bytes: 0u64,
-            duration_secs: 0.0,
-        })
-        release_key = meta.work_id.clone()
-        source_label = "Direct URL"
-        quality_label = ""
-        work_key = meta.work_id.clone()
-        title = meta.title.clone()
-        author = meta.author.clone()
-    } else {
-        let resolved_opt: Option<(Vec<lark_api.ListenAudioFile>, str, str, str)> = .None
-        if meta.source != "librivox" && !meta.title.trim().is_empty() {
-            resolved_opt = try_debrid_audiobook(cfg, meta, saved)
-        }
-        if resolved_opt is .Some(tuple) {
-            for f in tuple.0 { files.push(f.clone()) }
-            release_key = tuple.1
-            source_label = tuple.2
-            quality_label = tuple.3
-            work_key = meta.work_id.clone()
-            title = meta.title.clone()
-            author = meta.author.clone()
-        } else {
-            let lv_id = if meta.work_id.starts_with("librivox:") {
-                librivox_id_from_text(meta.work_id)
-            } else {
-                let found = search_books_librivox(if !meta.title.is_empty() { meta.title.clone() } else { q.clone() })
-                let id = ""
-                for item in found {
-                    if item.source == "librivox" {
-                        id = librivox_id_from_text(item.id)
-                        break
-                    }
-                }
-                id
-            }
-            if lv_id.is_empty() {
-                fail CoreError.NotFound { msg: "No audiobook source found for '${meta.title}'" }
-            }
-            let .Some((lv_title, lv_author, lv_files)) = resolve_librivox_files(lv_id) else {
-                fail CoreError.NotFound { msg: "LibriVox book '${lv_id}' has no playable sections" }
-            }
-            for f in lv_files { files.push(f.clone()) }
-            work_key = "librivox:${lv_id}"
-            release_key = "librivox:${lv_id}"
-            source_label = "LibriVox"
-            quality_label = ""
-            title = if !meta.title.trim().is_empty() { meta.title.clone() } else if !lv_title.is_empty() { lv_title } else { q.clone() }
-            author = if !meta.author.trim().is_empty() { meta.author.clone() } else { lv_author }
-        }
-    }
-    if files.is_empty() {
-        fail CoreError.NotFound { msg: "No playable audio files found for '${title}'" }
-    }
-    if work_key.trim().is_empty() {
-        let fallback_slug = std.text.ascii_lower_str(title.trim()).replace(" ", "_")
-        work_key = if !fallback_slug.is_empty() {
-            "title:${fallback_slug}"
-        } else {
-            "url:${files[0u64].url}"
-        }
-    }
-    let media_key = "audiobook:${work_key}"
-    let saved_matches_release = match saved.clone() {
-        .Some(row) => {
-            if row.release_key.trim().is_empty() || row.release_key == release_key {
-                true
-            } else {
-                false
-            }
-        }
-        .None => false,
-    }
-    if !restart && saved is .Some(row) && !saved_matches_release && !row.finished && row.position_secs > 1.0 && !allow_release_change {
-        fail CoreError.Conflict {
-            msg: "Saved progress for '${title}' belongs to another release ('${row.release_key}'). Confirm switching editions/releases before resuming.",
-        }
-    }
-    let start_index: u64 = 0u64
-    let start_pos: f64 = 0.0
-    let duration: f64 = files[0u64].duration_secs
-    if !restart && saved is .Some(row) && !row.finished {
-        if saved_matches_release {
-            if row.file_index >= 0i64 && row.file_index.to_u64() < files.len() {
-                start_index = row.file_index.to_u64()
-            }
-            start_pos = if row.position_secs > 0.5 { row.position_secs } else { 0.0 }
-            duration = if files[start_index].duration_secs > 0.0 { files[start_index].duration_secs } else { row.duration_secs }
-        } else if allow_release_change {
-            start_index = 0u64
-            start_pos = if row.position_secs > 0.5 { row.position_secs } else { 0.0 }
-            duration = files[0u64].duration_secs
-        }
-    }
-    lark_api.ListenPlayback {
-        media_key,
-        kind: "audiobook",
-        title,
-        author,
-        feed_url: "",
-        episode_guid: "",
-        work_id: work_key,
-        release_key,
-        files,
-        index: start_index,
-        position_secs: start_pos,
-        duration_secs: duration,
-        source_label,
-        quality_label,
-    }
-}
-
-pub fn Router.listen_play_audiobook(
-    r: Router,
-    req: AudiobookPlayReq,
-) -> lark_api.ActiveMediaPlayback
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
-    fails { CoreError } {
-    let resolved = r.listen_resolve_audiobook(req.query, req.work_id, req.options)?
-    dispatch_listen_queue(r, resolved, req.target, req.station_id, req.protocol)?
-}
-
 /// Resolves a podcast episode for local `/remote` browser playback and records initial progress.
 pub fn Router.listen_browser_podcast(
     r: Router,
     query: str,
     mode: str = "latest",
-) -> lark_api.ListenPlayback
-    needs { std.sys.Fs, std.sys.Clock, http.Client }
-    fails { CoreError } {
+) -> lark_api.ListenPlayback needs { std.sys.Fs, std.sys.Clock, http.Client } fails { CoreError } {
     let resolved = r.listen_resolve_podcast(query, mode)?
-    let now_ms = wall_now_ms()
-    let q = listen_playback_to_queue(resolved)
-    let _ = persist_listening_queue_progress(r, q, resolved.position_secs, resolved.duration_secs, false, now_ms)
+    let _ = persist_listening_queue_progress(r, listen_playback_to_queue(resolved), resolved.position_secs, resolved.duration_secs, false, wall_now_ms())
     resolved
-}
-
-/// Resolves an audiobook queue for local `/remote` browser playback and records initial progress.
-pub fn Router.listen_browser_audiobook(
-    r: Router,
-    query: str,
-    work_id: str = "",
-    options: AudiobookOptions = AudiobookOptions {},
-) -> lark_api.ListenPlayback
-    needs { std.sys.Fs, std.sys.Clock, http.Client }
-    fails { CoreError } {
-    let resolved = r.listen_resolve_audiobook(query, work_id, options)?
-    let now_ms = wall_now_ms()
-    let q = listen_playback_to_queue(resolved)
-    let _ = persist_listening_queue_progress(r, q, resolved.position_secs, resolved.duration_secs, false, now_ms)
-    rewrite_playback_for_browser(r, resolved)
 }
 
 /// Updates persisted progress for a browser-played listening item by stable media key.
@@ -1219,33 +418,21 @@ pub fn Router.listen_save_progress(
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let key = media_key.trim()
     if key.is_empty() { return false }
-    let existing = find_saved_episode_progress(r, key)
-    let .Some(row) = existing else { return false }
+    let .Some(row) = find_saved_episode_progress(r, key) else { return false }
     let max_idx = if row.file_count > 0i64 { row.file_count - 1i64 } else { 0i64 }
     let idx = if file_index < 0i64 { 0i64 } else if file_index > max_idx { max_idx } else { file_index }
-    let pos = if position_secs < 0.0 { 0.0 } else { position_secs }
-    let dur = if duration_secs > 0.0 { duration_secs } else { row.duration_secs }
-    let now_ms = wall_now_ms()
-    let active_source_url = {
-        let decoded_files: Vec<lark_api.ListenAudioFile> = (try std.json.decode<Vec<lark_api.ListenAudioFile>>(row.files_json)).ok() ?? []
-        let u_idx = idx.to_u64()
-        if u_idx < decoded_files.len() && !decoded_files[u_idx].url.is_empty() {
-            decoded_files[u_idx].url.clone()
-        } else {
-            row.source_url.clone()
-        }
-    }
+    let decoded_files: Vec<lark_api.ListenAudioFile> = (try std.json.decode<Vec<lark_api.ListenAudioFile>>(row.files_json)).ok() ?? []
     let updated = row.clone()
-    updated.source_url = active_source_url
-    updated.file_index = idx
-    updated.position_secs = pos
-    updated.duration_secs = dur
-    updated.finished = finished
-    updated.updated_at_ms = now_ms
-    Shared.with_mutex(r.state) { mut st =>
-        let res: Option<()> = (try st.db.save_listening_progress(updated)).ok()
-        res.is_some()
+    let u_idx = idx.to_u64()
+    if u_idx < decoded_files.len() && !decoded_files[u_idx].url.is_empty() {
+        updated.source_url = decoded_files[u_idx].url.clone()
     }
+    updated.file_index = idx
+    updated.position_secs = if position_secs < 0.0 { 0.0 } else { position_secs }
+    updated.duration_secs = if duration_secs > 0.0 { duration_secs } else { row.duration_secs }
+    updated.finished = finished
+    updated.updated_at_ms = wall_now_ms()
+    Shared.with_mutex(r.state) { mut st => ((try st.db.save_listening_progress(updated)).ok()).is_some() }
 }
 
 /// Removes one listening progress entry, clears any active queue for that key, and notifies SSE.
@@ -1253,22 +440,11 @@ pub fn Router.listen_remove_history(r: Router, media_key: str) -> bool needs { s
     let key = media_key.trim()
     Shared.with_mutex(r.listening_queues) { mut m =>
         let drop_ids: Vec<str> = []
-        m.for_each { tid, q =>
-            if q.media_key == key { drop_ids.push(tid.clone()) }
-        }
-        for tid in drop_ids {
-            let _ = m.remove(tid)
-        }
+        m.for_each { tid, q => if q.media_key == key { drop_ids.push(tid.clone()) } }
+        for tid in drop_ids { let _ = m.remove(tid) }
     }
-    let removed = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.delete_listening_progress(key)) {
-            .Ok(v) => v,
-            .Err(_) => false,
-        }
-    }
-    if removed {
-        let _ = r.notifier.notify()
-    }
+    let removed = Shared.with_mutex(r.state) { mut st => (try st.db.delete_listening_progress(key)).ok() ?? false }
+    if removed { let _ = r.notifier.notify() }
     removed
 }
 
@@ -1281,50 +457,29 @@ pub fn Router.listen_history(
     let out: Vec<lark_api.ListenHistoryItem> = Vec.with_capacity(rows.len())
     for row in rows {
         out.push(lark_api.ListenHistoryItem {
-            media_key: row.media_key.clone(),
-            kind: row.kind.clone(),
-            title: row.title.clone(),
-            author: row.author.clone(),
-            feed_url: row.feed_url.clone(),
-            episode_guid: row.episode_guid.clone(),
-            work_id: row.work_id.clone(),
-            release_key: row.release_key.clone(),
-            position_secs: row.position_secs,
-            duration_secs: row.duration_secs,
-            file_index: row.file_index,
-            file_count: row.file_count,
-            finished: row.finished,
-            updated_at_ms: row.updated_at_ms,
+            media_key: row.media_key.clone(), kind: row.kind.clone(), title: row.title.clone(),
+            author: row.author.clone(), feed_url: row.feed_url.clone(), episode_guid: row.episode_guid.clone(),
+            position_secs: row.position_secs, duration_secs: row.duration_secs,
+            file_index: row.file_index, file_count: row.file_count, finished: row.finished, updated_at_ms: row.updated_at_ms,
         })
     }
     out
 }
 
-priv fn decode_listen_files_json(
-    files_json: str,
-    fallback_url: str,
-    fallback_title: str,
-    fallback_dur: f64,
-) -> Vec<lark_api.ListenAudioFile> {
+priv fn decode_listen_files_json(files_json: str, fallback_url: str, fallback_title: str, fallback_dur: f64) -> Vec<lark_api.ListenAudioFile> {
     if !files_json.trim().is_empty() {
-        if (try std.json.decode<Vec<lark_api.ListenAudioFile>>(files_json)) is .Ok(parsed) && !parsed.is_empty() {
-            return parsed
-        }
+        if (try std.json.decode<Vec<lark_api.ListenAudioFile>>(files_json)) is .Ok(parsed) && !parsed.is_empty() { return parsed }
     }
     if !fallback_url.trim().is_empty() {
-        return [lark_api.ListenAudioFile {
-            title: fallback_title.clone(),
-            url: fallback_url.clone(),
-            duration_secs: fallback_dur,
-        }]
+        return [lark_api.ListenAudioFile { title: fallback_title.clone(), url: fallback_url.clone(), duration_secs: fallback_dur }]
     }
     []
 }
 
-/// Typed request for handing off active or saved podcast/audiobook playback between browser, TV, and VoCat.
+/// Typed request for handing off active or saved podcast playback between browser and TV.
 pub struct ListenHandoffReq {
     pub media_key: str = "",
-    pub device: str = "vocat",
+    pub device: str = "tv",
     pub target: str = "",
     pub station_id: str = "",
     pub protocol: str = "",
@@ -1338,94 +493,27 @@ priv fn listen_load_saved_playback(r: Router, key_raw: str) -> lark_api.ListenPl
         } else {
             let hist = (try st.db.list_listening_progress(10u64)).ok() ?? []
             let picked: Option<lark_db.ListeningProgress> = .None
-            for row in hist {
-                if !row.finished {
-                    picked = .Some(row.clone())
-                    break
-                }
-            }
+            for row in hist { if !row.finished { picked = .Some(row.clone()); break } }
             if picked.is_some() { picked } else if !hist.is_empty() { .Some(hist[0u64].clone()) } else { .None }
         }
     }
-    let .Some(saved) = saved_opt else {
-        fail CoreError.NotFound { msg: "No saved podcast or audiobook to hand off" }
-    }
+    let .Some(saved) = saved_opt else { fail CoreError.NotFound { msg: "No saved podcast to hand off" } }
     let files = decode_listen_files_json(saved.files_json, saved.source_url, saved.title, saved.duration_secs)
-    if files.is_empty() {
-        fail CoreError.BadRequest { msg: "Saved listening item has no playable audio stream" }
-    }
-    let idx: u64 = if saved.file_index < 0i64 {
-        0u64
-    } else if saved.file_index.to_u64() >= files.len() {
-        files.len() - 1u64
-    } else {
-        saved.file_index.to_u64()
-    }
-    let pos = if saved.finished { 0.0 } else { saved.position_secs }
+    if files.is_empty() { fail CoreError.BadRequest { msg: "Saved listening item has no playable audio stream" } }
+    let idx: u64 = if saved.file_index < 0i64 { 0u64 } else if saved.file_index.to_u64() >= files.len() { files.len() - 1u64 } else { saved.file_index.to_u64() }
     lark_api.ListenPlayback {
-        media_key: saved.media_key.clone(),
-        kind: saved.kind.clone(),
-        title: saved.title.clone(),
-        author: saved.author.clone(),
-        feed_url: saved.feed_url.clone(),
-        episode_guid: saved.episode_guid.clone(),
-        work_id: saved.work_id.clone(),
-        release_key: saved.release_key.clone(),
-        files,
-        index: idx,
-        position_secs: pos,
-        duration_secs: saved.duration_secs,
-        source_label: if saved.kind == "podcast" { "Podcast" } else { "Audiobook" },
+        media_key: saved.media_key.clone(), kind: saved.kind.clone(), title: saved.title.clone(),
+        author: saved.author.clone(), feed_url: saved.feed_url.clone(), episode_guid: saved.episode_guid.clone(),
+        files, index: idx, position_secs: if saved.finished { 0.0 } else { saved.position_secs },
+        duration_secs: saved.duration_secs, source_label: "Podcast",
     }
 }
 
-/// Resumes/hands off a saved listening item directly onto an online VoCat room station (minimal capability set).
-pub fn Router.listen_handoff_vocat(
-    r: Router,
-    media_key: str,
-    station_id: str,
-    target: str = "",
-) -> lark_api.ListenPlayback needs { std.sys.Fs, std.sys.Clock, http.Client } fails { CoreError } {
-    let pb = listen_load_saved_playback(r, media_key)?
-    let queue = listen_playback_to_queue(pb)
-    let vt_opt = r.resolve_vocat_target(station_id, target)
-    let .Some(vt) = vt_opt else {
-        fail CoreError.NotFound { msg: "No online VoCat station found for handoff" }
-    }
-    let _ = r.start_vocat_listening(vt, queue, pb.position_secs)?
-    pb
-}
-
-/// Stops any active VoCat or TV cast sessions currently playing `media_key` so handoff transfers cleanly.
-priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
     let now_ms = wall_now_ms()
-    // 1. Stop any active VoCat sessions playing this media_key (or any active VoCat session if handoff transfers it).
-    let vocat_tids: Vec<str> = Shared.with_mutex(r.vocat_listening) { mut m =>
-        let ids: Vec<str> = []
-        m.for_each { tid, sess =>
-            if sess.queue.media_key == media_key {
-                ids.push(tid.clone())
-            }
-        }
-        ids
-    }
-    for tid in vocat_tids {
-        let removed_opt: Option<VocatListenSession> = Shared.with_mutex(r.vocat_listening) { mut m =>
-            m.remove(tid.clone())
-        }
-        if removed_opt is .Some(sess) {
-            vocat_stop_edge_audio(r, tid)
-            let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
-            let _ = persist_listening_queue_progress(r, sess.queue.clone(), sess.position_secs, dur, false, now_ms)
-            let _ = vocat_update_pb(r, sess, "stopped", now_ms, false, true)
-        }
-    }
-    // 2. Stop any active TV cast sessions whose listening queue matches media_key.
     let tv_tids: Vec<str> = Shared.with_mutex(r.listening_queues) { mut m =>
         let ids: Vec<str> = []
-        m.for_each { tid, q =>
-            if q.media_key == media_key { ids.push(tid.clone()) }
-        }
+        m.for_each { tid, q => if q.media_key == media_key { ids.push(tid.clone()) } }
         ids
     }
     for tid in tv_tids {
@@ -1447,27 +535,20 @@ priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.
     }
 }
 
-/// Hands off an active or persisted podcast/audiobook at its exact `index` and `position_secs`
-/// onto a target device (`vocat`, `tv`, or `browser`), cleanly stopping prior room/TV playback first.
+/// Hands off an active or persisted podcast at its exact `index` and `position_secs`
+/// onto a target device (`tv` or `browser`), cleanly stopping prior TV playback first.
 pub fn Router.listen_handoff(
     r: Router,
     req: ListenHandoffReq,
 ) -> lark_api.ListenPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
-    let dev = std.text.ascii_lower_str(req.device.trim())
     stop_other_listening_devices(r, req.media_key.trim())
-    if dev == "vocat" || dev == "voice" || dev == "speaker" || std.text.ascii_lower_str(req.protocol.trim()) == "vocat" {
-        return r.listen_handoff_vocat(req.media_key, req.station_id, req.target)?
-    }
     let pb = listen_load_saved_playback(r, req.media_key)?
-    if dev == "browser" {
-        return pb
-    }
-    let queue = listen_playback_to_queue(pb)
+    if std.text.ascii_lower_str(req.device.trim()) == "browser" { return pb }
     let cfg = load_media_config_or_err(r)?
     let cast_target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol)?
-    let _ = cast_audio_start(r, cfg, cast_target, queue, pb.position_secs)?
+    let _ = cast_audio_start(r, cfg, cast_target, listen_playback_to_queue(pb), pb.position_secs)?
     pb
 }
 
@@ -1477,14 +558,11 @@ pub fn Router.listen_podcast_episodes(
     query: str,
     limit: u64 = 50u64,
 ) -> (str, lark_parse.PodcastFeed) needs { http.Client } fails { CoreError } {
-    let resolved = resolve_podcast_feed(query.trim(), .None)?
-    let feed = resolved.feed
+    let (feed_url, feed) = resolve_podcast_feed(query.trim(), .None)?
     if feed.episodes.len() > limit && limit > 0u64 {
         let trimmed: Vec<lark_parse.PodcastEpisode> = []
-        for i in 0u64..limit {
-            trimmed.push(feed.episodes[i].clone())
-        }
+        for i in 0u64..limit { trimmed.push(feed.episodes[i].clone()) }
         feed.episodes = trimmed
     }
-    (resolved.feed_url, feed)
+    (feed_url, feed)
 }

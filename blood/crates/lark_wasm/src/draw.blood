@@ -92,7 +92,6 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             }
         }
         draw_listen_mini_player(s, mut v)
-        draw_listen_overlay(s, mut v)
         draw_footer(s, mut v)
     }
 }

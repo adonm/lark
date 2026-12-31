@@ -734,114 +734,30 @@ priv fn find_host_cmd_text(cmds: web.Cmds<Msg>, kind: u8) -> Option<str> {
     .None
 }
 
-test "lark_wasm: Listen overlay SSR IDs, open/close, focus, and Escape key handling" {
+test "lark_wasm: Listen tab SSR IDs, podcast search, RSS direct play, and TV device casting" {
     let st = init_state(sample_init_json())
-
-    // 1. SSR renders the full Listen overlay shell hidden, with all required DOM IDs and <audio>.
     let v0 = web.View.new<Msg>()
     draw(st, mut v0)
     let html0 = v0.render_html(.Static)
-    assert html0.contains("id=\"listen-player-dialog\"")
-    assert html0.contains("closedby=\"any\"")
-    assert html0.contains("id=\"listen-mini-player\"")
     assert html0.contains("id=\"panel-listen\"")
-    assert html0.contains("id=\"listen-search-input\"")
-    assert html0.contains("id=\"listen-device\"")
-    assert html0.contains("id=\"listen-dropzone\"")
-    assert html0.contains("<audio id=\"listen-audio\"")
-    assert html0.contains("id=\"listen-history\"")
-    assert html0.contains("data-listen-token=\"tok-1\"")
-    assert !st.listen.open
+    assert html0.contains("id=\"listen-mini-player\"")
+    assert html0.contains("id=\"listen-audio\"")
+    assert !html0.contains("id=\"listen-player-dialog\"")
+    assert !html0.contains("id=\"media-listen-card\"")
 
-    // 2. init() subscribes to window keydown so Escape closes the overlay.
-    let c_init = web.Cmds.new<Msg>()
-    init(mut st, mut c_init)
-    let saw_keydown_sub = false
-    for i in 0..c_init.host.len() {
-        let h = c_init.host[i]
-        if h.kind == web.CMD_SUBSCRIBE && h.req_id == REQ_WINDOW_KEY {
-            if std.text.from_utf8_lossy(h.payload.view_of()) == "keydown" {
-                saw_keydown_sub = true
-            }
-        }
-    }
-    assert saw_keydown_sub
-
-    // 3. Pressing Escape while closed is a no-op.
-    let c_noop = web.Cmds.new<Msg>()
-    let esc_ev = web.KeyEvent {
-        key: "Escape",
-        code: "Escape",
-        mods: 0u32,
-        repeat: false,
-        composing: false,
-        in_editable: false,
-        in_control: false,
-    }
-    assert !notify(mut st, .WindowKey(REQ_WINDOW_KEY, esc_ev), mut c_noop)
-
-    // 4. Opening the overlay focuses #listen-search-input and fetches GET /remote/api/listen/history.
-    let c_open = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenOpen, web.Event.empty(), mut c_open)
-    assert st.listen.open
+    // 1. Switching to Listen tab refreshes history.
+    let c_tab = web.Cmds.new<Msg>()
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut c_tab)
+    assert st.active_tab == "listen"
     assert st.listen.hist_req != 0u32
-    let focus_cmd = find_host_cmd_text(c_open, web.CMD_FOCUS_SEL) ?? ""
-    assert focus_cmd == "#listen-close-btn"
-    let fetch_cmd = find_host_cmd_text(c_open, web.CMD_FETCH_EX) ?? ""
-    assert fetch_cmd.contains("GET") && fetch_cmd.contains("/remote/api/listen/history")
 
-    // 5. Non-Escape window key leaves overlay open; Escape closes it.
-    let c_other = web.Cmds.new<Msg>()
-    let enter_ev = web.KeyEvent {
-        key: "Enter",
-        code: "Enter",
-        mods: 0u32,
-        repeat: false,
-        composing: false,
-        in_editable: true,
-        in_control: true,
-    }
-    assert !notify(mut st, .WindowKey(REQ_WINDOW_KEY, enter_ev), mut c_other)
-    assert st.listen.open
-
-    let c_esc = web.Cmds.new<Msg>()
-    let esc_in_input = web.KeyEvent {
-        key: "Escape",
-        code: "Escape",
-        mods: 0u32,
-        repeat: false,
-        composing: false,
-        in_editable: true,
-        in_control: true,
-    }
-    assert notify(mut st, .WindowKey(REQ_WINDOW_KEY, esc_in_input), mut c_esc)
-    assert !st.listen.open
-
-    // 6. Re-opening and closing via ListenClose flushes progress when a queue is active.
-    let c_reopen = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenOpen, web.Event.empty(), mut c_reopen)
-    st.listen.queue = .Some(lark_api.ListenPlayback { media_key: "pod:close", title: "Close Test", files: [lark_api.ListenAudioFile { url: "/a.mp3" }], index: 0u64 })
-    st.listen.current_time_secs = 42.0
-    st.listen.duration_secs = 100.0
-    let c_close = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenClose, web.Event.empty(), mut c_close)
-    assert !st.listen.open
-    let close_fetch = find_host_cmd_text(c_close, web.CMD_FETCH_EX) ?? ""
-    assert close_fetch.contains("/remote/api/listen/progress") && close_fetch.contains("pod:close")
-}
-
-test "lark_wasm: Listen search, collision cards, URL submission, and TV device casting" {
-    let st = init_state(sample_init_json())
-    let c0 = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenOpen, web.Event.empty(), mut c0)
-
-    // 1. Empty query sets validation message without dispatching fetch.
+    // 2. Empty query sets validation message without dispatching fetch.
     let c_empty = web.Cmds.new<Msg>()
     assert on(mut st, .ListenSearchSubmit, web.Event.empty(), mut c_empty)
-    assert st.listen.status == "Enter a title, podcast, book, or RSS URL."
+    assert st.listen.status == "Enter a podcast name or RSS feed URL."
     assert st.listen.search_req == 0u32
 
-    // 2. Text search submits POST /remote/api/listen/search and renders collision + mixed result cards.
+    // 3. Text search submits POST /remote/api/listen/search and renders podcast cards.
     let c_in = web.Cmds.new<Msg>()
     assert !on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "Dune"), mut c_in)
     let c_search = web.Cmds.new<Msg>()
@@ -853,37 +769,27 @@ test "lark_wasm: Listen search, collision cards, URL submission, and TV device c
 
     let search_rep = web.FetchReply {
         status: 200u32,
-        body: r#"{"ok":true,"result":{"query":"Dune","collision":true,"media_types":["podcast","audiobook","movie"],"items":[{"media_type":"podcast","id":"p1","title":"Dune Cast","author":"Host","year":2024,"feed_url":"https://feeds.example/dune.xml","source":"PodcastIndex"},{"media_type":"audiobook","id":"w1","title":"Dune","author":"Frank Herbert","year":1965,"source":"LibriVox"},{"media_type":"movie","id":"m1","title":"Dune","year":2021,"source":"TMDB"}]}}"#,
+        body: r#"{"ok":true,"result":{"query":"Dune","items":[{"media_type":"podcast","id":"p1","title":"Dune Cast","author":"Host","feed_url":"https://feeds.example/dune.xml","source":"apple_podcasts"}]}}"#,
     }
     let c_srep = web.Cmds.new<Msg>()
     assert notify(mut st, .FetchOk(sreq, search_rep), mut c_srep)
-    assert st.listen.collision
-    assert st.listen.results.len() == 3u64
-    assert st.listen.status.contains("multiple media types")
+    assert st.listen.results.len() == 1u64
 
     let v_res = web.View.new<Msg>()
     draw(st, mut v_res)
     let html_res = v_res.render_html(.Static)
     assert html_res.contains("Dune Cast")
     assert html_res.contains("Play Latest")
-    assert html_res.contains("Dune")
-    assert html_res.contains("Play / Resume")
-    assert html_res.contains("Use the Watch tab or ask Lark for movies/TV.")
+    assert html_res.contains("Episodes")
 
-    // 3. Direct RSS URL routes to /remote/api/listen/play_podcast; generic URL routes to play_audiobook.
+    // 4. Direct HTTP RSS URL routes directly to /remote/api/listen/play_podcast.
     let _ = on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "https://example.org/show/feed.xml"), mut c_in)
     let c_rss = web.Cmds.new<Msg>()
     assert on(mut st, .ListenSearchSubmit, web.Event.empty(), mut c_rss)
     let rss_fetch = find_host_cmd_text(c_rss, web.CMD_FETCH_EX) ?? ""
     assert rss_fetch.contains("/remote/api/listen/play_podcast")
 
-    let _ = on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "https://archive.org/details/book123"), mut c_in)
-    let c_book = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenSearchSubmit, web.Event.empty(), mut c_book)
-    let book_fetch = find_host_cmd_text(c_book, web.CMD_FETCH_EX) ?? ""
-    assert book_fetch.contains("/remote/api/listen/play_audiobook")
-
-    // 4. Switching playback device to "tv" sends device="tv" and formats TV cast status on reply.
+    // 5. Switching playback device to "tv" sends device="tv" and formats TV cast status on reply.
     let c_dev = web.Cmds.new<Msg>()
     assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "tv"), mut c_dev)
     assert st.listen.device == "tv"
@@ -904,189 +810,83 @@ test "lark_wasm: Listen search, collision cards, URL submission, and TV device c
     assert st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
 }
 
-test "lark_wasm: Listen browser playback port commands, multi-file queue advance on ended, and checkpoints" {
+test "lark_wasm: Listen browser podcast playback port commands, checkpoints, speed/sleep, and history" {
     let st = init_state(sample_init_json())
-    let c0 = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenOpen, web.Event.empty(), mut c0)
-
-    // 1. Trigger audiobook play from search results.
     st.listen.results = [
-        lark_api.ListenSearchItem { media_type: "audiobook", id: "book-42", title: "Foundation", author: "Isaac Asimov" },
+        lark_api.ListenSearchItem { media_type: "podcast", id: "p1", title: "Lark Radio", author: "Ada", feed_url: "https://feeds.example/lark.xml" },
     ]
     let c_play = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenResultAudiobookPlay(0u32), web.Event.empty(), mut c_play)
+    assert on(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty(), mut c_play)
     let preq = st.listen.play_req
     assert preq != 0u32
 
-    // 2. Browser playback reply with 2 files emits listen-load port command with resume seek.
     let pb_rep = web.FetchReply {
         status: 200u32,
-        body: r#"{"ok":true,"browser":true,"playback":{"media_key":"book:42","kind":"audiobook","title":"Foundation","author":"Isaac Asimov","files":[{"url":"/remote/media/f1.mp3","title":"Part 1","duration_secs":600.0},{"url":"/remote/media/f2.mp3","title":"Part 2","duration_secs":720.0}],"index":0,"position_secs":95.0,"duration_secs":600.0,"source_label":"LibriVox"},"listen_history":[]}"#,
+        body: r#"{"ok":true,"browser":true,"playback":{"media_key":"podcast:https://feeds.example/lark.xml|ep1","kind":"podcast","title":"Episode 1","author":"Lark Radio","feed_url":"https://feeds.example/lark.xml","episode_guid":"ep1","files":[{"url":"https://cdn.example/ep1.mp3","title":"Episode 1","duration_secs":600.0}],"index":0,"position_secs":95.0,"duration_secs":600.0,"source_label":"Podcast RSS"},"listen_history":[]}"#,
     }
     let c_pb = web.Cmds.new<Msg>()
     assert notify(mut st, .FetchOk(preq, pb_rep), mut c_pb)
-    assert st.listen.now_title == "Foundation — Part 1 (1/2)"
-    assert st.listen.status.contains("LibriVox") && st.listen.status.contains("01:35")
+    assert st.listen.now_title == "Episode 1"
+    assert st.listen.status.contains("01:35")
     let port1 = find_host_cmd_text(c_pb, web.CMD_PORT) ?? ""
-    assert port1.contains("remote-hook\nlisten-load\n/remote/media/f1.mp3\n95")
+    assert port1.contains("remote-hook\nlisten-load\nhttps://cdn.example/ep1.mp3\n95")
 
-    // 3. listen-time updates display; listen-checkpoint posts progress; autoplay-blocked & error update status.
     let c_time = web.Cmds.new<Msg>()
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-time", data: "125\t600" }), mut c_time)
     assert listen_now_time_text(st.listen) == "02:05 / 10:00"
 
     let c_chk = web.Cmds.new<Msg>()
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-checkpoint", data: "130\t600" }), mut c_chk)
-    assert st.listen.progress_req != 0u32
     let chk_fetch = find_host_cmd_text(c_chk, web.CMD_FETCH_EX) ?? ""
     assert chk_fetch.contains("/remote/api/listen/progress") && chk_fetch.contains("\"finished\":false")
 
-    let c_ab = web.Cmds.new<Msg>()
-    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-autoplay-blocked", data: "" }), mut c_ab)
-    assert st.listen.status.contains("tap Play")
-    let c_err = web.Cmds.new<Msg>()
-    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-error", data: "4" }), mut c_err)
-    assert st.listen.status.contains("transferring to a TV or VoCat")
+    let c_end = web.Cmds.new<Msg>()
+    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-ended", data: "600\t600" }), mut c_end)
+    assert st.listen.status == "Finished 'Episode 1'."
+    assert (find_host_cmd_text(c_end, web.CMD_PORT) ?? "") == "remote-hook\nlisten-clear"
 
-    // 4. First file ended auto-advances queue to file 2/2, emits new listen-load port + progress POST.
-    let c_end1 = web.Cmds.new<Msg>()
-    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-ended", data: "600\t600" }), mut c_end1)
-    assert st.listen.now_title == "Foundation — Part 2 (2/2)"
-    let port2 = find_host_cmd_text(c_end1, web.CMD_PORT) ?? ""
-    assert port2.contains("remote-hook\nlisten-load\n/remote/media/f2.mp3\n0")
-    let adv_fetch = find_host_cmd_text(c_end1, web.CMD_FETCH_EX) ?? ""
-    assert adv_fetch.contains("/remote/api/listen/progress") && adv_fetch.contains("\"file_index\":1")
-
-    // 5. Manual queue Prev/Next buttons step tracks cleanly.
-    let c_prev = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenQueuePrev, web.Event.empty(), mut c_prev)
-    assert st.listen.now_title == "Foundation — Part 1 (1/2)"
-    let c_next = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenQueueNext, web.Event.empty(), mut c_next)
-    assert st.listen.now_title == "Foundation — Part 2 (2/2)"
-
-    // 6. Final file ended marks finished:true, updates status, and sends listen-clear to hook.
-    let c_end2 = web.Cmds.new<Msg>()
-    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-ended", data: "720\t720" }), mut c_end2)
-    assert st.listen.status == "Finished 'Foundation'."
-    let fin_fetch = find_host_cmd_text(c_end2, web.CMD_FETCH_EX) ?? ""
-    assert fin_fetch.contains("/remote/api/listen/progress") && fin_fetch.contains("\"finished\":true")
-    let port_clear = find_host_cmd_text(c_end2, web.CMD_PORT) ?? ""
-    assert port_clear == "remote-hook\nlisten-clear"
-}
-
-test "lark_wasm: Listen history resume, restart, and remove actions" {
-    let st = init_state(sample_init_json())
-    let c0 = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenOpen, web.Event.empty(), mut c0)
-    let hreq = st.listen.hist_req
-
-    let hist_rep = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"history":[{"media_key":"pod:1","kind":"podcast","title":"Hardcore History","author":"Dan Carlin","feed_url":"https://feeds.example/hh.xml","position_secs":310.0,"duration_secs":3600.0,"file_index":0,"file_count":1,"finished":false},{"media_key":"book:2","kind":"audiobook","title":"Hyperion","author":"Dan Simmons","work_id":"w-hyp","position_secs":120.0,"duration_secs":900.0,"file_index":1,"file_count":4,"finished":false}]}"#,
-    }
-    let c1 = web.Cmds.new<Msg>()
-    assert notify(mut st, .FetchOk(hreq, hist_rep), mut c1)
-    assert st.listen.history.len() == 2u64
-
-    let v = web.View.new<Msg>()
-    draw(st, mut v)
-    let html = v.render_html(.Static)
-    assert html.contains("Hardcore History")
-    assert html.contains("05:10 / 1:00:00")
-    assert html.contains("Hyperion")
-    assert html.contains("Part 2/4")
-
-    // 1. Podcast resume (via exact media_key handoff) & restart
-    let c_pres = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenHistoryResume(0u32), web.Event.empty(), mut c_pres)
-    let f_pres = find_host_cmd_text(c_pres, web.CMD_FETCH_EX) ?? ""
-    assert f_pres.contains("/remote/api/listen/handoff") && f_pres.contains("\"media_key\":\"pod:1\"")
-
-    let c_prst = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenHistoryRestart(0u32), web.Event.empty(), mut c_prst)
-    let f_prst = find_host_cmd_text(c_prst, web.CMD_FETCH_EX) ?? ""
-    assert f_prst.contains("/remote/api/listen/play_podcast") && f_prst.contains("\"mode\":\"latest\"")
-
-    // 2. Audiobook resume (via exact media_key handoff) & restart
-    let c_ares = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenHistoryResume(1u32), web.Event.empty(), mut c_ares)
-    let f_ares = find_host_cmd_text(c_ares, web.CMD_FETCH_EX) ?? ""
-    assert f_ares.contains("/remote/api/listen/handoff") && f_ares.contains("\"media_key\":\"book:2\"")
-
-    let c_arst = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenHistoryRestart(1u32), web.Event.empty(), mut c_arst)
-    let f_arst = find_host_cmd_text(c_arst, web.CMD_FETCH_EX) ?? ""
-    assert f_arst.contains("/remote/api/listen/play_audiobook") && f_arst.contains("\"restart\":true")
-
-    // 3. Remove history item updates list from reply
-    let c_rm = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenHistoryRemove(0u32), web.Event.empty(), mut c_rm)
-    let rm_req = st.listen.remove_req
-    assert rm_req != 0u32
-    let f_rm = find_host_cmd_text(c_rm, web.CMD_FETCH_EX) ?? ""
-    assert f_rm.contains("/remote/api/listen/history/remove") && f_rm.contains("pod:1")
-
-    let rm_rep = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"removed":true,"listen_history":[{"media_key":"book:2","kind":"audiobook","title":"Hyperion","author":"Dan Simmons","work_id":"w-hyp","position_secs":120.0,"duration_secs":900.0,"file_index":1,"file_count":4,"finished":false}]}"#,
-    }
-    let c_rm_ok = web.Cmds.new<Msg>()
-    assert notify(mut st, .FetchOk(rm_req, rm_rep), mut c_rm_ok)
-    assert st.listen.history.len() == 1u64
-    assert st.listen.history[0u64].media_key == "book:2"
-}
-
-test "lark_wasm: Phase M2 unified output picker, speed/sleep cycle, local library, chapters, bookmarks & episodes" {
-    let st = init_state(sample_init_json())
+    // Speed & sleep cycle
     let cmds = web.Cmds.new<Msg>()
-
-    // 1. Unified output picker parses room & TV targets cleanly
-    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "vocat:kitchen"), mut cmds)
-    assert st.listen.device == "vocat" && st.listen.station_id == "kitchen" && st.listen.target.is_empty()
-    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "tv:living-tv"), mut cmds)
-    assert st.listen.device == "tv" && st.listen.target == "living-tv" && st.listen.station_id.is_empty()
-    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "browser"), mut cmds)
-    assert st.listen.device == "browser"
-
-    // 2. Speed & sleep timer cycle emit port commands
-    cmds.clear()
     assert on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds)
     assert st.listen.rate == 1.25
-    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-rate\n1.25")
     cmds.clear()
     assert on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds)
     assert st.listen.sleep_mins == 15u32 && st.listen.sleep_remaining_secs == 900i64
-    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-vol\n1")
     st.listen.sleep_remaining_secs = 2i64
     cmds.clear()
     assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds)
     assert st.listen.sleep_remaining_secs == 1i64
-    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-vol\n0.15")
     cmds.clear()
     assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds)
     assert st.listen.sleep_mins == 0u32 && !st.listen.playing
-    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-pause")
 
-    // 3. Switching to Listen tab triggers workspace fetches (library + history + subscriptions)
-    cmds.clear()
-    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
-    assert st.active_tab == "listen"
-    assert st.listen.lib_req != 0u32 && st.listen.hist_req != 0u32 && st.listen.sub_req != 0u32
-
-    // 4. Local library reply renders book cards and Play dispatches work_id="local:<id>"
-    let lib_rep = web.FetchReply {
+    // History resume, restart, remove
+    let c_tab = web.Cmds.new<Msg>()
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut c_tab)
+    let hreq = st.listen.hist_req
+    let hist_rep = web.FetchReply {
         status: 200u32,
-        body: r#"{"ok":true,"audiobook_dir":"/home/user/audiobooks","books":[{"id":"dune","title":"Dune","author":"Frank Herbert","total_duration_secs":72000.0,"track_count":1,"chapter_count":12,"total_bytes":420000000}]}"#,
+        body: r#"{"ok":true,"history":[{"media_key":"pod:1","kind":"podcast","title":"Hardcore History","author":"Dan Carlin","feed_url":"https://feeds.example/hh.xml","position_secs":310.0,"duration_secs":3600.0,"file_index":0,"file_count":1,"finished":false}]}"#,
     }
-    let lreq = st.listen.lib_req
-    cmds.clear()
-    assert notify(mut st, .FetchOk(lreq, lib_rep), mut cmds)
-    assert st.listen.library.len() == 1u64
-    cmds.clear()
-    assert on(mut st, .ListenLibraryPlay(0u32), web.Event.empty(), mut cmds)
-    let f_play = find_host_cmd_text(cmds, web.CMD_FETCH_EX) ?? ""
-    assert f_play.contains("/remote/api/listen/play_audiobook") && f_play.contains("local:dune")
+    let c_h = web.Cmds.new<Msg>()
+    assert notify(mut st, .FetchOk(hreq, hist_rep), mut c_h)
+    assert st.listen.history.len() == 1u64
+
+    let c_pres = web.Cmds.new<Msg>()
+    assert on(mut st, .ListenHistoryResume(0u32), web.Event.empty(), mut c_pres)
+    assert (find_host_cmd_text(c_pres, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/handoff")
+
+    let c_prst = web.Cmds.new<Msg>()
+    assert on(mut st, .ListenHistoryRestart(0u32), web.Event.empty(), mut c_prst)
+    assert (find_host_cmd_text(c_prst, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
+
+    let c_rm = web.Cmds.new<Msg>()
+    assert on(mut st, .ListenHistoryRemove(0u32), web.Event.empty(), mut c_rm)
+    let rm_req = st.listen.remove_req
+    let rm_rep = web.FetchReply { status: 200u32, body: r#"{"ok":true,"removed":true,"listen_history":[]}"# }
+    let c_rm_ok = web.Cmds.new<Msg>()
+    assert notify(mut st, .FetchOk(rm_req, rm_rep), mut c_rm_ok)
+    assert st.listen.history.is_empty()
 }
 
 @budget(max_heap_allocs: 0)

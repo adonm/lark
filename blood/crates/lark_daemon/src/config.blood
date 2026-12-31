@@ -33,7 +33,6 @@ pub struct ConfigError {
 pub struct RuntimeConfig {
     pub repo_dir: str = ".",
     pub data_dir: str = "",
-    pub audiobook_dir: str = "",
     pub db_path: str = "",
     pub agent_file: str = "",
     pub stt_models_dir: str = "",
@@ -475,10 +474,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     RuntimeConfig {
         repo_dir,
         data_dir: data_dir.clone(),
-        audiobook_dir: match llm_auth.non_empty_env("LARK_AUDIOBOOK_DIR") {
-            .Some(d) => resolve_abs_dir(d),
-            .None => resolve_abs_dir(std.path.join(data_dir, "audiobooks")),
-        },
         db_path,
         agent_file,
         stt_models_dir,

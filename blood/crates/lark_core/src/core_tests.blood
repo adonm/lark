@@ -2500,153 +2500,35 @@ test "media: playback checkpoints save every 30s, survive restart, and resume on
     }
 }
 
-test "listening: LibriVox multi-file queue resumes by file index and requires confirmation on edition change" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/api/feed/audiobooks/" }, 200u16, "{\"books\":[{\"id\":\"84\",\"title\":\"Frankenstein\",\"authors\":[{\"first_name\":\"Mary\",\"last_name\":\"Shelley\"}],\"sections\":[{\"section_number\":\"2\",\"title\":\"Chapter 2\",\"listen_url\":\"https://cdn.example/ch2.mp3\",\"playtime\":\"00:20:00\"},{\"section_number\":\"1\",\"title\":\"Chapter 1\",\"listen_url\":\"https://cdn.example/ch1.mp3\",\"playtime\":\"00:10:00\"}]}]}");
-        {
-            let db = lark_db.LarkDb.open("/mem/listening_audiobook.db")?
-            defer lark_db.LarkDb.close(move db)
-            let _ = db.save_listening_progress(lark_db.ListeningProgress { media_key: "audiobook:librivox:84", kind: "audiobook", title: "Frankenstein", author: "Mary Shelley", work_id: "librivox:84", release_key: "other-narrator-edition", files_json: "[]", file_index: 1i64, file_count: 2i64, position_secs: 120.0, duration_secs: 1200.0, finished: false, updated_at_ms: 1i64 })?
-        }
-        let db2 = lark_db.LarkDb.open("/mem/listening_audiobook.db")?
-        let router = lark_core.Router.new(RouterConfig {}, move db2)
-        defer lark_core.Router.release(move router)
-        let conflict = try router.listen_resolve_audiobook("Frankenstein", "librivox:84")
-        match conflict {
-            .Err(e) => {
-                assert e.status() == 409u16
-                assert e.message().contains("another release")
-            },
-            .Ok(_) => assert false
-        }
-        let confirmed = router.listen_browser_audiobook("Frankenstein", "librivox:84", AudiobookOptions { restart: false, allow_release_change: true })?
-        assert confirmed.files.len() == 2u64
-        assert confirmed.files[0u64].title == "Chapter 1"
-        assert confirmed.files[1u64].title == "Chapter 2"
-        assert confirmed.files[0u64].duration_secs == 600.0
-        assert confirmed.files[1u64].duration_secs == 1200.0
-        assert confirmed.index == 0u64
-        assert confirmed.position_secs == 120.0
-        assert confirmed.release_key == "librivox:84"
-        assert router.listen_save_progress(confirmed.media_key, 1i64, 33.0, 1200.0, false)
-        let resumed = router.listen_resolve_audiobook("Frankenstein", "librivox:84")?
-        assert resumed.index == 1u64
-        assert resumed.position_secs == 33.0
-        assert resumed.duration_secs == 1200.0
-        let restart = router.listen_resolve_audiobook("Frankenstein", "librivox:84", AudiobookOptions { restart: true, allow_release_change: false })?
-        assert restart.index == 0u64
-        assert restart.position_secs == 0.0
+test "listening: in-memory M4A AAC demux decodes and seeks cleanly" {
+    let b64 = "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"
+    let bytes = match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
     }
-}
-
-test "listening: M4A/M4B AAC demux decodes, seeks, and resamples to VoCat PCM16" {
-    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
-        let b64 = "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"
-        let bytes = match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
-            .Ok(b) => b,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        let dec = match lark_media.M4aDecoder.open(move bytes, 0.0) {
-            .Ok(d) => d,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        assert dec.rate == 44100u32
-        assert dec.channels == 1u32
-        assert dec.duration_secs > 0.2 && dec.duration_secs < 0.5
-        let out: std.Vec<f32> = []
-        let total: u64 = 0u64
-        loop {
-            let n = dec.next(mut out)
-            if n == 0u64 {
-                break
-            }
-            total = total + n
-        }
-        assert total >= 10000u64
-        assert out.len() == total
-        let peak: f32 = 0.0f32
-        for x in out {
-            let a = if x < 0.0f32 {
-                -x
-            } else {
-                x
-            }
-            if a > peak {
-                peak = a
-            }
-        }
-        assert peak > 0.05000000074505806f32
-        dec.seek(0.15)
-        let out2: std.Vec<f32> = []
-        let total2: u64 = 0u64
-        loop {
-            let n = dec.next(mut out2)
-            if n == 0u64 {
-                break
-            }
-            total2 = total2 + n
-        }
-        assert total2 > 1000u64 && total2 < total
-        let sess = VocatListenSession { src_rate: 44100u32, src_channels: 1u32 }
-        let slice: std.Vec<f32> = []
-        for i in 0u64..4410u64 {
-            slice.push(out[i])
-        }
-        vocat_push_input(mut sess, slice.view_of())
-        assert sess.pcm16.len() >= 3000u64 && sess.pcm16.len() <= 3400u64
-        assert sess.pcm16.len() % 2u64 == 0u64
-        let stream_bytes = match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
-            .Ok(b) => b,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/tone.m4a" }, 200u16, http.ClientHeaders.new(), stream_bytes))
-        let dec_stream = match lark_media.M4aDecoder.open_stream("https://cdn.example/tone.m4a", 0.0) {
-            .Ok(d) => d,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        assert dec_stream.rate == 44100u32 && dec_stream.channels == 1u32
-        let sout: std.Vec<f32> = []
-        let sn = dec_stream.next(mut sout)
-        assert sn > 0u64 && !sout.is_empty()
+    let dec = match lark_media.M4aDecoder.open(move bytes, 0.0) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return }
     }
-}
-
-test "listening: VoCat protocol requires an online terminal and direct audio URLs reject private hosts" {
-    let rss = "<rss version=\"2.0\"><channel><title>VoCat Show</title><item><title>Episode One</title><guid>guid-1</guid><enclosure url=\"https://cdn.example/ep1.mp3\" type=\"audio/mpeg\" length=\"12345\"/></item></channel></rss>"
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/vocat.xml" }, 200u16, rss)
-        let db = lark_db.LarkDb.open("/mem/listening_vocat.db")?
-        let router = lark_core.Router.new(RouterConfig {}, move db)
-        defer lark_core.Router.release(move router)
-        let res = try router.listen_play_podcast(PodcastPlayReq { query: "https://feeds.example/vocat.xml", mode: "latest", station_id: "kitchen", protocol: "vocat" })
-        match res {
-            .Err(e) => {
-                assert e.status() == 404u16
-                assert e.message().contains("VoCat")
-            },
-            .Ok(_) => assert false
-        }
-        let ab = try router.listen_resolve_audiobook("http://127.0.0.1/private.mp3")
-        match ab {
-            .Err(e) => {
-                assert e.status() == 400u16
-                assert e.message().contains("Refusing")
-            },
-            .Ok(_) => assert false
-        }
+    assert dec.rate == 44100u32 && dec.channels == 1u32
+    assert dec.duration_secs > 0.2 && dec.duration_secs < 0.5
+    let out: std.Vec<f32> = []
+    let total: u64 = 0u64
+    loop {
+        let n = dec.next_buffered(mut out)
+        if n == 0u64 { break }
+        total += n
     }
+    assert total >= 10000u64 && out.len() == total
+    dec.seek(0.15)
+    let out2: std.Vec<f32> = []
+    let total2: u64 = 0u64
+    loop {
+        let n = dec.next_buffered(mut out2)
+        if n == 0u64 { break }
+        total2 += n
+    }
+    assert total2 > 1000u64 && total2 < total
 }
 
 test "listening: browser podcast playback persists and resumes progress" {
@@ -2704,91 +2586,17 @@ test "listening: podcast RSS parser, date/duration helpers, and latest/trailer/r
     assert resumed.guid == "guid-2"
 }
 
-test "listening: streaming MP3 range decoder decodes, resynchronizes, and seeks" {
-    let b64 = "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yKnl32pRP3Iq0LUfohGyGpZwtrVq6dkO7GVl01sbo0jqdTEQiNZerdi3WhGO/rWjdHzGK48SfjTVOR4A//tSxP+ABjQnR+BtgPKfNF+Bv5ipBIGwwPB4izJwOzfOhjbsHNAxcIdVMKDBojA/AMU4FqNGOzJx4xANBQE4sNO7LuR5JkylbVB+pHvG22Sl579svDDdQtilO/SbG7d+p6Aue2OITDtBg72vvQFGieoSIAAkaHGHtYlzztuA1xvEjzAw05UiImeAnEcSljb91rAUZbeUGfZb/SNJj0btD/9//b//+ycFP7dLiVX4tCABELDqdltNnrM32OwlIBWphBRjCVlVYY7hoQzSs3A0AhH/+1LE2wAHkCUn7XsGINgE6HQdsB40jZA1RGdFhAtWLcgtnkUrLNP9STmzVBOZgBMRrVbveZo0ABA2FgNA/2PK3ed748eDAgggBNtDgF3ZbMv7///PfgtOXjYO+qQ8p/Glyy/n//+47qTcXa5FMN1qam1TSp+8oCAEBPCp0SnUWWA+8PuAjv0vbsiBxB5d5epMQU1FNC4xIChiZXRhIDEpqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqoBp//7UsT/g9BFpQQP7EqJgIWhAd/syGb8rASA8bFUSUQdAGUBMBIdmzE9gMhgwEKKgIOA086Iv8kt2d6/8RKPVHv/xLd/+RxF7P91TEFNRTQuMSAoYmV0YSAxKVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//tSxOwAB7QrRfW0gDJymOl3NZACVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/+1LEvQPG1C0KfMEAAAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVQ=="
-    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
-        let mp3_bytes = match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
-            .Ok(b) => b,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/tone.mp3" }, 200u16, http.ClientHeaders.new(), mp3_bytes))
-        let stream = match lark_media.Mp3Stream.open("https://cdn.example/tone.mp3", 0.0, 0.0) {
-            .Ok(s) => s,
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        assert stream.rate == 44100u32 && stream.channels == 1u32
-        assert stream.duration_secs > 0.2
-        let out: std.Vec<f32> = []
-        let total: u64 = 0u64
-        loop {
-            let n = stream.next(mut out)
-            if n == 0u64 {
-                break
-            }
-            total = total + n
-        }
-        assert total >= 8000u64
-        assert out.len() >= 8000u64
-        let peak: f32 = 0.0f32
-        for x in out {
-            let a = if x < 0.0f32 {
-                -x
-            } else {
-                x
-            }
-            if a > peak {
-                peak = a
-            }
-        }
-        assert peak > 0.05000000074505806f32
-        stream.seek(0.2)
-        let out2: std.Vec<f32> = []
-        let total2: u64 = 0u64
-        loop {
-            let n = stream.next(mut out2)
-            if n == 0u64 {
-                break
-            }
-            total2 = total2 + n
-        }
-        assert total2 > 1000u64 && total2 < total
-    }
-}
-
-test "listening: unified search reports media-type collision and filters by kind" {
-    provide { std.tasks.PoolTasks } {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/catalog/movie/top/search=Dune.json" }, 200u16, "{\"metas\":[{\"id\":\"tt1160419\",\"type\":\"movie\",\"name\":\"Dune\",\"releaseInfo\":\"2021-10-22\",\"poster\":\"https://img.example/dune.jpg\"}]}")
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/catalog/series/top/search=Dune.json" }, 200u16, "{\"metas\":[]}")
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/search.json" }, 200u16, "{\"docs\":[{\"key\":\"/works/OL1W\",\"title\":\"Dune\",\"author_name\":[\"Frank Herbert\"],\"first_publish_year\":1965,\"cover_i\":42}]}")
-        http.ClientStubCtrl.on(.Get, .Exact { path: "/api/feed/audiobooks/" }, 200u16, "{\"books\":[{\"id\":\"84\",\"title\":\"Dune\",\"authors\":[{\"first_name\":\"Frank\",\"last_name\":\"Herbert\"}]}]}")
+test "listening: podcast search queries Apple Podcasts cleanly" {
+    provide { std.sys.MemFs, std.sys.Net.Live, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Exact { path: "/search" }, 200u16, "{\"results\":[{\"collectionId\":99,\"collectionName\":\"Dune Podcast\",\"artistName\":\"Host\",\"artworkUrl600\":\"https://img.example/pod.jpg\",\"feedUrl\":\"https://feeds.example/dune.xml\"}]}")
-        let r#all = search_listen_items("Dune", "")
-        assert r#all.collision
-        assert r#all.media_types.len() == 3u64
-        assert r#all.media_types.contains("movie")
-        assert r#all.media_types.contains("audiobook")
-        assert r#all.media_types.contains("podcast")
-        assert r#all.items.len() == 4u64
-        assert r#all.items[0u64].media_type == "movie"
-        assert r#all.items[0u64].title == "Dune"
-        let only_podcasts = search_listen_items("Dune", "podcast")
-        assert !only_podcasts.collision
-        assert only_podcasts.items.len() == 1u64
-        assert only_podcasts.items[0u64].media_type == "podcast"
-        assert only_podcasts.items[0u64].feed_url == "https://feeds.example/dune.xml"
-        let only_books = search_listen_items("Dune", "audiobook")
-        assert !only_books.collision
-        assert only_books.items.len() == 2u64
-        assert only_books.items[0u64].source == "openlibrary"
-        assert only_books.items[1u64].id == "librivox:84"
-    }
+        let db = lark_db.LarkDb.open_memory()?
+        let router = lark_core.Router.new(RouterConfig {}, move db)
+        defer lark_core.Router.release(move router)
+        let res = router.listen_search("Dune")
+        assert res.items.len() == 1u64
+        assert res.items[0u64].media_type == "podcast"
+        assert res.items[0u64].title == "Dune Podcast"
+        assert res.items[0u64].feed_url == "https://feeds.example/dune.xml"
     }
 }
 
@@ -2817,10 +2625,10 @@ test "history: TV and listening display limits stay compact while full DB remain
                     __fmt0
                 }, position_secs: 300.0, duration_secs: 3600.0, updated_at_ms: i.to_i64() * 1000i64 })?
                 seed_db.save_listening_progress(lark_db.ListeningProgress { media_key: {
-                    let __fmt0: str = "audiobook:work:"
+                    let __fmt0: str = "podcast:feed:"
                     std.Show.show(i, mut __fmt0)
                     __fmt0
-                }, kind: "audiobook", title: if i == 0u64 {
+                }, kind: "podcast", title: if i == 0u64 {
                     "Dune Messiah"
                 } else {
                     let __fmt0: str = "Episode "
@@ -2862,140 +2670,17 @@ test "history: TV and listening display limits stay compact while full DB remain
         assert old_tv.title == "Movie 0" && old_tv.position_secs == 300.0
         let ui_listen = router.listen_history()
         assert ui_listen.len() == 50u64
-        assert ui_listen[0u64].media_key == "audiobook:work:64"
+        assert ui_listen[0u64].media_key == "podcast:feed:64"
         let llm_listen = router.listen_history(LISTEN_HISTORY_LLM_LIMIT)
         assert llm_listen.len() == 25u64
-        assert llm_listen[0u64].media_key == "audiobook:work:64"
-        let .Some(old_book) = find_listening_saved(router, "audiobook", "Dune Messiah", "") else {
+        assert llm_listen[0u64].media_key == "podcast:feed:64"
+        let .Some(old_book) = find_listening_saved(router, "podcast", "Dune Messiah") else {
             assert false
             return
         }
-        assert old_book.media_key == "audiobook:work:0"
+        assert old_book.media_key == "podcast:feed:0"
         assert old_book.position_secs == 420.0
     }
-}
-
-@derive(Copy, Eq, Hash, Show)
-priv struct AudiobookQueueModelState {
-    pub file_index: u8,
-    pub file_count: u8,
-    pub pos_bucket: u8,
-    pub edition: u8,
-    pub finished: bool,
-    pub pending_confirm: bool,
-}
-
-@derive(Copy, Eq, Show)
-priv enum AudiobookQueueAction {
-    AdvancePos,
-    NextFile,
-    PrevFile,
-    Restart,
-    SwitchEditionUnconfirmed,
-    SwitchEditionConfirmed,
-}
-
-@derive(Copy)
-priv struct AudiobookQueueModel {}
-
-impl verify.Model<AudiobookQueueModelState, AudiobookQueueAction> for AudiobookQueueModel {
-    fn init(_m: AudiobookQueueModel, mut out: Vec<AudiobookQueueModelState>) {
-        out.push(AudiobookQueueModelState {
-            file_index: 0u8,
-            file_count: 3u8,
-            pos_bucket: 0u8,
-            edition: 0u8,
-            finished: false,
-            pending_confirm: false,
-        })
-    }
-
-    fn actions(_m: AudiobookQueueModel, _s: AudiobookQueueModelState, mut out: Vec<AudiobookQueueAction>) {
-        out.push(.AdvancePos)
-        out.push(.NextFile)
-        out.push(.PrevFile)
-        out.push(.Restart)
-        out.push(.SwitchEditionUnconfirmed)
-        out.push(.SwitchEditionConfirmed)
-    }
-
-    fn step(_m: AudiobookQueueModel, s: AudiobookQueueModelState, a: AudiobookQueueAction) -> Option<AudiobookQueueModelState> {
-        let next = s
-        match a {
-            .AdvancePos => {
-                if next.finished { return .Some(next) }
-                if next.pos_bucket < 2u8 {
-                    next.pos_bucket += 1u8
-                } else if next.file_index + 1u8 < next.file_count {
-                    next.file_index += 1u8
-                    next.pos_bucket = 0u8
-                } else {
-                    next.finished = true
-                    next.pos_bucket = 0u8
-                }
-                next.pending_confirm = false
-            }
-            .NextFile => {
-                if next.file_index + 1u8 < next.file_count {
-                    next.file_index += 1u8
-                    next.pos_bucket = 0u8
-                    next.finished = false
-                } else {
-                    next.finished = true
-                    next.pos_bucket = 0u8
-                }
-                next.pending_confirm = false
-            }
-            .PrevFile => {
-                if next.file_index > 0u8 { next.file_index -= 1u8 }
-                next.pos_bucket = 0u8
-                next.finished = false
-                next.pending_confirm = false
-            }
-            .Restart => {
-                next.file_index = 0u8
-                next.pos_bucket = 0u8
-                next.finished = false
-                next.pending_confirm = false
-            }
-            .SwitchEditionUnconfirmed => {
-                if !next.finished && (next.file_index > 0u8 || next.pos_bucket > 0u8) {
-                    next.pending_confirm = true
-                } else {
-                    next.edition = 1u8 - next.edition
-                    next.file_index = 0u8
-                    next.pos_bucket = 0u8
-                    next.finished = false
-                    next.pending_confirm = false
-                }
-            }
-            .SwitchEditionConfirmed => {
-                next.edition = 1u8 - next.edition
-                next.file_index = 0u8
-                next.pos_bucket = 0u8
-                next.finished = false
-                next.pending_confirm = false
-            }
-        }
-        .Some(next)
-    }
-
-    fn check(_m: AudiobookQueueModel, s: AudiobookQueueModelState, mut broken: Vec<verify.FailureId>) {
-        if s.file_index >= s.file_count {
-            broken.push(verify.FailureId.invariant("audiobook_queue", .Custom("file-index-in-bounds")))
-        }
-        if s.finished && s.pos_bucket != 0u8 {
-            broken.push(verify.FailureId.invariant("audiobook_queue", .Custom("finished-resets-pos")))
-        }
-        if s.pending_confirm && s.finished {
-            broken.push(verify.FailureId.invariant("audiobook_queue", .Custom("finished-needs-no-confirm")))
-        }
-    }
-}
-
-test "listening: verify.Model proves multi-file audiobook queue and edition confirmation invariants" {
-    let sp = verify.spec<AudiobookQueueModel, AudiobookQueueModelState, AudiobookQueueAction>(AudiobookQueueModel {})
-    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(512u64), max_depth: .Some(16u64), deadlock: true })
 }
 
 test "tracing: pkg/otel records voice-turn parent/child spans and media remux spans" {
@@ -3053,7 +2738,6 @@ test "calendar: parse_ics_calendar and Router.import_calendar_ics import RFC 554
 
 test "fastpath & handoff: zero-LLM ListenResume matching and browser listening handoff" {
     assert match_fast_path("resume my podcast") == .Some(FastPathCommand.ListenResume { kind: "podcast" })
-    assert match_fast_path("continue my audiobook") == .Some(FastPathCommand.ListenResume { kind: "audiobook" })
     assert match_fast_path("resume listening") == .Some(FastPathCommand.ListenResume { kind: "" })
 
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
@@ -3061,11 +2745,12 @@ test "fastpath & handoff: zero-LLM ListenResume matching and browser listening h
             let db = lark_db.LarkDb.open("/mem/handoff.db")?
             defer lark_db.LarkDb.close(move db)
             let _ = db.save_listening_progress(lark_db.ListeningProgress {
-                media_key: "audiobook:librivox:42",
-                kind: "audiobook",
-                title: "Dune",
-                author: "Frank Herbert",
-                work_id: "librivox:42",
+                media_key: "podcast:https://feeds.example/show.xml|ep2",
+                kind: "podcast",
+                title: "Dune Podcast",
+                author: "Host",
+                feed_url: "https://feeds.example/show.xml",
+                episode_guid: "ep2",
                 source_url: "https://cdn.example/ch2.mp3",
                 files_json: "[{\"title\":\"Ch 1\",\"url\":\"https://cdn.example/ch1.mp3\",\"duration_secs\":600},{\"title\":\"Ch 2\",\"url\":\"https://cdn.example/ch2.mp3\",\"duration_secs\":900}]",
                 file_index: 1i64,
@@ -3079,8 +2764,8 @@ test "fastpath & handoff: zero-LLM ListenResume matching and browser listening h
         let db = lark_db.LarkDb.open("/mem/handoff.db")?
         let router = Router.new(RouterConfig {}, move db)
         defer Router.release(move router)
-        let pb = router.listen_handoff(ListenHandoffReq { media_key: "audiobook:librivox:42", device: "browser" })?
-        assert pb.title == "Dune"
+        let pb = router.listen_handoff(ListenHandoffReq { media_key: "podcast:https://feeds.example/show.xml|ep2", device: "browser" })?
+        assert pb.title == "Dune Podcast"
         assert pb.index == 1u64
         assert pb.position_secs == 245.5
         assert pb.files.len() == 2u64
@@ -3093,50 +2778,7 @@ priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveRes
     }
 }
 
-test "lark_core: local audiobook chunked upload, scan, search, local playback, bookmarks & subscriptions" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
-        let ab_dir = "/mem/lark-lib/audiobooks"
-        let db = lark_db.LarkDb.open_memory()?
-        let router = Router.new(RouterConfig { data_dir: "/mem/lark-lib", audiobook_dir: ab_dir }, move db)
-        defer Router.release(move router)
-
-        let chunk1: Vec<u8> = [0x49u8, 0x44u8, 0x33u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
-        let chunk2: Vec<u8> = [0xffu8, 0xfbu8, 0x90u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
-        let r1 = router.listen_library_save_chunk("The Martian", "Andy Weir", "01_Sol_1.mp3", 0u64, chunk1.view_of(), false)?
-        assert !r1.completed
-        assert r1.bytes_written == chunk1.len()
-        let r2 = router.listen_library_save_chunk("The Martian", "Andy Weir", "01_Sol_1.mp3", chunk1.len(), chunk2.view_of(), true)?
-        assert r2.completed
-        assert r2.bytes_written == chunk1.len() + chunk2.len()
-        assert r2.book_id == "the-martian"
-
-        let books = router.listen_library_list()
-        assert books.len() == 1u64
-        assert books[0].id == "the-martian"
-        assert books[0].author == "Andy Weir"
-
-        let .Some(det) = router.listen_library_get("the-martian") else { assert false; return }
-        assert det.tracks.len() == 1u64
-        let pb = build_local_audiobook_playback(router, det, false)
-        assert pb.work_id == "local:the-martian"
-        assert pb.files[0].url.starts_with("file://")
-        let browser_pb = rewrite_playback_for_browser(router, pb)
-        assert browser_pb.files[0].url == "/remote/api/listen/stream?book=the-martian&track=0"
-
-        let bm = router.listen_bookmark_add("audiobook:local:the-martian", "Airlock scene", "Chapter 1", 0i64, 42.5)?
-        assert router.listen_bookmarks_list("audiobook:local:the-martian").len() == 1u64
-        assert router.listen_bookmark_remove(bm.id)
-        assert router.listen_bookmarks_list("audiobook:local:the-martian").is_empty()
-
-        assert router.listen_library_delete("the-martian", true)
-        assert router.listen_library_list().is_empty()
-    }
-}
-
-test "lark_core: Phase M4 fast-paths match sleep timer, room transfer, and chapter navigation" {
-    assert match_fast_path("set sleep timer for 30 minutes") == .Some(.ListenSleep { minutes: 30u32 })
-    assert match_fast_path("sleep timer for an hour") == .Some(.ListenSleep { minutes: 60u32 })
-    assert match_fast_path("cancel sleep timer") == .Some(.ListenSleep { minutes: 0u32 })
+test "lark_core: fast-paths match room transfer and track navigation" {
     assert match_fast_path("move playback to the kitchen") == .Some(.ListenTransfer { target: "kitchen" })
     assert match_fast_path("transfer to living room") == .Some(.ListenTransfer { target: "living room" })
     assert match_fast_path("next chapter") == .Some(.MediaControl { action: "next_track", target: "", value: 0.0, require_active: true })
@@ -3214,11 +2856,8 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert PlaybackKind.parse("tv") == .Some(.Series)
         assert PlaybackKind.parse("yt") == .Some(.Youtube)
         assert PlaybackKind.parse("podcast") == .Some(.Podcast)
-        assert PlaybackKind.parse("book") == .Some(.Audiobook)
 
         assert parse_playback_target(lark_api.PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
-        assert parse_playback_target(lark_api.PlaybackTargetHint { target: "vocat:kitchen", station_id: "kitchen" })
-            == PlaybackTarget.Vocat { station_id: "kitchen", target: "vocat:kitchen" }
         assert parse_playback_target(lark_api.PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" })
             == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
 
@@ -3242,10 +2881,10 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
                 updated_at_ms: 10_000i64,
             })?
             st.db.save_listening_progress(lark_db.ListeningProgress {
-                media_key: "audiobook:local:dune",
-                kind: "audiobook",
-                title: "Dune",
-                author: "Frank Herbert",
+                media_key: "podcast:https://feeds.example/show.xml|ep1",
+                kind: "podcast",
+                title: "Lark Radio",
+                author: "Host",
                 position_secs: 120.0,
                 duration_secs: 3600.0,
                 updated_at_ms: 20_000i64,
@@ -3253,7 +2892,7 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         }
         let hist = router.playback_history(10u64)?
         assert hist.len() == 2u64
-        assert hist[0].media_key == "audiobook:local:dune" && hist[0].kind == "audiobook"
+        assert hist[0].media_key == "podcast:https://feeds.example/show.xml|ep1" && hist[0].kind == "podcast"
         assert hist[1].media_key == "imdb:tt0133093" && hist[1].kind == "movie"
 
         // Persistent Up Next queue add (Back + Next), move, remove, clear
@@ -3265,9 +2904,9 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         }, .Back)?
         let b = router.playback_queue_add(lark_api.PlaybackItem {
             id: "u2",
-            kind: "audiobook",
-            title: "Project Hail Mary",
-            book_id: "phm",
+            kind: "podcast",
+            title: "Lark Radio",
+            feed_url: "https://feeds.example/show.xml",
         }, .Next)?
         assert a.id == "u1" && b.id == "u2"
         let q1 = router.playback_queue_list()?

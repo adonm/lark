@@ -384,21 +384,25 @@ priv fn exec_remote_fast_listen_resume(
     r: Router,
     eff_station_id: str,
     kind: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    let match_key: Option<str> = Shared.with_mutex(r.state) { mut st =>
+) -> str needs { std.sys.Fs, lark_llm.ToolHost } {
+    let match_row: Option<lark_db.ListeningProgress> = Shared.with_mutex(r.state) { mut st =>
         let hist = (try st.db.list_listening_progress(25u64)).ok() ?? []
         for row in hist {
             if !row.finished && (kind.is_empty() || row.kind == kind) {
-                break .Some(row.media_key.clone())
+                break .Some(row.clone())
             }
         } else {
             .None
         }
     }
-    match match_key {
-        .Some(mk) => match (try r.listen_handoff_vocat(mk, eff_station_id)) {
-            .Ok(pb) => "Resuming ${pb.title}.",
-            .Err(e) => "Couldn't resume playback: ${e.message()}",
+    let sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
+    match match_row {
+        .Some(row) => {
+            let q = if !row.feed_url.trim().is_empty() { row.feed_url.trim() } else { row.title.trim() }
+            match (try lark_llm.ToolHost.listen_play_podcast(lark_llm.ListenPodcastPlayRequest { query: q, mode: "resume", station_id: sid })) {
+                .Ok(_) => "Resuming ${row.title}.",
+                .Err(e) => "Couldn't resume playback: ${std.text.show(e)}",
+            }
         }
         .None => if kind.is_empty() { "Nothing in listening history to resume." } else { "No unfinished ${kind} to resume." },
     }
@@ -421,14 +425,10 @@ priv fn try_exec_remote_fast_path(
         .Calendar { days_offset } => .Some(format_spoken_calendar_day(r, days_offset, ctx.now_ms, ctx.tz_off, ctx.tz_name)),
         .Intercom { target, message } => .Some(exec_remote_fast_intercom(r, ctx, target, message)),
         .MediaControl { action, target, value, .. } => .Some(match (try lark_llm.ToolHost.media_control(target, sid, action, value)) {
-            .Ok(pb_json) => if pb_json.contains("\"protocol\":\"vocat\"") { "Audio ${action}." } else { "TV ${action}." },
+            .Ok(_) => "TV ${action}.",
             .Err(e) => "Playback control failed: ${std.text.show(e)}",
         }),
         .ListenResume { kind } => .Some(exec_remote_fast_listen_resume(r, ctx.eff_station_id, kind)),
-        .ListenSleep { minutes } => .Some(match (try r.vocat_set_sleep_timer("", ctx.eff_station_id, minutes)) {
-            .Ok(m) => m,
-            .Err(e) => e.message(),
-        }),
         .ListenTransfer { target } => .Some(match (try lark_llm.ToolHost.playback_handoff(target, sid)) {
             .Ok(m) => m,
             .Err(e) => "Couldn't transfer playback: ${std.text.show(e)}",

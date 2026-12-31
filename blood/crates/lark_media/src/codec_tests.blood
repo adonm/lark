@@ -1,25 +1,15 @@
-/// Zero-allocation `@budget` verification for MP3 frame header and M4A/MP4 box header parsing.
+/// Zero-allocation `@budget` verification for M4A/MP4 box header parsing and `AudioTrack` decoding.
 namespace lark_media
 
 @budget(max_heap_allocs: 0)
-priv fn hot_path_parse_mp3_and_m4a_headers(mp3_hdr: [u8], m4a_hdr: [u8]) -> (u32, u64, u32, u64) {
-    let mp3 = mp3_parse_frame(mp3_hdr, 0u64)
-    let box_h = m4a_parse_box_header(m4a_hdr, 0u64, m4a_hdr.len())
-    let (rate, size) = match mp3 {
-        .Some(info) => (info.rate, info.size),
-        .None => (0u32, 0u64),
-    }
-    let (fourcc, bend) = match box_h {
+priv fn hot_path_parse_m4a_header(m4a_hdr: [u8]) -> (u32, u64) {
+    match m4a_parse_box_header(m4a_hdr, 0u64, m4a_hdr.len()) {
         .Some(bh) => (bh.fourcc, bh.end),
         .None => (0u32, 0u64),
     }
-    (rate, size, fourcc, bend)
 }
 
-test "lark_media: hot-path MP3 frame and M4A box header parsing perform zero heap allocations" {
-    // Valid MPEG-1 Layer III 128 kbps, 44100 Hz, stereo header: 0xFF 0xFB 0x90 0x00 (frame size 417 B)
-    let mp3_hdr: Vec<u8> = [0xffu8, 0xfbu8, 0x90u8, 0x00u8]
-    // Valid 24-byte 'ftyp' MP4 box header
+test "lark_media: hot-path M4A box header parsing performs zero heap allocations" {
     let m4a_hdr: Vec<u8> = [
         0x00u8, 0x00u8, 0x00u8, 0x18u8,
         0x66u8, 0x74u8, 0x79u8, 0x70u8,
@@ -28,31 +18,38 @@ test "lark_media: hot-path MP3 frame and M4A box header parsing perform zero hea
         0x4du8, 0x34u8, 0x41u8, 0x20u8,
         0x69u8, 0x73u8, 0x6fu8, 0x6du8,
     ]
-    let (rate, size, fourcc, bend) = hot_path_parse_mp3_and_m4a_headers(mp3_hdr.view_of(), m4a_hdr.view_of())
-    assert rate == 44100u32
-    assert size == 417u64
+    let (fourcc, bend) = hot_path_parse_m4a_header(m4a_hdr.view_of())
     assert fourcc == 0x66747970u32
     assert bend == 24u64
 }
 
-test "lark_media: AudioTrack decodes and seeks lossless FLAC via first-party pkg/flac" {
-    let fmt = flac.Format { sample_rate: 16_000u32, channels: 1u8, bits_per_sample: 16u8 }
-    let pcm = std.bytes.Bytes.with_capacity(640u64)
+test "lark_media: AudioTrack decodes in-memory PCM WAV via korotkoff" {
+    let data_bytes: u32 = 640u32
+    let wav = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    wav.push_str("RIFF")
+    wav.push_u32_le(36u32 + data_bytes)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16u32)
+    wav.push_u16_le(1u16)
+    wav.push_u16_le(1u16)
+    wav.push_u32_le(16_000u32)
+    wav.push_u32_le(32_000u32)
+    wav.push_u16_le(2u16)
+    wav.push_u16_le(16u16)
+    wav.push_str("data")
+    wav.push_u32_le(data_bytes)
     for i in 0u64..320u64 {
         let s: i16 = if (i & 1u64) == 0u64 { 4096i16 } else { -4096i16 }
-        pcm.push_u16_le(s.to_u16())
+        wav.push_u16_le(s.to_u16())
     }
-    let encoded = flac.encode(fmt, pcm.view_of())?
-    let track = match AudioTrack.open_bytes(move encoded) {
+    let track = match AudioTrack.open_bytes(std.bytes.Bytes.into_vec(move wav)) {
         .Ok(t) => t,
         .Err(_) => { assert false; return },
     }
-    assert track.rate == 16_000u32 && track.channels == 1u32 && track.frames == 320u64
-    let buf: Vec<f32> = Vec.filled(64u64, 0.0f32)
+    assert track.rate == 16_000u32 && track.channels == 1u32
+    let buf: Vec<f32> = []
     let got = track.next(mut buf)
-    assert got == 64u64
+    assert got == 320u64
+    assert buf.len() == 320u64
     assert buf[0] > 0.1f32 && buf[1] < -0.1f32
-    track.seek(160u64)
-    let got2 = track.next(mut buf)
-    assert got2 == 64u64
 }

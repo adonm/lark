@@ -13,7 +13,7 @@ pub struct PlaybackTargetHint {
     pub protocol: str = "",
 }
 
-/// Unified playable item spanning movies, series, YouTube, podcasts, and audiobooks.
+/// Unified playable item spanning movies, series, YouTube, and podcasts.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackItem {
     pub id: str = "",
@@ -29,7 +29,6 @@ pub struct PlaybackItem {
     pub video_id: str = "",
     pub feed_url: str = "",
     pub episode_guid: str = "",
-    pub book_id: str = "",
     pub artwork_url: str = "",
     pub duration_secs: f64 = 0.0,
     pub target_hint: str = "",
@@ -37,7 +36,7 @@ pub struct PlaybackItem {
     pub added_at_ms: i64 = 0i64,
 }
 
-/// Unified recent-playback history item merging video checkpoints and audio listening progress.
+/// Unified recent-playback history item merging video checkpoints and podcast listening progress.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackHistoryItem {
     pub media_key: str = "",
@@ -49,7 +48,6 @@ pub struct PlaybackHistoryItem {
     pub episode: u32 = 0u32,
     pub feed_url: str = "",
     pub episode_guid: str = "",
-    pub work_id: str = "",
     pub position_secs: f64 = 0.0,
     pub duration_secs: f64 = 0.0,
     pub file_index: u64 = 0u64,
@@ -58,7 +56,7 @@ pub struct PlaybackHistoryItem {
     pub updated_at_ms: i64 = 0i64,
 }
 
-/// Unified result returned when starting playback on browser, VoCat, or TV.
+/// Unified result returned when starting playback on browser or TV.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackPlayOutcome {
     pub kind: str = "",

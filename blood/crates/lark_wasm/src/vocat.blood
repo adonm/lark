@@ -9,7 +9,6 @@ pub const REQ_YT_POLL: u32 = 4u32
 pub const REQ_VOCAT_VIS: u32 = 5u32
 pub const REQ_DOCK_STORE: u32 = 6u32
 pub const REQ_TIMER_UI: u32 = 7u32
-pub const REQ_WINDOW_KEY: u32 = 8u32
 pub const REQ_SLEEP_TICK: u32 = 9u32
 
 pub const VOCAT_TICK_DIRTY: u32 = 1u32

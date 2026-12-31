@@ -468,11 +468,6 @@ pub fn Router.media_control(
     if act.is_empty() {
         fail CoreError.BadRequest { msg: "Media control action is required" }
     }
-    let vocat_opt = r.vocat_listen_target(target_query, station_id)
-    if vocat_opt is .Some(vt) {
-        let pb = r.vocat_listen_control(vt, act, value)?
-        return pb
-    }
     let cfg = load_media_config_or_err(r)?
     let target = pick_control_target(r, cfg, target_query, station_id)?
     let prev = Shared.with_mutex(r.media_playback) { mut m =>

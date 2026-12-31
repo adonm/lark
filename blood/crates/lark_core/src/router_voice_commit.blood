@@ -221,7 +221,7 @@ priv fn commit_fast_listen_resume(
     station_id: str,
     kind: str,
     now_ms: i64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, onnx.GpuAccel } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, lark_llm.ToolHost, onnx.GpuAccel } {
     let msg = exec_remote_fast_listen_resume(r, station_id, kind)
     let started_ok = msg.starts_with("Resuming ")
     confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "LISTEN", heading: truncate_chars(msg, 48u64), body: "", duration_s: 4.0 }, now_ms)
@@ -407,11 +407,6 @@ priv fn commit_exec_fast_path(
         .Wake => commit_fast_wake(r, terminal_id, prep.prev_bright, now_ms),
         .MediaControl { action, target, value, .. } => commit_fast_media_control(r, FastMediaControlInput { terminal_id: terminal_id.clone(), station_id: prep.station.id.clone(), action: action.clone(), target: target.clone(), value, now_ms }),
         .ListenResume { kind } => commit_fast_listen_resume(r, terminal_id, prep.station.id, kind, now_ms),
-        .ListenSleep { minutes } => {
-            let msg = match (try r.vocat_set_sleep_timer(terminal_id, prep.station.id, minutes)) { .Ok(m) => m, .Err(e) => e.message() }
-            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "SLEEP TIMER", heading: truncate_chars(msg, 48u64), body: "", duration_s: 3.5 }, now_ms)
-            .Some(msg)
-        }
         .ListenTransfer { target } => {
             let (msg, ok) = match (try lark_llm.ToolHost.playback_handoff(target, prep.station.id)) {
                 .Ok(m) => (m, true),

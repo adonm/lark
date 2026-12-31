@@ -20,7 +20,6 @@ priv fn parse_playback_item_body(body: view std.json.Value) -> lark_api.Playback
         video_id: json_optional_text(body, "video_id", 64u64)? ?? "",
         feed_url: json_optional_text(body, "feed_url", 2048u64)? ?? "",
         episode_guid: json_optional_text(body, "episode_guid", 512u64)? ?? "",
-        book_id: json_optional_text(body, "book_id", 128u64)? ?? "",
         artwork_url: json_optional_text(body, "artwork_url", 2048u64)? ?? "",
         duration_secs: dur_f,
         target_hint: json_optional_text(body, "target_hint", 128u64)? ?? "",

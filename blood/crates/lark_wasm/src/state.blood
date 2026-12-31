@@ -69,7 +69,6 @@ pub enum Msg {
     PlaybackQueueRemove(QueueIndex)
     PlaybackQueueMove(QueueIndex, i8)
     PlaybackQueueAddWatchHistory(u32)
-    PlaybackQueueAddListenLibrary(u32)
     MediaCtrlVol(u32)
     YtLoginStart
     YtLoginPollNow
@@ -125,15 +124,11 @@ pub enum Msg {
     MediaCtrlVolInput(u32)
     MediaTargetStationSelect(u32)
     MediaTargetStationSave(u32)
-    ListenOpen
-    ListenClose
     ListenQueryInput
     ListenDeviceChange
     ListenSearchSubmit
     ListenResultPodcastLatest(u32)
     ListenResultPodcastResume(u32)
-    ListenResultAudiobookPlay(u32)
-    ListenResultAudiobookRestart(u32)
     ListenQueuePrev
     ListenQueueNext
     ListenHistoryResume(u32)
@@ -141,8 +136,6 @@ pub enum Msg {
     ListenHistoryRemove(u32)
     PlanSubTab(u8)
     SysSubTab(u8)
-    ListenSubTab(u8)
-    ListenSheetTab(u8)
     ListenHandoffNow
     ListenPlayToggle
     ListenSkipBack
@@ -150,22 +143,7 @@ pub enum Msg {
     ListenSeekInput
     ListenSpeedCycle
     ListenSleepCycle
-    ListenChapterJump(u32)
-    ListenTrackJump(u32)
-    ListenLibraryScan
-    ListenLibraryPlay(u32)
-    ListenLibraryRestart(u32)
-    ListenLibraryRemove(u32)
-    ListenUploadTitleInput
-    ListenUploadAuthorInput
-    ListenBookmarkNoteInput
-    ListenBookmarkAdd
-    ListenBookmarkJump(u32)
-    ListenBookmarkRemove(u32)
-    ListenSubscribeResult(u32)
-    ListenUnsubscribe(u32)
     ListenBrowseEpisodesResult(u32)
-    ListenBrowseEpisodesSub(u32)
     ListenPlayEpisode(u32)
     ListenCloseEpisodes
 }
@@ -198,10 +176,7 @@ pub enum ReqKind {
     ListenHistory
     ListenProgress
     ListenRemove
-    ListenLibrary
     ListenEpisodes
-    ListenBookmarks
-    ListenSubscriptions
     PlaybackQueue
     PlaybackHandoff
 }
@@ -473,7 +448,6 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.booted = true
     cmds.subscribe(REQ_VOCAT_VIS, "visibility")
     cmds.subscribe(REQ_VOCAT_VIS, "popstate")
-    cmds.subscribe(REQ_WINDOW_KEY, "keydown")
     cmds.observe_visible(REQ_VOCAT_VIS, "#vocat-canvas")
     cmds.storage_get(REQ_DOCK_STORE, "lark_dock_compact")
     vocat_ensure(mut s.vocat)
@@ -534,10 +508,7 @@ priv fn start_fetch(
         .ListenHistory => s.listen.hist_req = id,
         .ListenProgress => s.listen.progress_req = id,
         .ListenRemove => s.listen.remove_req = id,
-        .ListenLibrary => s.listen.lib_req = id,
         .ListenEpisodes => s.listen.ep_req = id,
-        .ListenBookmarks => s.listen.bm_req = id,
-        .ListenSubscriptions => s.listen.sub_req = id,
         .PlaybackQueue => s.pb_queue_req = id,
         .PlaybackHandoff => s.pb_handoff_req = id,
     }
@@ -691,12 +662,6 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
                     s.dock_rev += 1u64
                     return true
                 }
-            }
-            false
-        }
-        .WindowKey(req, ke) => {
-            if req == REQ_WINDOW_KEY && ke.key == "Escape" && s.listen.open {
-                return close_listen_overlay(mut s, mut cmds)
             }
             false
         }

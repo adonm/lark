@@ -214,11 +214,10 @@ pub fn Router.audio_stop(r: Router, station_id: str) -> str needs { std.sys.Fs, 
         had_audio
     }
     apply_ui_effects(r, effects)
-    let stopped_listen = r.vocat_stop_for_terminal(tid)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("terminal_id", tid)
-    w.field_bool("stopped", stopped || stopped_listen)
+    w.field_bool("stopped", stopped)
     w.end_object()
     w.finish()
 }

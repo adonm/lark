@@ -1,6 +1,6 @@
-/// Minimal pure-Blood MP4/M4A/M4B audio demuxer feeding AAC packets to `korotkoff.aac`.
+/// Minimal pure-Blood in-memory MP4/M4A audio demuxer feeding AAC packets to `korotkoff.aac`.
 /// Handles `moov/trak/mdia` sample tables (`stsd`, `stsz`, `stsc`, `stco`/`co64`) and
-/// `esds` AudioSpecificConfig extraction for common audiobook M4B/M4A files.
+/// `esds` AudioSpecificConfig extraction for Delta Chat `.m4a` voice notes.
 namespace lark_media
 
 @derive(Copy, Eq)
@@ -57,8 +57,7 @@ priv fn m4a_boxes(d: [u8], start: u64, end: u64) -> Vec<M4aBox> {
     let p = start
     while p + 8u64 <= end && p + 8u64 <= d.len() {
         let .Some(h) = m4a_parse_box_header(d, p, end) else { break }
-        let typ = m4a_type(d, p + 4u64)
-        out.push(M4aBox { payload_start: h.payload_start, end: h.end, typ })
+        out.push(M4aBox { payload_start: h.payload_start, end: h.end, typ: m4a_type(d, p + 4u64) })
         if h.end <= p { break }
         p = h.end
     }
@@ -66,8 +65,7 @@ priv fn m4a_boxes(d: [u8], start: u64, end: u64) -> Vec<M4aBox> {
 }
 
 priv fn m4a_find(d: [u8], start: u64, end: u64, want: str) -> Option<M4aBox> {
-    let list = m4a_boxes(d, start, end)
-    for b in list {
+    for b in m4a_boxes(d, start, end) {
         if b.typ == want { return .Some(b.clone()) }
     }
     .None
@@ -86,7 +84,6 @@ priv fn m4a_read_desc_len(d: [u8], p_in: u64, end: u64) -> (u64, u64) {
 }
 
 priv fn m4a_extract_esds_setup(d: [u8], entry_start: u64, entry_end: u64) -> Option<Vec<u8>> {
-    // Scan for an `esds` box inside the audio sample entry (mp4a) payload.
     let esds_box: Option<M4aBox> = .None
     let p = entry_start
     while p + 8u64 <= entry_end && p + 8u64 <= d.len() {
@@ -99,15 +96,11 @@ priv fn m4a_extract_esds_setup(d: [u8], entry_start: u64, entry_end: u64) -> Opt
         p += 1u64
     }
     let .Some(box) = esds_box else { return .None }
-    // Skip FullBox version/flags (4 bytes) then parse descriptor stream.
-    let p0 = box.payload_start + 4u64
+    let p = box.payload_start + 4u64
     let end = box.end
-    let p = p0
     while p + 2u64 <= end && p + 2u64 <= d.len() {
         let tag = d[p]
-        let p1 = p + 1u64
-        let (len, next) = m4a_read_desc_len(d, p1, end)
-        let start = next
+        let (len, start) = m4a_read_desc_len(d, p + 1u64, end)
         let desc_end = if start + len <= end { start + len } else { end }
         if tag == 0x05u8 {
             if len > 0u64 && len <= 64u64 && start + len <= d.len() {
@@ -148,9 +141,6 @@ pub struct M4aDecoder {
     pub channels: u32 = 0u32,
     pub duration_secs: f64 = 0.0,
     priv data: Vec<u8> = [],
-    priv url: str = "",
-    priv cache: Vec<u8> = [],
-    priv cache_start: u64 = 0u64,
     priv samples: Vec<(u64, u32)> = [],
     priv decoder: Option<korotkoff.aac.Decoder> = .None,
     priv index: u64 = 0u64,
@@ -158,147 +148,29 @@ pub struct M4aDecoder {
     priv frames_per_packet: u64 = 1024u64,
 }
 
+/// Opens an in-memory MP4/M4A buffer and positions playback at `start_secs`.
 pub fn M4aDecoder.open(move data: Vec<u8>, start_secs: f64) -> Result<M4aDecoder, MediaCodecError> {
-    let moov = match m4a_find(data.view_of(), 0u64, data.len(), "moov") {
-        .Some(b) => b,
-        .None => return .Err(MediaCodecError.BadRequest { msg: "M4B/M4A audio is missing moov box" }),
+    let .Some(moov) = m4a_find(data.view_of(), 0u64, data.len(), "moov") else {
+        return .Err(MediaCodecError.BadRequest { msg: "M4A audio is missing moov box" })
     }
     let moov_payload: Vec<u8> = data[moov.payload_start..moov.end].to_vec()
-    m4a_open_from_moov(moov_payload, start_secs, move data, "")
-}
-
-priv struct M4aTopBox {
-    pub typ: str
-    pub hdr_len: u64
-    pub size: u64
-    pub extends_to_eof: bool
-}
-
-priv fn parse_m4a_box_header(hdr_bytes: [u8], pos: u64, total: u64) -> Option<M4aTopBox> {
-    if hdr_bytes.len() < 8u64 { return .None }
-    let size32 = m4a_u32(hdr_bytes, 0u64).to_u64()
-    let typ = m4a_type(hdr_bytes, 4u64)
-    let hdr_len: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
-    if hdr_bytes.len() < hdr_len { return .None }
-    let size: u64 = if size32 == 1u64 {
-        m4a_u64(hdr_bytes, 8u64)
-    } else if size32 == 0u64 {
-        total - pos
-    } else {
-        size32
-    }
-    if size < hdr_len || pos + size > total + 64u64 { return .None }
-    .Some(M4aTopBox { typ, hdr_len, size, extends_to_eof: size32 == 0u64 })
-}
-
-/// Reads the `moov` box payload from an MP4/M4A/M4B source (local file or HTTP(S) URL),
-/// following top-level boxes across `mdat` so non-faststart M4B audiobooks of any size succeed.
-priv fn m4a_fetch_moov_from_source(source: str) -> Result<Vec<u8>, MediaCodecError> needs { std.sys.Fs, http.Client } {
-    let prefix = match media_source_range(source, 0u64, 65_535u64) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(e),
-    }
-    let pref_len = prefix.body.len()
-    let total: u64 = if prefix.total > 0u64 { prefix.total } else { pref_len }
-    let p = 0u64
-    let hops: u64 = 0u64
-    // Walk top-level boxes; when p passes pref_len (e.g., after a 500 MB mdat), issue tiny 16-byte header reads.
-    while p + 8u64 <= total && hops < 64u64 {
-        hops += 1u64
-        let hdr_bytes: Vec<u8> = if p + 16u64 <= pref_len {
-            prefix.body[p..p + 16u64].to_vec()
-        } else if p + 8u64 <= pref_len {
-            prefix.body[p..pref_len].to_vec()
-        } else {
-            let hend = if p + 15u64 < total { p + 15u64 } else { total - 1u64 }
-            match media_source_range(source, p, hend) {
-                .Ok(r) => r.body,
-                .Err(_) => break,
-            }
-        }
-        let .Some(box_hdr) = parse_m4a_box_header(hdr_bytes.view_of(), p, total) else { break }
-        let size32: u64 = if box_hdr.extends_to_eof { 0u64 } else { box_hdr.size }
-        let size = box_hdr.size
-        if box_hdr.typ == "moov" {
-            let payload_abs = p + box_hdr.hdr_len
-            let payload_len = box_hdr.size - box_hdr.hdr_len
-            if payload_len > 32_000_000u64 { break }
-            if payload_abs + payload_len <= pref_len {
-                return .Ok(prefix.body[payload_abs..payload_abs + payload_len].to_vec())
-            }
-            match media_source_range(source, payload_abs, payload_abs + payload_len - 1u64) {
-                .Ok(r) => {
-                    if r.body.len() >= payload_len {
-                        return .Ok(r.body[0u64..payload_len].to_vec())
-                    }
-                }
-                .Err(e) => return .Err(e),
-            }
-            break
-        }
-        if size32 == 0u64 { break }
-        p += size
-    }
-    .Err(MediaCodecError.BadRequest { msg: "M4B/M4A audio is missing moov box" })
-}
-
-pub fn M4aDecoder.open_stream(
-    url: str,
-    start_secs: f64,
-) -> Result<M4aDecoder, MediaCodecError> needs { std.sys.Fs, http.Client } {
-    let trimmed = url.trim()
-    if trimmed.is_empty() { return .Err(MediaCodecError.BadRequest { msg: "Audio URL is required" }) }
-    let moov = match m4a_fetch_moov_from_source(trimmed) {
-        .Ok(m) => m,
-        .Err(e) => return .Err(e),
-    }
-    m4a_open_from_moov(moov, start_secs, Vec.new(), trimmed)
-}
-
-priv fn m4a_open_from_moov(
-    moov: Vec<u8>,
-    start_secs: f64,
-    move file_data: Vec<u8>,
-    url: str,
-) -> Result<M4aDecoder, MediaCodecError> {
-    let md: [u8] = moov.view_of()
-    let traks = m4a_boxes(md, 0u64, moov.len())
-    for tb in traks {
+    let md: [u8] = moov_payload.view_of()
+    for tb in m4a_boxes(md, 0u64, moov_payload.len()) {
         if tb.typ != "trak" { continue }
-        let mdia = match m4a_find(md, tb.payload_start, tb.end, "mdia") {
-            .Some(b) => b,
-            .None => continue,
-        }
-        let hdlr = match m4a_find(md, mdia.payload_start, mdia.end, "hdlr") {
-            .Some(b) => b,
-            .None => continue,
-        }
+        let .Some(mdia) = m4a_find(md, tb.payload_start, tb.end, "mdia") else { continue }
+        let .Some(hdlr) = m4a_find(md, mdia.payload_start, mdia.end, "hdlr") else { continue }
         if m4a_type(md, hdlr.payload_start + 8u64) != "soun" { continue }
-        let mdhd = match m4a_find(md, mdia.payload_start, mdia.end, "mdhd") {
-            .Some(b) => b,
-            .None => continue,
-        }
+        let .Some(mdhd) = m4a_find(md, mdia.payload_start, mdia.end, "mdhd") else { continue }
         let ver = md[mdhd.payload_start]
-        let timescale = if ver == 1u8 {
-            m4a_u32(md, mdhd.payload_start + 20u64)
-        } else {
-            m4a_u32(md, mdhd.payload_start + 12u64)
-        }
-        let minf = match m4a_find(md, mdia.payload_start, mdia.end, "minf") {
-            .Some(b) => b,
-            .None => continue,
-        }
-        let stbl = match m4a_find(md, minf.payload_start, minf.end, "stbl") {
-            .Some(b) => b,
-            .None => continue,
-        }
-        let stbl_kids = m4a_boxes(md, stbl.payload_start, stbl.end)
+        let timescale = m4a_u32(md, mdhd.payload_start + if ver == 1u8 { 20u64 } else { 12u64 })
+        let .Some(minf) = m4a_find(md, mdia.payload_start, mdia.end, "minf") else { continue }
+        let .Some(stbl) = m4a_find(md, minf.payload_start, minf.end, "stbl") else { continue }
         let stsd_opt: Option<M4aBox> = .None
         let stsz_opt: Option<M4aBox> = .None
         let stsc_opt: Option<M4aBox> = .None
         let stco_opt: Option<M4aBox> = .None
         let co64_opt: Option<M4aBox> = .None
-        for b in stbl_kids {
+        for b in m4a_boxes(md, stbl.payload_start, stbl.end) {
             if b.typ == "stsd" { stsd_opt = .Some(b.clone()) }
             else if b.typ == "stsz" { stsz_opt = .Some(b.clone()) }
             else if b.typ == "stsc" { stsc_opt = .Some(b.clone()) }
@@ -308,20 +180,14 @@ priv fn m4a_open_from_moov(
         let .Some(stsd) = stsd_opt else { continue }
         let .Some(stsz) = stsz_opt else { continue }
         let .Some(stsc) = stsc_opt else { continue }
-        let offsets_box = if stco_opt is .Some(_) { stco_opt } else { co64_opt }
-        let .Some(offset_b) = offsets_box else { continue }
+        let .Some(offset_b) = (if stco_opt is .Some(_) { stco_opt } else { co64_opt }) else { continue }
 
         let entry_pos = stsd.payload_start + 8u64
-        if entry_pos + 8u64 > stsd.end { continue }
+        if entry_pos + 8u64 > stsd.end || m4a_type(md, entry_pos + 4u64) != "mp4a" { continue }
         let entry_size = m4a_u32(md, entry_pos).to_u64()
         let entry_end = if entry_size >= 8u64 && entry_pos + entry_size <= stsd.end { entry_pos + entry_size } else { stsd.end }
-        if m4a_type(md, entry_pos + 4u64) != "mp4a" { continue }
-        let entry_payload = entry_pos + 8u64
-        let .Some(setup) = m4a_extract_esds_setup(md, entry_payload, entry_end) else { continue }
-        let decoder = match (try korotkoff.aac.decoder(setup.view_of())) {
-            .Ok(d) => d,
-            .Err(_) => continue,
-        }
+        let .Some(setup) = m4a_extract_esds_setup(md, entry_pos + 8u64, entry_end) else { continue }
+        let Ok(decoder) = (try korotkoff.aac.decoder(setup.view_of())) else { continue }
         let rate = decoder.info.format.rate
         let channels = decoder.info.format.channels
         if rate == 0u32 || channels == 0u32 { continue }
@@ -356,22 +222,16 @@ priv fn m4a_open_from_moov(
         let off_base = offset_b.payload_start + 8u64
         let off_step: u64 = if is_co64 { 8u64 } else { 4u64 }
         if off_count == 0u64 || off_base + off_count * off_step > offset_b.end { continue }
-        let chunk_offsets: Vec<u64> = Vec.with_capacity(off_count)
-        for i in 0..off_count {
-            let at = off_base + i * off_step
-            if is_co64 { chunk_offsets.push(m4a_u64(md, at)) }
-            else { chunk_offsets.push(m4a_u32(md, at).to_u64()) }
-        }
-
         let samples: Vec<(u64, u32)> = Vec.with_capacity(sample_count)
         let si: u64 = 0u64
-        for ci in 0u64..chunk_offsets.len() {
+        for ci in 0u64..off_count {
             let chunk_num = ci + 1u64
             let spc: u64 = 1u64
             for e in 0..first_chunks.len() {
                 if first_chunks[e] <= chunk_num { spc = spcs[e] } else { break }
             }
-            let cur_off = chunk_offsets[ci]
+            let at = off_base + ci * off_step
+            let cur_off = if is_co64 { m4a_u64(md, at) } else { m4a_u32(md, at).to_u64() }
             for _ in 0..spc {
                 if si >= sample_count { break }
                 let sz = sizes[si]
@@ -382,127 +242,56 @@ priv fn m4a_open_from_moov(
         }
         if samples.is_empty() { continue }
 
-        let total_packets = samples.len()
-        let frames_total = total_packets * fpp2
+        let frames_total = samples.len() * fpp2
         let duration_secs = if timescale > 0u32 {
-            let mdhd_dur = if ver == 1u8 {
-                m4a_u64(md, mdhd.payload_start + 24u64)
-            } else {
-                m4a_u32(md, mdhd.payload_start + 16u64).to_u64()
-            }
+            let mdhd_dur = if ver == 1u8 { m4a_u64(md, mdhd.payload_start + 24u64) } else { m4a_u32(md, mdhd.payload_start + 16u64).to_u64() }
             let by_mdhd = mdhd_dur.to_f64() / timescale.to_f64()
             if mdhd_dur > 0u64 && by_mdhd > 0.1 { by_mdhd } else { frames_total.to_f64() / rate.to_f64() }
         } else {
             frames_total.to_f64() / rate.to_f64()
         }
-        let mut_dec = M4aDecoder {
+        let dec = M4aDecoder {
             rate,
             channels,
             duration_secs,
-            data: file_data,
-            url: url.clone(),
+            data,
             samples,
             decoder: .Some(decoder),
             index: 0u64,
             skip_frames: 0u64,
             frames_per_packet: fpp2,
         }
-        if start_secs > 0.5 {
-            mut_dec.seek(start_secs)
-        }
-        return .Ok(mut_dec)
+        if start_secs > 0.5 { dec.seek(start_secs) }
+        return .Ok(dec)
     }
-    .Err(MediaCodecError.BadRequest { msg: "No playable AAC audio track found in M4B/M4A file" })
+    .Err(MediaCodecError.BadRequest { msg: "No playable AAC audio track found in M4A file" })
 }
 
-priv fn m4a_load_packet(
-    mut d: M4aDecoder,
-    off: u64,
-    size: u32,
-) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
-    if size == 0u32 { return .None }
-    let sz = size.to_u64()
-    let need_end = off + sz
-    let cache_end = d.cache_start + d.cache.len()
-    if !d.cache.is_empty() && off >= d.cache_start && need_end <= cache_end {
-        let a = off - d.cache_start
-        let b = need_end - d.cache_start
-        return .Some(d.cache[a..b].to_vec())
-    }
-    // Start at `off` with at least 256 KiB (or packet size) so packets crossing a 256 KiB boundary are never dropped.
-    let fetch_len = if sz > 262_144u64 { sz } else { 262_144u64 }
-    let chunk_start = off
-    let chunk_end = off + fetch_len - 1u64
-    let url_copy = d.url.clone()
-    match media_source_range(url_copy, chunk_start, chunk_end) {
-        .Ok(r) => {
-            if r.body.is_empty() { return .None }
-            d.cache = r.body
-            d.cache_start = chunk_start
-            let new_end = d.cache_start + d.cache.len()
-            if off >= d.cache_start && need_end <= new_end {
-                let a = off - d.cache_start
-                let b = need_end - d.cache_start
-                return .Some(d.cache[a..b].to_vec())
-            }
-            .None
-        }
-        .Err(_) => .None,
-    }
-}
-
-priv fn m4a_decode_packet(mut d: M4aDecoder, packet: [u8], mut out: Vec<f32>) -> u64 {
-    let ch = d.channels.to_u64()
-    let old_dec = std.mem.replace(mut d.decoder, .None)
-    let .Some(dec) = old_dec else { return 0u64 }
-    let tmp: Vec<f32> = []
-    let frames = dec.feed(packet, mut tmp)
-    d.decoder = .Some(dec)
-    if frames == 0u64 || tmp.is_empty() { return 0u64 }
-    let total_frames = tmp.len() / ch
-    if d.skip_frames > 0u64 {
-        if d.skip_frames >= total_frames {
-            d.skip_frames -= total_frames
-            return 0u64
-        }
-        let drop_frames = d.skip_frames
-        d.skip_frames = 0u64
-        let start = drop_frames * ch
-        for i in start..tmp.len() { out.push(tmp[i]) }
-        return total_frames - drop_frames
-    }
-    for x in tmp { out.push(x) }
-    total_frames
-}
-
-/// Decodes the next AAC packet from an in-memory `M4aDecoder` (`M4aDecoder.open`) with zero network access.
+/// Decodes the next AAC packet from an in-memory `M4aDecoder` with zero network access.
 pub fn M4aDecoder.next_buffered(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 {
+    let ch = d.channels.to_u64()
     while d.index < d.samples.len() {
         let (off, size) = d.samples[d.index]
         d.index += 1u64
         if size == 0u32 || off + size.to_u64() > d.data.len() { continue }
-        let n = m4a_decode_packet(mut d, d.data[off..off + size.to_u64()], mut out)
-        if n > 0u64 { return n }
-    }
-    0u64
-}
-
-pub fn M4aDecoder.next(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 needs { std.sys.Fs, http.Client } {
-    while d.index < d.samples.len() {
-        let (off, size) = d.samples[d.index]
-        d.index += 1u64
-        if size == 0u32 { continue }
-        let packet: Vec<u8> = if d.url.is_empty() {
-            if off + size.to_u64() > d.data.len() { continue }
-            d.data[off..off + size.to_u64()].to_vec()
-        } else {
-            match m4a_load_packet(mut d, off, size) {
-                .Some(p) => p,
-                .None => continue,
+        let .Some(dec) = std.mem.replace(mut d.decoder, .None) else { return 0u64 }
+        let tmp: Vec<f32> = []
+        let frames = dec.feed(d.data[off..off + size.to_u64()], mut tmp)
+        d.decoder = .Some(dec)
+        if frames == 0u64 || tmp.is_empty() { continue }
+        let total_frames = tmp.len() / ch
+        if d.skip_frames > 0u64 {
+            if d.skip_frames >= total_frames {
+                d.skip_frames -= total_frames
+                continue
             }
+            let drop_frames = d.skip_frames
+            d.skip_frames = 0u64
+            for i in (drop_frames * ch)..tmp.len() { out.push(tmp[i]) }
+            return total_frames - drop_frames
         }
-        let n = m4a_decode_packet(mut d, packet.view_of(), mut out)
-        if n > 0u64 { return n }
+        for x in tmp { out.push(x) }
+        return total_frames
     }
     0u64
 }
@@ -511,204 +300,11 @@ pub fn M4aDecoder.seek(mut d: M4aDecoder, start_secs: f64) {
     let sp = if start_secs < 0.0 { 0.0 } else if start_secs >= d.duration_secs { d.duration_secs } else { start_secs }
     let frame = (sp * d.rate.to_f64()).to_u64()
     let raw_idx = frame / d.frames_per_packet
-    let back: u64 = if raw_idx > 2u64 { 2u64 } else { 0u64 }
-    let start_idx = raw_idx - back
-    let skip = frame - start_idx * d.frames_per_packet
+    let start_idx = raw_idx - if raw_idx > 2u64 { 2u64 } else { 0u64 }
     d.index = start_idx
-    d.skip_frames = skip
-    let old_dec = std.mem.replace(mut d.decoder, .None)
-    match old_dec {
-        .Some(dec) => {
-            dec.cut()
-            d.decoder = .Some(dec)
-        }
-        .None => (),
+    d.skip_frames = frame - start_idx * d.frames_per_packet
+    if std.mem.replace(mut d.decoder, .None) is .Some(dec) {
+        dec.cut()
+        d.decoder = .Some(dec)
     }
-}
-
-/// Single chapter marker extracted from an M4B/MP4 container (`udta/chpl`).
-@derive(Eq, Show, std.Json)
-pub struct M4bChapter {
-    pub title: str = ""
-    pub start_secs: f64 = 0.0
-    pub end_secs: f64 = 0.0
-}
-
-/// Pure-Blood metadata extracted from an M4B/M4A container (`mvhd`, `udta/meta/ilst`, `udta/chpl`).
-@derive(Eq, Show)
-pub struct M4bMetadata {
-    pub title: str = ""
-    pub author: str = ""
-    pub album: str = ""
-    pub duration_secs: f64 = 0.0
-    pub chapters: Vec<M4bChapter> = []
-    pub cover_mime: str = ""
-    pub cover_bytes: Vec<u8> = []
-}
-
-priv fn m4a_parse_mvhd_duration(moov: [u8]) -> f64 {
-    let .Some(mvhd) = m4a_find(moov, 0u64, moov.len(), "mvhd") else { return 0.0 }
-    let s = mvhd.payload_start
-    if s + 20u64 > mvhd.end { return 0.0 }
-    let ver = moov[s]
-    if ver == 1u8 {
-        if s + 32u64 > mvhd.end { return 0.0 }
-        let ts = m4a_u32(moov, s + 20u64)
-        let dur = m4a_u64(moov, s + 24u64)
-        if ts == 0u32 { 0.0 } else { dur.to_f64() / ts.to_f64() }
-    } else {
-        let ts = m4a_u32(moov, s + 12u64)
-        let dur = m4a_u32(moov, s + 16u64)
-        if ts == 0u32 { 0.0 } else { dur.to_f64() / ts.to_f64() }
-    }
-}
-
-priv fn m4a_ilst_text(d: [u8], atom: M4aBox) -> str {
-    let .Some(data_box) = m4a_find(d, atom.payload_start, atom.end, "data") else { return "" }
-    if data_box.payload_start + 8u64 >= data_box.end { return "" }
-    let s = data_box.payload_start + 8u64
-    std.text.from_utf8_lossy(d[s..data_box.end]).trim().clone()
-}
-
-priv fn m4a_parse_chpl(d: [u8], chpl: M4aBox, total_dur: f64) -> Vec<M4bChapter> {
-    let out: Vec<M4bChapter> = []
-    let p = chpl.payload_start
-    if p + 5u64 > chpl.end { return out }
-    let ver = d[p]
-    // Version 1 has 4 bytes fullbox + 4 bytes reserved + 1 byte count; Version 0 has 4 bytes fullbox + 1 byte count.
-    let count_off = if ver == 1u8 { p + 8u64 } else { p + 4u64 }
-    if count_off >= chpl.end { return out }
-    let count = d[count_off].to_u64()
-    let cur = count_off + 1u64
-    for i in 0u64..count {
-        if cur + 9u64 > chpl.end { break }
-        let ts_100ns = m4a_u64(d, cur)
-        let tlen = d[cur + 8u64].to_u64()
-        cur += 9u64
-        if cur + tlen > chpl.end { break }
-        let raw_title = std.text.from_utf8_lossy(d[cur..cur + tlen]).trim().clone()
-        cur += tlen
-        let title = if raw_title.is_empty() { "Chapter ${i + 1u64}" } else { raw_title }
-        out.push(M4bChapter {
-            title,
-            start_secs: ts_100ns.to_f64() / 10_000_000.0,
-            end_secs: 0.0,
-        })
-    }
-    // Fill end_secs from next chapter's start (or total_dur for the final chapter).
-    for i in 0u64..out.len() {
-        let next_start = if i + 1u64 < out.len() {
-            out[i + 1u64].start_secs
-        } else if total_dur > out[i].start_secs {
-            total_dur
-        } else {
-            out[i].start_secs
-        }
-        out[i].end_secs = next_start
-    }
-    out
-}
-
-/// Extracts title, author, album, duration, cover art, and Nero `chpl` chapters from a `moov` payload.
-pub fn parse_m4b_metadata(moov: [u8]) -> M4bMetadata {
-    let meta = M4bMetadata {
-        duration_secs: m4a_parse_mvhd_duration(moov),
-    }
-    let .Some(udta) = m4a_find(moov, 0u64, moov.len(), "udta") else {
-        return meta
-    }
-    if m4a_find(moov, udta.payload_start, udta.end, "chpl") is .Some(chpl) {
-        meta.chapters = m4a_parse_chpl(moov, chpl, meta.duration_secs)
-    }
-    if m4a_find(moov, udta.payload_start, udta.end, "meta") is .Some(meta_box) {
-        // MP4 `meta` is a FullBox (4-byte version/flags) before child boxes; some encoders omit the 4 bytes.
-        let child_start = if meta_box.payload_start + 12u64 <= meta_box.end
-            && m4a_find(moov, meta_box.payload_start + 4u64, meta_box.end, "ilst").is_some()
-        {
-            meta_box.payload_start + 4u64
-        } else {
-            meta_box.payload_start
-        }
-        if m4a_find(moov, child_start, meta_box.end, "ilst") is .Some(ilst) {
-            for atom in m4a_boxes(moov, ilst.payload_start, ilst.end) {
-                let raw_tag_off = if atom.payload_start >= 4u64 { atom.payload_start - 4u64 } else { 0u64 }
-                let b0 = if raw_tag_off < moov.len() { moov[raw_tag_off] } else { 0u8 }
-                let tail3 = if raw_tag_off + 4u64 <= moov.len() {
-                    std.text.from_utf8_lossy(moov[raw_tag_off + 1u64..raw_tag_off + 4u64])
-                } else {
-                    ""
-                }
-                if b0 == 0xa9u8 && tail3 == "nam" {
-                    let v = m4a_ilst_text(moov, atom)
-                    if !v.is_empty() { meta.title = v }
-                } else if (b0 == 0xa9u8 && tail3 == "ART") || atom.typ == "aART" {
-                    let v = m4a_ilst_text(moov, atom)
-                    if !v.is_empty() && meta.author.is_empty() { meta.author = v }
-                } else if b0 == 0xa9u8 && tail3 == "alb" {
-                    let v = m4a_ilst_text(moov, atom)
-                    if !v.is_empty() { meta.album = v }
-                } else if atom.typ == "covr" && meta.cover_bytes.is_empty() {
-                    if m4a_find(moov, atom.payload_start, atom.end, "data") is .Some(data_box) {
-                        if data_box.payload_start + 8u64 < data_box.end {
-                            let dtype = m4a_u32(moov, data_box.payload_start)
-                            let img_start = data_box.payload_start + 8u64
-                            let img_len = data_box.end - img_start
-                            if img_len > 0u64 && img_len <= 2_097_152u64 {
-                                meta.cover_mime = if dtype == 14u32 { "image/png" } else { "image/jpeg" }
-                                meta.cover_bytes = moov[img_start..data_box.end].to_vec()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    meta
-}
-
-/// Probes an M4B/M4A file on disk for title, author, album, duration, chapters, and cover art.
-pub fn probe_m4b_file(path: str) -> Result<M4bMetadata, MediaCodecError> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
-        e => return .Err(.BadRequest { msg: "cannot stat '${path}': ${std.text.show(e)}" }),
-    }
-    let total = st.len
-    let prefix = match media_file_range(path, 0u64, 65_535u64) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(e),
-    }
-    let pref_len = prefix.body.len()
-    let p = 0u64
-    let hops: u64 = 0u64
-    while p + 8u64 <= total && hops < 64u64 {
-        hops += 1u64
-        let hdr_bytes: Vec<u8> = if p + 16u64 <= pref_len {
-            prefix.body[p..p + 16u64].to_vec()
-        } else if p + 8u64 <= pref_len {
-            prefix.body[p..pref_len].to_vec()
-        } else {
-            let hend = if p + 15u64 < total { p + 15u64 } else { total - 1u64 }
-            match media_file_range(path, p, hend) {
-                .Ok(r) => r.body,
-                .Err(_) => break,
-            }
-        }
-        let .Some(box_hdr) = parse_m4a_box_header(hdr_bytes.view_of(), p, total) else { break }
-        if box_hdr.typ == "moov" {
-            let payload_abs = p + box_hdr.hdr_len
-            let payload_len = box_hdr.size - box_hdr.hdr_len
-            if payload_len > 32_000_000u64 { break }
-            let moov_bytes: Vec<u8> = if payload_abs + payload_len <= pref_len {
-                prefix.body[payload_abs..payload_abs + payload_len].to_vec()
-            } else {
-                match media_file_range(path, payload_abs, payload_abs + payload_len - 1u64) {
-                    .Ok(r) => r.body,
-                    .Err(e) => return .Err(e),
-                }
-            }
-            return .Ok(parse_m4b_metadata(moov_bytes.view_of()))
-        }
-        if box_hdr.extends_to_eof { break }
-        p += box_hdr.size
-    }
-    .Err(.BadRequest { msg: "M4B/M4A file '${path}' is missing moov box" })
 }

@@ -229,21 +229,6 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
     fn listen_history() -> str fails { LlmError } {
         "[{\"media_key\":\"podcast:feed|ep1\",\"kind\":\"podcast\",\"title\":\"Hardcore History\"}]"
     }
-    fn listen_play_audiobook(req: ListenAudiobookPlayRequest) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.media_calls.push({
-                let __fmt0: str = "audiobook:"
-                std.Show.show(req.query, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(req.work_id, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\""
-        std.Show.show(req.query, mut __fmt0)
-        __fmt0.push("\",\"kind\":\"audiobook\",\"state\":\"playing\"}")
-        __fmt0
-    }
     fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
             st.media_calls.push({
@@ -267,14 +252,10 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
                 __fmt0
             })
         }
-        if query == "Dune" {
-            "{\"query\":\"Dune\",\"items\":[{\"media_type\":\"movie\",\"title\":\"Dune\"},{\"media_type\":\"audiobook\",\"title\":\"Dune\"},{\"media_type\":\"podcast\",\"title\":\"Dune\"}],\"media_types\":[\"movie\",\"audiobook\",\"podcast\"],\"collision\":true}"
-        } else {
-            let __fmt0: str = "{\"query\":\""
-            std.Show.show(query, mut __fmt0)
-            __fmt0.push("\",\"items\":[{\"media_type\":\"podcast\",\"title\":\"Hardcore History\"}],\"media_types\":[\"podcast\"],\"collision\":false}")
-            __fmt0
-        }
+        let __fmt0: str = "{\"query\":\""
+        std.Show.show(query, mut __fmt0)
+        __fmt0.push("\",\"items\":[{\"media_type\":\"podcast\",\"title\":\"Hardcore History\"}]}")
+        __fmt0
     }
     fn media_control(target: str, _station_id: str, action: str, _value: f64) -> str fails { LlmError } {
         let tgt = if !target.is_empty() {
@@ -1641,10 +1622,11 @@ test "llm: execute_tool_batch runs multiple parallel tools concurrently and pres
     }
 }
 
-test "llm: lark_listen tool schema, dispatch, collision results, and validation" {
+test "llm: lark_listen tool schema, dispatch, and validation" {
     let openai = llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of())
     assert openai.contains("\"name\":\"lark_listen\"")
-    assert openai.contains("collision=true")
+    assert openai.contains("play_podcast")
+    assert !openai.contains("play_audiobook")
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let db = lark_db.LarkDb.open("/mem/llm_listen.db")?
         defer lark_db.LarkDb.close(move db)
@@ -1656,17 +1638,12 @@ test "llm: lark_listen tool schema, dispatch, collision results, and validation"
         defer web_lookup.WebCache.release(move cache)
         let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1700000000000i64) }
         provide { RecordingToolHost(log.share()) } {
-            let sr = execute_tool("lark_listen", "{\"action\":\"search\",\"query\":\"Dune\"}", ctx, mut db, mut auth, deep, cache)?
+            let sr = execute_tool("lark_listen", "{\"action\":\"search\",\"query\":\"Hardcore History\"}", ctx, mut db, mut auth, deep, cache)?
             assert sr.ok
-            assert sr.json.contains("\"collision\":true")
-            assert sr.json.contains("audiobook")
             assert sr.json.contains("podcast")
             let sp = execute_tool("lark_listen", "{\"action\":\"play_podcast\",\"query\":\"Hardcore History\",\"mode\":\"resume\"}", ctx, mut db, mut auth, deep, cache)?
             assert sp.ok
             assert sp.json.contains("\"kind\":\"podcast\"")
-            let sa = execute_tool("lark_listen", "{\"action\":\"play_audiobook\",\"query\":\"Dune\",\"restart\":true}", ctx, mut db, mut auth, deep, cache)?
-            assert sa.ok
-            assert sa.json.contains("\"kind\":\"audiobook\"")
             let st = execute_tool("lark_listen", "{\"action\":\"control\",\"control\":\"pause\"}", ctx, mut db, mut auth, deep, cache)?
             assert st.ok
             assert st.json.contains("\"state\":\"paused\"")
@@ -1692,4 +1669,3 @@ test "llm: lark_listen tool schema, dispatch, collision results, and validation"
     }
     assert tool_phase_label("lark_listen", "{}") == "LISTENING"
 }
-

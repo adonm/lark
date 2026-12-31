@@ -138,7 +138,6 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn youtube_play(req: YouTubeToolPlayRequest) -> str fails { LlmError };
     fn listen_search(query: str, limit: u64) -> str fails { LlmError };
     fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError };
-    fn listen_play_audiobook(req: ListenAudiobookPlayRequest) -> str fails { LlmError };
     fn listen_history() -> str fails { LlmError };
     fn playback_handoff(target: str, station_id: str) -> str fails { LlmError };
     fn playback_play_next(station_id: str) -> str fails { LlmError };
@@ -230,9 +229,6 @@ pub layer ToolHost.Unwired: ToolHost {
     }
     fn listen_play_podcast(_req: ListenPodcastPlayRequest) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "podcast playback is unavailable" }
-    }
-    fn listen_play_audiobook(_req: ListenAudiobookPlayRequest) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "audiobook playback is unavailable" }
     }
     fn listen_history() -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "listening history is unavailable" }

@@ -1093,7 +1093,7 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
         }
         defer Router.release(move router)
-        std.json.encode(router.listen_search(query, ""))
+        std.json.encode(router.listen_search(query))
     }
 
     fn listen_play_podcast(req: lark_llm.ListenPodcastPlayRequest) -> str fails { lark_llm.LlmError } {
@@ -1104,25 +1104,6 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         let pb = match (try router.listen_play_podcast(PodcastPlayReq {
             query: req.query.clone(),
             mode: req.mode.clone(),
-            target: req.target.clone(),
-            station_id: req.station_id.clone(),
-            protocol: req.protocol.clone(),
-        })) {
-            .Ok(p) => p,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-        std.json.encode(pb)
-    }
-
-    fn listen_play_audiobook(req: lark_llm.ListenAudiobookPlayRequest) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        let pb = match (try router.listen_play_audiobook(AudiobookPlayReq {
-            query: req.query.clone(),
-            work_id: req.work_id.clone(),
-            options: AudiobookOptions { restart: req.restart, allow_release_change: req.allow_release_change },
             target: req.target.clone(),
             station_id: req.station_id.clone(),
             protocol: req.protocol.clone(),
@@ -1150,7 +1131,7 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
         }
         defer Router.release(move router)
-        let tgt = PlaybackTarget.Vocat { station_id: station_id.clone(), target: "vocat" }
+        let tgt = PlaybackTarget.Tv { target: "", station_id: station_id.clone(), protocol: "" }
         let out = match (try router.playback_play_next(tgt)) {
             .Ok(o) => o,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
