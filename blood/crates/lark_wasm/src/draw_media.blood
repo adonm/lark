@@ -52,6 +52,7 @@ priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
         }
         draw_media_target_bar(s, mut v)
         draw_media_now_playing_card(s, mut v)
+        draw_playback_queue_card(s, mut v)
         draw_media_history_card(s, mut v)
         v.section { v =>
             v.id("media-listen-card")
@@ -292,6 +293,15 @@ priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
                                     v.on_click(.MediaCtrlAction(idx, 0u8))
                                     v.text("Refresh")
                                 }
+                                if s.snapshot.media.cast_targets.len() > 1u64 {
+                                    v.button { v =>
+                                        v.type_attr("button")
+                                        v.class("btn-ghost btn-sm")
+                                        v.disabled(s.ctrl_busy)
+                                        v.on_click(.MediaHandoffTv(idx))
+                                        v.text("Transfer TV")
+                                    }
+                                }
                             }
                         }
 
@@ -422,6 +432,14 @@ priv fn draw_media_history_card(s: State, mut v: web.View<Msg>) {
                                 v.disabled(s.watch_in_flight || s.media_busy)
                                 v.on_click(.MediaHistoryRestart(idx))
                                 v.text("Restart")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
+                                v.aria_label("Add ${title} to Up Next queue")
+                                v.disabled(s.pb_queue_busy)
+                                v.on_click(.PlaybackQueueAddWatchHistory(idx))
+                                v.text("+ Queue")
                             }
                             v.button { v =>
                                 v.type_attr("button")

@@ -1,0 +1,219 @@
+/// Unified JSON API handlers for `/remote/api/playback/*`:
+/// unified playback history, persistent Up Next queue CRUD/advance, unified play,
+/// and universal cross-device handoff across Browser, VoCat/KALLSUP rooms, and household TVs.
+namespace lark_http
+
+priv fn parse_playback_item_body(body: view std.json.Value) -> lark_core.PlaybackItem fails { HttpError } {
+    let season_i = json_optional_i64(body, "season")? ?? 0i64
+    let episode_i = json_optional_i64(body, "episode")? ?? 0i64
+    let dur_f = json_optional_f64(body, "duration_secs")? ?? 0.0
+    lark_core.PlaybackItem {
+        id: json_optional_text(body, "id", 128u64)? ?? "",
+        kind: json_optional_text(body, "kind", 24u64)? ?? "",
+        media_key: json_optional_text(body, "media_key", 256u64)? ?? "",
+        title: json_optional_text(body, "title", 256u64)? ?? "",
+        subtitle: json_optional_text(body, "subtitle", 256u64)? ?? "",
+        source_url: json_optional_text(body, "source_url", 2048u64)? ?? "",
+        imdb_id: json_optional_text(body, "imdb_id", 32u64)? ?? "",
+        season: if season_i > 0i64 { season_i.to_u32() } else { 0u32 },
+        episode: if episode_i > 0i64 { episode_i.to_u32() } else { 0u32 },
+        video_id: json_optional_text(body, "video_id", 64u64)? ?? "",
+        feed_url: json_optional_text(body, "feed_url", 2048u64)? ?? "",
+        episode_guid: json_optional_text(body, "episode_guid", 512u64)? ?? "",
+        book_id: json_optional_text(body, "book_id", 128u64)? ?? "",
+        artwork_url: json_optional_text(body, "artwork_url", 2048u64)? ?? "",
+        duration_secs: dur_f,
+        target_hint: json_optional_text(body, "target_hint", 128u64)? ?? "",
+        added_by: json_optional_text(body, "added_by", 64u64)? ?? "",
+    }
+}
+
+priv fn parse_target_hint_body(body: view std.json.Value) -> lark_core.PlaybackTarget fails { HttpError } {
+    lark_core.parse_playback_target(lark_core.PlaybackTargetHint {
+        device: json_optional_text(body, "device", 24u64)? ?? "",
+        target: json_optional_text(body, "target", 120u64)? ?? "",
+        station_id: json_optional_text(body, "station_id", 64u64)? ?? "",
+        protocol: json_optional_text(body, "protocol", 24u64)? ?? "",
+    })
+}
+
+/// Handles `GET /remote/api/playback/history`.
+pub fn handle_remote_playback_history_get(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let lim_s = req.query_param("limit") ?? ""
+    let lim_opt: Option<i64> = if lim_s.is_empty() { .None } else { try std.num.parse_i64(lim_s) }
+    let lim: u64 = match lim_opt {
+        .Some(n) if n > 0i64 && n <= 200i64 => n.to_u64(),
+        _ => 40u64,
+    }
+    let history = match (try router.playback_history(lim)) {
+        .Ok(h) => h,
+        .Err(e) => fail http_error(e.status(), e.message()),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("history", history)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `GET /remote/api/playback/queue`.
+pub fn handle_remote_playback_queue_get(
+    router: lark_core.Router,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let queue = match (try router.playback_queue_list()) {
+        .Ok(q) => q,
+        .Err(e) => fail http_error(e.status(), e.message()),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("queue", queue)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `POST /remote/api/playback/*` (after CSRF token & JSON guard).
+pub fn handle_remote_playback_mutation(
+    router: lark_core.Router,
+    req: HttpRequest,
+    subpath: str,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { HttpError } {
+    if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
+
+    if subpath == "queue/add" {
+        let body = parse_json_object(req, true)?
+        let item = parse_playback_item_body(body)?
+        let play_next = json_optional_bool(body, "play_next")? ?? false
+        let placement = if play_next { lark_db.QueueInsert.Next } else { lark_db.QueueInsert.Back }
+        let saved = match (try router.playback_queue_add(item, placement)) {
+            .Ok(s) => s,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let queue = (try router.playback_queue_list()).ok() ?? []
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("item", saved)
+        w.field("queue", queue)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "queue/remove" {
+        let body = parse_json_object(req, true)?
+        let id = json_required_text(body, "id", 128u64, "Queue item id is required")?
+        let removed = match (try router.playback_queue_remove(id)) {
+            .Ok(v) => v,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let queue = (try router.playback_queue_list()).ok() ?? []
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("removed", removed)
+        w.field("queue", queue)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "queue/move" {
+        let body = parse_json_object(req, true)?
+        let id = json_required_text(body, "id", 128u64, "Queue item id is required")?
+        let delta = json_optional_i64(body, "delta")? ?? 0i64
+        if delta == 0i64 { fail http_error(400u16, "Non-zero delta is required") }
+        let moved = match (try router.playback_queue_move(id, delta)) {
+            .Ok(v) => v,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let queue = (try router.playback_queue_list()).ok() ?? []
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("moved", moved)
+        w.field("queue", queue)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "queue/clear" {
+        let cleared = match (try router.playback_queue_clear()) {
+            .Ok(n) => n,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_i64("cleared", cleared.to_i64())
+        w.key("queue")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "queue/next" {
+        let body = parse_json_object(req, false)?
+        let target = parse_target_hint_body(body)?
+        let outcome = match (try router.playback_play_next(target)) {
+            .Ok(o) => o,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let queue = (try router.playback_queue_list()).ok() ?? []
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("outcome", outcome)
+        w.field("queue", queue)
+        w.field("playbacks", router.media_playback_snapshot())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "play" {
+        let body = parse_json_object(req, true)?
+        let item = parse_playback_item_body(body)?
+        let target = parse_target_hint_body(body)?
+        let outcome = match (try router.playback_play_item(item, target)) {
+            .Ok(o) => o,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("outcome", outcome)
+        w.field("playbacks", router.media_playback_snapshot())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "handoff" {
+        let body = parse_json_object(req, true)?
+        let req_h = lark_core.PlaybackHandoffReq {
+            media_key: json_optional_text(body, "media_key", 256u64)? ?? "",
+            from_target_id: json_optional_text(body, "from_target_id", 128u64)? ?? "",
+            device: json_optional_text(body, "device", 24u64)? ?? "",
+            target: json_optional_text(body, "target", 120u64)? ?? "",
+            station_id: json_optional_text(body, "station_id", 64u64)? ?? "",
+            protocol: json_optional_text(body, "protocol", 24u64)? ?? "",
+        }
+        let outcome = match (try router.playback_handoff(req_h)) {
+            .Ok(o) => o,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("outcome", outcome)
+        w.field("playbacks", router.media_playback_snapshot())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    fail http_error(404u16, "Not found")
+}

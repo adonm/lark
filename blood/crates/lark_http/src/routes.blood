@@ -205,6 +205,16 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(158u32, .Get, "/remote/api/listen/subscriptions", .Listening, "List saved podcast subscriptions"),
         make_spec(159u32, .Post, "/remote/api/listen/subscriptions/add", .Listening, "Subscribe to a podcast feed"),
         make_spec(160u32, .Post, "/remote/api/listen/subscriptions/remove", .Listening, "Unsubscribe from a podcast feed"),
+        // Unified Playback Queue, History & Universal Cross-Device Handoff
+        make_spec(170u32, .Get, "/remote/api/playback/history", .Media, "Unified recent playback history across video, YouTube, podcasts, and audiobooks"),
+        make_spec(171u32, .Get, "/remote/api/playback/queue", .Media, "List persistent household Up Next playback queue"),
+        make_spec(172u32, .Post, "/remote/api/playback/queue/add", .Media, "Add or insert-next an item into the persistent Up Next queue"),
+        make_spec(173u32, .Post, "/remote/api/playback/queue/remove", .Media, "Remove an item from the Up Next queue"),
+        make_spec(174u32, .Post, "/remote/api/playback/queue/move", .Media, "Reorder an item up or down in the Up Next queue"),
+        make_spec(175u32, .Post, "/remote/api/playback/queue/clear", .Media, "Clear the Up Next queue"),
+        make_spec(176u32, .Post, "/remote/api/playback/queue/next", .Media, "Pop and play the next item from the Up Next queue"),
+        make_spec(177u32, .Post, "/remote/api/playback/play", .Media, "Play any unified media item on browser, VoCat, or TV"),
+        make_spec(178u32, .Post, "/remote/api/playback/handoff", .Media, "Hand off active playback across browser, VoCat rooms, and household TVs"),
     ]
 }
 

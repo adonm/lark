@@ -360,6 +360,12 @@ priv fn draw_listen_library_section(s: State, mut v: web.View<Msg>) {
                             v.button { v =>
                                 v.type_attr("button")
                                 v.class("btn-ghost btn-sm")
+                                v.on_click(.PlaybackQueueAddListenLibrary(i.to_u32()))
+                                v.text("+ Queue")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
                                 v.on_click(.ListenLibraryRemove(i.to_u32()))
                                 v.text("Delete")
                             }
@@ -535,6 +541,8 @@ priv fn draw_panel_listen(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+
+        draw_playback_queue_card(s, mut v)
 
         // Sub-tabs: My Library | Continue | Podcasts & Search
         v.div { v =>

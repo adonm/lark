@@ -77,7 +77,7 @@ High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while a
 - **Keep QR encoding minimal:** Move `pack_qr_bits_hex` (`blood-qr`) directly into `lark_edge`, dropping `blood-woff`, `fibrin`, and frame `lz4` dependencies from `larkd`.
 - **Firmware cleanup:** Remove obsolete `MSG_FRAME`/`MSG_TICKER`/`MSG_VU` handlers and strip-decoder C/Blood paths from `firmware/main/` and `firmware/blood_fw/`.
 
-### Phase R2 — Unified Playback Session, Queue & Cross-Device Handoff Engine
+### Phase R2 — Unified Playback Session, Queue & Cross-Device Handoff Engine (Complete)
 - **Unified media core (`lark_core`):** Consolidate Movies/TV (`media.blood`, `router_media.blood`), YouTube (`router_youtube.blood`), and Podcasts/Audiobooks (`listening.blood`, `listen_vocat.blood`) onto a shared `PlaybackItem` + `PlaybackQueue` + `PlaybackTarget` (`Browser` | `Vocat` | `Tv`) + unified `PlaybackHistory` facade.
 - **Up Next queues & universal handoff:** Add persistent Up Next queue management and 1-tap / voice cross-device transfer across Browser, VoCat/KALLSUP rooms, and household TVs for all media types.
 

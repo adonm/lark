@@ -916,11 +916,20 @@ pub fn Router.on_commit(
                     return .Some(msg)
                 }
                 .ListenTransfer { target } => {
-                    let (msg, ok) = match (try r.listen_handoff_vocat("", "", target)) {
-                        .Ok(pb) => ("Moved ${pb.title} to ${target}.", true),
-                        .Err(e) => ("Couldn't transfer playback: ${e.message()}", false),
+                    let (msg, ok) = match (try lark_llm.ToolHost.playback_handoff(target, station.id)) {
+                        .Ok(m) => (m, true),
+                        .Err(e) => ("Couldn't transfer playback: ${std.text.show(e)}", false),
                     }
                     confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TRANSFER", heading: truncate_chars(msg, 48u64), body: "", duration_s: 3.5 }, now_ms)
+                    if !ok { let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms)) }
+                    return .Some(msg)
+                }
+                .PlaybackQueueNext => {
+                    let (msg, ok) = match (try lark_llm.ToolHost.playback_play_next(station.id)) {
+                        .Ok(m) => (m, true),
+                        .Err(e) => ("Couldn't play next item: ${std.text.show(e)}", false),
+                    }
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "UP NEXT", heading: truncate_chars(msg, 48u64), body: "", duration_s: 3.5 }, now_ms)
                     if !ok { let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms)) }
                     return .Some(msg)
                 }

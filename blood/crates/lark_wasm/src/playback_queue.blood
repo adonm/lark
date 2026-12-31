@@ -1,0 +1,161 @@
+/// Shared Up Next playback queue & universal cross-device TV/audio handoff UI in `lark_wasm`.
+namespace lark_wasm
+
+priv fn refresh_playback_queue(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "GET", "/remote/api/playback/queue", "")
+}
+
+priv fn handle_playback_queue_reply(
+    mut s: State,
+    reply: web.FetchReply,
+    mut cmds: web.Cmds<Msg>,
+) -> bool {
+    s.pb_queue_busy = false
+    let rep = (try std.json.decode<PlaybackQueueReplyView>(reply.body)).ok() ?? PlaybackQueueReplyView {}
+    if reply.status < 200u16 || reply.status >= 300u16 || !rep.ok {
+        let msg = if !rep.error.is_empty() { rep.error } else if !rep.message.is_empty() { rep.message } else { "Queue update failed" }
+        s.pb_queue_status = msg
+        return true
+    }
+    s.playback_queue = rep.queue
+    if !rep.playbacks.is_empty() {
+        s.snapshot.media_playback = rep.playbacks
+    }
+    if rep.outcome is .Some(out) {
+        s.pb_queue_status = "Playing next: ${out.title} on ${out.target_name}"
+        if out.listen is .Some(lp) {
+            load_listen_browser_playback(mut s, lp, mut cmds)
+        }
+    }
+    true
+}
+
+priv fn handle_playback_handoff_reply(
+    mut s: State,
+    reply: web.FetchReply,
+) -> bool {
+    s.ctrl_busy = false
+    let rep = (try std.json.decode<PlaybackHandoffReplyView>(reply.body)).ok() ?? PlaybackHandoffReplyView {}
+    if reply.status < 200u16 || reply.status >= 300u16 || !rep.ok {
+        let msg = if !rep.error.is_empty() { rep.error } else if !rep.message.is_empty() { rep.message } else { "Transfer failed" }
+        s.watch_status = msg.clone()
+        s.media_notice = msg
+        return true
+    }
+    if !rep.playbacks.is_empty() {
+        s.snapshot.media_playback = rep.playbacks
+    }
+    if rep.outcome is .Some(out) {
+        let msg = "Moved '${out.title}' to ${out.target_name}"
+        s.watch_status = msg.clone()
+        s.media_notice = msg
+    }
+    true
+}
+
+priv fn playback_kind_badge(kind: str) -> str {
+    if kind == "youtube" { return "YT" }
+    if kind == "series" { return "TV" }
+    if kind == "podcast" { return "POD" }
+    if kind == "audiobook" { return "BOOK" }
+    "MOVIE"
+}
+
+/// Renders the household Up Next queue card shared across Watch and Listen tabs.
+priv fn draw_playback_queue_card(s: State, mut v: web.View<Msg>) {
+    if s.playback_queue.is_empty() && s.pb_queue_status.is_empty() {
+        return
+    }
+    v.section { v =>
+        v.class("card playback-queue-card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v =>
+                v.class("card-title")
+                v.text("Up Next Queue (${s.playback_queue.len()})")
+            }
+            v.div { v =>
+                v.class("media-toolbar-group")
+                if !s.playback_queue.is_empty() {
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-primary btn-sm")
+                        v.disabled(s.pb_queue_busy)
+                        v.on_click(.PlaybackQueuePlayNext)
+                        v.text("Play Next")
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(s.pb_queue_busy)
+                        v.on_click(.PlaybackQueueClear)
+                        v.text("Clear")
+                    }
+                }
+            }
+        }
+        if !s.pb_queue_status.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.role("status")
+                v.text(s.pb_queue_status)
+            }
+        }
+        if !s.playback_queue.is_empty() {
+            v.ul { v =>
+                v.class("list-rows")
+                for i in 0u64..s.playback_queue.len() {
+                    let q = s.playback_queue[i]
+                    let idx = i.to_u32()
+                    v.li { v =>
+                        v.key("upnext-${q.id}")
+                        v.class("now-playing-row")
+                        v.div { v =>
+                            v.class("item-title-row")
+                            v.span { v =>
+                                v.class("badge")
+                                v.attr("data-state", "muted")
+                                v.text(playback_kind_badge(q.kind))
+                            }
+                            v.strong { v => v.text(q.title) }
+                            if !q.subtitle.is_empty() {
+                                v.span { v =>
+                                    v.class("meta-line")
+                                    v.text(q.subtitle)
+                                }
+                            }
+                        }
+                        v.div { v =>
+                            v.class("media-toolbar-group")
+                            if i > 0u64 {
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.disabled(s.pb_queue_busy)
+                                    v.on_click(.PlaybackQueueMove(idx, -1i8))
+                                    v.text("Up")
+                                }
+                            }
+                            if i + 1u64 < s.playback_queue.len() {
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.disabled(s.pb_queue_busy)
+                                    v.on_click(.PlaybackQueueMove(idx, 1i8))
+                                    v.text("Down")
+                                }
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-danger btn-sm")
+                                v.disabled(s.pb_queue_busy)
+                                v.on_click(.PlaybackQueueRemove(idx))
+                                v.text("Remove")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

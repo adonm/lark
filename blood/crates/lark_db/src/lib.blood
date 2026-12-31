@@ -18,7 +18,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-pub const SCHEMA_TABLES: [str; 12] = [
+pub const SCHEMA_TABLES: [str; 13] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -31,9 +31,10 @@ pub const SCHEMA_TABLES: [str; 12] = [
     "meta",
     "playback_checkpoints",
     "listening_progress",
+    "playback_queue",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 22] = [
+priv const SCHEMA_STATEMENTS: [str; 24] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -56,6 +57,8 @@ priv const SCHEMA_STATEMENTS: [str; 22] = [
     "CREATE TABLE IF NOT EXISTS listening_bookmarks (id TEXT PRIMARY KEY, media_key TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', file_index INTEGER NOT NULL DEFAULT 0, position_secs REAL NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS listening_bookmarks_media_key ON listening_bookmarks (media_key, position_secs)",
     "CREATE TABLE IF NOT EXISTS podcast_subscriptions (feed_url TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', artwork_url TEXT NOT NULL DEFAULT '', added_at_ms INTEGER NOT NULL DEFAULT 0, last_checked_ms INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS playback_queue (id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', media_key TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', subtitle TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', imdb_id TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, video_id TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '', episode_guid TEXT NOT NULL DEFAULT '', book_id TEXT NOT NULL DEFAULT '', artwork_url TEXT NOT NULL DEFAULT '', duration_secs REAL NOT NULL DEFAULT 0, target_hint TEXT NOT NULL DEFAULT '', added_by TEXT NOT NULL DEFAULT '', added_at_ms INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS playback_queue_order ON playback_queue (position, added_at_ms)",
 ]
 
 @derive(std.Eq, std.Show)

@@ -3170,3 +3170,77 @@ test "lark_core: deploy resume snapshot preserves proxy tokens, secret, TV playb
         assert r3.media_playback_snapshot().is_empty()
     }
 }
+
+test "playback: unified kind/target parsing, merged history facade, Up Next queue, and voice fastpaths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+        assert PlaybackKind.parse("Movie") == .Some(.Movie)
+        assert PlaybackKind.parse("tv") == .Some(.Series)
+        assert PlaybackKind.parse("yt") == .Some(.Youtube)
+        assert PlaybackKind.parse("podcast") == .Some(.Podcast)
+        assert PlaybackKind.parse("book") == .Some(.Audiobook)
+        assert PlaybackKind.Audiobook.is_audio() && !PlaybackKind.Movie.is_audio()
+
+        assert parse_playback_target(PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
+        assert parse_playback_target(PlaybackTargetHint { target: "vocat:kitchen", station_id: "kitchen" })
+            == PlaybackTarget.Vocat { station_id: "kitchen", target: "vocat:kitchen" }
+        assert parse_playback_target(PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" })
+            == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
+
+        assert match_fast_path("play next in queue") == .Some(.PlaybackQueueNext)
+        assert match_fast_path("play up next") == .Some(.PlaybackQueueNext)
+        assert match_fast_path("move this to living room") == .Some(.ListenTransfer { target: "living room" })
+
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(RouterConfig {}, move db)
+        defer Router.release(move router)
+
+        // Seed both a video checkpoint and a listening progress row and verify unified history merges & sorts them.
+        Shared.with_mutex(router.state) { mut st =>
+            st.db.save_playback_checkpoint(lark_db.PlaybackCheckpoint {
+                media_key: "imdb:tt0133093",
+                title: "The Matrix",
+                kind: "movie",
+                imdb_id: "tt0133093",
+                position_secs: 600.0,
+                duration_secs: 8160.0,
+                updated_at_ms: 10_000i64,
+            })?
+            st.db.save_listening_progress(lark_db.ListeningProgress {
+                media_key: "audiobook:local:dune",
+                kind: "audiobook",
+                title: "Dune",
+                author: "Frank Herbert",
+                position_secs: 120.0,
+                duration_secs: 3600.0,
+                updated_at_ms: 20_000i64,
+            })?
+        }
+        let hist = router.playback_history(10u64)?
+        assert hist.len() == 2u64
+        assert hist[0].media_key == "audiobook:local:dune" && hist[0].kind == "audiobook"
+        assert hist[1].media_key == "imdb:tt0133093" && hist[1].kind == "movie"
+
+        // Persistent Up Next queue add (Back + Next), move, remove, clear
+        let a = router.playback_queue_add(PlaybackItem {
+            id: "u1",
+            kind: "movie",
+            title: "Arrival",
+            imdb_id: "tt2543164",
+        }, .Back)?
+        let b = router.playback_queue_add(PlaybackItem {
+            id: "u2",
+            kind: "audiobook",
+            title: "Project Hail Mary",
+            book_id: "phm",
+        }, .Next)?
+        assert a.id == "u1" && b.id == "u2"
+        let q1 = router.playback_queue_list()?
+        assert q1.len() == 2u64 && q1[0].id == "u2" && q1[1].id == "u1"
+        assert router.playback_queue_move("u1", -1i64)?
+        let q2 = router.playback_queue_list()?
+        assert q2[0].id == "u1" && q2[1].id == "u2"
+        assert router.playback_queue_remove("u1")?
+        assert router.playback_queue_clear()? == 1u64
+        assert router.playback_queue_list()?.is_empty()
+    }
+}

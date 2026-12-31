@@ -364,19 +364,7 @@ pub fn Router.media_play(
     }
     let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device, cfg.max_quality)
 
-    // Clear any lingering audio/audiobook queue bound to this TV target before video playback.
-    listening_queue_remove(r, target.target_id)
-
-    // Close any previous open cast session for this target before starting new playback.
-    if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
-        tracked_playback_remove(r, target.target_id)
-        bloodstream.CastHandle.close(move old)
-    }
-
-    let handle = match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 10_000u64)) {
-        .Ok(h) => move h,
-        .Err(e) => fail stream_error_to_core(e),
-    }
+    let handle = connect_cast_target_clean(r, target, .ClearListening)?
     let play_res: Result<(), bs_core.StreamError> = try { handle.play(cast_item)? }
     if play_res is .Err(e) {
         bloodstream.CastHandle.close(move handle)

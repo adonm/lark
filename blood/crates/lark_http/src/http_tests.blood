@@ -818,6 +818,16 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                 let lp_txt = std.text.from_utf8_lossy(r_lp.bytes())
                 let r_lunauth = do_http(.Post, "${base}/remote/api/listen/search", [("Content-Type", "application/json")], .Some(r#"{"query":"Dune"}"#))?
 
+                // 4c. Unified playback history & Up Next queue endpoints.
+                let r_ph = do_http(.Get, "${base}/remote/api/playback/history", [("X-Lark-Remote-Token", tok.clone())], .None)?
+                let ph_txt = std.text.from_utf8_lossy(r_ph.bytes())
+                let r_pq_add = do_http(.Post, "${base}/remote/api/playback/queue/add", hdrs, .Some(r#"{"id":"tq1","kind":"movie","title":"Arrival","imdb_id":"tt2543164"}"#))?
+                let pq_add_txt = std.text.from_utf8_lossy(r_pq_add.bytes())
+                let r_pq_get = do_http(.Get, "${base}/remote/api/playback/queue", [("X-Lark-Remote-Token", tok.clone())], .None)?
+                let pq_get_txt = std.text.from_utf8_lossy(r_pq_get.bytes())
+                let r_pq_clr = do_http(.Post, "${base}/remote/api/playback/queue/clear", hdrs, .Some("{}"))?
+                let pq_clr_txt = std.text.from_utf8_lossy(r_pq_clr.bytes())
+
                 // 5. PRG zero-JS form action on /remote/action
                 let form_body = "csrf_token=${tok}&action=media_prefs_save&tab=watch&max_quality=720p&prefer_cached_only=1"
                 let r_prg = do_http(
@@ -849,6 +859,14 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                     .Some("POST /remote/api/listen/progress failed: ${r_lp.status} ${lp_txt}")
                 } else if r_lunauth.status != 401u16 {
                     .Some("POST /remote/api/listen/search without token expected 401, got ${r_lunauth.status}")
+                } else if r_ph.status != 200u16 || !ph_txt.contains(r#""ok":true"#) {
+                    .Some("GET /remote/api/playback/history failed: ${r_ph.status} ${ph_txt}")
+                } else if r_pq_add.status != 200u16 || !pq_add_txt.contains("Arrival") {
+                    .Some("POST /remote/api/playback/queue/add failed: ${r_pq_add.status} ${pq_add_txt}")
+                } else if r_pq_get.status != 200u16 || !pq_get_txt.contains("tq1") {
+                    .Some("GET /remote/api/playback/queue failed: ${r_pq_get.status} ${pq_get_txt}")
+                } else if r_pq_clr.status != 200u16 || !pq_clr_txt.contains(r#""cleared":1"#) {
+                    .Some("POST /remote/api/playback/queue/clear failed: ${r_pq_clr.status} ${pq_clr_txt}")
                 } else if r_prg.status != 303u16 {
                     .Some("PRG expected 303, got ${r_prg.status}")
                 } else {

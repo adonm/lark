@@ -534,6 +534,14 @@ priv fn handle_remote_api_get(
         return handle_remote_listen_subscriptions_get(router)
     }
 
+    if name == "playback/history" {
+        return handle_remote_playback_history_get(router, req)?
+    }
+
+    if name == "playback/queue" {
+        return handle_remote_playback_queue_get(router)?
+    }
+
     fail http_error(404u16, "Not found")
 }
 
@@ -626,6 +634,11 @@ priv fn handle_remote_api_mutation(
     if name.starts_with("listen/") {
         let sub_v: view str = name[7u64..name.len()]
         return handle_remote_listen_mutation(router, req, sub_v.to_owned())?
+    }
+
+    if name.starts_with("playback/") {
+        let sub_v: view str = name[9u64..name.len()]
+        return handle_remote_playback_mutation(router, req, sub_v.to_owned())?
     }
 
     // --- POST /remote/api/say ---

@@ -140,6 +140,8 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError };
     fn listen_play_audiobook(req: ListenAudiobookPlayRequest) -> str fails { LlmError };
     fn listen_history() -> str fails { LlmError };
+    fn playback_handoff(target: str, station_id: str) -> str fails { LlmError };
+    fn playback_play_next(station_id: str) -> str fails { LlmError };
 }
 
 /// Default `ToolHost` layer where optional hardware/timer backends report unavailable
@@ -234,6 +236,12 @@ pub layer ToolHost.Unwired: ToolHost {
     }
     fn listen_history() -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "listening history is unavailable" }
+    }
+    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "playback handoff is unavailable" }
+    }
+    fn playback_play_next(_station_id: str) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "playback queue is unavailable" }
     }
 }
 

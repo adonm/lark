@@ -1106,3 +1106,57 @@ test "lark_db: normalized local_audiobooks, tracks, chapters, bookmarks, and pod
     assert db.list_local_audiobooks()?.is_empty()
     }
 }
+
+test "lark_db: persistent playback_queue enqueue, play_next, reorder, pop, remove, and clear" {
+    provide { std.sys.Host } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+
+        let _ = db.enqueue_playback_item(PlaybackQueueRow {
+            id: "q-1",
+            kind: "movie",
+            media_key: "movie:tt0133093",
+            title: "The Matrix",
+            imdb_id: "tt0133093",
+            added_at_ms: 1000i64,
+        }, .Back)?
+        let _ = db.enqueue_playback_item(PlaybackQueueRow {
+            id: "q-2",
+            kind: "youtube",
+            media_key: "youtube:dQw4w9WgXcQ",
+            title: "Demo Talk",
+            video_id: "dQw4w9WgXcQ",
+            added_at_ms: 2000i64,
+        }, .Back)?
+        let _ = db.enqueue_playback_item(PlaybackQueueRow {
+            id: "q-3",
+            kind: "audiobook",
+            media_key: "audiobook:local:dune",
+            title: "Dune",
+            book_id: "dune",
+            added_at_ms: 3000i64,
+        }, .Next)?
+
+        let items = db.list_playback_queue()?
+        assert items.len() == 3u64
+        assert items[0].id == "q-3" && items[1].id == "q-1" && items[2].id == "q-2"
+
+        // Move q-2 up one slot -> [q-3, q-2, q-1]
+        assert db.move_playback_queue_item("q-2", -1i64)?
+        let moved = db.list_playback_queue()?
+        assert moved[0].id == "q-3" && moved[1].id == "q-2" && moved[2].id == "q-1"
+
+        // Pop head -> q-3
+        let head = db.pop_next_playback_item()?
+        assert head is .Some(h) && h.id == "q-3" && h.book_id == "dune"
+
+        // Remove q-1 -> leaves q-2
+        assert db.remove_playback_queue_item("q-1")?
+        let rem = db.list_playback_queue()?
+        assert rem.len() == 1u64 && rem[0].id == "q-2"
+
+        // Clear
+        assert db.clear_playback_queue()? == 1u64
+        assert db.list_playback_queue()?.is_empty()
+    }
+}

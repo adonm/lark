@@ -34,6 +34,7 @@ pub enum FastPathCommand {
     ListenResume { kind: str },
     ListenSleep { minutes: u32 },
     ListenTransfer { target: str },
+    PlaybackQueueNext,
     RunRoutine { name: str },
     Intercom { target: str, message: str },
 }
@@ -1227,6 +1228,9 @@ pub fn match_fast_path(
         }
         if parse_brightness_set(normalized) is .Some(level) {
             return .Some(FastPathCommand.BrightnessSet { level })
+        }
+        if normalized == "play next in queue" || normalized == "play up next" || normalized == "next up" || normalized == "play the next item in queue" || normalized == "skip to next in queue" {
+            return .Some(FastPathCommand.PlaybackQueueNext)
         }
         if parse_listen_transfer_command(normalized) is .Some(tgt) {
             return .Some(FastPathCommand.ListenTransfer { target: tgt })

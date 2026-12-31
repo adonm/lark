@@ -63,6 +63,13 @@ pub enum Msg {
     MediaHistoryRestart(u32)
     MediaHistoryRemove(u32)
     MediaCtrlAction(u32, u8)
+    MediaHandoffTv(u32)
+    PlaybackQueuePlayNext
+    PlaybackQueueClear
+    PlaybackQueueRemove(u32)
+    PlaybackQueueMove(u32, i8)
+    PlaybackQueueAddWatchHistory(u32)
+    PlaybackQueueAddListenLibrary(u32)
     MediaCtrlVol(u32)
     YtLoginStart
     YtLoginPollNow
@@ -195,6 +202,8 @@ pub enum ReqKind {
     ListenEpisodes
     ListenBookmarks
     ListenSubscriptions
+    PlaybackQueue
+    PlaybackHandoff
 }
 
 pub struct State {
@@ -334,6 +343,11 @@ pub struct State {
     pub revoked: bool = false
     pub target_station_drafts: Vec<(str, str)> = []
     pub listen: ListenState = ListenState {}
+    pub playback_queue: Vec<PlaybackQueueItemView> = []
+    pub pb_queue_req: u32 = 0u32
+    pub pb_handoff_req: u32 = 0u32
+    pub pb_queue_busy: bool = false
+    pub pb_queue_status: str = ""
 }
 
 pub fn tab_name(idx: u8) -> str {
@@ -521,6 +535,9 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     schedule_timer_ui(mut s, mut cmds)
     if s.active_tab == "listen" {
         refresh_listen_workspace(mut s, mut cmds)
+        refresh_playback_queue(mut s, mut cmds)
+    } else if s.active_tab == "watch" {
+        refresh_playback_queue(mut s, mut cmds)
     } else if s.active_tab == "system" && s.sys_sub == "log" {
         refresh_history(mut s, mut cmds)
     }
@@ -598,6 +615,8 @@ priv fn start_fetch(
         .ListenEpisodes => s.listen.ep_req = id,
         .ListenBookmarks => s.listen.bm_req = id,
         .ListenSubscriptions => s.listen.sub_req = id,
+        .PlaybackQueue => s.pb_queue_req = id,
+        .PlaybackHandoff => s.pb_handoff_req = id,
     }
     id
 }
@@ -701,7 +720,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.push_state("/remote?tab=${next}")
             cmds.set_title(tab_page_title(next))
             if s.active_tab == "home" { schedule_timer_ui(mut s, mut cmds) }
-            if s.active_tab == "listen" { refresh_listen_workspace(mut s, mut cmds) }
+            if s.active_tab == "listen" {
+                refresh_listen_workspace(mut s, mut cmds)
+                refresh_playback_queue(mut s, mut cmds)
+            }
+            if s.active_tab == "watch" { refresh_playback_queue(mut s, mut cmds) }
             if s.active_tab == "plan" { refresh_calendar(mut s, mut cmds) }
             if s.active_tab == "system" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
             if s.active_tab == "watch" && s.snapshot.media.youtube.signed_in && s.yt_tab != "search" && s.yt_videos.is_empty() && !s.yt_busy {
@@ -1287,6 +1310,114 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 target: "",
             })
             let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/history/remove", payload)
+            true
+        }
+        .MediaHandoffTv(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media_playback.len() { return false }
+            let src_pb = s.snapshot.media_playback[i]
+            let dest = s.watch_target.trim()
+            if dest.is_empty() || dest == src_pb.target_id {
+                s.watch_status = "Choose a different destination TV in the Play On bar first."
+                s.media_notice = s.watch_status.clone()
+                return true
+            }
+            s.ctrl_busy = true
+            s.watch_status = "Transferring '${src_pb.title}' to selected TV…"
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(PlaybackHandoffPayload {
+                from_target_id: src_pb.target_id.clone(),
+                device: "tv",
+                target: dest,
+            })
+            let _ = start_fetch(mut s, mut cmds, .PlaybackHandoff, "POST", "/remote/api/playback/handoff", payload)
+            true
+        }
+        .PlaybackQueuePlayNext => {
+            cmds.prevent_default()
+            if s.playback_queue.is_empty() { return false }
+            s.pb_queue_busy = true
+            s.pb_queue_status = "Starting next item in queue…"
+            let payload = if s.active_tab == "listen" {
+                std.json.encode(PlaybackQueueNextPayload {
+                    device: s.listen.device.clone(),
+                    target: s.listen.target.clone(),
+                    station_id: s.listen.station_id.clone(),
+                })
+            } else {
+                std.json.encode(PlaybackQueueNextPayload {
+                    device: "tv",
+                    target: s.watch_target.clone(),
+                    station_id: "",
+                })
+            }
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/next", payload)
+            true
+        }
+        .PlaybackQueueClear => {
+            cmds.prevent_default()
+            s.pb_queue_busy = true
+            s.pb_queue_status = "Cleared Up Next queue."
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/clear", "{}")
+            true
+        }
+        .PlaybackQueueRemove(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.playback_queue.len() { return false }
+            let id = s.playback_queue[i].id.clone()
+            s.pb_queue_busy = true
+            let payload = std.json.encode(PlaybackQueueIdPayload { id })
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/remove", payload)
+            true
+        }
+        .PlaybackQueueMove(idx, delta) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.playback_queue.len() { return false }
+            let id = s.playback_queue[i].id.clone()
+            s.pb_queue_busy = true
+            let payload = std.json.encode(PlaybackQueueMovePayload { id, delta: delta.to_i64() })
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/move", payload)
+            true
+        }
+        .PlaybackQueueAddWatchHistory(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media_history.len() { return false }
+            let entry = s.snapshot.media_history[i]
+            s.pb_queue_busy = true
+            s.pb_queue_status = "Queued '${entry.title}'."
+            let payload = std.json.encode(PlaybackQueueAddPayload {
+                kind: entry.kind.clone(),
+                media_key: entry.media_key.clone(),
+                title: entry.title.clone(),
+                imdb_id: entry.imdb_id.clone(),
+                season: entry.season,
+                episode: entry.episode,
+                duration_secs: entry.duration_secs,
+                play_next: false,
+            })
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/add", payload)
+            true
+        }
+        .PlaybackQueueAddListenLibrary(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.listen.library.len() { return false }
+            let b = s.listen.library[i]
+            s.pb_queue_busy = true
+            s.pb_queue_status = "Queued '${b.title}'."
+            let payload = std.json.encode(PlaybackQueueAddPayload {
+                kind: "audiobook",
+                title: b.title.clone(),
+                subtitle: b.author.clone(),
+                book_id: b.id.clone(),
+                duration_secs: b.total_duration_secs,
+                play_next: false,
+            })
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/add", payload)
             true
         }
         .MediaCtrlAction(idx, code) => {
@@ -3075,7 +3206,11 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             s.active_tab = next.clone()
             cmds.set_title(tab_page_title(next))
             if s.active_tab == "home" { schedule_timer_ui(mut s, mut cmds) }
-            if s.active_tab == "listen" { refresh_listen_workspace(mut s, mut cmds) }
+            if s.active_tab == "listen" {
+                refresh_listen_workspace(mut s, mut cmds)
+                refresh_playback_queue(mut s, mut cmds)
+            }
+            if s.active_tab == "watch" { refresh_playback_queue(mut s, mut cmds) }
             if s.active_tab == "plan" { refresh_calendar(mut s, mut cmds) }
             if s.active_tab == "system" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
             true
@@ -3129,6 +3264,8 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if take_req(mut s.listen.ep_req, id) { return handle_listen_episodes_reply(mut s, reply) }
             if take_req(mut s.listen.bm_req, id) { return handle_listen_bookmarks_reply(mut s, reply) }
             if take_req(mut s.listen.sub_req, id) { return handle_listen_subscriptions_reply(mut s, reply) }
+            if take_req(mut s.pb_queue_req, id) { return handle_playback_queue_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.pb_handoff_req, id) { return handle_playback_handoff_reply(mut s, reply) }
             false
         }
         .FetchErr(id, why) => {
@@ -3150,6 +3287,16 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
                 s.caption = "Network error: ${why}"
                 vocat_set_local_status(mut s.vocat, 0u8, "")
                 let _ = redraw_vocat(mut s, mut cmds, true)
+                return true
+            }
+            if take_req(mut s.pb_queue_req, id) {
+                s.pb_queue_busy = false
+                s.pb_queue_status = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.pb_handoff_req, id) {
+                s.ctrl_busy = false
+                s.watch_status = "Transfer error: ${why}"
                 return true
             }
             if take_req(mut s.media_req, id) {

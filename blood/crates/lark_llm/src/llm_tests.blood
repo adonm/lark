@@ -243,6 +243,12 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
         __fmt0.push("\"}")
         __fmt0
     }
+    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } {
+        "Moved playback."
+    }
+    fn playback_play_next(_station_id: str) -> str fails { LlmError } {
+        "Playing next item."
+    }
     fn listen_history() -> str fails { LlmError } {
         "[{\"media_key\":\"podcast:feed|ep1\",\"kind\":\"podcast\",\"title\":\"Hardcore History\"}]"
     }

@@ -485,9 +485,18 @@ pub fn Router.remote_vocat_voice(
                 used_fast = true
             }
             .ListenTransfer { target } => {
-                reply_text = match (try r.listen_handoff_vocat("", "", target)) {
-                    .Ok(pb) => "Moved ${pb.title} to ${target}.",
-                    .Err(e) => "Couldn't transfer playback: ${e.message()}",
+                let sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
+                reply_text = match (try lark_llm.ToolHost.playback_handoff(target, sid)) {
+                    .Ok(m) => m,
+                    .Err(e) => "Couldn't transfer playback: ${std.text.show(e)}",
+                }
+                used_fast = true
+            }
+            .PlaybackQueueNext => {
+                let sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
+                reply_text = match (try lark_llm.ToolHost.playback_play_next(sid)) {
+                    .Ok(m) => m,
+                    .Err(e) => "Couldn't play next item: ${std.text.show(e)}",
                 }
                 used_fast = true
             }

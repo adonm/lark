@@ -947,3 +947,104 @@ pub struct ListenSubscribePayload {
 pub struct ListenUnsubscribePayload {
     pub feed_url: str = ""
 }
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueItemView {
+    pub id: str = ""
+    pub position: i64 = 0i64
+    pub kind: str = ""
+    pub media_key: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub source_url: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub video_id: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub book_id: str = ""
+    pub artwork_url: str = ""
+    pub duration_secs: f64 = 0.0
+    pub target_hint: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackPlayOutcomeView {
+    pub kind: str = ""
+    pub device: str = ""
+    pub title: str = ""
+    pub target_name: str = ""
+    pub media_key: str = ""
+    pub listen: Option<ListenPlaybackView> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub queue: Vec<PlaybackQueueItemView> = []
+    pub outcome: Option<PlaybackPlayOutcomeView> = .None
+    pub playbacks: Vec<MediaPlaybackView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueAddPayload {
+    pub kind: str = ""
+    pub media_key: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub book_id: str = ""
+    pub duration_secs: f64 = 0.0
+    pub play_next: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueIdPayload {
+    pub id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueMovePayload {
+    pub id: str = ""
+    pub delta: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackQueueNextPayload {
+    pub device: str = ""
+    pub target: str = ""
+    pub station_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackHandoffPayload {
+    pub from_target_id: str = ""
+    pub media_key: str = ""
+    pub device: str = ""
+    pub target: str = ""
+    pub station_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackHandoffOutcomeView {
+    pub kind: str = ""
+    pub title: str = ""
+    pub from_device: str = ""
+    pub to_device: str = ""
+    pub target_name: str = ""
+    pub position_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackHandoffReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub outcome: Option<PlaybackHandoffOutcomeView> = .None
+    pub playbacks: Vec<MediaPlaybackView> = []
+}

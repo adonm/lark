@@ -1,0 +1,816 @@
+/// Unified Playback Session, Persistent Up Next Queue, History Facade, and Universal
+/// Cross-Device Handoff Engine across Movies/TV, YouTube, Podcasts, and Audiobooks.
+namespace lark_core
+
+/// Normalized media category across all household playback pipelines.
+@derive(Copy, std.Eq, std.Show)
+pub enum PlaybackKind {
+    Movie,
+    Series,
+    Youtube,
+    Podcast,
+    Audiobook,
+}
+
+pub fn PlaybackKind.parse(raw: str) -> Option<PlaybackKind> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    if k == "movie" || k == "film" { return .Some(.Movie) }
+    if k == "series" || k == "tv" || k == "show" || k == "episode" { return .Some(.Series) }
+    if k == "youtube" || k == "yt" { return .Some(.Youtube) }
+    if k == "podcast" || k == "episode_audio" { return .Some(.Podcast) }
+    if k == "audiobook" || k == "book" { return .Some(.Audiobook) }
+    .None
+}
+
+pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
+    match k {
+        .Movie => "movie",
+        .Series => "series",
+        .Youtube => "youtube",
+        .Podcast => "podcast",
+        .Audiobook => "audiobook",
+    }
+}
+
+pub fn PlaybackKind.is_audio(k: PlaybackKind) -> bool {
+    match k {
+        .Podcast | .Audiobook => true,
+        .Movie | .Series | .Youtube => false,
+    }
+}
+
+/// Destination device for unified playback and cross-device handoff.
+@derive(std.Eq, std.Show)
+pub enum PlaybackTarget {
+    Browser,
+    Vocat { station_id: str, target: str },
+    Tv { target: str, station_id: str, protocol: str },
+}
+
+/// Unstructured target hint decoded from HTTP/voice payloads.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackTargetHint {
+    pub device: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+    pub protocol: str = "",
+}
+
+/// Parses a [[PlaybackTargetHint]] into a typed [[PlaybackTarget]].
+pub fn parse_playback_target(hint: PlaybackTargetHint) -> PlaybackTarget {
+    let dev = std.text.ascii_lower_str(hint.device.trim())
+    let proto = std.text.ascii_lower_str(hint.protocol.trim())
+    let tgt = std.text.ascii_lower_str(hint.target.trim())
+    if dev == "browser" || proto == "browser" || tgt == "browser" || tgt == "this browser" || tgt == "phone" {
+        return PlaybackTarget.Browser
+    }
+    if dev == "vocat"
+        || dev == "voice"
+        || dev == "speaker"
+        || dev == "room"
+        || proto == "vocat"
+        || proto == "voice"
+        || proto == "speaker"
+        || tgt == "vocat"
+        || tgt.starts_with("vocat:")
+        || tgt == "room"
+        || tgt == "local"
+        || tgt == "this"
+        || tgt == "voice"
+        || tgt == "speaker"
+    {
+        return PlaybackTarget.Vocat { station_id: hint.station_id.trim(), target: hint.target.trim() }
+    }
+    PlaybackTarget.Tv {
+        target: hint.target.trim(),
+        station_id: hint.station_id.trim(),
+        protocol: hint.protocol.trim(),
+    }
+}
+
+/// Unified media item descriptor used by the Up Next queue and unified play API.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackItem {
+    pub id: str = "",
+    pub position: i64 = 0i64,
+    pub kind: str = "",
+    pub media_key: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub source_url: str = "",
+    pub imdb_id: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub video_id: str = "",
+    pub feed_url: str = "",
+    pub episode_guid: str = "",
+    pub book_id: str = "",
+    pub artwork_url: str = "",
+    pub duration_secs: f64 = 0.0,
+    pub target_hint: str = "",
+    pub added_by: str = "",
+    pub added_at_ms: i64 = 0i64,
+}
+
+/// Unified recent history entry merging video checkpoints and podcast/audiobook progress.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHistoryItem {
+    pub media_key: str = "",
+    pub kind: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub imdb_id: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub file_index: u64 = 0u64,
+    pub file_count: u64 = 1u64,
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub finished: bool = false,
+    pub updated_at_ms: i64 = 0i64,
+}
+
+/// Request payload for universal cross-device handoff across Browser, VoCat rooms, and TVs.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHandoffReq {
+    pub media_key: str = "",
+    pub from_target_id: str = "",
+    pub device: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+    pub protocol: str = "",
+}
+
+/// Result of a unified playback launch or Up Next advancement.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackPlayOutcome {
+    pub kind: str = "",
+    pub device: str = "",
+    pub title: str = "",
+    pub target_name: str = "",
+    pub media_key: str = "",
+    pub tv: Option<ActiveMediaPlayback> = .None,
+    pub listen: Option<ListenPlayback> = .None,
+}
+
+/// Result of a universal cross-device handoff.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHandoffOutcome {
+    pub kind: str = "",
+    pub title: str = "",
+    pub from_device: str = "",
+    pub to_device: str = "",
+    pub target_name: str = "",
+    pub position_secs: f64 = 0.0,
+    pub tv: Option<ActiveMediaPlayback> = .None,
+    pub listen: Option<ListenPlayback> = .None,
+}
+
+/// Policy for clearing any lingering audio/audiobook queue when claiming a cast target.
+@derive(Copy, std.Eq, std.Show)
+pub enum CastQueuePolicy {
+    ClearListening,
+    KeepListening,
+}
+
+/// Shared cast-session teardown + connect helper consolidating Movies/TV, YouTube, and Cast Audio.
+priv fn connect_cast_target_clean(
+    r: Router,
+    target: ResolvedCastTarget,
+    queue_policy: CastQueuePolicy,
+) -> bloodstream.CastHandle
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    if queue_policy == .ClearListening {
+        listening_queue_remove(r, target.target_id)
+    }
+    if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
+        tracked_playback_remove(r, target.target_id)
+        bloodstream.CastHandle.close(move old)
+    }
+    match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 10_000u64)) {
+        .Ok(h) => move h,
+        .Err(e) => fail stream_error_to_core(e),
+    }
+}
+
+/// Shared listening target dispatcher consolidating podcast and audiobook VoCat/TV playback.
+priv fn dispatch_listen_queue(
+    r: Router,
+    resolved: ListenPlayback,
+    target: str,
+    station_id: str,
+    protocol: str,
+) -> ActiveMediaPlayback
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let queue = listen_playback_to_queue(resolved)
+    let pt = parse_playback_target(PlaybackTargetHint { target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })
+    if pt is .Vocat { station_id: sid, target: tgt } {
+        let vt_opt = r.resolve_vocat_target(sid, tgt)
+        let .Some(vt) = vt_opt else {
+            fail CoreError.NotFound { msg: "No online VoCat station found for listening playback" }
+        }
+        return r.start_vocat_listening(vt, queue, resolved.position_secs)?
+    }
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(c) => c,
+            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
+        }
+    }
+    let cast_target = resolve_cast_target(cfg.clone(), target, station_id, protocol)?
+    cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
+}
+
+priv fn playback_item_from_row(row: lark_db.PlaybackQueueRow) -> PlaybackItem {
+    PlaybackItem {
+        id: row.id.clone(),
+        position: row.position,
+        kind: row.kind.clone(),
+        media_key: row.media_key.clone(),
+        title: row.title.clone(),
+        subtitle: row.subtitle.clone(),
+        source_url: row.source_url.clone(),
+        imdb_id: row.imdb_id.clone(),
+        season: if row.season > 0i64 { row.season.to_u32() } else { 0u32 },
+        episode: if row.episode > 0i64 { row.episode.to_u32() } else { 0u32 },
+        video_id: row.video_id.clone(),
+        feed_url: row.feed_url.clone(),
+        episode_guid: row.episode_guid.clone(),
+        book_id: row.book_id.clone(),
+        artwork_url: row.artwork_url.clone(),
+        duration_secs: row.duration_secs,
+        target_hint: row.target_hint.clone(),
+        added_by: row.added_by.clone(),
+        added_at_ms: row.added_at_ms,
+    }
+}
+
+priv fn playback_item_to_row(item: PlaybackItem, fallback_id: str, now_ms: i64) -> lark_db.PlaybackQueueRow {
+    let id = if !item.id.trim().is_empty() { item.id.trim() } else { fallback_id }
+    let kind_norm = match PlaybackKind.parse(item.kind) {
+        .Some(k) => k.as_str(),
+        .None => if !item.video_id.trim().is_empty() {
+            "youtube"
+        } else if !item.book_id.trim().is_empty() {
+            "audiobook"
+        } else if !item.feed_url.trim().is_empty() {
+            "podcast"
+        } else if item.season > 0u32 || item.episode > 0u32 {
+            "series"
+        } else {
+            "movie"
+        },
+    }
+    lark_db.PlaybackQueueRow {
+        id,
+        position: item.position,
+        kind: kind_norm,
+        media_key: item.media_key.trim(),
+        title: item.title.trim(),
+        subtitle: item.subtitle.trim(),
+        source_url: item.source_url.trim(),
+        imdb_id: item.imdb_id.trim(),
+        season: item.season.to_i64(),
+        episode: item.episode.to_i64(),
+        video_id: item.video_id.trim(),
+        feed_url: item.feed_url.trim(),
+        episode_guid: item.episode_guid.trim(),
+        book_id: item.book_id.trim(),
+        artwork_url: item.artwork_url.trim(),
+        duration_secs: item.duration_secs,
+        target_hint: item.target_hint.trim(),
+        added_by: item.added_by.trim(),
+        added_at_ms: if item.added_at_ms > 0i64 { item.added_at_ms } else { now_ms },
+    }
+}
+
+/// Unified recent playback history merging movies/TV/YouTube checkpoints and podcast/audiobook progress.
+pub fn Router.playback_history(
+    r: Router,
+    limit: u64 = 40u64,
+) -> Vec<PlaybackHistoryItem> needs { std.sys.Fs } fails { CoreError } {
+    let cap = if limit == 0u64 { 40u64 } else { limit }
+    let (vids, auds) = Shared.with_mutex(r.state) { mut st =>
+        let v = match (try st.db.list_playback_checkpoints(cap)) {
+            .Ok(rows) => rows,
+            .Err(e) => fail CoreError.Internal { msg: "failed to list video history: ${e}" },
+        }
+        let a = match (try st.db.list_listening_progress(cap)) {
+            .Ok(rows) => rows,
+            .Err(e) => fail CoreError.Internal { msg: "failed to list listening history: ${e}" },
+        }
+        (v, a)
+    }
+    let out: Vec<PlaybackHistoryItem> = Vec.with_capacity(vids.len() + auds.len())
+    for cp in vids {
+        let sub = if cp.season > 0u32 && cp.episode > 0u32 {
+            "S${cp.season}E${cp.episode}"
+        } else {
+            ""
+        }
+        out.push(PlaybackHistoryItem {
+            media_key: cp.media_key.clone(),
+            kind: cp.kind.clone(),
+            title: cp.title.clone(),
+            subtitle: sub,
+            imdb_id: cp.imdb_id.clone(),
+            season: cp.season,
+            episode: cp.episode,
+            file_index: 0u64,
+            file_count: 1u64,
+            position_secs: cp.position_secs,
+            duration_secs: cp.duration_secs,
+            finished: false,
+            updated_at_ms: cp.updated_at_ms,
+        })
+    }
+    for lp in auds {
+        out.push(PlaybackHistoryItem {
+            media_key: lp.media_key.clone(),
+            kind: lp.kind.clone(),
+            title: lp.title.clone(),
+            subtitle: lp.author.clone(),
+            imdb_id: "",
+            season: 0u32,
+            episode: 0u32,
+            file_index: if lp.file_index > 0i64 { lp.file_index.to_u64() } else { 0u64 },
+            file_count: if lp.file_count > 0i64 { lp.file_count.to_u64() } else { 1u64 },
+            position_secs: lp.position_secs,
+            duration_secs: lp.duration_secs,
+            finished: lp.finished,
+            updated_at_ms: lp.updated_at_ms,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.updated_at_ms > b.updated_at_ms {
+            Ordering.Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if out.len() > cap {
+        let trimmed: Vec<PlaybackHistoryItem> = Vec.with_capacity(cap)
+        for i in 0u64..cap {
+            trimmed.push(out[i].clone())
+        }
+        return trimmed
+    }
+    out
+}
+
+/// Lists the persistent household Up Next queue in playback order.
+pub fn Router.playback_queue_list(
+    r: Router,
+) -> Vec<PlaybackItem> needs { std.sys.Fs } fails { CoreError } {
+    let rows = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.list_playback_queue()) {
+            .Ok(list) => list,
+            .Err(e) => fail CoreError.Internal { msg: "failed to list playback queue: ${e}" },
+        }
+    }
+    let out: Vec<PlaybackItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(playback_item_from_row(row))
+    }
+    out
+}
+
+/// Appends or inserts-next an item in the persistent Up Next queue.
+pub fn Router.playback_queue_add(
+    r: Router,
+    item: PlaybackItem,
+    placement: lark_db.QueueInsert = .Back,
+) -> PlaybackItem needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let title = item.title.trim()
+    let has_ref = !title.is_empty()
+        || !item.media_key.trim().is_empty()
+        || !item.imdb_id.trim().is_empty()
+        || !item.video_id.trim().is_empty()
+        || !item.source_url.trim().is_empty()
+        || !item.book_id.trim().is_empty()
+        || !item.feed_url.trim().is_empty()
+    if !has_ref {
+        fail CoreError.BadRequest { msg: "queue item requires a title, media_key, or media reference" }
+    }
+    let now_ms = wall_now_ms()
+    let seed = "${title}|${item.media_key}|${item.video_id}|${item.imdb_id}"
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(seed).view_of() {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    let fallback_id = "q-${now_ms}-${h % 100000000u64}"
+    let row = playback_item_to_row(item, fallback_id, now_ms)
+    let saved = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.enqueue_playback_item(row, placement)) {
+            .Ok(s) => s,
+            .Err(e) => fail CoreError.Internal { msg: "failed to enqueue playback item: ${e}" },
+        }
+    }
+    let _ = r.notifier.notify()
+    playback_item_from_row(saved)
+}
+
+/// Removes one item from the persistent Up Next queue.
+pub fn Router.playback_queue_remove(
+    r: Router,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { CoreError } {
+    let removed = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.remove_playback_queue_item(id)) {
+            .Ok(v) => v,
+            .Err(e) => fail CoreError.Internal { msg: "failed to remove queue item: ${e}" },
+        }
+    }
+    if removed { let _ = r.notifier.notify() }
+    removed
+}
+
+/// Reorders one item up (`delta < 0`) or down (`delta > 0`) in the Up Next queue.
+pub fn Router.playback_queue_move(
+    r: Router,
+    id: str,
+    delta: i64,
+) -> bool needs { std.sys.Fs } fails { CoreError } {
+    let moved = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.move_playback_queue_item(id, delta)) {
+            .Ok(v) => v,
+            .Err(e) => fail CoreError.Internal { msg: "failed to move queue item: ${e}" },
+        }
+    }
+    if moved { let _ = r.notifier.notify() }
+    moved
+}
+
+/// Clears the persistent Up Next queue.
+pub fn Router.playback_queue_clear(
+    r: Router,
+) -> u64 needs { std.sys.Fs } fails { CoreError } {
+    let n = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.clear_playback_queue()) {
+            .Ok(v) => v,
+            .Err(e) => fail CoreError.Internal { msg: "failed to clear playback queue: ${e}" },
+        }
+    }
+    if n > 0u64 { let _ = r.notifier.notify() }
+    n
+}
+
+/// Starts playback of any unified [[PlaybackItem]] on the specified [[PlaybackTarget]].
+pub fn Router.playback_play_item(
+    r: Router,
+    item: PlaybackItem,
+    target: PlaybackTarget,
+) -> PlaybackPlayOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let kind = PlaybackKind.parse(item.kind) ?? (
+        if !item.video_id.trim().is_empty() {
+            PlaybackKind.Youtube
+        } else if !item.book_id.trim().is_empty() {
+            PlaybackKind.Audiobook
+        } else if !item.feed_url.trim().is_empty() {
+            PlaybackKind.Podcast
+        } else if item.season > 0u32 || item.episode > 0u32 {
+            PlaybackKind.Series
+        } else {
+            PlaybackKind.Movie
+        }
+    )
+    match kind {
+        .Youtube => {
+            let (tgt, sid, proto) = match target {
+                .Tv { target: t, station_id: s, protocol: p } => (t.clone(), s.clone(), p.clone()),
+                .Vocat { station_id: s, target: t } => (t.clone(), s.clone(), ""),
+                .Browser => fail CoreError.BadRequest { msg: "YouTube playback targets household TVs; choose a TV target" },
+            }
+            let pb = r.youtube_play(YouTubePlayRequest {
+                video_id: item.video_id.clone(),
+                url: item.source_url.clone(),
+                query: item.title.clone(),
+                title: item.title.clone(),
+                target: tgt,
+                station_id: sid,
+                protocol: proto,
+            })?
+            PlaybackPlayOutcome {
+                kind: "youtube",
+                device: "tv",
+                title: pb.title.clone(),
+                target_name: pb.target_name.clone(),
+                media_key: if !item.media_key.is_empty() { item.media_key.clone() } else { "youtube:${pb.imdb_id}" },
+                tv: .Some(pb),
+                listen: .None,
+            }
+        }
+        .Movie | .Series => {
+            let (tgt, sid, proto) = match target {
+                .Tv { target: t, station_id: s, protocol: p } => (t.clone(), s.clone(), p.clone()),
+                .Vocat { station_id: s, target: t } => (t.clone(), s.clone(), ""),
+                .Browser => fail CoreError.BadRequest { msg: "Movies and TV shows play on a household TV target" },
+            }
+            let pb = r.media_play(MediaPlayRequest {
+                query: item.title.clone(),
+                imdb_id: item.imdb_id.clone(),
+                kind: kind.as_str(),
+                title: item.title.clone(),
+                season: item.season,
+                episode: item.episode,
+                url: item.source_url.clone(),
+                target: tgt,
+                station_id: sid,
+                protocol: proto,
+            })?
+            PlaybackPlayOutcome {
+                kind: kind.as_str(),
+                device: "tv",
+                title: pb.title.clone(),
+                target_name: pb.target_name.clone(),
+                media_key: item.media_key.clone(),
+                tv: .Some(pb),
+                listen: .None,
+            }
+        }
+        .Podcast => {
+            let q = if !item.feed_url.trim().is_empty() { item.feed_url.trim() } else { item.title.trim() }
+            match target {
+                .Browser => {
+                    let lp = r.listen_browser_podcast(q, "latest")?
+                    PlaybackPlayOutcome {
+                        kind: "podcast",
+                        device: "browser",
+                        title: lp.title.clone(),
+                        target_name: "Browser",
+                        media_key: lp.media_key.clone(),
+                        tv: .None,
+                        listen: .Some(lp),
+                    }
+                }
+                .Vocat { station_id: sid, target: tgt } => {
+                    let pb = r.listen_play_podcast(PodcastPlayReq {
+                        query: q,
+                        target: if tgt.is_empty() { "vocat" } else { tgt.clone() },
+                        station_id: sid.clone(),
+                        protocol: "vocat",
+                    })?
+                    PlaybackPlayOutcome {
+                        kind: "podcast",
+                        device: "vocat",
+                        title: pb.title.clone(),
+                        target_name: pb.target_name.clone(),
+                        media_key: item.media_key.clone(),
+                        tv: .Some(pb),
+                        listen: .None,
+                    }
+                }
+                .Tv { target: tgt, station_id: sid, protocol: proto } => {
+                    let pb = r.listen_play_podcast(PodcastPlayReq {
+                        query: q,
+                        target: tgt.clone(),
+                        station_id: sid.clone(),
+                        protocol: proto.clone(),
+                    })?
+                    PlaybackPlayOutcome {
+                        kind: "podcast",
+                        device: "tv",
+                        title: pb.title.clone(),
+                        target_name: pb.target_name.clone(),
+                        media_key: item.media_key.clone(),
+                        tv: .Some(pb),
+                        listen: .None,
+                    }
+                }
+            }
+        }
+        .Audiobook => {
+            let wid = if !item.book_id.trim().is_empty() { item.book_id.trim() } else { "" }
+            match target {
+                .Browser => {
+                    let lp = r.listen_browser_audiobook(item.title.trim(), wid)?
+                    PlaybackPlayOutcome {
+                        kind: "audiobook",
+                        device: "browser",
+                        title: lp.title.clone(),
+                        target_name: "Browser",
+                        media_key: lp.media_key.clone(),
+                        tv: .None,
+                        listen: .Some(lp),
+                    }
+                }
+                .Vocat { station_id: sid, target: tgt } => {
+                    let pb = r.listen_play_audiobook(AudiobookPlayReq {
+                        query: item.title.trim(),
+                        work_id: wid,
+                        target: if tgt.is_empty() { "vocat" } else { tgt.clone() },
+                        station_id: sid.clone(),
+                        protocol: "vocat",
+                    })?
+                    PlaybackPlayOutcome {
+                        kind: "audiobook",
+                        device: "vocat",
+                        title: pb.title.clone(),
+                        target_name: pb.target_name.clone(),
+                        media_key: item.media_key.clone(),
+                        tv: .Some(pb),
+                        listen: .None,
+                    }
+                }
+                .Tv { target: tgt, station_id: sid, protocol: proto } => {
+                    let pb = r.listen_play_audiobook(AudiobookPlayReq {
+                        query: item.title.trim(),
+                        work_id: wid,
+                        target: tgt.clone(),
+                        station_id: sid.clone(),
+                        protocol: proto.clone(),
+                    })?
+                    PlaybackPlayOutcome {
+                        kind: "audiobook",
+                        device: "tv",
+                        title: pb.title.clone(),
+                        target_name: pb.target_name.clone(),
+                        media_key: item.media_key.clone(),
+                        tv: .Some(pb),
+                        listen: .None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pops the head of the persistent Up Next queue and plays it on `target`.
+pub fn Router.playback_play_next(
+    r: Router,
+    target: PlaybackTarget,
+) -> PlaybackPlayOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let head_opt = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.pop_next_playback_item()) {
+            .Ok(v) => v,
+            .Err(e) => fail CoreError.Internal { msg: "failed to pop Up Next queue: ${e}" },
+        }
+    }
+    let .Some(row) = head_opt else {
+        fail CoreError.NotFound { msg: "Up Next queue is empty" }
+    }
+    let _ = r.notifier.notify()
+    let item = playback_item_from_row(row)
+    r.playback_play_item(item, target)?
+}
+
+/// Picks the most recently active TV video/YouTube playback to transfer when `from_target_id` is omitted.
+priv fn find_active_video_playback(
+    r: Router,
+    from_target_id: str,
+) -> Option<ActiveMediaPlayback> {
+    let want = from_target_id.trim()
+    let all = r.media_playback_snapshot()
+    for pb in all {
+        let is_video = pb.kind == "movie" || pb.kind == "series" || pb.kind == "youtube"
+        let is_live = pb.state == "playing" || pb.state == "paused" || pb.state == "buffering"
+        if !want.is_empty() && pb.target_id == want && is_video {
+            return .Some(pb.clone())
+        }
+        if want.is_empty() && is_video && is_live {
+            return .Some(pb.clone())
+        }
+    }
+    .None
+}
+
+/// Transfers an active TV video/YouTube session cleanly to another TV target at its live position.
+priv fn handoff_video_to_tv(
+    r: Router,
+    src_pb: ActiveMediaPlayback,
+    req: PlaybackHandoffReq,
+) -> PlaybackHandoffOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    // Refresh live position from the source TV before stopping it.
+    let live_pos = src_pb.position_secs
+    if (try r.media_control(src_pb.target_id, "", "status")) is .Ok(polled) {
+        if polled.position_secs > 0.0 {
+            live_pos = polled.position_secs
+        }
+    }
+    let (src_url, media_key) = match tracked_playback_get(r, src_pb.target_id) {
+        .Some(tr) => (tr.source_url.clone(), tr.media_key.clone()),
+        .None => ("", playback_media_key(src_pb.kind, src_pb.imdb_id, src_pb.season, src_pb.episode, "", src_pb.title)),
+    }
+    let now_ms = wall_now_ms()
+    let _ = save_checkpoint_record(r, CheckpointSaveInput {
+        media_key: media_key.clone(),
+        title: src_pb.title.clone(),
+        kind: src_pb.kind.clone(),
+        imdb_id: src_pb.imdb_id.clone(),
+        season: src_pb.season,
+        episode: src_pb.episode,
+        source_url: src_url.clone(),
+        position_secs: live_pos,
+        duration_secs: src_pb.duration_secs,
+        now_ms,
+    })
+    // Stop the source TV cleanly so only the destination plays.
+    if (try r.media_control(src_pb.target_id, "", "stop")) is .Err(_) { () }
+
+    let started = if src_pb.kind == "youtube" {
+        r.youtube_play(YouTubePlayRequest {
+            video_id: src_pb.imdb_id.clone(),
+            title: src_pb.title.clone(),
+            start_secs: if live_pos > 1.0 { live_pos.to_u64() } else { 0u64 },
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })?
+    } else {
+        r.media_play(MediaPlayRequest {
+            query: src_pb.title.clone(),
+            imdb_id: src_pb.imdb_id.clone(),
+            kind: src_pb.kind.clone(),
+            title: src_pb.title.clone(),
+            season: src_pb.season,
+            episode: src_pb.episode,
+            url: src_url,
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })?
+    }
+    PlaybackHandoffOutcome {
+        kind: started.kind.clone(),
+        title: started.title.clone(),
+        from_device: src_pb.target_name.clone(),
+        to_device: "tv",
+        target_name: started.target_name.clone(),
+        position_secs: live_pos,
+        tv: .Some(started),
+        listen: .None,
+    }
+}
+
+/// Universal cross-device handoff across Browser, VoCat/KALLSUP rooms, and household TVs
+/// for ALL media types (podcasts, audiobooks, movies, TV series, and YouTube).
+pub fn Router.playback_handoff(
+    r: Router,
+    req: PlaybackHandoffReq,
+) -> PlaybackHandoffOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let mk = req.media_key.trim()
+    let explicit_video = !req.from_target_id.trim().is_empty()
+        || mk.starts_with("movie:")
+        || mk.starts_with("series:")
+        || mk.starts_with("youtube:")
+
+    // 1. If an active TV video/YouTube session matches (explicitly or as the only live session), transfer TV -> TV.
+    let active_audio = Shared.with_mutex(r.vocat_listening) { mut m => !m.is_empty() }
+        || Shared.with_mutex(r.listening_queues) { mut m => !m.is_empty() }
+    if explicit_video || (mk.is_empty() && !active_audio) {
+        if find_active_video_playback(r, req.from_target_id) is .Some(src_pb) {
+            return handoff_video_to_tv(r, src_pb, req)?
+        }
+        if !req.from_target_id.trim().is_empty() {
+            fail CoreError.NotFound { msg: "No active video playback found on target ${req.from_target_id}" }
+        }
+    }
+
+    // 2. Otherwise transfer audio (podcast / audiobook) across Browser, VoCat rooms, and TVs.
+    //    When `device` is empty (e.g. voice "move this to living room"), prefer an online VoCat
+    //    matching `target` first, and fall back to a saved TV target if no VoCat matches!
+    let dev = std.text.ascii_lower_str(req.device.trim())
+    let resolved_device = if !dev.is_empty() {
+        dev
+    } else if r.resolve_vocat_target(req.station_id, req.target).is_some() {
+        "vocat"
+    } else {
+        "tv"
+    }
+    let lp = r.listen_handoff(ListenHandoffReq {
+        media_key: mk,
+        device: resolved_device.clone(),
+        target: req.target.clone(),
+        station_id: req.station_id.clone(),
+        protocol: req.protocol.clone(),
+    })?
+    let tname = if resolved_device == "browser" {
+        "Browser"
+    } else if !req.target.trim().is_empty() {
+        req.target.trim()
+    } else {
+        resolved_device.clone()
+    }
+    PlaybackHandoffOutcome {
+        kind: lp.kind.clone(),
+        title: lp.title.clone(),
+        from_device: req.from_target_id.trim(),
+        to_device: resolved_device,
+        target_name: tname,
+        position_secs: lp.position_secs,
+        tv: .None,
+        listen: .Some(lp),
+    }
+}

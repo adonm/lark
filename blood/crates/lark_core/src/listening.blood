@@ -1022,14 +1022,7 @@ priv fn cast_audio_start(
         subtitles: [],
     }
     let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, item, target.device, cfg.max_quality)
-    if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
-        tracked_playback_remove(r, target.target_id)
-        bloodstream.CastHandle.close(move old)
-    }
-    let handle = match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 10_000u64)) {
-        .Ok(h) => move h,
-        .Err(e) => fail stream_error_to_core(e),
-    }
+    let handle = connect_cast_target_clean(r, target, .KeepListening)?
     let play_res: Result<(), bs_core.StreamError> = try { handle.play(cast_item)? }
     if play_res is .Err(e) {
         bloodstream.CastHandle.close(move handle)
@@ -1204,25 +1197,7 @@ pub fn Router.listen_play_podcast(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let resolved = r.listen_resolve_podcast(req.query, req.mode)?
-    let queue = listen_playback_to_queue(resolved)
-    let proto_low = std.text.ascii_lower_str(req.protocol.trim())
-    let t_low = std.text.ascii_lower_str(req.target.trim())
-    let use_vocat = proto_low == "vocat" || proto_low == "voice" || proto_low == "speaker" || t_low == "vocat" || t_low.starts_with("vocat:") || t_low == "room" || t_low == "local" || t_low == "this" || t_low == "voice" || t_low == "speaker"
-    if use_vocat {
-        let vt_opt = r.resolve_vocat_target(req.station_id, req.target)
-        let .Some(vt) = vt_opt else {
-            fail CoreError.NotFound { msg: "No online VoCat station found for listening playback" }
-        }
-        return r.start_vocat_listening(vt, queue, resolved.position_secs)?
-    }
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
-    let cast_target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
-    cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
+    dispatch_listen_queue(r, resolved, req.target, req.station_id, req.protocol)?
 }
 
 priv fn resolve_librivox_files(book_id: str) -> Option<(str, str, Vec<ListenAudioFile>)> needs { http.Client } {
@@ -1580,25 +1555,7 @@ pub fn Router.listen_play_audiobook(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let resolved = r.listen_resolve_audiobook(req.query, req.work_id, req.options)?
-    let queue = listen_playback_to_queue(resolved)
-    let proto_low = std.text.ascii_lower_str(req.protocol.trim())
-    let t_low = std.text.ascii_lower_str(req.target.trim())
-    let use_vocat = proto_low == "vocat" || proto_low == "voice" || proto_low == "speaker" || t_low == "vocat" || t_low.starts_with("vocat:") || t_low == "room" || t_low == "local" || t_low == "this" || t_low == "voice" || t_low == "speaker"
-    if use_vocat {
-        let vt_opt = r.resolve_vocat_target(req.station_id, req.target)
-        let .Some(vt) = vt_opt else {
-            fail CoreError.NotFound { msg: "No online VoCat station found for listening playback" }
-        }
-        return r.start_vocat_listening(vt, queue, resolved.position_secs)?
-    }
-    let cfg = Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.get_media_config()) {
-            .Ok(c) => c,
-            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
-        }
-    }
-    let cast_target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
-    cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
+    dispatch_listen_queue(r, resolved, req.target, req.station_id, req.protocol)?
 }
 
 /// Resolves a podcast episode for local `/remote` browser playback and records initial progress.

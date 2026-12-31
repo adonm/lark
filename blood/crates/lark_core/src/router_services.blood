@@ -1133,6 +1133,31 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         std.json.encode(pb)
     }
 
+    fn playback_handoff(target: str, station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let out = match (try router.playback_handoff(PlaybackHandoffReq { target: target.clone(), station_id: station_id.clone() })) {
+            .Ok(o) => o,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        "Moved ${out.title} to ${out.target_name}."
+    }
+
+    fn playback_play_next(station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let tgt = PlaybackTarget.Vocat { station_id: station_id.clone(), target: "vocat" }
+        let out = match (try router.playback_play_next(tgt)) {
+            .Ok(o) => o,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        "Playing next: ${out.title}."
+    }
+
     fn listen_history() -> str fails { lark_llm.LlmError } {
         let .Some(router) = share_router_box(router_box) else {
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
