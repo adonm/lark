@@ -11,8 +11,7 @@ priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { EdgeRunner.close(move r) }
     }
-    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
-    if move taken is .Some(runner) {
+    if move (Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }) is .Some(runner) {
         runner.serve()
     }
 }
@@ -28,59 +27,108 @@ priv fn make_sine_pcm16(sample_rate: u32, duration_ms: u64, freq_hz: f64, amp: f
     let sr = sample_rate.to_f64()
     let out = std.bytes.Bytes.with_capacity(n * 2)
     for i in 0..n {
-        let phase = (i.to_f64() * std.f64.TAU * freq_hz) / sr
-        let s = (amp * phase.sin()).round().to_i16()
+        let s = (amp * ((i.to_f64() * std.f64.TAU * freq_hz) / sr).sin()).round().to_i16()
         out.push_u16_le(s.to_u16())
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn read_one_envelope(
-    fd: view std.os.Fd,
-    mut decoder: lark_proto.EnvelopeDecoder,
-    mut pending: Vec<lark_proto.WireEnvelope>,
-) -> lark_proto.WireEnvelope needs { std.sys.Net } fails { EdgeError } {
-    if !pending.is_empty() {
-        pending.reverse()
-        let first = try { pending.pop()? } catch { std.NotFound => fail .Io { msg: "empty pending" } }
-        pending.reverse()
-        return first
+priv fn sine16k(duration_ms: u64, amp: f64) -> Vec<u8> {
+    make_sine_pcm16(audio_dsp.SAMPLE_RATE, duration_ms, 300.0, amp)
+}
+
+priv linear struct TestBoard {
+    pub fd: std.os.Fd
+    pub dec: lark_proto.EnvelopeDecoder
+    pub pending: Vec<lark_proto.WireEnvelope>
+    pub head: u64 = 0
+}
+
+priv fn TestBoard.connect(port: u16) -> TestBoard needs { std.sys.Net } fails { EdgeError } {
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { msg: "client connect: ${kind.message()}" }
     }
-    let rx = std.bytes.Bytes.with_capacity(16384)
-    loop {
-        rx.clear()
-        let n = try { std.sys.Net.recv_upto(fd, mut rx, 16384)? } catch {
-            std.sys.IoError { kind, .. } => fail .Io { msg: "client recv: ${kind.message()}" }
-        }
-        if n == 0 {
-            fail .Io { msg: "client EOF before envelope" }
-        }
-        let envs = match move (try decoder.push(rx.view_of())) {
-            .Ok(v) => move v
-            .Err(e) => fail .Proto { msg: std.text.show(e) }
-        }
-        if !envs.is_empty() {
-            for e in move envs {
-                pending.push(move e)
-            }
-            pending.reverse()
-            let first = try { pending.pop()? } catch { std.NotFound => fail .Io { msg: "empty decoded" } }
-            pending.reverse()
-            return first
-        }
+    TestBoard { fd: move fd, dec: lark_proto.EnvelopeDecoder.new(), pending: [] }
+}
+
+priv fn TestBoard.close(move b: TestBoard) needs { std.sys.Net } {
+    let TestBoard { fd, .. } = b
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn TestBoard.send(b: TestBoard, msg_type: u8, seq: u16, payload: [u8]) needs { std.sys.Net } fails { EdgeError } {
+    let wire = match move (try lark_proto.encode_envelope(msg_type, seq, payload)) {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail .Proto { msg: std.text.show(e) }
+    }
+    try { std.sys.Net.send(b.fd, wire.view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { msg: "client send: ${kind.message()}" }
     }
 }
 
-priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload: [u8])
-    needs { std.sys.Net }
-    fails { EdgeError } {
-    let wire = match move (try lark_proto.encode_envelope(msg_type, seq, payload)) {
-        .Ok(b) => move b
+priv fn TestBoard.send_hello(b: TestBoard, id: str, board: str, fw: str, token: str, flags: u8)
+    needs { std.sys.Net } fails { EdgeError } {
+    let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
+        proto_version: lark_proto.PROTO_VERSION, flags, width: 360, height: 360,
+        shape: lark_proto.SHAPE_ROUND, id: id.clone(), board: board.clone(),
+        firmware: fw.clone(), token: token.clone(),
+    })
+    b.send(lark_proto.MSG_HELLO, 1, hello.view_of())?
+}
+
+priv fn TestBoard.recv(mut b: TestBoard) -> lark_proto.WireEnvelope needs { std.sys.Net } fails { EdgeError } {
+    let rx = std.bytes.Bytes.with_capacity(16384)
+    loop {
+        if b.head < b.pending.len() {
+            let env = b.pending[b.head].clone()
+            b.head += 1
+            if b.head >= b.pending.len() { b.pending.clear(); b.head = 0 }
+            return env
+        }
+        rx.clear()
+        let n = try { std.sys.Net.recv_upto(b.fd, mut rx, 16384)? } catch {
+            std.sys.IoError { kind, .. } => fail .Io { msg: "client recv: ${kind.message()}" }
+        }
+        if n == 0 { fail .Io { msg: "client EOF before envelope" } }
+        let envs = match move (try b.dec.push(rx.view_of())) {
+            .Ok(v) => move v
+            .Err(e) => fail .Proto { msg: std.text.show(e) }
+        }
+        for e in move envs { b.pending.push(move e) }
+    }
+}
+
+priv fn TestBoard.expect(mut b: TestBoard, msg_type: u8) -> Vec<u8> needs { std.sys.Net } fails { EdgeError } {
+    let env = b.recv()?
+    assert env.msg_type == msg_type
+    env.payload
+}
+
+priv fn TestBoard.connect_hello(port: u16, id: str, board: str, fw: str, token: str, flags: u8)
+    -> TestBoard needs { std.sys.Net } fails { EdgeError } {
+    let b = TestBoard.connect(port)?
+    errdefer TestBoard.close(move b)
+    b.send_hello(id, board, fw, token, flags)?
+    let p = b.expect(lark_proto.MSG_WELCOME)?
+    let w = match (try lark_proto.decode_welcome(p.view_of())) {
+        .Ok(v) => v
         .Err(e) => fail .Proto { msg: std.text.show(e) }
     }
-    try { std.sys.Net.send(fd, wire.view_of())? } catch {
-        std.sys.IoError { kind, .. } => fail .Io { msg: "client send: ${kind.message()}" }
+    assert w.proto_version == lark_proto.PROTO_VERSION
+    b
+}
+
+priv fn find_menu_center(ui: lark_ui.UiState) -> (bool, u16, u16) {
+    for py in 0u16..360u16 {
+        let px: u16 = 0u16
+        while px < 360u16 {
+            if lark_ui.hit_test_ui(ui, 0u64, true, px, py) is .Some((_, h)) && h.id == "menu" {
+                return (true, h.x + h.w / 2u16, h.y + h.h / 2u16)
+            }
+            px += 12u16
+        }
     }
+    (false, 0u16, 0u16)
 }
 
 // ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
@@ -88,20 +136,13 @@ priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload:
 @tag("slow")
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let cfg = EdgeConfig {
-            host: "127.0.0.1",
-            port: 0,
-            device_token: "lark-secret-42",
-            disable_models: true,
-            max_connections: 4,
-        }
-        let edge = Edge.new(cfg)
+        let edge = Edge.new(EdgeConfig {
+            host: "127.0.0.1", port: 0, device_token: "lark-secret-42", disable_models: true, max_connections: 4,
+        })
         defer Edge.release(move edge)
-
         let runner = edge.start()?
         let port = edge.bound_port()
         assert port > 0
-
         let runner_box: Shared<Mutex<Option<EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
         defer Shared.release_mutex_with(move runner_box) { move opt =>
             if move opt is .Some(r) { EdgeRunner.close(move r) }
@@ -112,236 +153,124 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             defer std.tasks.Task.join_ok(move srv_task)
             defer edge.close()
 
-            // 1. Bad token client must receive MSG_REJECT with REJECT_BAD_TOKEN.
+            // 1. Bad token client -> MSG_REJECT(REJECT_BAD_TOKEN).
             {
-                let bad_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-                defer std.sys.Net.close_quiet(move bad_fd)
-                let bad_hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-                    proto_version: lark_proto.PROTO_VERSION,
-                    flags: lark_proto.HELLO_FLAG_AUDIO,
-                    width: 360,
-                    height: 360,
-                    shape: lark_proto.SHAPE_ROUND,
-                    id: "rogue-1",
-                    board: "vocat",
-                    firmware: "1.0.0",
-                    token: "wrong-token",
-                })
-                send_board_envelope(bad_fd, lark_proto.MSG_HELLO, 1, bad_hello.view_of())?
-                let bad_dec = lark_proto.EnvelopeDecoder.new()
-                let bad_q: Vec<lark_proto.WireEnvelope> = []
-                let rej_env = read_one_envelope(bad_fd, mut bad_dec, mut bad_q)?
-                assert rej_env.msg_type == lark_proto.MSG_REJECT
-                let rej = lark_proto.decode_reject(rej_env.payload.view_of())?
-                assert rej.reason == lark_proto.REJECT_BAD_TOKEN
+                let bad = TestBoard.connect(port)?
+                defer TestBoard.close(move bad)
+                bad.send_hello("rogue-1", "vocat", "1.0.0", "wrong-token", lark_proto.HELLO_FLAG_AUDIO)?
+                let rej_p = bad.expect(lark_proto.MSG_REJECT)?
+                assert lark_proto.decode_reject(rej_p.view_of())?.reason == lark_proto.REJECT_BAD_TOKEN
             }
 
             // 2. Valid ESP32-S3 VoCat board connects with matching token.
-            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-            defer std.sys.Net.close_quiet(move fd)
-            let good_hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-                proto_version: lark_proto.PROTO_VERSION,
-                flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED,
-                width: 360,
-                height: 360,
-                shape: lark_proto.SHAPE_ROUND,
-                id: "vocat-1",
-                board: "vocat",
-                firmware: "2.1.0",
-                token: "lark-secret-42",
-            })
-            send_board_envelope(fd, lark_proto.MSG_HELLO, 1, good_hello.view_of())?
-
-            let dec = lark_proto.EnvelopeDecoder.new()
-            let pending: Vec<lark_proto.WireEnvelope> = []
-            let welcome_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert welcome_env.msg_type == lark_proto.MSG_WELCOME
-            let welcome = lark_proto.decode_welcome(welcome_env.payload.view_of())?
-            assert welcome.proto_version == lark_proto.PROTO_VERSION
-
-            // Verify Connected event & registry listing.
+            let flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED
+            let board = TestBoard.connect_hello(port, "vocat-1", "vocat", "2.1.0", "lark-secret-42", flags)?
+            defer TestBoard.close(move board)
             let conn_ev = edge.recv_event_timeout(2000)
             assert conn_ev is .Some(.Connected { .. })
             if conn_ev is .Some(.Connected { info }) {
-                assert info.id == "vocat-1"
-                assert info.width == 360 && info.height == 360
-                assert info.round
+                assert info.id == "vocat-1" && info.width == 360 && info.height == 360 && info.round
                 assert info.capabilities.audio && info.capabilities.battery && info.capabilities.led
             }
 
-            // 3. Render Home screen -> board receives compact MSG_UI_STATE.
+            // 3. Render Home -> MSG_UI_STATE; stale rev_lo tap ignored, valid tap emits Tap.
             let rev_lo = edge.render("vocat-1", .Home { state: HomeState {} })?
             assert rev_lo == 1
-
-            let ui_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert ui_env.msg_type == lark_proto.MSG_UI_STATE
-            let .Some(decoded_ui) = lark_ui.decode_ui_state(ui_env.payload.view_of()) else { assert false; return }
-            assert decoded_ui.screen == "home"
-            assert decoded_ui.rev == rev_lo
-
-            // 4. Find Menu hit target via lark_ui and send stale tap (ignored) + fresh tap -> EdgeEvent.Tap.
-            let menu_x: u16 = 0
-            let menu_y: u16 = 0
-            let found_menu = false
-            for py in 0u16..360u16 {
-                if found_menu { break }
-                let px: u16 = 0u16
-                while px < 360u16 {
-                    if lark_ui.hit_test_ui(decoded_ui, 0u64, true, px, py) is .Some((_, h)) {
-                        if h.id == "menu" {
-                            menu_x = h.x + h.w / 2u16
-                            menu_y = h.y + h.h / 2u16
-                            found_menu = true
-                            break
-                        }
-                    }
-                    px += 12u16
-                }
-            }
+            let ui_p = board.expect(lark_proto.MSG_UI_STATE)?
+            let .Some(decoded_ui) = lark_ui.decode_ui_state(ui_p.view_of()) else { assert false; return }
+            assert decoded_ui.screen == "home" && decoded_ui.rev == rev_lo
+            let (found_menu, mx, my) = find_menu_center(decoded_ui)
             assert found_menu
-
-            // Stale rev_lo tap must be ignored; valid rev_lo tap immediately follows.
-            let stale_tap = lark_proto.encode_tap(lark_proto.TapMsg { x: menu_x, y: menu_y, rev_lo: rev_lo + 1 })
-            send_board_envelope(fd, lark_proto.MSG_TAP, 2, stale_tap.view_of())?
-            let valid_tap = lark_proto.encode_tap(lark_proto.TapMsg { x: menu_x, y: menu_y, rev_lo })
-            send_board_envelope(fd, lark_proto.MSG_TAP, 3, valid_tap.view_of())?
-
+            board.send(lark_proto.MSG_TAP, 2, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo: rev_lo + 1 }).view_of())?
+            board.send(lark_proto.MSG_TAP, 3, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo }).view_of())?
             let tap_ev = edge.recv_event_timeout(2000)
             assert tap_ev is .Some(.Tap { .. })
             if tap_ev is .Some(.Tap { terminal_id, action, arg, x, y }) {
-                assert terminal_id == "vocat-1"
-                assert action == "menu-open"
-                assert arg == "menu"
-                assert x == menu_x && y == menu_y
+                assert terminal_id == "vocat-1" && action == "menu-open" && arg == "menu" && x == mx && y == my
             }
 
-            // 5. Board sends Ping -> receives Pong with exact same timestamp.
+            // 4. Ping -> Pong & second render rev bump.
             let ping_ts: u32 = 0x1122_3344
-            let ping_payload = lark_proto.encode_ping_pong(ping_ts)
-            send_board_envelope(fd, lark_proto.MSG_PING, 4, ping_payload.view_of())?
-            let pong_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert pong_env.msg_type == lark_proto.MSG_PONG
-            assert lark_proto.decode_ping_pong(pong_env.payload.view_of())? == ping_ts
+            board.send(lark_proto.MSG_PING, 4, lark_proto.encode_ping_pong(ping_ts).view_of())?
+            assert lark_proto.decode_ping_pong(board.expect(lark_proto.MSG_PONG)?.view_of())? == ping_ts
+            assert edge.render("vocat-1", .Home { state: HomeState { clock_text: "23:19" } })? == rev_lo + 1
+            let _ = board.expect(lark_proto.MSG_UI_STATE)?
 
-            // 6. Verify subsequent render advances rev_lo and pushes updated MSG_UI_STATE.
-            let rev2 = edge.render("vocat-1", .Home { state: HomeState { clock_text: "23:19" } })?
-            assert rev2 == rev_lo + 1
-            let ui_env2 = read_one_envelope(fd, mut dec, mut pending)?
-            assert ui_env2.msg_type == lark_proto.MSG_UI_STATE
-
-            // 7. Verify Telemetry, Sensors, Input, RecCtrl, TTS playback, and device control commands.
-            let tel_payload = lark_proto.encode_telemetry(lark_proto.TelemetryMsg {
-                wifi_rssi: -58,
-                battery_pct: 84,
-                cpu_pct: 12,
-                flags: lark_proto.TELEMETRY_FLAG_CHARGING,
-                free_heap: 204800,
-                uptime_s: 3600,
+            // 5. Telemetry, Sensors, Input, RecCtrl, TTS playback, and device control commands.
+            let tel = lark_proto.encode_telemetry(lark_proto.TelemetryMsg {
+                wifi_rssi: -58, battery_pct: 84, cpu_pct: 12,
+                flags: lark_proto.TELEMETRY_FLAG_CHARGING, free_heap: 204800, uptime_s: 3600,
             })
-            send_board_envelope(fd, lark_proto.MSG_TELEMETRY, 5, tel_payload.view_of())?
+            board.send(lark_proto.MSG_TELEMETRY, 5, tel.view_of())?
             let tel_ev = edge.recv_event_timeout(2000)
             assert tel_ev is .Some(.Telemetry { .. })
             if tel_ev is .Some(.Telemetry { terminal_id, telemetry }) {
-                assert terminal_id == "vocat-1"
-                assert telemetry.wifi_rssi == -58 && telemetry.battery_pct == 84 && telemetry.charging
+                assert terminal_id == "vocat-1" && telemetry.wifi_rssi == -58 && telemetry.battery_pct == 84 && telemetry.charging
             }
 
-            let sens_payload = lark_proto.encode_sensors(lark_proto.SensorsMsg {
-                temp_c_x100: 2350,
-                humidity_x100: 4820,
-                battery_mv: 4120,
+            let sens = lark_proto.encode_sensors(lark_proto.SensorsMsg {
+                temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120,
                 flags: lark_proto.SENSOR_FLAG_ENV_VALID | lark_proto.SENSOR_FLAG_IMU_VALID,
             })
-            send_board_envelope(fd, lark_proto.MSG_SENSORS, 6, sens_payload.view_of())?
+            board.send(lark_proto.MSG_SENSORS, 6, sens.view_of())?
             let sens_ev = edge.recv_event_timeout(2000)
             assert sens_ev is .Some(.Sensors { .. })
             if sens_ev is .Some(.Sensors { sensors, .. }) {
-                assert sensors.env_valid && sensors.imu_valid && !sensors.muted
-                assert sensors.battery_mv is .Some(4120)
+                assert sensors.env_valid && sensors.imu_valid && !sensors.muted && sensors.battery_mv is .Some(4120)
             }
 
-            let inp_payload = lark_proto.encode_input(lark_proto.InputMsg {
-                kind: lark_proto.INPUT_KIND_BUTTON_CLICK,
-                id: 1,
-                value: 1,
-            })
-            send_board_envelope(fd, lark_proto.MSG_INPUT, 7, inp_payload.view_of())?
-            let inp_ev = edge.recv_event_timeout(2000)
-            assert inp_ev is .Some(.Input { .. })
+            board.send(lark_proto.MSG_INPUT, 7, lark_proto.encode_input(lark_proto.InputMsg {
+                kind: lark_proto.INPUT_KIND_BUTTON_CLICK, id: 1, value: 1,
+            }).view_of())?
+            assert edge.recv_event_timeout(2000) is .Some(.Input { .. })
 
             let rec_sid = edge.rec_start_mode("vocat-1", false)?
-            assert rec_sid > 0
-            let rec_start_ev = edge.recv_event_timeout(2000)
-            assert rec_start_ev is .Some(.RecStart { .. })
-            let rec_ctrl_env = read_one_envelope(fd, mut dec, mut pending)?
-            while rec_ctrl_env.msg_type == lark_proto.MSG_UI_STATE {
-                assert lark_ui.decode_ui_state(rec_ctrl_env.payload.view_of()).is_some()
-                rec_ctrl_env = read_one_envelope(fd, mut dec, mut pending)?
+            assert rec_sid > 0 && edge.recv_event_timeout(2000) is .Some(.RecStart { .. })
+            let rec_env = board.recv()?
+            while rec_env.msg_type == lark_proto.MSG_UI_STATE {
+                assert lark_ui.decode_ui_state(rec_env.payload.view_of()).is_some()
+                rec_env = board.recv()?
             }
-            assert rec_ctrl_env.msg_type == lark_proto.MSG_REC_CTRL
-            let rec_ctrl = lark_proto.decode_rec_ctrl(rec_ctrl_env.payload.view_of())?
+            assert rec_env.msg_type == lark_proto.MSG_REC_CTRL
+            let rec_ctrl = lark_proto.decode_rec_ctrl(rec_env.payload.view_of())?
             assert rec_ctrl.op == lark_proto.REC_OP_START && rec_ctrl.session == rec_sid
+            board.send(lark_proto.MSG_REC_END, 8, lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sid, cancelled: false }).view_of())?
+            assert edge.recv_event_timeout(2000) is .Some(.RecEnd { .. })
+            assert edge.recv_event_timeout(2000) is .Some(.NotCaught { .. })
 
-            let rec_end_payload = lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sid, cancelled: false })
-            send_board_envelope(fd, lark_proto.MSG_REC_END, 8, rec_end_payload.view_of())?
-            let rec_end_ev = edge.recv_event_timeout(2000)
-            assert rec_end_ev is .Some(.RecEnd { .. })
-            let nc_ev = edge.recv_event_timeout(2000)
-            assert nc_ev is .Some(.NotCaught { .. })
-
-            // Stream a short chime over TCP v2 and verify Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
+            // Stream chime: Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
             let chime_pcm = audio_dsp.synth_chime("tap", audio_dsp.SAMPLE_RATE)
             let sid = edge.next_stream_id()
-            let started_sid = edge.speak_start("vocat-1", sid, "")?
-            assert started_sid == sid
+            assert edge.speak_start("vocat-1", sid, "")? == sid
             let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
-            let streamed_bytes = edge.speak_pcm_paced("vocat-1", sid, chime_pcm.view_of(), mut pacer)?
-            assert streamed_bytes == chime_pcm.len()
+            assert edge.speak_pcm_paced("vocat-1", sid, chime_pcm.view_of(), mut pacer)? == chime_pcm.len()
             edge.speak_end("vocat-1", sid)?
-
-            let start_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert start_env.msg_type == lark_proto.MSG_TTS_CTRL
-            let start_msg = lark_proto.decode_tts_ctrl(start_env.payload.view_of())?
+            let start_msg = lark_proto.decode_tts_ctrl(board.expect(lark_proto.MSG_TTS_CTRL)?.view_of())?
             assert start_msg.op == lark_proto.TTS_OP_START && start_msg.audio_id == sid
-
-            let pcm_rx_bytes: u64 = 0
-            let saw_end = false
-            while !saw_end {
-                let env = read_one_envelope(fd, mut dec, mut pending)?
-                if env.msg_type == lark_proto.MSG_TTS_PCM {
-                    pcm_rx_bytes += env.payload.len()
-                } else if env.msg_type == lark_proto.MSG_TTS_CTRL {
+            let pcm_rx: u64 = 0
+            loop {
+                let env = board.recv()?
+                if env.msg_type == lark_proto.MSG_TTS_PCM { pcm_rx += env.payload.len() }
+                else if env.msg_type == lark_proto.MSG_TTS_CTRL {
                     let ctrl = lark_proto.decode_tts_ctrl(env.payload.view_of())?
                     assert ctrl.op == lark_proto.TTS_OP_END && ctrl.audio_id == sid
-                    saw_end = true
+                    break
                 }
             }
-            assert pcm_rx_bytes == chime_pcm.len()
-
-            let ack_payload = lark_proto.encode_tts_ack(lark_proto.TtsAckMsg { aborted: false, audio_id: sid })
-            send_board_envelope(fd, lark_proto.MSG_TTS_ACK, 9, ack_payload.view_of())?
-            let pb_done_ev = edge.recv_event_timeout(2000)
-            assert pb_done_ev is .Some(.PlaybackDone { .. })
-            if pb_done_ev is .Some(.PlaybackDone { stream_id, aborted, .. }) {
-                assert stream_id == sid && !aborted
-            }
+            assert pcm_rx == chime_pcm.len()
+            board.send(lark_proto.MSG_TTS_ACK, 9, lark_proto.encode_tts_ack(lark_proto.TtsAckMsg { aborted: false, audio_id: sid }).view_of())?
+            let pb_ev = edge.recv_event_timeout(2000)
+            assert pb_ev is .Some(.PlaybackDone { .. })
+            if pb_ev is .Some(.PlaybackDone { stream_id, aborted, .. }) { assert stream_id == sid && !aborted }
 
             edge.chime("vocat-1", .Intercom)?
             edge.power("vocat-1", 85)?
             edge.volume("vocat-1", 70)?
             edge.led("vocat-1", LedCommand { mode: .Pulse, r: 10, g: 200, b: 120, period_ms: 800 })?
-            let ch_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert ch_env.msg_type == lark_proto.MSG_CHIME
-            assert lark_proto.decode_chime(ch_env.payload.view_of())?.kind == lark_proto.CHIME_INTERCOM
-            let pwr_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert pwr_env.msg_type == lark_proto.MSG_POWER
-            assert lark_proto.decode_power(pwr_env.payload.view_of())?.level == 85
-            let vol_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert vol_env.msg_type == lark_proto.MSG_VOLUME
-            assert lark_proto.decode_volume(vol_env.payload.view_of())?.level == 70
-            let led_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert led_env.msg_type == lark_proto.MSG_LED
-            let led_msg = lark_proto.decode_led(led_env.payload.view_of())?
+            assert lark_proto.decode_chime(board.expect(lark_proto.MSG_CHIME)?.view_of())?.kind == lark_proto.CHIME_INTERCOM
+            assert lark_proto.decode_power(board.expect(lark_proto.MSG_POWER)?.view_of())?.level == 85
+            assert lark_proto.decode_volume(board.expect(lark_proto.MSG_VOLUME)?.view_of())?.level == 70
+            let led_msg = lark_proto.decode_led(board.expect(lark_proto.MSG_LED)?.view_of())?
             assert led_msg.mode == lark_proto.LED_MODE_PULSE && led_msg.g == 200 && led_msg.period_ms == 800
         }
     }
@@ -351,32 +280,20 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
 
 test "in-process synthetic stt and tts backends enforce silence and speakable guards" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        assert !has_speakable_text("")
-        assert !has_speakable_text("   ... --- !!  ")
-        assert has_speakable_text("Hello Lark!")
-        assert has_speakable_text("42")
-        assert has_speakable_text("café")
-
+        assert !has_speakable_text("") && !has_speakable_text("   ... --- !!  ")
+        assert has_speakable_text("Hello Lark!") && has_speakable_text("42") && has_speakable_text("café")
         let edge = Edge.new(EdgeConfig { disable_models: true })
         defer Edge.release(move edge)
-
         edge.configure_stt(.Synthetic { transcript: "  hello from lark  " })
-        let silence = Vec.zeroed_u8(640)
-        assert edge.transcribe_pcm(silence.view_of())? == ""
-
-        let pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 440.0, 2000.0)
-        assert edge.transcribe_pcm(pcm.view_of())? == "hello from lark"
+        assert edge.transcribe_pcm(Vec.zeroed_u8(640).view_of())? == ""
+        assert edge.transcribe_pcm(make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 440.0, 2000.0).view_of())? == "hello from lark"
 
         let expected_tts = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 523.25, 12000.0)
         edge.configure_tts(.Synthetic { pcm16: expected_tts.clone() })
-
         let cancel_src = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel_src)
-        let empty_tts = edge.synthesize_tts("...", "juniper", cancel_src.token())?
-        assert empty_tts.is_empty()
-
-        let out_tts = edge.synthesize_tts("Hello Lark!", "juniper", cancel_src.token())?
-        assert out_tts.view_of().eq(expected_tts.view_of())
+        assert edge.synthesize_tts("...", "juniper", cancel_src.token())?.is_empty()
+        assert edge.synthesize_tts("Hello Lark!", "juniper", cancel_src.token())?.view_of().eq(expected_tts.view_of())
     }
 }
 
@@ -396,29 +313,11 @@ test "stream id allocator is strictly monotonic" {
 test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
     assert TTS_MAX_LEAD_MS == 5000
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
-
-    // Clamps any lead budget above firmware TTS_BUFFER_MS (12000 ms = 600 * 20 ms frames).
     let huge = TtsPacer.new(99999)
-    for _ in 0u64..601 {
-        assert huge.plan_delay_ms(1000) == 0
-        huge.commit_bytes(1000, TTS_FRAME_BYTES)
-    }
+    for _ in 0u64..601 { assert huge.plan_delay_ms(1000) == 0; huge.commit_bytes(1000, TTS_FRAME_BYTES) }
     assert huge.plan_delay_ms(1000) == 20
-
-    // Burst 250 frames (250 * 20 ms = 5000 ms) at t=1000ms: zero delay while within budget.
-    let now: u64 = 1000
-    for _ in 0u64..250 {
-        assert pacer.plan_delay_ms(now) == 0
-        pacer.commit_bytes(now, TTS_FRAME_BYTES)
-    }
-    // 251st frame starts right at max_lead_ms (lead == 5000 -> delay == 0), pushes play_until to 6020.
-    assert pacer.plan_delay_ms(now) == 0
-    pacer.commit_bytes(now, TTS_FRAME_BYTES)
-
-    // 252nd frame at same t=1000ms now exceeds lead budget by 20 ms -> must wait 20 ms.
-    assert pacer.plan_delay_ms(now) == 20
-
-    // After a long idle gap (t=9000ms), play_until resets to now with zero burst credit accrued.
+    for _ in 0u64..251 { assert pacer.plan_delay_ms(1000) == 0; pacer.commit_bytes(1000, TTS_FRAME_BYTES) }
+    assert pacer.plan_delay_ms(1000) == 20
     assert pacer.plan_delay_ms(9000) == 0
     pacer.commit_bytes(9000, TTS_FRAME_BYTES)
     assert pacer.plan_delay_ms(9000) == 0
@@ -429,8 +328,6 @@ test "paced pcm streaming pacer and barge-in cancel preemption" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let chime = audio_dsp.synth_chime("celebrate", audio_dsp.SAMPLE_RATE)
         assert chime.len() > 0 && chime.len() % 2 == 0
-
-        // Live concurrent barge-in preemption mid-stream over a 2.5s buffer with 20ms lead cap.
         let barge_src = std.tasks.CancelSource.new()
         let pacer = TtsPacer.new(20)
         let committed: u64 = 0
@@ -440,18 +337,13 @@ test "paced pcm streaming pacer and barge-in cancel preemption" {
             let tok = barge_src.token()
             let stopped = false
             for _ in 0u64..125u64 {
-                if !pacer.wait_and_commit(TTS_FRAME_BYTES, tok) {
-                    stopped = true
-                    break
-                }
+                if !pacer.wait_and_commit(TTS_FRAME_BYTES, tok) { stopped = true; break }
                 committed += TTS_FRAME_BYTES
             }
             stopped
         }
         assert aborted && committed < 125u64 * TTS_FRAME_BYTES
         std.tasks.CancelSource.close(move barge_src)
-
-        // Pre-cancelled token aborts immediately.
         let cancel_src = std.tasks.CancelSource.new()
         cancel_src.cancel()
         let pacer2 = TtsPacer.new(TTS_MAX_LEAD_MS)
@@ -463,71 +355,39 @@ test "paced pcm streaming pacer and barge-in cancel preemption" {
 // ---- Test 5: Voice capture session, Smart Turn endpointing, & valid WAV ----
 
 test "capture session triggers smart turn commit, max guard, and valid wav" {
-    let cfg = CaptureConfig {
-        max_utterance_ms: 2000,
-        quiet_ms: 400,
-        spec_quiet_ms: 180,
-        cap_ms: 1200,
-    }
-    let cap = CaptureSession.new("vocat-1", 1, cfg)
-
-    // 1. Feed 600 ms of voiced 16 kHz audio.
-    let voiced = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 600, 300.0, 5000.0)
-    let step1 = cap.ingest_pcm_energy(voiced.view_of(), 1000)
+    let cap = CaptureSession.new("vocat-1", 1, CaptureConfig {
+        max_utterance_ms: 2000, quiet_ms: 400, spec_quiet_ms: 180, cap_ms: 1200,
+    })
+    let step1 = cap.ingest_pcm_energy(sine16k(600, 5000.0).view_of(), 1000)
     assert step1.voiced && step1.in_voice && !step1.decision.stops()
-
-    // 2. Feed 200 ms of silence -> triggers Smart Turn probe (>= 180 ms quiet).
-    let quiet_200 = Vec.zeroed_u8(6400)
-    let step2 = cap.ingest_pcm_energy(quiet_200.view_of(), 1600)
-    assert step2.should_check_smart_turn
-    assert !step2.decision.stops()
-
-    // Record high Smart Turn completion probability.
+    let step2 = cap.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 1600)
+    assert step2.should_check_smart_turn && !step2.decision.stops()
     cap.observe_smart_turn_prob(0.96)
+    assert cap.ingest_pcm_energy(Vec.zeroed_u8(7040).view_of(), 1820).decision is .CommitQuiet
 
-    // 3. Feed another 220 ms of silence (total 420 ms >= 400 ms quiet_ms) -> CommitQuiet!
-    let quiet_220 = Vec.zeroed_u8(7040)
-    let step3 = cap.ingest_pcm_energy(quiet_220.view_of(), 1820)
-    assert step3.decision is .CommitQuiet
-
-    // 4. Verify captured PCM encodes cleanly as 16 kHz mono WAV via audio_dsp.
-    let wav = audio_dsp.encode_wav16(cap.pcm_bytes(), audio_dsp.SAMPLE_RATE)
-    let decoded = audio_dsp.decode_wav16(wav.view_of())?
-    assert decoded.sample_rate == audio_dsp.SAMPLE_RATE
-    assert decoded.channels == 1
-    assert decoded.pcm.len() == cap.pcm_bytes().len()
-    assert cap.is_voiced() && cap.audio_ms() >= 1000
+    let decoded = audio_dsp.decode_wav16(audio_dsp.encode_wav16(cap.pcm_bytes(), audio_dsp.SAMPLE_RATE).view_of())?
+    assert decoded.sample_rate == audio_dsp.SAMPLE_RATE && decoded.channels == 1
+    assert decoded.pcm.len() == cap.pcm_bytes().len() && cap.is_voiced() && cap.audio_ms() >= 1000
     cap.close()
 
-    // 5. Verify max utterance guard forces stop at max_utterance_ms.
     let short_cap = CaptureSession.new("vocat-1", 2, CaptureConfig { max_utterance_ms: 200 })
-    let long_voiced = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 400, 300.0, 4000.0)
-    let guarded = short_cap.ingest_pcm_energy(long_voiced.view_of(), 2000)
-    assert guarded.decision is .CommitCap
+    assert short_cap.ingest_pcm_energy(sine16k(400, 4000.0).view_of(), 2000).decision is .CommitCap
     assert short_cap.audio_ms() == 200
     short_cap.close()
 }
 
 test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs quiet PCM" {
-    let quiet_pcm = Vec.zeroed_u8(2560)
-    let quiet_bars = pcm16_audio_bars(quiet_pcm.view_of())
+    let quiet_bars = pcm16_audio_bars(Vec.zeroed_u8(2560).view_of())
     assert quiet_bars.len() == 12u64
     for b in quiet_bars { assert b == 0u8 }
-    let loud_pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 80, 440.0, 5000.0)
-    let loud_bars = pcm16_audio_bars(loud_pcm.view_of())
-    assert loud_bars.len() == 12u64
-    assert loud_bars[5u64] > 40u8 && loud_bars[5u64] <= 100u8
+    let loud_bars = pcm16_audio_bars(make_sine_pcm16(audio_dsp.SAMPLE_RATE, 80, 440.0, 5000.0).view_of())
+    assert loud_bars.len() == 12u64 && loud_bars[5u64] > 40u8 && loud_bars[5u64] <= 100u8
 }
 
 @tag("slow")
 test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let edge = Edge.new(EdgeConfig {
-            host: "127.0.0.1",
-            port: 0,
-            device_token: "single-tok",
-            disable_models: true,
-        })
+        let edge = Edge.new(EdgeConfig { host: "127.0.0.1", port: 0, device_token: "single-tok", disable_models: true })
         defer Edge.release(move edge)
         edge.configure_stt(.Synthetic { transcript: "hello lark" })
         let runner = edge.start()?
@@ -536,65 +396,39 @@ test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
         defer Shared.release_mutex_with(move runner_box) { move opt =>
             if move opt is .Some(r) { EdgeRunner.close(move r) }
         }
-
         scope {
             let srv_task = fork { run_edge_runner_box(runner_box.share()) }
             defer std.tasks.Task.join_ok(move srv_task)
             defer edge.close()
-
-            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-            defer std.sys.Net.close_quiet(move fd)
-            let dec = lark_proto.EnvelopeDecoder.new()
-            let pending: Vec<lark_proto.WireEnvelope> = []
-
-            let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-                proto_version: lark_proto.PROTO_VERSION,
-                flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
-                width: 360,
-                height: 360,
-                shape: lark_proto.SHAPE_ROUND,
-                id: "vocat-single",
-                board: "esp-vocat",
-                firmware: "0.38.0",
-                token: "single-tok",
-            })
-            send_board_envelope(fd, lark_proto.MSG_HELLO, 1, hello.view_of())?
-            let wel = read_one_envelope(fd, mut dec, mut pending)?
-            assert wel.msg_type == lark_proto.MSG_WELCOME
+            let board = TestBoard.connect_hello(
+                port, "vocat-single", "esp-vocat", "0.38.0", "single-tok",
+                lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
+            )?
+            defer TestBoard.close(move board)
             assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
 
-            let rev1 = edge.render("vocat-single", .Home { state: HomeState { status: .Recording } })?
-            assert rev1 == 1u16
-            let ui_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert ui_env.msg_type == lark_proto.MSG_UI_STATE
-            let .Some(ui_st) = lark_ui.decode_ui_state(ui_env.payload.view_of()) else { assert false; return }
+            assert edge.render("vocat-single", .Home { state: HomeState { status: .Recording } })? == 1u16
+            let .Some(ui_st) = lark_ui.decode_ui_state(board.expect(lark_proto.MSG_UI_STATE)?.view_of()) else { assert false; return }
             assert ui_st.status == "recording"
 
             let rec_sess = edge.rec_start_mode("vocat-single", false)?
-            let rc_env = read_one_envelope(fd, mut dec, mut pending)?
-            assert rc_env.msg_type == lark_proto.MSG_REC_CTRL
+            let _ = board.expect(lark_proto.MSG_REC_CTRL)?
             let tone = audio_dsp.synth_chime("intercom", 16_000u32)
             let off: u64 = 0u64
             let seq: u16 = 2u16
             while off + 640u64 <= tone.len() {
                 let pcm_wire = lark_proto.encode_rec_pcm(lark_proto.RecPcmMsg {
-                    session: rec_sess,
-                    pcm: lark_proto.copy_bytes(tone.view_of()[off..(off + 640u64)]),
+                    session: rec_sess, pcm: lark_proto.copy_bytes(tone.view_of()[off..(off + 640u64)]),
                 })
-                send_board_envelope(fd, lark_proto.MSG_REC_PCM, seq, pcm_wire.view_of())?
+                board.send(lark_proto.MSG_REC_PCM, seq, pcm_wire.view_of())?
                 off += 640u64
                 seq += 1u16
             }
-            let rec_end = lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false })
-            send_board_envelope(fd, lark_proto.MSG_REC_END, seq, rec_end.view_of())?
-
+            board.send(lark_proto.MSG_REC_END, seq, lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false }).view_of())?
             let saw_commit = false
             for _ in 0u64..16u64 {
-                let ev = edge.recv_event_timeout(2000)
-                if ev is .Some(.Commit { transcript, .. }) {
-                    assert transcript == "hello lark"
-                    saw_commit = true
-                    break
+                if edge.recv_event_timeout(2000) is .Some(.Commit { transcript, .. }) {
+                    assert transcript == "hello lark"; saw_commit = true; break
                 }
             }
             assert saw_commit
@@ -604,53 +438,36 @@ test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
 
 test "capture follow-up profile: proximity RMS rejection, short-blip discard, seeded room floor, and Smart Turn probe" {
     let cfg = CaptureConfig.follow_up_profile(.Some(40.0), 4000.0)
-    assert cfg.follow_up
-    assert cfg.idle_timeout_ms == FOLLOW_UP_IDLE_MS
-    assert cfg.min_speech_windows == FOLLOW_UP_MIN_SPEECH_WINDOWS
-    assert cfg.min_voiced_frames == FOLLOW_UP_MIN_VOICED_FRAMES
-    assert cfg.min_speech_rms_floor == FOLLOW_UP_PROX_MAX_RMS
+    assert cfg.follow_up && cfg.idle_timeout_ms == FOLLOW_UP_IDLE_MS && cfg.min_speech_windows == FOLLOW_UP_MIN_SPEECH_WINDOWS
+    assert cfg.min_voiced_frames == FOLLOW_UP_MIN_VOICED_FRAMES && cfg.min_speech_rms_floor == FOLLOW_UP_PROX_MAX_RMS
 
-    // 1. Seeded room floor is ready immediately on frame 1; distant quiet chatter (~140 RMS < 220 floor) is rejected.
     let cap_bg = CaptureSession.new("vocat-fu", 1, cfg.clone())
     assert cap_bg.room_floor() == .Some(40.0)
-    let quiet_tv = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 600, 300.0, 200.0)
-    let st_bg = cap_bg.ingest_pcm_energy(quiet_tv.view_of(), 1000)
+    let st_bg = cap_bg.ingest_pcm_energy(sine16k(600, 200.0).view_of(), 1000)
     assert !st_bg.voiced && !st_bg.in_voice
     cap_bg.close()
 
-    // 2. Brief 60 ms loud click (< 80 ms min_voiced_frames) discards as noise after cap_ms.
     let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone())
-    let cough = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 60, 300.0, 5000.0)
-    let _ = cap_blip.ingest_pcm_energy(cough.view_of(), 2000)
-    let silence_long = Vec.zeroed_u8(40000) // 1250 ms
-    let st_blip = cap_blip.ingest_pcm_energy(silence_long.view_of(), 3250)
-    assert st_blip.decision is .DiscardNoise
+    let _ = cap_blip.ingest_pcm_energy(sine16k(60, 5000.0).view_of(), 2000)
+    assert cap_blip.ingest_pcm_energy(Vec.zeroed_u8(40000).view_of(), 3250).decision is .DiscardNoise
     cap_blip.close()
 
-    // 3. Real nearby speech + 180 ms quiet triggers ONE Smart Turn probe and commits on quiet_ms.
     let cap_ok = CaptureSession.new("vocat-fu", 3, cfg)
-    let speech = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 500, 300.0, 5000.0)
-    let st_sp = cap_ok.ingest_pcm_energy(speech.view_of(), 4000)
+    let st_sp = cap_ok.ingest_pcm_energy(sine16k(500, 5000.0).view_of(), 4000)
     assert st_sp.voiced && st_sp.in_voice
-    let q200 = Vec.zeroed_u8(6400)
-    let st_q1 = cap_ok.ingest_pcm_energy(q200.view_of(), 4700)
-    assert st_q1.should_check_smart_turn
-    assert cap_ok.begin_quiet_probe()
-    assert !cap_ok.begin_quiet_probe()
+    assert cap_ok.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 4700).should_check_smart_turn
+    assert cap_ok.begin_quiet_probe() && !cap_ok.begin_quiet_probe()
     let probed_at = cap_ok.last_voiced_at_ms()
     cap_ok.finish_quiet_probe(probed_at)
     assert cap_ok.observe_smart_turn_prob_for(0.91, probed_at)
-    let st_commit = cap_ok.poll_silence(220)
-    assert st_commit.decision is .CommitQuiet
+    assert cap_ok.poll_silence(220).decision is .CommitQuiet
     cap_ok.close()
 }
 
 // ---- Zero-alloc hot-path budget & pkg/verify voice FSM model checker --------
 
 @budget(max_heap_allocs: 0)
-priv fn hot_path_audio_bars(pcm: [u8], mut out: [u8]) {
-    pcm16_audio_bars_into(pcm, mut out)
-}
+priv fn hot_path_audio_bars(pcm: [u8], mut out: [u8]) { pcm16_audio_bars_into(pcm, mut out) }
 
 test "hot-path pcm16_audio_bars_into performs zero heap allocations" {
     let pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 20, 440.0, 5000.0)
@@ -660,34 +477,18 @@ test "hot-path pcm16_audio_bars_into performs zero heap allocations" {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum VoiceCaptureMode {
-    None,
-    Tap,
-    FollowUp,
-}
+priv enum VoiceCaptureMode { None, Tap, FollowUp }
 
 @derive(Copy, Eq, Hash)
 priv struct EdgeVoiceState {
-    pub connected: bool,
-    pub capture: VoiceCaptureMode,
-    pub voiced: bool,
-    pub playback_active: bool,
-    pub await_ack: bool,
+    pub connected: bool, pub capture: VoiceCaptureMode, pub voiced: bool,
+    pub playback_active: bool, pub await_ack: bool,
 }
 
 @derive(Copy, Eq)
 priv enum EdgeVoiceAction {
-    Connect,
-    Disconnect,
-    StartTapRec,
-    StartFollowUpRec,
-    MicSpeech,
-    MicEndpointCommit,
-    CancelRec,
-    StartPlayback,
-    PlaybackFinish,
-    PlaybackAck,
-    BargeInTap,
+    Connect, Disconnect, StartTapRec, StartFollowUpRec, MicSpeech,
+    MicEndpointCommit, CancelRec, StartPlayback, PlaybackFinish, PlaybackAck, BargeInTap,
 }
 
 @derive(Copy)
@@ -695,101 +496,36 @@ priv struct EdgeVoiceModel {}
 
 impl verify.Model<EdgeVoiceState, EdgeVoiceAction> for EdgeVoiceModel {
     fn init(_m: EdgeVoiceModel, mut out: Vec<EdgeVoiceState>) {
-        out.push(EdgeVoiceState {
-            connected: false,
-            capture: .None,
-            voiced: false,
-            playback_active: false,
-            await_ack: false,
-        })
+        out.push(EdgeVoiceState { connected: false, capture: .None, voiced: false, playback_active: false, await_ack: false })
     }
-
     fn actions(_m: EdgeVoiceModel, s: EdgeVoiceState, mut out: Vec<EdgeVoiceAction>) {
-        if !s.connected {
-            out.push(.Connect)
-            return
-        }
+        if !s.connected { out.push(.Connect); return }
         out.push(.Disconnect)
-        if s.playback_active {
-            out.push(.PlaybackFinish)
-            out.push(.BargeInTap)
-        } else {
-            if s.await_ack {
-                out.push(.PlaybackAck)
-            }
-            match s.capture {
-                .None => {
-                    out.push(.StartTapRec)
-                    out.push(.StartFollowUpRec)
-                    out.push(.StartPlayback)
-                }
-                .Tap | .FollowUp => {
-                    out.push(.MicSpeech)
-                    out.push(.MicEndpointCommit)
-                    out.push(.CancelRec)
-                }
-            }
+        if s.playback_active { out.push(.PlaybackFinish); out.push(.BargeInTap); return }
+        if s.await_ack { out.push(.PlaybackAck) }
+        match s.capture {
+            .None => { out.push(.StartTapRec); out.push(.StartFollowUpRec); out.push(.StartPlayback) }
+            .Tap | .FollowUp => { out.push(.MicSpeech); out.push(.MicEndpointCommit); out.push(.CancelRec) }
         }
     }
-
     fn step(_m: EdgeVoiceModel, s: EdgeVoiceState, a: EdgeVoiceAction) -> Option<EdgeVoiceState> {
         let next = s
+        if a is .Connect { if s.connected { return .None }; next.connected = true; return .Some(next) }
+        if !s.connected { return .None }
         match a {
-            .Connect => {
-                if s.connected { return .None }
-                next.connected = true
-            }
-            .Disconnect => {
-                if !s.connected { return .None }
-                next.connected = false
-                next.capture = .None
-                next.voiced = false
-                next.playback_active = false
-                next.await_ack = false
-            }
-            .StartTapRec => {
-                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
-                next.capture = .Tap
-                next.voiced = false
-            }
-            .StartFollowUpRec => {
-                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
-                next.capture = .FollowUp
-                next.voiced = false
-            }
-            .MicSpeech => {
-                if !s.connected || (s.capture is .None) { return .None }
-                next.voiced = true
-            }
-            .MicEndpointCommit | .CancelRec => {
-                if !s.connected || (s.capture is .None) { return .None }
-                next.capture = .None
-                next.voiced = false
-            }
-            .StartPlayback => {
-                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
-                next.playback_active = true
-                next.await_ack = true
-            }
-            .PlaybackFinish => {
-                if !s.connected || !s.playback_active { return .None }
-                next.playback_active = false
-            }
-            .PlaybackAck => {
-                if !s.connected || s.playback_active || !s.await_ack { return .None }
-                next.await_ack = false
-            }
-            .BargeInTap => {
-                if !s.connected || !s.playback_active { return .None }
-                next.playback_active = false
-                next.await_ack = false
-                next.capture = .Tap
-                next.voiced = false
-            }
+            .Connect => return .None
+            .Disconnect => { next.connected = false; next.capture = .None; next.voiced = false; next.playback_active = false; next.await_ack = false }
+            .StartTapRec => { if s.playback_active || !(s.capture is .None) { return .None }; next.capture = .Tap; next.voiced = false }
+            .StartFollowUpRec => { if s.playback_active || !(s.capture is .None) { return .None }; next.capture = .FollowUp; next.voiced = false }
+            .MicSpeech => { if s.capture is .None { return .None }; next.voiced = true }
+            .MicEndpointCommit | .CancelRec => { if s.capture is .None { return .None }; next.capture = .None; next.voiced = false }
+            .StartPlayback => { if s.playback_active || !(s.capture is .None) { return .None }; next.playback_active = true; next.await_ack = true }
+            .PlaybackFinish => { if !s.playback_active { return .None }; next.playback_active = false }
+            .PlaybackAck => { if s.playback_active || !s.await_ack { return .None }; next.await_ack = false }
+            .BargeInTap => { if !s.playback_active { return .None }; next.playback_active = false; next.await_ack = false; next.capture = .Tap; next.voiced = false }
         }
         .Some(next)
     }
-
     fn check(_m: EdgeVoiceModel, s: EdgeVoiceState, mut broken: Vec<verify.FailureId>) {
         if !s.connected && (!(s.capture is .None) || s.voiced || s.playback_active || s.await_ack) {
             broken.push(verify.FailureId.invariant("voice_fsm", .Custom("disconnected-clean")))
@@ -809,7 +545,6 @@ test "verify: exhaustive Edge voice capture, playback, barge-in, and disconnect 
 }
 
 test "ticker: Edwin speed cadence clamps cleanly across word lengths" {
-    // 100 chars at 13.5 px/char (1350 px strip) -> 17.5 * 13.5 = 236 px/s (unclamped below 280).
     let text100 = std.text.repeat("a", 100u64)
     let spd = compute_ticker_speed_px_s(text100, 1350u16)
     assert spd >= 230u16 && spd <= 245u16
@@ -818,14 +553,12 @@ test "ticker: Edwin speed cadence clamps cleanly across word lengths" {
 }
 
 priv layer EdgeCaptureLog(logs: Shared<Mutex<Vec<str>>>): std.Log {
-    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
-    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+    fn enabled(_l: std.log.Level, _t: str) -> bool { true }
+    fn emit(level: std.log.Level, _t: str, _c: Option<std.log.SpanContext>, msg: str, _f: [std.log.Field]) {
         Shared.with_mutex(logs) { mut v => v.push("${level.as_str()}:${msg}") }
     }
     fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
-    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
-        let _ = std.log.SpanOpen.into_parts(move open)
-    }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
 test "lark_edge: handle_device_envelope emits structured std.Log warning on failed pong" {
@@ -834,35 +567,23 @@ test "lark_edge: handle_device_envelope emits structured std.Log warning on fail
     let reg = Shared.new_mutex(new_server_registry(EdgeConfig {}))
     defer Shared.release_mutex(move reg)
     let silero: Shared<Mutex<Option<vad.SileroEngine>>> = Shared.new_mutex(.None)
-    defer Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { vad.SileroEngine.close(move eng) }
-    }
+    defer release_silero_slot(move silero)
     let wakers: Shared<Mutex<WakerTable>> = Shared.new_mutex(new_waker_table())
     defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     let cancels: Shared<Mutex<PlaybackCancelTable>> = Shared.new_mutex(new_playback_cancel_table())
     defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
     let ev_ch: std.sync.Channel<EdgeEvent> = std.sync.Channel.new(8u64)
     let ev_sink = ev_ch.sink()
-    defer {
-        std.sync.Sink.release(move ev_sink)
-        std.sync.Channel.close(ev_ch)
-        std.sync.Channel.release(move ev_ch)
-    }
+    defer { std.sync.Sink.release(move ev_sink); std.sync.Channel.close(ev_ch); std.sync.Channel.release(move ev_ch) }
     let job_ch: std.sync.Channel<CaptureJob> = std.sync.Channel.new(4u64)
     let job_sink = job_ch.sink()
-    defer {
-        std.sync.Sink.release(move job_sink)
-        std.sync.Channel.close(job_ch)
-        std.sync.Channel.release(move job_ch)
-    }
-    // Sending MSG_PING for an unregistered terminal triggers structured std.Log.warn instead of silent drop.
+    defer { std.sync.Sink.release(move job_sink); std.sync.Channel.close(job_ch); std.sync.Channel.release(move job_ch) }
     let env = lark_proto.WireEnvelope { msg_type: lark_proto.MSG_PING, seq: 1u16, payload: [1u8, 2u8, 3u8, 4u8] }
     provide { EdgeCaptureLog(logs), std.sys.Clock.Test } {
         handle_device_envelope("ghost-term", 1u64, env, 1000u64, reg, silero, wakers, cancels, ev_sink, job_sink)
     }
     let captured = Shared.with_mutex(logs) { v => v.clone() }
-    assert captured.len() == 1u64
-    assert captured[0].starts_with("warn:lark_edge: pong send failed on 'ghost-term'")
+    assert captured.len() == 1u64 && captured[0].starts_with("warn:lark_edge: pong send failed on 'ghost-term'")
 }
 
 test "lark_edge: audio_dsp.PcmFramePool reuses 640-byte frames LIFO and enforces bounded capacity" {
@@ -872,10 +593,7 @@ test "lark_edge: audio_dsp.PcmFramePool reuses 640-byte frames LIFO and enforces
     match (try p.acquire(200u64)) {
         .Ok(f2) => {
             let got_full = match (try p.acquire(300u64)) {
-                .Ok(extra) => {
-                    p.discard(move extra)
-                    false
-                }
+                .Ok(extra) => { p.discard(move extra); false }
                 .Err(.Full) => true
                 .Err(_) => false
             }
@@ -883,10 +601,7 @@ test "lark_edge: audio_dsp.PcmFramePool reuses 640-byte frames LIFO and enforces
             p.release(move f1, 400u64)
             p.release(move f2, 500u64)
         }
-        .Err(e) => {
-            p.discard(move f1)
-            fail e
-        }
+        .Err(e) => { p.discard(move f1); fail e }
     }
     let f3 = p.acquire(600u64)?
     assert f3.data.is_empty()
@@ -898,30 +613,8 @@ test "lark_edge: audio_dsp.PcmFramePool reuses 640-byte frames LIFO and enforces
 
 priv fn make_test_terminal_state(id: str, conn_id: u64) -> TerminalState {
     TerminalState {
-        conn_id,
+        conn_id, active_voice: "",
         info: TerminalInfo { id: id.clone(), board: "vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true },
-        closed: false,
-        replaced: false,
-        asleep: false,
-        rev: 0u32,
-        action_rev: 0u16,
-        has_action_rev: false,
-        active_ui_state: .None,
-        sent_rev: 0u32,
-        tx_seq: 0u16,
-        ctrl_out: [],
-        pcm_out: [],
-        rec_seq: 0u16,
-        active_capture: .None,
-        room_floor: 0.0,
-        room_floor_ready: false,
-        last_tap_speech_rms: 0.0,
-        active_stream_id: 0u32,
-        active_voice: "",
-        await_ack_id: 0u32,
-        last_meter_ms: 0u64,
-        last_telemetry: .None,
-        last_sensors: .None,
     }
 }
 
@@ -931,10 +624,7 @@ test "lark_edge: TerminalTable assigns dense TerminalSlotId ordinals and reuses 
     tbl.insert("office", make_test_terminal_state("office", 2u64))
     assert tbl.slot_of("kitchen") == .Some(TerminalSlotId { raw: 0u32 })
     assert tbl.slot_of("office") == .Some(TerminalSlotId { raw: 1u32 })
-    let removed = tbl.remove("kitchen")
-    assert removed.is_some()
-    assert tbl.slot_of("kitchen").is_none()
-    // Re-inserting a new terminal reuses slot 0 without growing the arena.
+    assert tbl.remove("kitchen").is_some() && tbl.slot_of("kitchen").is_none()
     tbl.insert("bedroom", make_test_terminal_state("bedroom", 3u64))
     assert tbl.slot_of("bedroom") == .Some(TerminalSlotId { raw: 0u32 })
     assert tbl.slot_of("office") == .Some(TerminalSlotId { raw: 1u32 })
@@ -948,7 +638,6 @@ test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving 
         let delay_ms = 20i64 + (seed % 5u64).to_i64() * 10i64
         let done_flag = std.sync.Shared.new_atomic(false)
         defer std.sync.Shared.release_atomic(move done_flag)
-
         let (waited_ok, elapsed_ms) = scope {
             let t_barge = fork {
                 let cancel_h = cs.share()
@@ -958,7 +647,6 @@ test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving 
             }
             let pacer = TtsPacer.new(40u64)
             let t0 = std.sys.Clock.now()
-            // Commit 200 ms of PCM so lead budget (40 ms) requires sleeping ~160 ms unless cancelled.
             pacer.commit_bytes(0u64, 6400u64)
             let ok = pacer.wait_and_commit(640u64, tok)
             let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
@@ -967,8 +655,7 @@ test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving 
             (ok, dt)
         }
         std.tasks.CancelSource.close(move cs)
-        assert !waited_ok
-        assert elapsed_ms <= (delay_ms.to_u64() + 5u64)
+        assert !waited_ok && elapsed_ms <= (delay_ms.to_u64() + 5u64)
         assert std.sync.Shared.with(done_flag) { f => f.load(.Acquire) }
     }
 }

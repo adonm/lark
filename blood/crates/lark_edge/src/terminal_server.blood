@@ -1,6 +1,48 @@
 /// Real TCP v2 ESP32-S3 board server over `std.sys.Net` + `std.sys.Poll` + scoped `std.tasks`.
 namespace lark_edge
 
+priv linear struct FdPoller {
+    pub poller: std.sys.Poller
+    pub waker: Option<std.sys.Waker>
+}
+
+priv fn open_fd_poller(fd: view std.os.Fd) -> Result<FdPoller, std.sys.IoError> needs { std.sys.Poll } {
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    let waker = (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })).ok()
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_FD }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        if move waker is .Some(w) { std.sys.Waker.release(move w) }
+        close_poller_quiet(mut poller)
+        return .Err(e)
+    }
+    .Ok(FdPoller { poller: move poller, waker: move waker })
+}
+
+priv fn flush_tx_buf(
+    fd: view std.os.Fd,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_pos: u64,
+    compact: bool,
+) -> Option<str> needs { std.sys.Net } {
+    while tx_pos < tx_buf.len() {
+        match (try std.sys.Net.send_from(fd, tx_buf, tx_pos)) {
+            .Ok(0) | .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
+            .Ok(n) => { tx_pos += n }
+            .Err(std.sys.IoError { kind, .. }) => return .Some("write: ${kind.message()}")
+        }
+    }
+    if tx_pos >= tx_buf.len() && tx_buf.len() > 0 {
+        tx_buf.clear()
+        tx_pos = 0
+    } else if compact && tx_pos >= 8192u64 {
+        tx_buf.consume(tx_pos)
+        tx_pos = 0
+    }
+    .None
+}
+
 priv fn serve_one_connection(
     move fd: std.os.Fd,
     conn_id: u64,
@@ -13,30 +55,15 @@ priv fn serve_one_connection(
         std.Log.warn("lark_edge: conn ${conn_id} set_nonblocking failed: ${kind.message()}")
         return
     }
-    let poller = match (try std.sys.Poll.open()) {
-        .Ok(p) => move p,
+    let fp = match move open_fd_poller(fd) {
+        .Ok(fp) => move fp
         .Err(std.sys.IoError { kind, .. }) => {
-            std.Log.warn("lark_edge: conn ${conn_id} poller open failed: ${kind.message()}")
+            std.Log.warn("lark_edge: conn ${conn_id} poller setup failed: ${kind.message()}")
             return
         }
     }
-
-    if (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) is .Ok(w) {
-        register_conn_waker(deps.wakers, conn_id, move w)
-    }
-
-    let reg_fd_res = try std.sys.Poll.register_fd(
-        mut poller,
-        fd.borrow(),
-        std.sys.Token { raw: TOKEN_FD },
-        std.sys.Interest.of(.Readable),
-    )
-    if reg_fd_res is .Err(std.sys.IoError { kind, .. }) {
-        std.Log.warn("lark_edge: conn ${conn_id} poller register failed: ${kind.message()}")
-        unregister_conn_waker(deps.wakers, conn_id)
-        close_poller_quiet(mut poller)
-        return
-    }
+    let FdPoller { poller, waker } = fp
+    if move waker is .Some(w) { register_conn_waker(deps.wakers, conn_id, move w) }
 
     let (handshake_ms, idle_ms, ping_ms) = Shared.with_mutex(deps.reg) { mut r =>
         (r.handshake_timeout_ms, r.read_idle_timeout_ms, r.ping_interval_ms)
@@ -55,51 +82,20 @@ priv fn serve_one_connection(
     let disconnect_reason: str = "closed"
 
     loop {
-        if cancel.is_cancelled() {
-            disconnect_reason = "shutdown"
-            break
-        }
+        if cancel.is_cancelled() { disconnect_reason = "shutdown"; break }
 
-        // Drain queued outbound frames/control packets if authenticated.
         let has_more_out = false
         if terminal_id_opt is .Some(tid) {
-            let buffered = if tx_buf.len() > tx_pos { tx_buf.len() - tx_pos } else { 0u64 }
-            let (alive, more) = drain_outbound_into(deps.reg, tid, conn_id, buffered, mut tx_buf)
-            if !alive {
-                disconnect_reason = "replaced"
-                break
-            }
+            let (alive, more) = drain_outbound_into(deps.reg, tid, conn_id, mut tx_buf)
+            if !alive { disconnect_reason = "replaced"; break }
             has_more_out = more
         }
 
-        // Flush pending outbound bytes using send_from (non-blocking safe).
-        let write_failed = false
-        while tx_pos < tx_buf.len() {
-            let send_res = try std.sys.Net.send_from(fd, tx_buf, tx_pos)
-            match send_res {
-                .Ok(0) => break
-                .Ok(n) => { tx_pos += n }
-                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
-                .Err(std.sys.IoError { kind, .. }) => {
-                    disconnect_reason = "write: ${kind.message()}"
-                    write_failed = true
-                    break
-                }
-            }
-        }
-        if write_failed {
+        if flush_tx_buf(fd, mut tx_buf, mut tx_pos, true) is .Some(err_reason) {
+            disconnect_reason = err_reason
             break
         }
-        if tx_pos >= tx_buf.len() && tx_buf.len() > 0 {
-            tx_buf.clear()
-            tx_pos = 0
-        } else if tx_pos >= 8192u64 {
-            tx_buf.consume(tx_pos)
-            tx_pos = 0
-        }
-        if has_more_out && tx_pos >= tx_buf.len() {
-            continue
-        }
+        if has_more_out && tx_pos >= tx_buf.len() { continue }
 
         let need_write = tx_pos < tx_buf.len()
         if need_write != watching_write {
@@ -116,28 +112,22 @@ priv fn serve_one_connection(
         }
 
         if (try std.sys.Poll.wait(mut poller, mut poll_events, .Some(POLL_TICK_NS))) is .Err(std.sys.IoError { kind, .. }) {
-            if !kind.is_interrupted() {
-                disconnect_reason = "poll: ${kind.message()}"
-                break
-            }
+            if !kind.is_interrupted() { disconnect_reason = "poll: ${kind.message()}"; break }
         }
 
         let now_ns = std.sys.Clock.now()
-        let timeout_ms = if terminal_id_opt is .Some(_) { idle_ms } else { handshake_ms }
-        if now_ns >= last_activity_ns && (now_ns - last_activity_ns) >= timeout_ms * 1_000_000 {
-            disconnect_reason = if terminal_id_opt is .Some(_) { "idle timeout" } else { "handshake timeout" }
+        let timeout_ms = if terminal_id_opt.is_some() { idle_ms } else { handshake_ms }
+        if now_ns.saturating_sub(last_activity_ns) >= timeout_ms * 1_000_000 {
+            disconnect_reason = if terminal_id_opt.is_some() { "idle timeout" } else { "handshake timeout" }
             break
         }
 
         // Periodic keepalive ping once authenticated.
-        if terminal_id_opt is .Some(_) {
-            if now_ns >= last_ping_ns && (now_ns - last_ping_ns) >= ping_ms * 1_000_000 {
-                last_ping_ns = now_ns
-                let ts32: u32 = ((now_ns / 1_000_000) & 0xffff_ffffu64).to_u32()
-                let ping_payload = lark_proto.encode_ping_pong(ts32)
-                if (try lark_proto.encode_envelope(lark_proto.MSG_PING, 0, ping_payload.view_of())) is .Ok(wire) {
-                    tx_buf.push_bytes(wire.view_of())
-                }
+        if terminal_id_opt.is_some() && now_ns.saturating_sub(last_ping_ns) >= ping_ms * 1_000_000 {
+            last_ping_ns = now_ns
+            let ping = lark_proto.encode_ping_pong(((now_ns / 1_000_000) & 0xffff_ffffu64).to_u32())
+            if (try lark_proto.encode_envelope(lark_proto.MSG_PING, 0, ping.view_of())) is .Ok(wire) {
+                tx_buf.push_bytes(wire.view_of())
             }
         }
 
@@ -145,60 +135,31 @@ priv fn serve_one_connection(
         let read_closed = false
         loop {
             rx_scratch.clear()
-            let recv_res = try std.sys.Net.recv_upto(fd, mut rx_scratch, 16384)
-            match recv_res {
-                .Ok(0) => {
-                    disconnect_reason = "EOF"
-                    read_closed = true
-                    break
-                }
+            match (try std.sys.Net.recv_upto(fd, mut rx_scratch, 16384)) {
+                .Ok(0) => { disconnect_reason = "EOF"; read_closed = true; break }
                 .Ok(_) => {
                     last_activity_ns = std.sys.Clock.now()
-                    let envs_res = try decoder.push(rx_scratch.view_of())
-                    match move envs_res {
-                        .Err(e) => {
-                            disconnect_reason = "proto: ${std.text.show(e)}"
-                            read_closed = true
-                            break
-                        }
+                    match move (try decoder.push(rx_scratch.view_of())) {
+                        .Err(e) => { disconnect_reason = "proto: ${std.text.show(e)}"; read_closed = true; break }
                         .Ok(envs) => {
                             let now_ms = last_activity_ns / 1_000_000
                             for env in move envs {
-                                if terminal_id_opt is .None {
-                                    let auth = handle_handshake_envelope(
-                                        env,
-                                        fd,
-                                        conn_id,
-                                        deps.reg,
-                                        deps.wakers,
-                                        deps.events,
-                                        mut tx_buf,
-                                    )
-                                    if auth is .Some(tid) {
-                                        terminal_id_opt = .Some(tid)
-                                    } else {
-                                        disconnect_reason = "rejected"
-                                        read_closed = true
-                                        break
-                                    }
-                                } else if terminal_id_opt is .Some(tid) {
+                                if terminal_id_opt is .Some(tid) {
                                     handle_device_envelope(
-                                        tid,
-                                        conn_id,
-                                        env,
-                                        now_ms,
-                                        deps.reg,
-                                        deps.silero,
-                                        deps.wakers,
-                                        deps.cancels,
-                                        deps.events,
-                                        deps.jobs,
+                                        tid, conn_id, env, now_ms, deps.reg, deps.silero,
+                                        deps.wakers, deps.cancels, deps.events, deps.jobs,
                                     )
+                                } else if handle_handshake_envelope(
+                                    env, fd, conn_id, deps.reg, deps.wakers, deps.events, mut tx_buf,
+                                ) is .Some(tid) {
+                                    terminal_id_opt = .Some(tid)
+                                } else {
+                                    disconnect_reason = "rejected"
+                                    read_closed = true
+                                    break
                                 }
                             }
-                            if read_closed {
-                                break
-                            }
+                            if read_closed { break }
                         }
                     }
                 }
@@ -212,27 +173,12 @@ priv fn serve_one_connection(
         }
 
         // Flush any immediate responses (e.g., WELCOME or PONG) before checking read_closed.
-        while tx_pos < tx_buf.len() {
-            let send_res = try std.sys.Net.send_from(fd, tx_buf, tx_pos)
-            match send_res {
-                .Ok(0) => break
-                .Ok(n) => { tx_pos += n }
-                .Err(_) => break
-            }
-        }
-        if tx_pos >= tx_buf.len() && tx_buf.len() > 0 {
-            tx_buf.clear()
-            tx_pos = 0
-        }
-
-        if read_closed {
-            break
-        }
+        let _ = flush_tx_buf(fd, mut tx_buf, mut tx_pos, false)
+        if read_closed { break }
     }
 
     unregister_conn_waker(deps.wakers, conn_id)
     close_poller_quiet(mut poller)
-
     if terminal_id_opt is .Some(tid) {
         std.Log.info("lark_edge: terminal '${tid}' disconnected (conn=${conn_id}, reason=${disconnect_reason})")
         unregister_connection(deps.reg, deps.cancels, deps.events, tid, conn_id, disconnect_reason)
@@ -240,7 +186,6 @@ priv fn serve_one_connection(
 }
 
 /// Linear TCP listener runner returned by `Edge.start()`.
-/// Call `serve()` inside a `scope { ... }` (directly or in a `fork`) to accept concurrent boards.
 pub linear struct EdgeRunner {
     priv listener: std.os.Fd
     priv reg: Shared<Mutex<ServerRegistry>>
@@ -280,127 +225,78 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
     let worker_count = Shared.with_mutex(reg) { mut r =>
         if r.max_connections == 0 { 8u64 } else { r.max_connections }
     }
-
-    let poller_res = try std.sys.Poll.open()
-    let .Ok(poller) = poller_res else { return }
-
-    if (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) is .Ok(w) {
-        set_accept_waker(wakers, move w)
-    }
-    let reg_res = try std.sys.Poll.register_fd(
-        mut poller,
-        listener.borrow(),
-        std.sys.Token { raw: TOKEN_FD },
-        std.sys.Interest.of(.Readable),
-    )
-    if reg_res is .Err(_) {
-        clear_accept_waker(wakers)
-        close_poller_quiet(mut poller)
-        return
-    }
+    let .Ok(fp) = move open_fd_poller(listener) else { return }
+    let FdPoller { poller, waker } = fp
+    replace_accept_waker(wakers, move waker)
 
     let fd_chan: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(ACCEPT_CHAN_CAP)
     let fd_sink = fd_chan.sink()
-    let shared_chan: Shared<std.sync.Channel<std.os.Fd>> = Shared.new(move fd_chan)
+    let shared_chan = Shared.new(move fd_chan)
 
     let job_chan: std.sync.Channel<CaptureJob> = std.sync.Channel.new(CAPTURE_JOB_CHAN_CAP)
     let job_sink = job_chan.sink()
-    let shared_job_chan: Shared<std.sync.Channel<CaptureJob>> = Shared.new(move job_chan)
-
+    let shared_job_chan = Shared.new(move job_chan)
     let tok = cancel_src.token()
 
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-
         for _ in 0..worker_count {
-            let t = fork {
+            workers.push_linear(fork {
                 conn_worker_shared(
                     shared_chan.share(),
                     ConnDeps {
-                        reg: reg.share(),
-                        silero: silero.share(),
-                        wakers: wakers.share(),
-                        cancels: cancels.share(),
-                        events: events.share(),
-                        jobs: job_sink.share(),
+                        reg: reg.share(), silero: silero.share(), wakers: wakers.share(),
+                        cancels: cancels.share(), events: events.share(), jobs: job_sink.share(),
                     },
                     cancel_src.share(),
                 )
-            }
-            workers.push_linear(move t)
+            })
         }
 
         let cap_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..CAPTURE_WORKER_COUNT {
-            let t = fork {
+            cap_workers.push_linear(fork {
                 capture_worker_shared(
-                    shared_job_chan.share(),
-                    reg.share(),
-                    stt.share(),
-                    smart_turn.share(),
-                    wakers.share(),
-                    events.share(),
-                    cancel_src.share(),
+                    shared_job_chan.share(), reg.share(), stt.share(), smart_turn.share(),
+                    wakers.share(), events.share(), cancel_src.share(),
                 )
-            }
-            cap_workers.push_linear(move t)
+            })
         }
 
         let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
         while !tok.is_cancelled() {
             if (try std.sys.Poll.wait(mut poller, mut poll_events, .Some(POLL_TICK_NS))) is .Err(std.sys.IoError { kind, .. }) {
-                if !kind.is_interrupted() {
-                    break
-                }
+                if !kind.is_interrupted() { break }
             }
-            if tok.is_cancelled() {
-                break
-            }
+            if tok.is_cancelled() { break }
             loop {
-                let acc = try std.sys.Net.accept_nonblocking(listener)
-                match move acc {
-                    .Ok(client_fd) => {
-                        let send_res = fd_sink.try_send(move client_fd)
-                        match move send_res {
-                            .Ok(()) => {}
-                            .Err(.Full { item }) => {
-                                std.Log.warn("lark_edge: accept queue full; dropping incoming board connection")
-                                std.sys.Net.close_quiet(move item)
-                            }
-                            .Err(.Closed { item }) => {
-                                std.sys.Net.close_quiet(move item)
-                                break
-                            }
+                match move (try std.sys.Net.accept_nonblocking(listener)) {
+                    .Ok(client_fd) => match move (fd_sink.try_send(move client_fd)) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => {
+                            std.Log.warn("lark_edge: accept queue full; dropping incoming board connection")
+                            std.sys.Net.close_quiet(move item)
                         }
+                        .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); break }
                     }
-                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
                     .Err(_) => break
                 }
             }
         }
 
-        // Wake all workers and close accept + capture job channels before joining.
         std.sync.Sink.close(fd_sink)
         std.sync.Sink.release(move fd_sink)
         std.sync.Sink.close(job_sink)
         wake_all(wakers)
-
         workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
         cap_workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
 
     std.sync.Sink.release(move job_sink)
-
     Shared.release_with(move shared_chan) { move ch =>
-        std.sync.Channel.close_drain(move ch) { move fd =>
-            std.sys.Net.close_quiet(move fd)
-        }
+        std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
     }
-    Shared.release_with(move shared_job_chan) { move ch =>
-        std.sync.Channel.close(ch)
-        std.sync.Channel.release(move ch)
-    }
-
-    clear_accept_waker(wakers)
+    Shared.release_with(move shared_job_chan) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    replace_accept_waker(wakers, .None)
     close_poller_quiet(mut poller)
 }

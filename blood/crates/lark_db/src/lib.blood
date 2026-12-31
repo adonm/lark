@@ -3,33 +3,19 @@ namespace lark_db
 pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
 pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
-
-/// Returns the default initial volume for a terminal ID (`100` for virtual `web-*` dials, `55` for hardware).
-pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
-    if terminal_id.starts_with("web-") {
-        DEFAULT_VIRTUAL_TERMINAL_VOLUME
-    } else {
-        DEFAULT_TERMINAL_VOLUME
-    }
-}
 pub const DEFAULT_VOICE: str = lark_api.DEFAULT_VOICE
 pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
+/// Returns the default initial volume for a terminal ID (`100` for virtual `web-*` dials, `55` for hardware).
+pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
+    if terminal_id.starts_with("web-") { DEFAULT_VIRTUAL_TERMINAL_VOLUME } else { DEFAULT_TERMINAL_VOLUME }
+}
+
 priv const SCHEMA_TABLES: [str; 12] = [
-    "stations",
-    "terminals",
-    "terminal_prefs",
-    "sessions",
-    "messages",
-    "memory",
-    "timers",
-    "calendar_events",
-    "meta",
-    "playback_checkpoints",
-    "listening_progress",
-    "playback_queue",
+    "stations", "terminals", "terminal_prefs", "sessions", "messages", "memory",
+    "timers", "calendar_events", "meta", "playback_checkpoints", "listening_progress", "playback_queue",
 ]
 
 priv const SCHEMA_STATEMENTS: [str; 17] = [
@@ -258,9 +244,7 @@ pub fn escape_like(value: str) -> str {
     let out = std.bytes.Bytes.with_capacity(value.len())
     for i in 0..value.len() {
         let b = value.byte(i)
-        if b == '\\' || b == '%' || b == '_' {
-            out.push_byte('\\')
-        }
+        if b == '\\' || b == '%' || b == '_' { out.push_byte('\\') }
         out.push_byte(b)
     }
     out.to_str() ?? ""
@@ -272,77 +256,82 @@ pub linear struct LarkDb {
     priv db: bsqlite.Database,
 }
 
-priv fn sql_err(e: bsqlite.Error, ctx: str) -> DbError {
-    let tag = std.text.show(e)
-    DbError.Sql { msg: "${ctx}: ${tag}" }
+priv fn sql_err(e: bsqlite.Error, ctx: str) -> DbError { DbError.Sql { msg: "${ctx}: ${std.text.show(e)}" } }
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
+priv fn resolve_ts(ts: Option<i64>) -> i64 needs { std.sys.Clock } { match ts { .Some(v) => v, .None => now_ms() } }
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+priv fn cap_limit(limit: u64, max: u64) -> u64 { if limit == 0u64 || limit > max { max } else { limit } }
+
+priv fn db_exec(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } { try { let _ = ldb.db.exec(sql)? } catch { e => fail sql_err(e, sql) } }
+priv fn db_exec_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { DbError } { try { ldb.db.exec_params(sql, params)? } catch { e => fail sql_err(e, sql) } }
+priv fn db_query_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } { try { ldb.db.query_params(sql, params)? } catch { e => fail sql_err(e, sql) } }
+priv fn db_returning(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } { try { ldb.db.returning(sql)? } catch { e => fail sql_err(e, sql) } }
+priv fn db_returning_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } { try { ldb.db.returning_params(sql, params)? } catch { e => fail sql_err(e, sql) } }
+
+priv fn query_one<T>(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal], map: (bsqlite.OutRow) -> T) -> Option<T> needs { std.sys.Fs } fails { DbError } {
+    let rs = db_query_params(mut ldb, sql, params)?
+    if rs.is_empty() { .None } else { .Some(map(rs.rows[0])) }
 }
 
-priv fn now_ms() -> i64 needs { std.sys.Clock } {
-    std.time.wall_ns() / 1_000_000i64
+priv fn query_all<T>(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal], map: (bsqlite.OutRow) -> T) -> Vec<T> needs { std.sys.Fs } fails { DbError } {
+    let rs = db_query_params(mut ldb, sql, params)?
+    let out: Vec<T> = Vec.with_capacity(rs.len())
+    for row in rs.rows { out.push(map(row)) }
+    out
 }
 
-priv fn db_exec(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.exec(sql)) {
-        .Ok(_) => (),
-        .Err(e) => fail sql_err(e, sql),
+priv fn query_i64(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { DbError } {
+    let rs = db_query_params(mut ldb, sql, params)?
+    if rs.is_empty() { 0i64 } else { col_i64(rs.rows[0], 0u64) }
+}
+
+priv fn db_delete_by_key(mut ldb: LarkDb, sql: str, key: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    let k = key.trim()
+    if k.is_empty() { return false }
+    db_exec_params(mut ldb, sql, [val_text(k)])? > 0i64
+}
+
+priv fn append_in_clause(mut sql: str, mut params: Vec<bsqlite.OwnedVal>, items: [str]) {
+    sql.push("(")
+    for i in 0..items.len {
+        if i > 0u64 { sql.push(", ") }
+        sql.push("?")
+        params.push(val_text(items[i]))
+    }
+    sql.push(")")
+}
+
+priv fn prune_media_table(
+    mut ldb: LarkDb,
+    table: str,
+    priority_order: str,
+    max_rows: u64,
+) needs { std.sys.Fs } fails { DbError }
+    requires max_rows > 0u64 {
+    let overflow = query_i64(mut ldb, "SELECT COUNT(*) FROM ${table}", [])? - max_rows.to_i64()
+    if overflow <= 0i64 { return }
+    let keys = query_all(
+        mut ldb,
+        "SELECT media_key FROM ${table} ORDER BY ${priority_order}, updated_at_ms ASC, media_key ASC LIMIT ?",
+        [val_int(overflow)],
+        { r => col_str(r, 0u64) },
+    )?
+    for k in keys {
+        let _ = db_exec_params(mut ldb, "DELETE FROM ${table} WHERE media_key = ?", [val_text(k)])?
     }
 }
 
-priv fn db_exec_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.exec_params(sql, params)) {
-        .Ok(n) => n,
-        .Err(e) => fail sql_err(e, sql),
-    }
-}
-
-priv fn db_query(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.query(sql)) {
-        .Ok(r) => r,
-        .Err(e) => fail sql_err(e, sql),
-    }
-}
-
-priv fn db_query_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.query_params(sql, params)) {
-        .Ok(r) => r,
-        .Err(e) => fail sql_err(e, sql),
-    }
-}
-
-priv fn db_returning(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.returning(sql)) {
-        .Ok(r) => r,
-        .Err(e) => fail sql_err(e, sql),
-    }
-}
-
-priv fn db_returning_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
-    match (try ldb.db.returning_params(sql, params)) {
-        .Ok(r) => r,
-        .Err(e) => fail sql_err(e, sql),
-    }
-}
-
-priv fn val_text(s: str) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
-}
-
-priv fn val_opt_text(s: Option<str>) -> bsqlite.OwnedVal {
-    match s {
-        .Some(v) => val_text(v),
-        .None => bsqlite.OwnedVal.Null,
-    }
-}
+priv fn val_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Text(std.bytes.of_str(s)) }
+priv fn val_opt_text(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(v) => val_text(v), .None => bsqlite.OwnedVal.Null } }
+priv fn val_int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+priv fn val_real(f: f64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Real(f) }
+priv fn val_bool(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(if b { 1i64 } else { 0i64 }) }
 
 priv fn col_str(row: bsqlite.OutRow, idx: u64) -> str {
     if idx >= row.vals.len() { return "" }
     match row.vals[idx] {
         .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
-        .Int(n) => {
-            let s: str = ""
-            std.text.push_i64(mut s, n)
-            s
-        }
+        .Int(n) => "${n}",
         .Real(f) => std.text.show(f),
         .Blob(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
         .Null => "",
@@ -350,9 +339,7 @@ priv fn col_str(row: bsqlite.OutRow, idx: u64) -> str {
 }
 
 priv fn col_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
-    if idx >= row.vals.len() { return .None }
-    if row.vals[idx] is .Null { return .None }
-    .Some(col_str(row, idx))
+    if idx >= row.vals.len() || row.vals[idx] is .Null { .None } else { .Some(col_str(row, idx)) }
 }
 
 priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
@@ -360,10 +347,7 @@ priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
     match row.vals[idx] {
         .Int(n) => n,
         .Real(f) => f.to_i64(),
-        .Text(b) => {
-            let s = std.text.from_utf8_slice(b.view_of()) ?? ""
-            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
-        }
+        .Text(b) => try { std.num.parse_i64(std.text.from_utf8_slice(b.view_of()) ?? "")? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
         _ => 0i64,
     }
 }
@@ -373,17 +357,12 @@ priv fn col_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
     match row.vals[idx] {
         .Real(f) => f,
         .Int(n) => n.to_f64(),
-        .Text(b) => {
-            let s = std.text.from_utf8_slice(b.view_of()) ?? ""
-            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
-        }
+        .Text(b) => try { std.num.parse_f64(std.text.from_utf8_slice(b.view_of()) ?? "")? } catch { std.Malformed { .. } => 0.0 },
         _ => 0.0,
     }
 }
 
-priv fn col_bool(row: bsqlite.OutRow, idx: u64) -> bool {
-    col_i64(row, idx) != 0i64
-}
+priv fn col_bool(row: bsqlite.OutRow, idx: u64) -> bool { col_i64(row, idx) != 0i64 }
 
 priv fn init_schema(mut ldb: LarkDb, is_file: bool) needs { std.sys.Fs } fails { DbError } {
     if is_file {
@@ -392,47 +371,32 @@ priv fn init_schema(mut ldb: LarkDb, is_file: bool) needs { std.sys.Fs } fails {
         db_exec(mut ldb, "PRAGMA busy_timeout = 5000")?
     }
     db_exec(mut ldb, "PRAGMA foreign_keys = ON")?
-    if SCHEMA_TABLES.len() == 0u64 {
-        fail DbError.Sql { msg: "empty schema table list" }
-    }
-    for stmt in SCHEMA_STATEMENTS {
-        db_exec(mut ldb, stmt)?
+    if SCHEMA_TABLES.len() == 0u64 { fail DbError.Sql { msg: "empty schema table list" } }
+    for stmt in SCHEMA_STATEMENTS { db_exec(mut ldb, stmt)? }
+}
+
+priv fn open_initialized(path: str, move raw: bsqlite.Database, is_file: bool) -> LarkDb needs { std.sys.Fs } fails { DbError } {
+    let ldb = LarkDb { path: path.clone(), db: move raw }
+    match (try init_schema(mut ldb, is_file)) {
+        .Ok(_) => ldb,
+        .Err(e) => {
+            LarkDb.close(move ldb)
+            fail e
+        }
     }
 }
 
 /// Opens (or creates) a file-backed Lark database with WAL mode, foreign keys,
 /// and station-first schema initialization.
 pub fn LarkDb.open(path: str) -> LarkDb needs { std.sys.Fs } fails { DbError } {
-    let raw = match (try bsqlite.Database.open_rw(path)) {
-        .Ok(d) => d,
-        .Err(e) => fail sql_err(e, "open_rw"),
-    }
-    let ldb = LarkDb { path: path.clone(), db: move raw }
-    let res = try init_schema(mut ldb, true)
-    match res {
-        .Ok(_) => ldb,
-        .Err(e) => {
-            LarkDb.close(move ldb)
-            fail e
-        }
-    }
+    let raw = try { bsqlite.Database.open_rw(path)? } catch { e => fail sql_err(e, "open_rw") }
+    open_initialized(path, move raw, true)?
 }
 
 /// Opens an in-memory Lark database with foreign keys and full schema initialized.
 pub fn LarkDb.open_memory() -> LarkDb needs { std.sys.Fs } fails { DbError } {
-    let raw = match (try bsqlite.Database.open_memory_rw()) {
-        .Ok(d) => d,
-        .Err(e) => fail sql_err(e, "open_memory_rw"),
-    }
-    let ldb = LarkDb { path: ":memory:", db: move raw }
-    let res = try init_schema(mut ldb, false)
-    match res {
-        .Ok(_) => ldb,
-        .Err(e) => {
-            LarkDb.close(move ldb)
-            fail e
-        }
-    }
+    let raw = try { bsqlite.Database.open_memory_rw()? } catch { e => fail sql_err(e, "open_memory_rw") }
+    open_initialized(":memory:", move raw, false)?
 }
 
 /// Closes the underlying database handle.
@@ -470,18 +434,10 @@ pub fn LarkDb.query_raw(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std
 /// Returns `(busy, log_pages, checkpointed_pages)` (or `(0, 0, 0)` for `:memory:`).
 pub fn LarkDb.checkpoint(mut ldb: LarkDb, truncate: bool = false) -> (i64, i64, i64)
     needs { std.sys.Fs } fails { DbError } {
-    if ldb.path.is_empty() || ldb.path == ":memory:" {
-        return (0i64, 0i64, 0i64)
-    }
-    let pragma = if truncate {
-        "PRAGMA wal_checkpoint(TRUNCATE)"
-    } else {
-        "PRAGMA wal_checkpoint(PASSIVE)"
-    }
+    if ldb.path.is_empty() || ldb.path == ":memory:" { return (0i64, 0i64, 0i64) }
+    let pragma = if truncate { "PRAGMA wal_checkpoint(TRUNCATE)" } else { "PRAGMA wal_checkpoint(PASSIVE)" }
     let rs = db_returning(mut ldb, pragma)?
-    if rs.rows.is_empty() {
-        return (0i64, 0i64, 0i64)
-    }
+    if rs.rows.is_empty() { return (0i64, 0i64, 0i64) }
     let row = rs.rows[0]
     (col_i64(row, 0u64), col_i64(row, 1u64), col_i64(row, 2u64))
 }

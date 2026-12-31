@@ -4,16 +4,12 @@ namespace lark_llm
 
 /// Built-in default primary model spec (fast interactive household companion).
 pub const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
-
 /// Built-in default fallback model spec (used automatically on stall/429/5xx failover).
 pub const DEFAULT_FALLBACK: str = "opencode-go/glm-5.3-fast"
-
 /// Built-in default deep/grounded model spec.
 pub const DEFAULT_DEEP: str = "opencode/gemini-4-neon#high"
 
-priv const MODEL_META_PRIMARY: str = "model:primary"
-priv const MODEL_META_FALLBACK: str = "model:fallback"
-priv const MODEL_META_DEEP: str = "model:deep"
+priv const MODEL_META_KEYS: [str; 3] = ["model:primary", "model:fallback", "model:deep"]
 
 /// Unified error type for `lark_llm` (wraps `blood-llm`, `llm_auth`, `web_lookup`, `calc`, and `lark_db`).
 @derive(std.Eq, std.Show)
@@ -38,10 +34,9 @@ pub fn map_auth_err(e: llm_auth.AuthError) -> LlmError {
     match e {
         .InvalidModelSpec { spec, msg } => LlmError.InvalidModelSpec { spec: spec.clone(), msg: msg.clone() },
         .MissingCredential { provider, msg } => LlmError.MissingCredential { provider: provider.clone(), msg: msg.clone() },
-        .RefreshFailed { provider, msg } => LlmError.AuthRefreshFailed { provider: provider.clone(), msg: msg.clone() },
+        .RefreshFailed { provider, msg } | .DeviceFlowFailed { provider, msg } => LlmError.AuthRefreshFailed { provider: provider.clone(), msg: msg.clone() },
         .Http { status, msg } => LlmError.Http { status, msg: msg.clone() },
         .Json { msg } => LlmError.Json { msg: msg.clone() },
-        .DeviceFlowFailed { provider, msg } => LlmError.AuthRefreshFailed { provider: provider.clone(), msg: msg.clone() },
         .Io { msg } => LlmError.Io { msg: msg.clone() },
     }
 }
@@ -64,24 +59,30 @@ pub fn map_llm_err(e: llm.LlmError) -> LlmError {
 pub fn map_web_err(e: web_lookup.WebError) -> LlmError {
     match e {
         .InvalidInput { msg } => LlmError.ToolInput { msg: msg.clone() },
-        .BlockedUrl { msg, .. } => LlmError.Web { msg: msg.clone() },
+        .BlockedUrl { msg, .. } | .Parse { msg } => LlmError.Web { msg: msg.clone() },
         .Http { status, msg } => LlmError.Http { status, msg: msg.clone() },
-        .Parse { msg } => LlmError.Web { msg: msg.clone() },
     }
 }
 
 /// Maps a `calc.CalcError` into `LlmError`.
-pub fn map_calc_err(e: calc.CalcError) -> LlmError {
-    LlmError.ToolInput { msg: e.message() }
-}
+pub fn map_calc_err(e: calc.CalcError) -> LlmError { LlmError.ToolInput { msg: e.message() } }
 
 /// Returns built-in household default model specs (`primary`, `fallback`, `deep`).
 pub fn default_model_specs() -> llm_auth.ModelSpecs {
-    llm_auth.ModelSpecs {
-        primary: DEFAULT_PRIMARY,
-        fallback: DEFAULT_FALLBACK,
-        deep: DEFAULT_DEEP,
-    }
+    llm_auth.ModelSpecs { primary: DEFAULT_PRIMARY, fallback: DEFAULT_FALLBACK, deep: DEFAULT_DEEP }
+}
+
+priv fn resolve_env_path(
+    env_key: str,
+    xdg_dir: Option<str>,
+    home: Option<str>,
+    xdg_rel: str,
+    home_rel: str,
+) -> Option<str> needs { std.sys.Env } {
+    if llm_auth.non_empty_env(env_key) is .Some(p) { return .Some(p) }
+    if xdg_dir is .Some(d) { return .Some(std.path.join(d, xdg_rel)) }
+    if home is .Some(h) { return .Some(std.path.join(h, home_rel)) }
+    .None
 }
 
 /// Builds Lark's `llm_auth.AuthStoreConfig` (`~/.config/lark/auth.json`, OpenCode DB fallback,
@@ -90,44 +91,10 @@ pub fn lark_auth_store_config() -> llm_auth.AuthStoreConfig needs { std.sys.Env 
     let xdg_data = llm_auth.non_empty_env("XDG_DATA_HOME")
     let xdg_cfg = llm_auth.non_empty_env("XDG_CONFIG_HOME")
     let home = llm_auth.non_empty_env("HOME")
-
-    let opencode_db_path: Option<str> = match llm_auth.non_empty_env("OPENCODE_DB_PATH") {
-        .Some(p) => .Some(p),
-        .None => match xdg_data {
-            .Some(d) => .Some(std.path.join(d, "opencode/opencode.db")),
-            .None => match home {
-                .Some(h) => .Some(std.path.join(h, ".local/share/opencode/opencode.db")),
-                .None => .None,
-            },
-        },
-    }
-
-    let auth_json_path: Option<str> = match llm_auth.non_empty_env("LARK_AUTH_JSON") {
-        .Some(p) => .Some(p),
-        .None => match xdg_data {
-            .Some(d) => .Some(std.path.join(d, "opencode/auth.json")),
-            .None => match home {
-                .Some(h) => .Some(std.path.join(h, ".local/share/opencode/auth.json")),
-                .None => .None,
-            },
-        },
-    }
-
-    let cache_path: Option<str> = match llm_auth.non_empty_env("LARK_AUTH_CACHE_PATH") {
-        .Some(p) => .Some(p),
-        .None => match xdg_cfg {
-            .Some(c) => .Some(std.path.join(c, "lark/auth-cache.json")),
-            .None => match home {
-                .Some(h) => .Some(std.path.join(h, ".config/lark/auth-cache.json")),
-                .None => .None,
-            },
-        },
-    }
-
     llm_auth.AuthStoreConfig {
-        opencode_db_path,
-        auth_json_path,
-        cache_path,
+        opencode_db_path: resolve_env_path("OPENCODE_DB_PATH", xdg_data, home, "opencode/opencode.db", ".local/share/opencode/opencode.db"),
+        auth_json_path: resolve_env_path("LARK_AUTH_JSON", xdg_data, home, "opencode/auth.json", ".local/share/opencode/auth.json"),
+        cache_path: resolve_env_path("LARK_AUTH_CACHE_PATH", xdg_cfg, home, "lark/auth-cache.json", ".config/lark/auth-cache.json"),
         client_name: "lark",
         user_agent: "Lark/0.41 (household companion)",
         default_session_id: "lark-household",
@@ -141,29 +108,18 @@ pub fn load_lark_auth_store() -> llm_auth.AuthStore needs { std.sys.Env, std.sys
     llm_auth.AuthStore.load_with_config(lark_auth_store_config())
 }
 
-priv fn db_err_to_llm(e: lark_db.DbError) -> LlmError {
-    LlmError.Db { msg: std.text.show(e) }
-}
+priv fn db_err_to_llm(e: lark_db.DbError) -> LlmError { LlmError.Db { msg: std.text.show(e) } }
 
 priv fn read_meta_trimmed(mut db: lark_db.LarkDb, key: str) -> Option<str> needs { std.sys.Fs } fails { LlmError } {
-    let raw = match (try db.get_meta(key)) {
-        .Ok(v) => v,
-        .Err(e) => fail db_err_to_llm(e),
+    if (db.get_meta(key) catch { e => fail db_err_to_llm(e) }) is .Some(s) {
+        let trimmed = s.trim()
+        if !trimmed.is_empty() { return .Some(trimmed) }
     }
-    match raw {
-        .Some(s) => {
-            let trimmed = s.trim()
-            if trimmed.is_empty() { .None } else { .Some(trimmed) }
-        }
-        .None => .None,
-    }
+    .None
 }
 
 priv fn parse_model_or_err(raw: str) -> llm_auth.ModelRef fails { LlmError } {
-    match (try llm_auth.parse_model_spec(raw)) {
-        .Ok(m) => m,
-        .Err(e) => fail map_auth_err(e),
-    }
+    llm_auth.parse_model_spec(raw) catch { e => fail map_auth_err(e) }
 }
 
 /// Loads effective model configuration by combining built-in defaults, `env_overrides`,
@@ -173,14 +129,11 @@ pub fn load_model_config(
     env_overrides: llm_auth.ModelPatch,
 ) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
     let ov = llm_auth.ModelOverrides {
-        primary: read_meta_trimmed(mut db, MODEL_META_PRIMARY)?,
-        fallback: read_meta_trimmed(mut db, MODEL_META_FALLBACK)?,
-        deep: read_meta_trimmed(mut db, MODEL_META_DEEP)?,
+        primary: read_meta_trimmed(mut db, MODEL_META_KEYS[0u64])?,
+        fallback: read_meta_trimmed(mut db, MODEL_META_KEYS[1u64])?,
+        deep: read_meta_trimmed(mut db, MODEL_META_KEYS[2u64])?,
     }
-    match (try llm_auth.resolve_model_config(default_model_specs(), env_overrides, ov)) {
-        .Ok(v) => v,
-        .Err(e) => fail map_auth_err(e),
-    }
+    llm_auth.resolve_model_config(default_model_specs(), env_overrides, ov) catch { e => fail map_auth_err(e) }
 }
 
 /// Validates and persists `patch` onto `db`'s `meta` table, returning the updated view
@@ -191,51 +144,20 @@ pub fn save_model_patch_with_defaults(
     patch: llm_auth.ModelPatch,
 ) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
     if patch.reset {
-        let _ = match (try db.delete_meta(MODEL_META_PRIMARY)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
-        }
-        let _ = match (try db.delete_meta(MODEL_META_FALLBACK)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
-        }
-        let _ = match (try db.delete_meta(MODEL_META_DEEP)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
+        for k in MODEL_META_KEYS {
+            let _ = db.delete_meta(k) catch { e => fail db_err_to_llm(e) }
         }
         return load_model_config(mut db, env_overrides)?
     }
-
-    let parsed_primary: Option<str> = match patch.primary {
-        .Some(v) => .Some(llm_auth.format_model_spec(parse_model_or_err(v)?)),
-        .None => .None,
-    }
-    let parsed_fallback: Option<str> = match patch.fallback {
-        .Some(v) => .Some(llm_auth.format_model_spec(parse_model_or_err(v)?)),
-        .None => .None,
-    }
-    let parsed_deep: Option<str> = match patch.deep {
-        .Some(v) => .Some(llm_auth.format_model_spec(parse_model_or_err(v)?)),
-        .None => .None,
-    }
-
-    if parsed_primary is .Some(v) {
-        match (try db.set_meta(MODEL_META_PRIMARY, v)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
+    let vals: [Option<str>; 3] = [patch.primary.clone(), patch.fallback.clone(), patch.deep.clone()]
+    let parsed: Vec<(str, str)> = []
+    for i in 0u64..3u64 {
+        if vals[i] is .Some(v) {
+            parsed.push((MODEL_META_KEYS[i], llm_auth.format_model_spec(parse_model_or_err(v)?)))
         }
     }
-    if parsed_fallback is .Some(v) {
-        match (try db.set_meta(MODEL_META_FALLBACK, v)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
-        }
-    }
-    if parsed_deep is .Some(v) {
-        match (try db.set_meta(MODEL_META_DEEP, v)) {
-            .Ok(_) => (),
-            .Err(e) => fail db_err_to_llm(e),
-        }
+    for (k, v) in parsed {
+        db.set_meta(k, v) catch { e => fail db_err_to_llm(e) }
     }
     load_model_config(mut db, env_overrides)?
 }

@@ -1,8 +1,6 @@
 /// Wire v2 framing helpers, handshake validation, and per-device envelope dispatch.
 namespace lark_edge
 
-// ---- Wire connection loop (runs inside scoped std.tasks worker) ------------
-
 priv fn write_all_nonblocking_bounded(
     fd: view std.os.Fd,
     bytes: [u8],
@@ -13,21 +11,12 @@ priv fn write_all_nonblocking_bounded(
     let pos: u64 = 0
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
     while pos < tx.len() {
-        let res = try std.sys.Net.send_from(fd, tx, pos)
-        match res {
-            .Ok(0) => {
-                if std.sys.Clock.now() >= deadline_ns {
-                    return false
-                }
+        match (try std.sys.Net.send_from(fd, tx, pos)) {
+            .Ok(0) | .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline_ns { return false }
                 std.sys.Clock.sleep(std.time.millis(1))
             }
             .Ok(n) => { pos += n }
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if std.sys.Clock.now() >= deadline_ns {
-                    return false
-                }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
             .Err(_) => return false
         }
     }
@@ -50,46 +39,22 @@ priv fn drain_outbound_into(
     reg: view Shared<Mutex<ServerRegistry>>,
     terminal_id: str,
     conn_id: u64,
-    tx_buffered: u64,
     mut tx_buf: std.bytes.Bytes,
 ) -> (bool, bool) {
     // Returns (still_alive, has_more_queued).
     Shared.with_mutex(reg) { mut r =>
-        if r.closed {
-            return (false, false)
-        }
-        let .Some(st) = r.terminals.remove(terminal_id) else {
-            return (false, false)
-        }
+        if r.closed { return (false, false) }
+        let .Some(st) = r.terminals.remove(terminal_id) else { return (false, false) }
         if st.conn_id != conn_id || st.closed {
             r.terminals.insert(terminal_id.clone(), move st)
             return (false, false)
         }
-
-        // Priority 1: drain all pending control packets in FIFO order.
-        if !st.ctrl_out.is_empty() {
-            let ctrls = std.mem.take(mut st.ctrl_out)
-            for pkt in ctrls {
-                tx_buf.push_bytes(pkt.view_of())
-            }
+        // Priority 1: control packets FIFO; Priority 2: batched PCM frames (up to 16).
+        for pkt in std.mem.take(mut st.ctrl_out) { tx_buf.push_bytes(pkt.view_of()) }
+        let pushed: u64 = 0
+        for pkt in move (std.mem.take(mut st.pcm_out)) {
+            if pushed < 16 { tx_buf.push_bytes(pkt.view_of()); pushed += 1 } else { st.pcm_out.push(move pkt) }
         }
-
-        // Priority 2: audio PCM always drains before display strips so speaker playback
-        // never stutters behind screen updates.
-        if !st.pcm_out.is_empty() {
-            let pcms = std.mem.take(mut st.pcm_out)
-            let batch_limit: u64 = 16
-            let pushed: u64 = 0
-            for pkt in move pcms {
-                if pushed < batch_limit {
-                    tx_buf.push_bytes(pkt.view_of())
-                    pushed += 1
-                } else {
-                    st.pcm_out.push(move pkt)
-                }
-            }
-        }
-
         let has_more = !st.ctrl_out.is_empty() || !st.pcm_out.is_empty()
         r.terminals.insert(terminal_id.clone(), move st)
         (true, has_more)
@@ -109,8 +74,7 @@ priv fn handle_handshake_envelope(
         send_reject_and_flush(fd, lark_proto.REJECT_BAD_HELLO, "expected hello")
         return .None
     }
-    let hello_res = try lark_proto.decode_hello(env.payload.view_of())
-    let .Ok(hello) = hello_res else {
+    let .Ok(hello) = (try lark_proto.decode_hello(env.payload.view_of())) else {
         send_reject_and_flush(fd, lark_proto.REJECT_BAD_HELLO, "invalid hello")
         return .None
     }
@@ -124,71 +88,26 @@ priv fn handle_handshake_envelope(
     }
 
     let (token_ok, replaced_conn_opt, info_opt): (bool, Option<u64>, Option<TerminalInfo>) = Shared.with_mutex(reg) { mut r =>
-        if r.closed {
+        if r.closed || !verify_device_token(hello.token, r.token) {
             return (false, Option<u64>.None, Option<TerminalInfo>.None)
         }
-        if !verify_device_token(hello.token, r.token) {
-            return (false, Option<u64>.None, Option<TerminalInfo>.None)
-        }
-        let reconnect_count: u64 = if r.known_ids.contains(hello.id) {
-            let prev = (try r.reconnects.get(hello.id)).ok() ?? 0
-            let next = prev + 1
+        let reconnects: u64 = if r.known_ids.contains(hello.id) {
+            let next = ((try r.reconnects.get(hello.id)).ok() ?? 0) + 1
             r.reconnects.insert(hello.id.clone(), next)
             next
         } else {
             let _ = r.known_ids.insert(hello.id.clone())
             0
         }
-
-        let old_cid: Option<u64> = .None
-        if r.terminals.remove(hello.id) is .Some(old_st) {
-            old_cid = .Some(old_st.conn_id)
-        }
-
-        let round = match hello.shape {
-            lark_proto.SHAPE_ROUND => hello.width == hello.height
-            lark_proto.SHAPE_RECT => false
-            _ => false
-        }
+        let old_cid: Option<u64> = match r.terminals.remove(hello.id) { .Some(old) => .Some(old.conn_id), .None => .None }
         let info = TerminalInfo {
-            id: hello.id.clone(),
-            board: hello.board.clone(),
-            firmware: hello.firmware.clone(),
-            width: hello.width,
-            height: hello.height,
-            round,
-            flags: hello.flags,
-            ip: "",
-            reconnects: reconnect_count,
+            id: hello.id.clone(), board: hello.board.clone(), firmware: hello.firmware.clone(),
+            width: hello.width, height: hello.height,
+            round: match hello.shape { lark_proto.SHAPE_ROUND => hello.width == hello.height, lark_proto.SHAPE_RECT => false, _ => false },
+            flags: hello.flags, reconnects,
             capabilities: capabilities_from_hello(hello.flags, hello.firmware),
         }
-        let state = TerminalState {
-            conn_id,
-            info: info.clone(),
-            closed: false,
-            replaced: false,
-            asleep: false,
-            rev: 0,
-            action_rev: 0,
-            has_action_rev: false,
-            active_ui_state: .None,
-            sent_rev: 0,
-            tx_seq: 0,
-            ctrl_out: [],
-            pcm_out: [],
-            rec_seq: 0,
-            active_capture: .None,
-            room_floor: 0.0,
-            room_floor_ready: false,
-            last_tap_speech_rms: 0.0,
-            active_stream_id: 0,
-            active_voice: lark_api.DEFAULT_VOICE,
-            await_ack_id: 0,
-            last_meter_ms: 0,
-            last_telemetry: .None,
-            last_sensors: .None,
-        }
-        r.terminals.insert(hello.id.clone(), move state)
+        r.terminals.insert(hello.id.clone(), TerminalState { conn_id, info: info.clone() })
         (true, old_cid, .Some(info))
     }
 
@@ -196,18 +115,11 @@ priv fn handle_handshake_envelope(
         send_reject_and_flush(fd, lark_proto.REJECT_BAD_TOKEN, "invalid token")
         return .None
     }
-
-    if replaced_conn_opt is .Some(old_cid) {
-        wake_conn(wakers, old_cid)
-    }
-
-    let welcome_payload = lark_proto.encode_welcome(lark_proto.WelcomeMsg {
-        proto_version: lark_proto.PROTO_VERSION,
-    })
-    if (try lark_proto.encode_envelope(lark_proto.MSG_WELCOME, 0, welcome_payload.view_of())) is .Ok(wire) {
+    if replaced_conn_opt is .Some(old_cid) { wake_conn(wakers, old_cid) }
+    let welcome = lark_proto.encode_welcome(lark_proto.WelcomeMsg { proto_version: lark_proto.PROTO_VERSION })
+    if (try lark_proto.encode_envelope(lark_proto.MSG_WELCOME, 0, welcome.view_of())) is .Ok(wire) {
         tx_buf.push_bytes(wire.view_of())
     }
-
     if info_opt is .Some(info) {
         let tid = info.id.clone()
         emit_event(events, .Connected { info: move info })
@@ -224,13 +136,120 @@ priv fn step_capture_with_silero(
 ) -> CaptureStep {
     Shared.with_mutex(silero) { mut eng_opt =>
         match eng_opt {
-            .Some(eng) => match (try cap.ingest_pcm_with_silero(pcm, now_ms, eng)) {
-                .Ok(s) => s
-                .Err(_) => cap.ingest_pcm_energy(pcm, now_ms)
-            }
+            .Some(eng) => (try cap.ingest_pcm_with_silero(pcm, now_ms, eng)).ok() ?? cap.ingest_pcm_energy(pcm, now_ms)
             .None => cap.ingest_pcm_energy(pcm, now_ms)
         }
     }
+}
+
+priv fn dispatch_capture_job(
+    jobs: view std.sync.Sink<CaptureJob>,
+    reg: view Shared<Mutex<ServerRegistry>>,
+    events: view std.sync.Sink<EdgeEvent>,
+    move job: CaptureJob,
+) {
+    match jobs.try_send(move job) {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => match move item {
+            .QuietProbe { terminal_id: tid, conn_id: cid, session: sess, probed_voiced_at_ms, .. } => {
+                let _ = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, tid, cid) { mut _r, mut st =>
+                    let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                    if move cap_opt is .Some(cap) {
+                        if cap.session == sess { cap.finish_quiet_probe(probed_voiced_at_ms) }
+                        st.active_capture = .Some(move cap)
+                    }
+                    .Some(())
+                }}
+            }
+            .FinalTranscribe { job: j } => {
+                emit_event(events, .NotCaught { terminal_id: j.terminal_id, had_speech: j.had_speech, follow_up: j.follow_up })
+            }
+        }
+    }
+}
+
+priv fn handle_rec_pcm(
+    terminal_id: str,
+    conn_id: u64,
+    m: lark_proto.RecPcmMsg,
+    now_ms: u64,
+    reg: view Shared<Mutex<ServerRegistry>>,
+    silero: view Shared<Mutex<Option<vad.SileroEngine>>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    events: view std.sync.Sink<EdgeEvent>,
+    jobs: view std.sync.Sink<CaptureJob>,
+) {
+    // Phase 1: check out `active_capture` + pooled PCM frame so Silero VAD runs unlocked.
+    let checked_out: Option<(CaptureSession, Option<audio_dsp.PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
+        let .Some(st) = r.terminals.remove(terminal_id) else { return .None }
+        let out: Option<(CaptureSession, Option<audio_dsp.PcmFrameLease>)> = if st.conn_id == conn_id {
+            let cap_opt = std.mem.replace(mut st.active_capture, .None)
+            match move cap_opt {
+                .Some(cap) if cap.session == m.session => {
+                    let lease_opt = (try r.pcm_pool.acquire_copy(m.pcm.view_of(), now_ms)).ok()
+                    .Some((move cap, move lease_opt))
+                }
+                .Some(cap) => { st.active_capture = .Some(move cap); .None }
+                .None => .None
+            }
+        } else { .None }
+        r.terminals.insert(terminal_id.clone(), move st)
+        move out
+    }
+    let .Some((cap, lease_opt)) = move checked_out else { return }
+
+    // Phase 2: run Silero VAD + energy gate with ZERO global `reg` lock held.
+    let step = match lease_opt {
+        .Some(lease) => {
+            let s = step_capture_with_silero(silero, mut cap, lease.data.view_of(), now_ms)
+            Shared.with_mutex(reg) { mut r =>
+                if lease.data.len() <= r.pcm_pool.frame_bytes * 4u64 { r.pcm_pool.release(move lease, now_ms) }
+                else { r.pcm_pool.discard(move lease) }
+            }
+            s
+        }
+        .None => step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms),
+    }
+
+    // Phase 3: briefly re-acquire `reg` to commit/probe or return `cap`.
+    let cap_box: Option<CaptureSession> = .Some(move cap)
+    let out_opt = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut r, mut st =>
+        let .Some(cap) = std.mem.replace(mut cap_box, .None) else { return .None }
+        if st.rec_seq != cap.session || st.active_capture.is_some() {
+            cap.close()
+            return .None
+        }
+        if step.decision.stops() {
+            let (ev_opt, job_opt) = finalize_capture_locked(
+                mut r, mut st, move cap, terminal_id, step.audio_ms, step.decision.discards(), true,
+            )
+            let cap_job: Option<CaptureJob> = match move job_opt { .Some(j) => .Some(.FinalTranscribe { job: move j }), .None => .None }
+            return .Some((true, move ev_opt, move cap_job))
+        }
+        let probe_job: Option<CaptureJob> = if step.should_check_smart_turn
+            && r.smart_turn_status.state == "ready" && cap.begin_quiet_probe() {
+            .Some(.QuietProbe {
+                terminal_id: terminal_id.clone(), conn_id, session: cap.session,
+                probed_voiced_at_ms: cap.last_voiced_at_ms(), pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
+            })
+        } else { .None }
+        let is_voiced = step.voiced || cap.is_voiced()
+        let meter_ev: Option<EdgeEvent> = if (cap.follow_up() && is_voiced && st.last_meter_ms == 0u64)
+            || now_ms >= st.last_meter_ms + 80u64 {
+            st.last_meter_ms = now_ms
+            .Some(.AudioLevel {
+                terminal_id: terminal_id.clone(), speaking: false,
+                bars: pcm16_audio_bars(m.pcm.view_of()), voiced: is_voiced,
+            })
+        } else { .None }
+        st.active_capture = .Some(move cap)
+        .Some((false, move meter_ev, move probe_job))
+    }}
+    if move (std.mem.replace(mut cap_box, .None)) is .Some(orphan) { orphan.close() }
+    let .Some((wake_needed, immediate_ev, job_opt)) = move out_opt else { return }
+    if wake_needed { wake_conn(wakers, conn_id) }
+    if move immediate_ev is .Some(ev) { emit_event(events, move ev) }
+    if move job_opt is .Some(job) { dispatch_capture_job(jobs, reg, events, move job) }
 }
 
 priv fn handle_device_envelope(
@@ -257,391 +276,105 @@ priv fn handle_device_envelope(
         lark_proto.MSG_TELEMETRY => {
             if (try lark_proto.decode_telemetry(env.payload.view_of())) is .Ok(m) {
                 let sleeping = (m.flags & lark_proto.TELEMETRY_FLAG_SLEEPING) != 0
-                let charging = (m.flags & lark_proto.TELEMETRY_FLAG_CHARGING) != 0
                 let telemetry = TerminalTelemetry {
-                    wifi_rssi: m.wifi_rssi,
-                    battery_pct: m.battery_pct,
-                    charging,
-                    sleeping,
-                    cpu_pct: m.cpu_pct,
-                    free_heap: m.free_heap,
-                    uptime_s: m.uptime_s,
+                    wifi_rssi: m.wifi_rssi, battery_pct: m.battery_pct,
+                    charging: (m.flags & lark_proto.TELEMETRY_FLAG_CHARGING) != 0, sleeping,
+                    cpu_pct: m.cpu_pct, free_heap: m.free_heap, uptime_s: m.uptime_s,
                 }
-                Shared.with_mutex(reg) { mut r =>
-                    if r.terminals.remove(terminal_id) is .Some(st) {
-                        if st.conn_id == conn_id {
-                            st.asleep = sleeping
-                            st.last_telemetry = .Some(telemetry)
-                        }
-                        r.terminals.insert(terminal_id.clone(), move st)
-                    }
-                }
+                let _ = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut _r, mut st =>
+                    st.asleep = sleeping; st.last_telemetry = .Some(telemetry); .Some(())
+                }}
                 emit_event(events, .Telemetry { terminal_id: terminal_id.clone(), telemetry })
             }
         }
         lark_proto.MSG_SENSORS => {
             if (try lark_proto.decode_sensors(env.payload.view_of())) is .Ok(m) {
                 let env_valid = (m.flags & lark_proto.SENSOR_FLAG_ENV_VALID) != 0
-                let temp_c: Option<f64> = if env_valid && m.temp_c_x100 != lark_proto.SENSOR_TEMP_ABSENT {
-                    .Some(m.temp_c_x100.to_f64() / 100.0)
-                } else {
-                    .None
-                }
-                let humidity_pct: Option<f64> = if env_valid && m.humidity_x100 != lark_proto.SENSOR_HUMIDITY_ABSENT {
-                    .Some(m.humidity_x100.to_f64() / 100.0)
-                } else {
-                    .None
-                }
-                let battery_mv: Option<u16> = if m.battery_mv > 0 {
-                    .Some(m.battery_mv)
-                } else {
-                    .None
-                }
                 let sensors = TerminalSensors {
-                    temp_c,
-                    humidity_pct,
-                    battery_mv,
-                    muted: (m.flags & lark_proto.SENSOR_FLAG_MUTED) != 0,
-                    env_valid,
+                    temp_c: if env_valid && m.temp_c_x100 != lark_proto.SENSOR_TEMP_ABSENT { .Some(m.temp_c_x100.to_f64() / 100.0) } else { .None },
+                    humidity_pct: if env_valid && m.humidity_x100 != lark_proto.SENSOR_HUMIDITY_ABSENT { .Some(m.humidity_x100.to_f64() / 100.0) } else { .None },
+                    battery_mv: if m.battery_mv > 0 { .Some(m.battery_mv) } else { .None },
+                    muted: (m.flags & lark_proto.SENSOR_FLAG_MUTED) != 0, env_valid,
                     imu_valid: (m.flags & lark_proto.SENSOR_FLAG_IMU_VALID) != 0,
                 }
-                Shared.with_mutex(reg) { mut r =>
-                    if r.terminals.remove(terminal_id) is .Some(st) {
-                        if st.conn_id == conn_id {
-                            st.last_sensors = .Some(sensors)
-                        }
-                        r.terminals.insert(terminal_id.clone(), move st)
-                    }
-                }
+                let _ = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut _r, mut st =>
+                    st.last_sensors = .Some(sensors); .Some(())
+                }}
                 emit_event(events, .Sensors { terminal_id: terminal_id.clone(), sensors })
             }
         }
         lark_proto.MSG_INPUT => {
             if (try lark_proto.decode_input(env.payload.view_of())) is .Ok(m) {
-                emit_event(events, .Input {
-                    terminal_id: terminal_id.clone(),
-                    kind: m.kind,
-                    id: m.id,
-                    value: m.value,
-                })
+                emit_event(events, .Input { terminal_id: terminal_id.clone(), kind: m.kind, id: m.id, value: m.value })
             }
         }
         lark_proto.MSG_TAP => {
             if (try lark_proto.decode_tap(env.payload.view_of())) is .Ok(tap) {
-                let hit_opt: Option<lark_ui.HitBox> = Shared.with_mutex(reg) { mut r =>
-                    let .Some(st) = r.terminals.remove(terminal_id) else {
-                        return .None
-                    }
-                    if st.conn_id != conn_id {
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        return .None
-                    }
-                    if st.has_action_rev && tap.rev_lo != st.action_rev {
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        return .None
-                    }
-                    let res: Option<lark_ui.HitBox> = match st.active_ui_state {
+                let hit_opt = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut _r, mut st =>
+                    if st.has_action_rev && tap.rev_lo != st.action_rev { return .None }
+                    match st.active_ui_state {
                         .Some(ui_st) => match lark_ui.hit_test_ui(ui_st, 0u64, true, tap.x, tap.y) {
                             .Some((_, h)) => .Some(h)
                             .None => .None
                         }
                         .None => .None
                     }
-                    r.terminals.insert(terminal_id.clone(), move st)
-                    res
-                }
+                }}
                 if hit_opt is .Some(hit) {
-                    if hit.action == "stop" {
-                        if (try registry_stop_audio(reg, wakers, cancels, events, terminal_id)) is .Err(e) {
-                            std.Log.warn("lark_edge: stop tap failed on '${terminal_id}': ${std.text.show(e)}")
-                        }
-                    } else if hit.action == "rec-cancel" {
-                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_CANCEL)) is .Err(e) {
-                            std.Log.warn("lark_edge: rec-cancel tap failed on '${terminal_id}': ${std.text.show(e)}")
-                        }
-                    } else if hit.action == "rec-send" {
-                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_STOP)) is .Err(e) {
-                            std.Log.warn("lark_edge: rec-send tap failed on '${terminal_id}': ${std.text.show(e)}")
-                        }
+                    let tap_res: Result<(), EdgeError> = match hit.action {
+                        "stop" => try registry_stop_audio(reg, wakers, cancels, events, terminal_id)
+                        "rec-cancel" => try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_CANCEL)
+                        "rec-send" => try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_STOP)
+                        _ => .Ok(())
+                    }
+                    if tap_res is .Err(e) {
+                        std.Log.warn("lark_edge: ${hit.action} tap failed on '${terminal_id}': ${std.text.show(e)}")
                     }
                     emit_event(events, .Tap {
-                        terminal_id: terminal_id.clone(),
-                        action: hit.action,
-                        arg: hit.arg,
-                        x: tap.x,
-                        y: tap.y,
+                        terminal_id: terminal_id.clone(), action: hit.action, arg: hit.arg, x: tap.x, y: tap.y,
                     })
                 }
             }
         }
         lark_proto.MSG_REC_PCM => {
             if (try lark_proto.decode_rec_pcm(env.payload.view_of())) is .Ok(m) {
-                // Phase 1: briefly lock `reg` to check out `active_capture` and a pooled PCM
-                // frame buffer so Silero VAD runs with ZERO global `ServerRegistry` lock held.
-                let checked_out: Option<(CaptureSession, Option<audio_dsp.PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
-                    let .Some(st) = r.terminals.remove(terminal_id) else {
-                        return .None
-                    }
-                    if st.conn_id != conn_id {
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        return .None
-                    }
-                    let cap_opt = std.mem.replace(mut st.active_capture, .None)
-                    let .Some(cap) = move cap_opt else {
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        return .None
-                    }
-                    if cap.session != m.session {
-                        st.active_capture = .Some(move cap)
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        return .None
-                    }
-                    let lease_opt: Option<audio_dsp.PcmFrameLease> = (try r.pcm_pool.acquire_copy(m.pcm.view_of(), now_ms)).ok()
-                    r.terminals.insert(terminal_id.clone(), move st)
-                    .Some((move cap, move lease_opt))
-                }
-                let .Some((cap, lease_opt)) = move checked_out else { return }
-
-                // Phase 2: run Silero VAD + energy gate with ZERO global `reg` lock held!
-                let step = match lease_opt {
-                    .Some(lease) => {
-                        let s = step_capture_with_silero(silero, mut cap, lease.data.view_of(), now_ms)
-                        Shared.with_mutex(reg) { mut r =>
-                            if lease.data.len() <= r.pcm_pool.frame_bytes * 4u64 {
-                                r.pcm_pool.release(move lease, now_ms)
-                            } else {
-                                r.pcm_pool.discard(move lease)
-                            }
-                        }
-                        s
-                    }
-                    .None => step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms),
-                }
-                let sp_at = cap.speech_at_ms()
-                let aud_ms = step.audio_ms
-                let is_follow_up = cap.follow_up()
-                let had_speech = cap.voiced_ms() >= 500
-
-                // Phase 3: briefly re-acquire `reg` to commit/probe or return `cap`.
-                let cap_box: Option<CaptureSession> = .Some(move cap)
-                let (wake_needed, immediate_ev, job_opt): (bool, Option<EdgeEvent>, Option<CaptureJob>) =
-                    Shared.with_mutex(reg) { mut r =>
-                        let .Some(cap) = std.mem.replace(mut cap_box, .None) else {
-                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        let has_stt_ready = r.stt_status.state == "ready"
-                        let has_smart_turn_ready = r.smart_turn_status.state == "ready"
-                        let .Some(st) = r.terminals.remove(terminal_id) else {
-                            cap.close()
-                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        if st.conn_id != conn_id || st.rec_seq != cap.session || st.active_capture.is_some() {
-                            // A newer capture or reconnect replaced this session while Silero ran.
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        if step.decision.stops() {
-                            stop_capture_on_terminal(mut st, cap)
-                            if step.decision.discards() {
-                                cap.close()
-                                r.terminals.insert(terminal_id.clone(), move st)
-                                return (
-                                    true,
-                                    .Some(.NotCaught {
-                                        terminal_id: terminal_id.clone(),
-                                        had_speech: false,
-                                        follow_up: is_follow_up,
-                                    }),
-                                    Option<CaptureJob>.None,
-                                )
-                            }
-                            if !has_stt_ready {
-                                cap.close()
-                                r.terminals.insert(terminal_id.clone(), move st)
-                                return (
-                                    true,
-                                    .Some(.NotCaught {
-                                        terminal_id: terminal_id.clone(),
-                                        had_speech,
-                                        follow_up: is_follow_up,
-                                    }),
-                                    Option<CaptureJob>.None,
-                                )
-                            }
-                            r.next_turn_seq += 1
-                            let turn_seq = r.next_turn_seq
-                            let snap_pcm = snapshot_capture_pcm(cap)
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (
-                                true,
-                                Option<EdgeEvent>.None,
-                                .Some(make_final_transcribe_job(terminal_id, move snap_pcm, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
-                            )
-                        }
-
-                        let probe_job: Option<CaptureJob> = if step.should_check_smart_turn && has_smart_turn_ready && cap.begin_quiet_probe() {
-                            .Some(.QuietProbe {
-                                terminal_id: terminal_id.clone(),
-                                conn_id,
-                                session: cap.session,
-                                probed_voiced_at_ms: cap.last_voiced_at_ms(),
-                                pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
-                            })
-                        } else {
-                            .None
-                        }
-                        let is_voiced = step.voiced || cap.is_voiced()
-                        let meter_ev: Option<EdgeEvent> = if (is_follow_up && is_voiced && st.last_meter_ms == 0u64) || now_ms >= st.last_meter_ms + 80u64 {
-                            st.last_meter_ms = now_ms
-                            .Some(.AudioLevel {
-                                terminal_id: terminal_id.clone(),
-                                speaking: false,
-                                bars: pcm16_audio_bars(m.pcm.view_of()),
-                                voiced: is_voiced,
-                            })
-                        } else {
-                            .None
-                        }
-                        st.active_capture = .Some(move cap)
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        (false, move meter_ev, move probe_job)
-                    }
-
-                if wake_needed {
-                    wake_conn(wakers, conn_id)
-                }
-                if move immediate_ev is .Some(ev) {
-                    emit_event(events, move ev)
-                }
-                if move job_opt is .Some(job) {
-                    match jobs.try_send(move job) {
-                        .Ok(()) => {}
-                        .Err(.Full { item }) | .Err(.Closed { item }) => {
-                            match move item {
-                                .QuietProbe { terminal_id: tid, conn_id: cid, session: sess, probed_voiced_at_ms, .. } => {
-                                    Shared.with_mutex(reg) { mut r =>
-                                        if r.terminals.remove(tid) is .Some(st) {
-                                            if st.conn_id == cid {
-                                                let cap_opt = std.mem.replace(mut st.active_capture, .None)
-                                                if move cap_opt is .Some(cap) {
-                                                    if cap.session == sess {
-                                                        cap.finish_quiet_probe(probed_voiced_at_ms)
-                                                    }
-                                                    st.active_capture = .Some(move cap)
-                                                }
-                                            }
-                                            r.terminals.insert(tid.clone(), move st)
-                                        }
-                                    }
-                                }
-                                .FinalTranscribe { terminal_id: tid, had_speech, follow_up, .. } => {
-                                    emit_event(events, .NotCaught { terminal_id: tid, had_speech, follow_up })
-                                }
-                            }
-                        }
-                    }
-                }
+                handle_rec_pcm(terminal_id, conn_id, m, now_ms, reg, silero, wakers, events, jobs)
             }
         }
         lark_proto.MSG_REC_END => {
             if (try lark_proto.decode_rec_end(env.payload.view_of())) is .Ok(m) {
-                let (immediate_ev, job_opt): (Option<EdgeEvent>, Option<CaptureJob>) =
-                    Shared.with_mutex(reg) { mut r =>
-                        let has_stt_ready = r.stt_status.state == "ready"
-                        let .Some(st) = r.terminals.remove(terminal_id) else {
-                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        if st.conn_id != conn_id {
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        let cap_opt = std.mem.replace(mut st.active_capture, .None)
-                        let .Some(cap) = move cap_opt else {
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        if cap.session != m.session {
-                            st.active_capture = .Some(move cap)
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
+                let res_opt = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut r, mut st =>
+                    let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                    let .Some(cap) = move cap_opt else { return .None }
+                    if cap.session != m.session { st.active_capture = .Some(move cap); return .None }
+                    if m.cancelled {
                         save_capture_stats(mut st, cap)
-                        let aud_ms = cap.audio_ms()
-                        if m.cancelled {
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        let sp_at = cap.speech_at_ms()
-                        let is_follow_up = cap.follow_up()
-                        let had_speech = cap.voiced_ms() >= 500
-                        let snap_pcm = snapshot_capture_pcm(cap)
-                        if snap_pcm.is_empty() || !has_stt_ready {
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (
-                                .Some(.NotCaught {
-                                    terminal_id: terminal_id.clone(),
-                                    had_speech,
-                                    follow_up: is_follow_up,
-                                }),
-                                Option<CaptureJob>.None,
-                            )
-                        }
-                        r.next_turn_seq += 1
-                        let turn_seq = r.next_turn_seq
                         cap.close()
-                        r.terminals.insert(terminal_id.clone(), move st)
-                        (
-                            Option<EdgeEvent>.None,
-                            .Some(make_final_transcribe_job(terminal_id, move snap_pcm, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
-                        )
+                        return .None
                     }
-                emit_event(events, .RecEnd {
-                    terminal_id: terminal_id.clone(),
-                    session: m.session,
-                    cancelled: m.cancelled,
-                })
-                if move immediate_ev is .Some(ev) {
-                    emit_event(events, move ev)
-                }
-                if move job_opt is .Some(job) {
-                    match jobs.try_send(move job) {
-                        .Ok(()) => {}
-                        .Err(.Full { item }) | .Err(.Closed { item }) => {
-                            if move item is .FinalTranscribe { terminal_id: tid, had_speech, follow_up, .. } {
-                                emit_event(events, .NotCaught { terminal_id: tid, had_speech, follow_up })
-                            }
-                        }
-                    }
+                    let aud_ms = cap.audio_ms()
+                    .Some(finalize_capture_locked(mut r, mut st, move cap, terminal_id, aud_ms, false, false))
+                }}
+                emit_event(events, .RecEnd { terminal_id: terminal_id.clone(), session: m.session, cancelled: m.cancelled })
+                if move res_opt is .Some((ev_opt, job_opt)) {
+                    if move ev_opt is .Some(ev) { emit_event(events, move ev) }
+                    if move job_opt is .Some(j) { dispatch_capture_job(jobs, reg, events, .FinalTranscribe { job: move j }) }
                 }
             }
         }
         lark_proto.MSG_TTS_ACK => {
             if (try lark_proto.decode_tts_ack(env.payload.view_of())) is .Ok(ack) {
-                if ack.aborted {
-                    cancel_playback_for(cancels, terminal_id)
-                }
-                Shared.with_mutex(reg) { mut r =>
-                    if r.terminals.remove(terminal_id) is .Some(st) {
-                        if st.conn_id == conn_id {
-                            if st.await_ack_id == ack.audio_id {
-                                st.await_ack_id = 0
-                            }
-                            if ack.aborted && st.active_stream_id == ack.audio_id {
-                                st.active_stream_id = 0
-                                st.pcm_out.clear()
-                            }
-                        }
-                        r.terminals.insert(terminal_id.clone(), move st)
+                if ack.aborted { cancel_playback_for(cancels, terminal_id) }
+                let _ = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut _r, mut st =>
+                    if st.await_ack_id == ack.audio_id { st.await_ack_id = 0 }
+                    if ack.aborted && st.active_stream_id == ack.audio_id {
+                        st.active_stream_id = 0
+                        st.pcm_out.clear()
                     }
-                }
+                    .Some(())
+                }}
                 emit_event(events, .PlaybackDone {
-                    terminal_id: terminal_id.clone(),
-                    stream_id: ack.audio_id,
-                    aborted: ack.aborted,
+                    terminal_id: terminal_id.clone(), stream_id: ack.audio_id, aborted: ack.aborted,
                 })
             }
         }
@@ -658,42 +391,12 @@ priv fn unregister_connection(
     reason: str,
 ) {
     let emit_disc = Shared.with_mutex(reg) { mut r =>
-        let .Some(st) = r.terminals.remove(terminal_id) else {
-            return false
-        }
-        if st.conn_id != conn_id {
-            // A newer connection already replaced us; put it back untouched.
-            r.terminals.insert(terminal_id.clone(), move st)
-            return false
-        }
+        let .Some(st) = r.terminals.remove(terminal_id) else { return false }
+        if st.conn_id != conn_id { r.terminals.insert(terminal_id.clone(), move st); return false }
         !st.replaced
     }
     if emit_disc {
         cancel_playback_for(cancels, terminal_id)
-        emit_event(events, .Disconnected {
-            terminal_id: terminal_id.clone(),
-            reason: reason.clone(),
-        })
+        emit_event(events, .Disconnected { terminal_id: terminal_id.clone(), reason: reason.clone() })
     }
-}
-
-/// Removes `terminal_id` from the live registry and wakes its connection task to close its socket.
-fn registry_disconnect_terminal(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    cancels: view Shared<Mutex<PlaybackCancelTable>>,
-    terminal_id: str,
-) -> bool {
-    let cid_opt: Option<u64> = Shared.with_mutex(reg) { mut r =>
-        match r.terminals.remove(terminal_id) {
-            .Some(st) => .Some(st.conn_id),
-            .None => .None,
-        }
-    }
-    if cid_opt is .Some(cid) {
-        cancel_playback_for(cancels, terminal_id)
-        wake_conn(wakers, cid)
-        return true
-    }
-    false
 }

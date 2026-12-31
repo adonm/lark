@@ -1,8 +1,6 @@
 /// Provider-specific tool JSON schema emitters (OpenAI, Anthropic, Gemini).
 namespace lark_llm
 
-// ---- Tool JSON Schema emitters (OpenAI, Anthropic, Gemini) ------------------
-
 priv struct ToolSchemaSpec {
     name: str,
     description: str,
@@ -70,12 +68,7 @@ pub fn lark_tool_schemas() -> Vec<llm.ToolSchema> {
             name: spec.name.clone(),
             description: spec.description.clone(),
             parameters_json: spec.params_json.clone(),
-            parallel_safe: spec.name == "lark_web"
-                || spec.name == "lark_calc"
-                || spec.name == "lark_media"
-                || spec.name == "lark_audio"
-                || spec.name == "lark_display"
-                || spec.name == "lark_led",
+            parallel_safe: is_parallel_safe_tool(spec.name, ""),
         })
     }
     out

@@ -3,42 +3,26 @@ namespace lark_edge
 
 // ---- Protocol, audio, and local speech constants ---------------------------
 
-/// Default TCP port for ESP32-S3 Lark terminal connections (wire protocol v2).
 pub const DEFAULT_DEVICE_PORT: u16 = lark_proto.DEFAULT_DEVICE_PORT
-
-/// Maximum lead time (ms) that server-paced TTS audio may run ahead of playback.
-/// Firmware holds a 12 s PSRAM ring buffer (`media.c`), so 5 s absorbs Wi-Fi fades
-/// on weak-RSSI rooms without underruns while `TTS_OP_STOP` still aborts instantly.
+/// Maximum lead time (ms) server-paced TTS audio may run ahead of playback (5 s inside 12 s ring).
 pub const TTS_MAX_LEAD_MS: u64 = 5000u64
-
 /// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
 pub const TTS_BUFFER_MS: u64 = 12000u64
-
-/// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS),
-/// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
+/// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS).
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
-
-/// Default pure-Blood STT model identifier (`blood-stt` Cohere Transcribe 2.0 Nano Q4).
 pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
-
-/// Default pure-Blood STT language code.
 pub const DEFAULT_STT_LANG: str = "en"
+pub const AUDIO_BAR_COUNT: u64 = 12u64
 
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
     for cp in text.chars() {
-        if (cp >= '0' && cp <= '9')
-            || (cp >= 'A' && cp <= 'Z')
-            || (cp >= 'a' && cp <= 'z')
-            || cp >= 128u32 {
+        if (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp >= 128u32 {
             return true
         }
     }
     false
 }
-
-/// Number of geometric equalizer bars rendered during live Listening & Speaking feedback.
-pub const AUDIO_BAR_COUNT: u64 = 12u64
 
 // ---- Errors ----------------------------------------------------------------
 
@@ -60,7 +44,6 @@ pub enum EdgeError {
     InvalidConfig { msg: str }
 }
 
-/// Returns a human-readable diagnostic summary for an `EdgeError`.
 pub fn EdgeError.message(err: EdgeError) -> str {
     match err {
         .Io { msg } => "io: $msg"
@@ -95,17 +78,11 @@ pub struct TerminalCapabilities {
     pub native_ui: bool = false
 }
 
-/// Returns `true` when firmware advertises `local_anim` and semver is `>= 0.32.0`
-/// (native on-device `lark_ui` rendering over `MSG_UI_STATE`).
+/// Returns `true` when firmware advertises `local_anim` and semver is `>= 0.32.0`.
 pub fn firmware_supports_native_ui(fw: str, local_anim: bool) -> bool {
     if !local_anim { return false }
     let s = fw.trim()
-    let trimmed = if s.starts_with("v") || s.starts_with("V") {
-        let v: view str = s[1u64..s.len()]
-        v.to_owned()
-    } else {
-        s
-    }
+    let trimmed = if s.starts_with("v") || s.starts_with("V") { s[1u64..s.len()].clone() } else { s }
     let parts = trimmed.split(".")
     if parts.len() < 2u64 { return false }
     let maj = (try std.num.parse_u64(parts[0u64])).ok() ?? 0u64
@@ -175,15 +152,8 @@ pub struct TerminalSensors {
 
 /// LED animation mode for `MSG_LED`.
 @derive(Copy, Eq, Show, std.Json)
-pub enum LedMode {
-    Off
-    On
-    BlinkSlow
-    BlinkFast
-    Pulse
-}
+pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
 
-/// Maps `LedMode` to the `lark_proto.LED_MODE_*` wire constant.
 pub fn LedMode.code(mode: LedMode) -> u8 {
     match mode {
         .Off => lark_proto.LED_MODE_OFF
@@ -206,16 +176,8 @@ pub struct LedCommand {
 
 /// Built-in hardware chime kind for `MSG_CHIME` and procedural chime synthesis.
 @derive(Copy, Eq, Show, std.Json)
-pub enum ChimeKind {
-    Tap
-    Think
-    Cancel
-    Intercom
-    Celebrate
-    Ring
-}
+pub enum ChimeKind { Tap, Think, Cancel, Intercom, Celebrate, Ring }
 
-/// Maps `ChimeKind` to the `lark_proto.CHIME_*` wire constant.
 pub fn ChimeKind.code(kind: ChimeKind) -> u8 {
     match kind {
         .Tap => lark_proto.CHIME_TAP
@@ -252,25 +214,11 @@ pub struct EdgeConfig {
 
 // ---- High-level screen descriptor & renderer -------------------------------
 
-/// Station operational state shown on the Home instrument face.
 @derive(Copy, Eq, Show)
-pub enum HomeStatus {
-    Idle
-    Recording
-    Thinking
-    Speaking
-    Sleeping
-}
+pub enum HomeStatus { Idle, Recording, Thinking, Speaking, Sleeping }
 
-/// Accent palette selector for structured `CustomCard` readouts.
 @derive(Copy, Eq, Show)
-pub enum CardAccent {
-    Mint
-    Peach
-    Sky
-    Warn
-    Danger
-}
+pub enum CardAccent { Mint, Peach, Sky, Warn, Danger }
 
 /// Parameters for `CustomCard` readouts and non-takeover `HomeState.banner`.
 pub struct CustomCardParams {
@@ -345,6 +293,10 @@ priv fn card_accent_str(a: CardAccent) -> str {
     }
 }
 
+priv fn opt_progress(p: Option<u8>) -> i32 {
+    match p { .Some(v) => v.to_i32(), .None => -1i32 }
+}
+
 priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
     let trimmed = invite.trim()
     if trimmed.is_empty() { return (0u16, "") }
@@ -360,9 +312,7 @@ priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
         let nib: u8 = 0u8
         for k in 0u32..4u32 {
             let idx = bit_i + k
-            if idx < total_bits && m.modules[idx.to_u64()] {
-                nib = nib | (1u8 << (3u32 - k).to_u8())
-            }
+            if idx < total_bits && m.modules[idx.to_u64()] { nib = nib | (1u8 << (3u32 - k).to_u8()) }
         }
         out.push_byte(hex_digits.byte(nib.to_u64()))
         bit_i += 4u32
@@ -374,7 +324,7 @@ priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
 pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState {
     match screen {
         .Home { state } => {
-            let status_str = match state.status {
+            let status = match state.status {
                 .Idle | .Sleeping => "idle"
                 .Recording => "recording"
                 .Thinking => "thinking"
@@ -386,147 +336,78 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
                 _ => lark_proto.VU_MODE_OFF
             }
             let cap = state.caption.trim()
-            let tw = lark_ui.measure_text(cap, 2u32).to_u16()
-            let speed = compute_ticker_speed_px_s(cap, tw)
-            let (has_banner, b_title, b_head, b_body, b_acc, b_prog) = match state.banner {
-                .Some(b) => (
-                    true,
-                    b.title.clone(),
-                    b.heading.clone(),
-                    b.body.clone(),
-                    card_accent_str(b.accent),
-                    match b.progress { .Some(p) => p.to_i32(), .None => -1i32 },
-                )
-                .None => (false, "", "", "", "orange", -1i32)
-            }
             let clean_wx = state.weather_text.trim()
-            lark_ui.UiState {
-                screen: "home",
-                rev,
-                status: status_str,
+            let ui = lark_ui.UiState {
+                screen: "home", rev, status,
                 station_name: state.station_name.clone(),
-                unix_ms: state.unix_ms,
-                tz_offset_secs: state.tz_offset_secs,
-                weather_text: clean_wx.clone(),
-                weather_icon: lark_ui.weather_icon_for_summary(clean_wx),
-                timer_label: state.timer_label.clone(),
-                timer_end_ms: state.timer_end_ms,
-                status_label: state.status_label.clone(),
-                caption: cap,
-                ticker_speed_px_s: speed,
-                ticker_hold_ms: 200u16,
-                ticker_elapsed_ms: 0u64,
-                vu_mode,
-                subtle_listen: state.subtle_listen,
-                show_intercom: state.show_intercom,
-                auto_listen: state.auto_listen,
-                title: b_title,
-                heading: b_head,
-                body: b_body,
-                accent: b_acc,
-                progress: b_prog,
-                has_banner,
-                battery_pct: state.battery_pct,
-                charging: state.charging,
+                unix_ms: state.unix_ms, tz_offset_secs: state.tz_offset_secs,
+                weather_text: clean_wx.clone(), weather_icon: lark_ui.weather_icon_for_summary(clean_wx),
+                timer_label: state.timer_label.clone(), timer_end_ms: state.timer_end_ms,
+                status_label: state.status_label.clone(), caption: cap.clone(),
+                ticker_speed_px_s: compute_ticker_speed_px_s(cap, lark_ui.measure_text(cap, 2u32).to_u16()),
+                ticker_hold_ms: 200u16, ticker_elapsed_ms: 0u64, vu_mode,
+                subtle_listen: state.subtle_listen, show_intercom: state.show_intercom,
+                auto_listen: state.auto_listen, accent: "orange", progress: -1i32,
+                has_banner: false, battery_pct: state.battery_pct, charging: state.charging,
             }
+            if state.banner is .Some(b) {
+                ui.has_banner = true
+                ui.title = b.title.clone()
+                ui.heading = b.heading.clone()
+                ui.body = b.body.clone()
+                ui.accent = card_accent_str(b.accent)
+                ui.progress = opt_progress(b.progress)
+            }
+            ui
         }
         .TimerAlert { label, remaining, ringing } => lark_ui.UiState {
-            screen: "timer_alert",
-            rev,
-            timer_label: label.clone(),
-            heading: remaining.clone(),
-            ringing,
+            screen: "timer_alert", rev, timer_label: label.clone(), heading: remaining.clone(), ringing,
         }
         .Menu { title, items, page, active_id } => lark_ui.UiState {
-            screen: "menu",
-            rev,
-            title: title.clone(),
-            page,
-            active_id: active_id.clone(),
+            screen: "menu", rev, title: title.clone(), page, active_id: active_id.clone(),
             items: to_ui_items(items.view_of()),
         }
         .List { title, items, empty_text, page } => lark_ui.UiState {
-            screen: "list",
-            rev,
-            title: title.clone(),
-            empty_text: empty_text.clone(),
-            page,
+            screen: "list", rev, title: title.clone(), empty_text: empty_text.clone(), page,
             items: to_ui_items(items.view_of()),
         }
         .Detail { title, body, page } => lark_ui.UiState {
-            screen: "card",
-            rev,
-            title: title.clone(),
-            body: body.clone(),
-            page,
+            screen: "card", rev, title: title.clone(), body: body.clone(), page,
         }
-        .Volume { level } => lark_ui.UiState {
-            screen: "volume",
-            rev,
-            volume: level,
-        }
+        .Volume { level } => lark_ui.UiState { screen: "volume", rev, volume: level }
         .Listening { title, subtitle, playing, progress, volume } => lark_ui.UiState {
-            screen: "listening",
-            rev,
+            screen: "listening", rev,
             status: if playing { "playing" } else { "paused" },
             title: if playing { "NOW PLAYING" } else { "PAUSED" },
-            heading: title.clone(),
-            body: subtitle.clone(),
-            accent: if playing { "mint" } else { "warn" },
-            progress,
-            volume,
+            heading: title.clone(), body: subtitle.clone(),
+            accent: if playing { "mint" } else { "warn" }, progress, volume,
         }
         .Pair { label, invite } => {
             let (qr_size, qr_bits_hex) = pack_qr_bits_hex(invite)
-            lark_ui.UiState {
-                screen: "pair",
-                rev,
-                title: label.clone(),
-                qr_size,
-                qr_bits_hex,
-            }
+            lark_ui.UiState { screen: "pair", rev, title: label.clone(), qr_size, qr_bits_hex }
         }
         .Stats { stats, page } => {
             let ui_stats: Vec<lark_ui.UiStatRow> = Vec.with_capacity(stats.len())
-            for s in stats {
-                ui_stats.push(lark_ui.UiStatRow {
-                    label: s.label.clone(),
-                    value: s.value.clone(),
-                })
-            }
-            lark_ui.UiState {
-                screen: "stats",
-                rev,
-                page,
-                stats: move ui_stats,
-            }
+            for s in stats { ui_stats.push(lark_ui.UiStatRow { label: s.label.clone(), value: s.value.clone() }) }
+            lark_ui.UiState { screen: "stats", rev, page, stats: move ui_stats }
         }
         .CustomCard { params } => lark_ui.UiState {
-            screen: "card",
-            rev,
-            station_name: params.station_name.clone(),
-            title: params.title.clone(),
-            heading: params.heading.clone(),
-            body: params.body.clone(),
-            accent: card_accent_str(params.accent),
-            progress: match params.progress { .Some(p) => p.to_i32(), .None => -1i32 },
+            screen: "card", rev, station_name: params.station_name.clone(),
+            title: params.title.clone(), heading: params.heading.clone(), body: params.body.clone(),
+            accent: card_accent_str(params.accent), progress: opt_progress(params.progress),
         }
     }
 }
 
 priv fn to_ui_items(items: [ListItem]) -> Vec<lark_ui.UiItem> {
-    let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
+    let out: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
     for it in items {
-        ui_items.push(lark_ui.UiItem {
-            id: it.id.clone(),
-            label: it.label.clone(),
-            detail: it.detail.clone(),
-            action: it.action.clone(),
-            arg: it.arg.clone(),
-            tag: it.tag.clone(),
+        out.push(lark_ui.UiItem {
+            id: it.id.clone(), label: it.label.clone(), detail: it.detail.clone(),
+            action: it.action.clone(), arg: it.arg.clone(), tag: it.tag.clone(),
         })
     }
-    ui_items
+    out
 }
 
 // ---- Events emitted by the edge to lark_core -------------------------------

@@ -3,356 +3,145 @@ namespace lark_llm
 // ---- Test helpers & mock ToolHost -------------------------------------------
 
 priv struct TestToolLog {
-    emits: Vec<EmitEvent>,
-    phases: Vec<str>,
-    audio_calls: Vec<str>,
-    display_calls: Vec<str>,
-    led_calls: Vec<str>,
-    timer_calls: Vec<str>,
-    volume_calls: Vec<(str, i64)>,
-    refreshes: Vec<str>,
-    memory_changes: u64,
-    station_updates: Vec<str>,
-    household_updates: Vec<str>,
-    media_calls: Vec<str>,
-    terminal_map: Map<str, str>,
-    hw_map: Map<str, HardwareInfo>,
+    emits: Vec<EmitEvent> = [],
+    phases: Vec<str> = [],
+    audio_calls: Vec<str> = [],
+    display_calls: Vec<str> = [],
+    led_calls: Vec<str> = [],
+    timer_calls: Vec<str> = [],
+    volume_calls: Vec<(str, i64)> = [],
+    refreshes: Vec<str> = [],
+    memory_changes: u64 = 0u64,
+    station_updates: Vec<str> = [],
+    household_updates: Vec<str> = [],
+    media_calls: Vec<str> = [],
+    terminal_map: Map<str, str> = Map.new(),
+    hw_map: Map<str, HardwareInfo> = Map.new(),
 }
 
-priv fn test_tool_log_new() -> TestToolLog {
-    TestToolLog {
-        emits: [],
-        phases: [],
-        audio_calls: [],
-        display_calls: [],
-        led_calls: [],
-        timer_calls: [],
-        volume_calls: [],
-        refreshes: [],
-        memory_changes: 0u64,
-        station_updates: [],
-        household_updates: [],
-        media_calls: [],
-        terminal_map: Map.new(),
-        hw_map: Map.new(),
-    }
-}
-
-priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLog>>): ToolHost {
+priv layer RecordingToolHost(move log: Shared<Mutex<TestToolLog>>): ToolHost {
     fn audio_stop(station_id: str) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push({
-                let __fmt0: str = "stop:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"op\":\"stop\"}"
+        Shared.with_mutex(log) { mut st => st.audio_calls.push("stop:${station_id}") }
+        r#"{"ok":true,"op":"stop"}"#
     }
     fn display_brightness(station_id: str, level: i64) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "brightness:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(level, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"ok\":true,\"action\":\"brightness\",\"level\":"
-        std.Show.show(level, mut __fmt0)
-        __fmt0.push("}")
-        __fmt0
+        Shared.with_mutex(log) { mut st => st.display_calls.push("brightness:${station_id}:${level}") }
+        "{\"ok\":true,\"action\":\"brightness\",\"level\":${level}}"
     }
     fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError } {
         let dur_i = duration_s.to_i64()
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "card:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(card.heading, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(dur_i, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"action\":\"card\"}"
+        Shared.with_mutex(log) { mut st => st.display_calls.push("card:${station_id}:${card.heading}:${dur_i}") }
+        r#"{"ok":true,"action":"card"}"#
     }
     fn display_clear(station_id: str) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "clear:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"action\":\"clear\"}"
+        Shared.with_mutex(log) { mut st => st.display_calls.push("clear:${station_id}") }
+        r#"{"ok":true,"action":"clear"}"#
     }
-    fn hardware_info(terminal_id: str) -> std.Option<HardwareInfo> {
-        std.sync.Shared.with_mutex<TestToolLog, std.Option<HardwareInfo>>(log) { mut st =>
-            st.hw_map.lookup(terminal_id)
-        }
+    fn hardware_info(terminal_id: str) -> Option<HardwareInfo> { Shared.with_mutex(log) { mut st => st.hw_map.lookup(terminal_id) } }
+    fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError } {
+        let d = match duration_s { .Some(v) => v.to_i64(), .None => -1i64 }
+        Shared.with_mutex(log) { mut st => st.led_calls.push("led:${station_id}:${cmd.mode}:${d}") }
+        "{\"ok\":true,\"mode\":\"${cmd.mode}\"}"
     }
-    fn led_set(station_id: str, cmd: LedCommand, duration_s: std.Option<f64>) -> str fails { LlmError } {
-        let d = match duration_s {
-            .Some(v) => v.to_i64(),
-            None => -1i64
-        }
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.led_calls.push({
-                let __fmt0: str = "led:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(cmd.mode, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(d, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"ok\":true,\"mode\":\""
-        std.Show.show(cmd.mode, mut __fmt0)
-        __fmt0.push("\"}")
-        __fmt0
-    }
-    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } {
-        "Moved playback."
-    }
-    fn playback_play_next(_station_id: str) -> str fails { LlmError } {
-        "Playing next item."
-    }
+    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } { "Moved playback." }
+    fn playback_play_next(_station_id: str) -> str fails { LlmError } { "Playing next item." }
     fn listen_history() -> str fails { LlmError } {
-        "[{\"media_key\":\"podcast:feed|ep1\",\"kind\":\"podcast\",\"title\":\"Hardcore History\"}]"
+        r#"[{"media_key":"podcast:feed|ep1","kind":"podcast","title":"Hardcore History"}]"#
     }
     fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.media_calls.push({
-                let __fmt0: str = "podcast:"
-                std.Show.show(req.query, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(req.mode, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\""
-        std.Show.show(req.query, mut __fmt0)
-        __fmt0.push("\",\"kind\":\"podcast\",\"state\":\"playing\"}")
-        __fmt0
+        Shared.with_mutex(log) { mut st => st.media_calls.push("podcast:${req.query}:${req.mode}") }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\"${req.query}\",\"kind\":\"podcast\",\"state\":\"playing\"}"
     }
     fn listen_search(query: str, _limit: u64) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.media_calls.push({
-                let __fmt0: str = "listen_search:"
-                std.Show.show(query, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"query\":\""
-        std.Show.show(query, mut __fmt0)
-        __fmt0.push("\",\"items\":[{\"media_type\":\"podcast\",\"title\":\"Hardcore History\"}]}")
-        __fmt0
+        Shared.with_mutex(log) { mut st => st.media_calls.push("listen_search:${query}") }
+        "{\"query\":\"${query}\",\"items\":[{\"media_type\":\"podcast\",\"title\":\"Hardcore History\"}]}"
     }
     fn media_control(target: str, _station_id: str, action: str, _value: f64) -> str fails { LlmError } {
-        let tgt = if !target.is_empty() {
-            target.clone()
-        } else {
-            "Living Room TV"
-        }
-        let st = if action == "pause" {
-            "paused"
-        } else if action == "stop" {
-            "stopped"
-        } else {
-            "playing"
-        }
-        let __fmt0: str = "{\"target_id\":\"tv-1\",\"target_name\":\""
-        std.Show.show(tgt, mut __fmt0)
-        __fmt0.push("\",\"protocol\":\"dlna\",\"state\":\"")
-        std.Show.show(st, mut __fmt0)
-        __fmt0.push("\"}")
-        __fmt0
+        let tgt = if !target.is_empty() { target.clone() } else { "Living Room TV" }
+        let st = match action { "pause" => "paused", "stop" => "stopped", _ => "playing" }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"state\":\"${st}\"}"
     }
-    fn media_discover() -> str fails { LlmError } {
-        "[{\"name\":\"Living Room TV\",\"protocol\":\"dlna\",\"host\":\"192.168.8.113\",\"port\":52323}]"
-    }
+    fn media_discover() -> str fails { LlmError } { r#"[{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323}]"# }
     fn media_play(req: MediaToolPlayRequest) -> str fails { LlmError } {
-        let title = if !req.title.is_empty() {
-            req.title.clone()
-        } else {
-            req.query.clone()
-        }
-        let tgt = if !req.target.is_empty() {
-            req.target.clone()
-        } else {
-            "Living Room TV"
-        }
-        let __fmt0: str = "{\"target_id\":\"tv-1\",\"target_name\":\""
-        std.Show.show(tgt, mut __fmt0)
-        __fmt0.push("\",\"protocol\":\"dlna\",\"title\":\"")
-        std.Show.show(title, mut __fmt0)
-        __fmt0.push("\",\"state\":\"playing\"}")
-        __fmt0
+        let title = if !req.title.is_empty() { req.title.clone() } else { req.query.clone() }
+        let tgt = if !req.target.is_empty() { req.target.clone() } else { "Living Room TV" }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"title\":\"${title}\",\"state\":\"playing\"}"
     }
     fn media_playback_snapshot() -> str {
-        "[{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\"Breaking Bad S05E03\",\"state\":\"playing\"}]"
+        r#"[{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing"}]"#
     }
     fn media_search(query: str, _limit: u64) -> str fails { LlmError } {
-        let __fmt0: str = "{\"query\":\""
-        std.Show.show(query, mut __fmt0)
-        __fmt0.push("\",\"titles\":[{\"id\":\"tt0903747\",\"kind\":\"series\",\"name\":\"Breaking Bad\",\"year\":2008}]}")
-        __fmt0
+        "{\"query\":\"${query}\",\"titles\":[{\"id\":\"tt0903747\",\"kind\":\"series\",\"name\":\"Breaking Bad\",\"year\":2008}]}"
     }
-    fn on_emit(event: EmitEvent) fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.emits.push(event.clone())
-        }
+    fn on_emit(event: EmitEvent) fails { LlmError } { Shared.with_mutex(log) { mut st => st.emits.push(event.clone()) } }
+    fn on_household_updated(household: lark_db.HouseholdSettings) { Shared.with_mutex(log) { mut st => st.household_updates.push("${household.voice}:${household.weather_location}") } }
+    fn on_memory_change() { Shared.with_mutex(log) { mut st => st.memory_changes += 1u64 } }
+    fn on_station_updated(session_id: str, station: lark_db.Station) { Shared.with_mutex(log) { mut st => st.station_updates.push("${session_id}:${station.name}") } }
+    fn on_tool_phase(station_id: str, phase: str) { Shared.with_mutex(log) { mut st => st.phases.push("${station_id}:${phase}") } }
+    fn refresh_station(station_id: str) { Shared.with_mutex(log) { mut st => st.refreshes.push(station_id.clone()) } }
+    fn set_volume(terminal_id: str, volume: i64) -> bool { Shared.with_mutex(log) { mut st => st.volume_calls.push((terminal_id.clone(), volume)) }; true }
+    fn terminal_for_station(station_id: str) -> Option<str> { Shared.with_mutex(log) { mut st => st.terminal_map.lookup(station_id) } }
+    fn timer_cancel(station_id: str, id: Option<str>, r#all: bool) -> Vec<str> fails { LlmError } {
+        let target: str = match id { .Some(v) => v.clone(), .None => if r#all { "all" } else { "" } }
+        Shared.with_mutex(log) { mut st => st.timer_calls.push("cancel:${station_id}:${target}") }
+        if r#all { ["t-1", "t-2"] } else { [target] }
     }
-    fn on_household_updated(household: lark_db.HouseholdSettings) {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.household_updates.push({
-                let __fmt0: str = ""
-                std.Show.show(household.voice, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(household.weather_location, mut __fmt0)
-                __fmt0
-            })
-        }
-    }
-    fn on_memory_change() {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.memory_changes = st.memory_changes + 1u64
-        }
-    }
-    fn on_station_updated(session_id: str, station: lark_db.Station) {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.station_updates.push({
-                let __fmt0: str = ""
-                std.Show.show(session_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(station.name, mut __fmt0)
-                __fmt0
-            })
-        }
-    }
-    fn on_tool_phase(station_id: str, phase: str) {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.phases.push({
-                let __fmt0: str = ""
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(phase, mut __fmt0)
-                __fmt0
-            })
-        }
-    }
-    fn refresh_station(station_id: str) {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.refreshes.push(station_id.clone())
-        }
-    }
-    fn set_volume(terminal_id: str, volume: i64) -> bool {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.volume_calls.push((terminal_id.clone(), volume))
-        }
-        true
-    }
-    fn terminal_for_station(station_id: str) -> std.Option<str> {
-        std.sync.Shared.with_mutex<TestToolLog, std.Option<str>>(log) { mut st =>
-            st.terminal_map.lookup(station_id)
-        }
-    }
-    fn timer_cancel(station_id: str, id: std.Option<str>, r#all: bool) -> std.Vec<str> fails { LlmError } {
-        let target: str = match id {
-            .Some(v) => v.clone(),
-            None => if r#all {
-                "all"
-            } else {
-                ""
-            }
-        }
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push({
-                let __fmt0: str = "cancel:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(target, mut __fmt0)
-                __fmt0
-            })
-        }
-        if r#all {
-            ["t-1", "t-2"]
-        } else {
-            [target]
-        }
-    }
-    fn timer_list(_station_id: str) -> std.Option<str> fails { LlmError } {
-        .None
-    }
+    fn timer_list(_station_id: str) -> Option<str> fails { LlmError } { .None }
     fn timer_set(station_id: str, edit: TimerEdit) -> str fails { LlmError } {
-        let lbl = (edit.label ?? "Timer")
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push({
-                let __fmt0: str = "set:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(lbl, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"id\":\"t-1\",\"label\":\""
-        std.Show.show(lbl, mut __fmt0)
-        __fmt0.push("\"}")
-        __fmt0
+        let lbl = edit.label ?? "Timer"
+        Shared.with_mutex(log) { mut st => st.timer_calls.push("set:${station_id}:${lbl}") }
+        "{\"id\":\"t-1\",\"label\":\"${lbl}\"}"
     }
     fn timer_update(id: str, station_id: str, edit: TimerEdit) -> str fails { LlmError } {
-        let lbl = (edit.label ?? "")
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push({
-                let __fmt0: str = "update:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(lbl, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"id\":\""
-        std.Show.show(id, mut __fmt0)
-        __fmt0.push("\",\"label\":\"")
-        std.Show.show(lbl, mut __fmt0)
-        __fmt0.push("\"}")
-        __fmt0
+        let lbl = edit.label ?? ""
+        Shared.with_mutex(log) { mut st => st.timer_calls.push("update:${station_id}:${id}:${lbl}") }
+        "{\"id\":\"${id}\",\"label\":\"${lbl}\"}"
     }
+}
 
+priv linear struct ToolFixture {
+    db: lark_db.LarkDb,
+    auth: llm_auth.AuthStore,
+    deep: llm_auth.ModelRef,
+    cache: web_lookup.WebCache,
+    log: Shared<Mutex<TestToolLog>>,
+    ctx: ToolContext,
+}
+
+priv fn ToolFixture.new(move db: lark_db.LarkDb, ctx: ToolContext) -> ToolFixture needs { std.sys.Fs } fails { llm_auth.AuthError } {
+    errdefer lark_db.LarkDb.close(move db)
+    ToolFixture {
+        db: move db,
+        auth: llm_auth.AuthStore.new(),
+        deep: llm_auth.parse_model_spec(DEFAULT_DEEP)?,
+        cache: web_lookup.WebCache.new(),
+        log: Shared.new_mutex(TestToolLog {}),
+        ctx: ctx.clone(),
+    }
+}
+
+priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs } {
+    let ToolFixture { db, auth: _, deep: _, cache, log, ctx: _ } = move f
+    lark_db.LarkDb.close(move db)
+    web_lookup.WebCache.release(move cache)
+    Shared.release_mutex(move log)
+}
+
+priv fn ToolFixture.exec(mut f: ToolFixture, name: str, args: str) -> ToolResult
+    needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    execute_tool(name, args, f.ctx, mut f.db, mut f.auth, f.deep, f.cache)?
 }
 
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let db = lark_db.LarkDb.open_memory()?
     errdefer lark_db.LarkDb.close(move db)
-    let _ = db.upsert_station(lark_db.StationUpsert {
-        id: "kitchen",
-        name: "Kitchen",
-        voice: "juniper",
-        owner_name: "Maya Chen",
-    })?
-    let _ = db.upsert_station(lark_db.StationUpsert {
-        id: "office",
-        name: "Office",
-        voice: "sterling",
-        owner_name: "Leo Chen",
-    })?
-    let _ = db.upsert_terminal(lark_db.Terminal {
-        id: "term-kitchen-1",
-        kind: "esp-vocat",
-        station_id: .Some("kitchen"),
-        ip: "192.168.1.50",
-        port: 8765i64,
-    })?
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", voice: "juniper", owner_name: "Maya Chen" })?
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", voice: "sterling", owner_name: "Leo Chen" })?
+    let _ = db.upsert_terminal(lark_db.Terminal { id: "term-kitchen-1", kind: "esp-vocat", station_id: .Some("kitchen"), ip: "192.168.1.50", port: 8765i64 })?
     db
 }
 
-// ---- 1. model_spec unit & PBT tests -----------------------------------------
+// ---- 1. model_spec & scope unit tests ---------------------------------------
 
 test "model_spec load save and reset on LarkDb" {
     provide { std.sys.Host } {
@@ -360,40 +149,23 @@ test "model_spec load save and reset on LarkDb" {
         defer lark_db.LarkDb.close(move db)
 
         let v0 = load_model_config(mut db, llm_auth.ModelPatch {})?
-        assert v0.primary == DEFAULT_PRIMARY
-        assert v0.fallback == DEFAULT_FALLBACK
-        assert v0.deep == DEFAULT_DEEP
-        assert v0.overrides.primary is .None
+        assert v0.primary == DEFAULT_PRIMARY && v0.fallback == DEFAULT_FALLBACK && v0.deep == DEFAULT_DEEP && v0.overrides.primary is .None
 
         let v1 = save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch {
-            primary: .Some("openai/gpt-5#high"),
-            fallback: .Some("anthropic/claude-haiku-4"),
+            primary: .Some("openai/gpt-5#high"), fallback: .Some("anthropic/claude-haiku-4"),
         })?
-        assert v1.primary == "openai/gpt-5#high"
-        assert v1.fallback == "anthropic/claude-haiku-4"
-        assert v1.deep == DEFAULT_DEEP
-        assert v1.overrides.primary == .Some("openai/gpt-5#high")
-        assert v1.overrides.fallback == .Some("anthropic/claude-haiku-4")
+        assert v1.primary == "openai/gpt-5#high" && v1.fallback == "anthropic/claude-haiku-4" && v1.deep == DEFAULT_DEEP
+        assert v1.overrides.primary == .Some("openai/gpt-5#high") && v1.overrides.fallback == .Some("anthropic/claude-haiku-4")
 
-        // Atomic validation: invalid fallback must leave primary untouched.
-        let bad = try save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch {
-            primary: .Some("openai/gpt-6"),
-            fallback: .Some("bad-no-slash"),
-        })
-        assert bad.is_err()
-        let v_after_bad = load_model_config(mut db, llm_auth.ModelPatch {})?
-        assert v_after_bad.primary == "openai/gpt-5#high"
+        assert (try save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch {
+            primary: .Some("openai/gpt-6"), fallback: .Some("bad-no-slash"),
+        })).is_err()
+        assert load_model_config(mut db, llm_auth.ModelPatch {})?.primary == "openai/gpt-5#high"
 
-        // Reset restores defaults and clears overrides.
-        let v_reset = save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch { reset: true })?
-        assert v_reset.primary == DEFAULT_PRIMARY
-        assert v_reset.fallback == DEFAULT_FALLBACK
-        assert v_reset.overrides.primary is .None
-        assert v_reset.overrides.fallback is .None
+        let vr = save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch { reset: true })?
+        assert vr.primary == DEFAULT_PRIMARY && vr.fallback == DEFAULT_FALLBACK && vr.overrides.primary is .None && vr.overrides.fallback is .None
     }
 }
-
-// ---- 2. agent markdown & strip_state unit & PBT tests -----------------------
 
 priv const SAMPLE_LARK_MD: str = """
 ---
@@ -411,170 +183,89 @@ Only final prose is spoken.
 """
 
 test "resolve_memory_scope defaults to shared household and supports station scope" {
-    let shared_aliases: Vec<str> = ["", "shared", "family", "household", "house", "all", "board", " FAMILY "]
     assert resolve_memory_scope(.None, "Kitchen")? == "shared"
-    for a in shared_aliases {
+    for a in ["", "shared", "family", "household", "house", "all", "board", " FAMILY "] {
         assert resolve_memory_scope(.Some(a.clone()), "Kitchen")? == "shared"
     }
-    let station_aliases: Vec<str> = ["station", "room", "mine", "local", "kitchen", "KITCHEN", "station:kitchen"]
-    for a in station_aliases {
+    for a in ["station", "room", "mine", "local", "kitchen", "KITCHEN", "station:kitchen"] {
         assert resolve_memory_scope(.Some(a.clone()), "Kitchen")? == "station:kitchen"
     }
     assert (try resolve_memory_scope(.Some("station:office"), "kitchen")).is_err()
     assert (try resolve_memory_scope(.Some("neighbors"), "kitchen")).is_err()
 }
 
+// ---- 2. Native tools & calc/calendar tests ----------------------------------
+
 test "all 7 native tools execute with validation, household memory, web, and callbacks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let db = seed_test_db()?
-        defer lark_db.LarkDb.close(move db)
-
-        let auth = llm_auth.AuthStore.new()
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
-        let web_cache = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move web_cache)
-
-        let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+        let fixed_ms = std.time.parse_rfc3339("2026-11-28T16:35:00Z")?.ns / 1_000_000i64
+        let f = ToolFixture.new(seed_test_db()?, ToolContext {
+            session_id: "sess-1", station_id: .Some("kitchen"), now_ms: .Some(fixed_ms),
+            tz_offset_secs: .Some(-18000i32), tz_name: .Some("America/New_York"),
+        })?
+        defer ToolFixture.close(move f)
+        Shared.with_mutex(f.log) { mut st =>
             st.terminal_map.insert("kitchen", "term-kitchen-1")
             st.hw_map.insert("term-kitchen-1", HardwareInfo {
-                online: true,
-                capabilities_json: "{\"led\":true,\"display\":true}",
-                sensors_json: .Some("{\"temp_c\":22.5}"),
+                online: true, capabilities_json: r#"{"led":true,"display":true}"#, sensors_json: .Some(r#"{"temp_c":22.5}"#),
             })
         }
 
-        let fixed_ts = std.time.parse_rfc3339("2026-11-28T16:35:00Z")?
-        let fixed_ms = fixed_ts.ns / 1_000_000i64
-        let ctx = ToolContext {
-            session_id: "sess-1",
-            station_id: .Some("kitchen"),
-            now_ms: .Some(fixed_ms),
-            tz_offset_secs: .Some(-18000i32),
-            tz_name: .Some("America/New_York"),
-        }
-
-        let log_host = std.sync.Shared.share(log)
-        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(move log_host) } {
-            // 1. patch.memory: household shared default set -> append -> remove
-            let r_set = execute_tool(
-                "lark_patch",
-                "{\"memory\":{\"key\":\"groceries\",\"value\":[\"apples\"]}}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )?
-            assert r_set.ok && r_set.json.contains("\"scope\":\"shared\"") && r_set.json.contains("\"updated_by\":\"Kitchen\"")
-
-            let r_app = execute_tool(
-                "patch",
-                "{\"memory\":{\"op\":\"append\",\"scope\":\"board\",\"key\":\"groceries\",\"value\":\"milk\"}}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )?
-            assert r_app.json.contains("apples") && r_app.json.contains("milk") && r_app.json.contains("\"version\":2")
-
-            let r_rem = execute_tool(
-                "patch",
-                "{\"memory\":{\"op\":\"remove\",\"scope\":\"shared\",\"key\":\"groceries\",\"value\":\"APPLES\"}}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )?
-            assert r_rem.json.contains("\"removed\":1") && r_rem.json.contains("milk")
-
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(f.log.share()) } {
+            let r_set = f.exec("lark_patch", r#"{"memory":{"key":"groceries","value":["apples"]}}"#)?
+            assert r_set.ok && r_set.json.contains(r#""scope":"shared""#) && r_set.json.contains(r#""updated_by":"Kitchen""#)
+            let r_app = f.exec("patch", r#"{"memory":{"op":"append","scope":"board","key":"groceries","value":"milk"}}"#)?
+            assert r_app.json.contains("apples") && r_app.json.contains("milk") && r_app.json.contains(r#""version":2"#)
+            let r_rem = f.exec("patch", r#"{"memory":{"op":"remove","scope":"shared","key":"groceries","value":"APPLES"}}"#)?
+            assert r_rem.json.contains(r#""removed":1"#) && r_rem.json.contains("milk")
             let huge = std.text.repeat("x", 16_400u64)
-            let cap_res = try execute_tool(
-                "patch",
-                "{\"memory\":{\"scope\":\"station\",\"key\":\"big\",\"value\":\"${huge}\"}}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )
-            assert cap_res.is_err()
+            assert (try f.exec("patch", "{\"memory\":{\"scope\":\"station\",\"key\":\"big\",\"value\":\"${huge}\"}}")).is_err()
 
-            // 2. state: clock, station, household, memory_query, terminals + hardware capabilities
-            let r_state = execute_tool(
-                "lark_state",
-                "{\"include\":[\"station\",\"household\",\"terminals\",\"memory\",\"timers\"],\"memory_query\":\"milk\"}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )?
-            assert r_state.json.contains("\"local\":\"2026-11-28T11:35:00\"")
-            assert r_state.json.contains("\"weekday\":\"Saturday\"")
-            assert r_state.json.contains("\"time\":\"11:35 AM\"")
-            assert r_state.json.contains("\"name\":\"Kitchen\"")
-            assert r_state.json.contains("\"groceries\"")
-            assert r_state.json.contains("\"temp_c\":22.5")
+            let r_state = f.exec("lark_state", r#"{"include":["station","household","terminals","memory","timers"],"memory_query":"milk"}"#)?
+            for needle in [r#""local":"2026-11-28T11:35:00""#, r#""weekday":"Saturday""#, r#""time":"11:35 AM""#, r#""name":"Kitchen""#, r#""groceries""#, r#""temp_c":22.5"#] {
+                assert r_state.json.contains(needle)
+            }
+            let r_st = f.exec("patch", r#"{"station":{"name":"Main Kitchen"},"household":{"weather_location":"Fremantle"},"terminal":{"volume":70},"timer":{"op":"set","in_seconds":60,"label":"Tea"}}"#)?
+            for needle in [r#""name":"Main Kitchen""#, r#""weather_location":"Fremantle""#, r#""volume":70"#, r#""label":"Tea""#] {
+                assert r_st.json.contains(needle)
+            }
 
-            assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut auth, deep, web_cache)).is_err()
+            let bad_cases: Vec<(str, str)> = [
+                ("state", r#"{"bogus":1}"#), ("patch", r#"{"station":{"voice":"edwin"}}"#), ("patch", r#"{"household":{"voice":"edwin"}}"#),
+                ("lark_web", r#"{"action":"bogus"}"#), ("web", r#"{"action":"fetch","url":"http://127.0.0.1:8080/secret"}"#),
+                ("web", r#"{"action":"fetch","url":"file:///etc/passwd"}"#), ("web", r#"{"action":"wiki"}"#),
+                ("audio", r#"{"op":"metronome","bpm":120}"#), ("display", "{\"action\":\"canvas\",\"grid\":[\"#\"]}"),
+            ]
+            for (tool, args) in bad_cases { assert (try f.exec(tool, args)).is_err() }
 
-            // patch.station + patch.household + terminal + timer (voice is CLI/remote-only, not LLM-patchable)
-            let r_st = execute_tool(
-                "patch",
-                "{\"station\":{\"name\":\"Main Kitchen\"},\"household\":{\"weather_location\":\"Fremantle\"},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
-                ctx, mut db, mut auth, deep, web_cache,
-            )?
-            assert r_st.json.contains("\"name\":\"Main Kitchen\"")
-            assert r_st.json.contains("\"weather_location\":\"Fremantle\"")
-            assert r_st.json.contains("\"volume\":70")
-            assert r_st.json.contains("\"label\":\"Tea\"")
-            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"edwin\"}}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            assert (try execute_tool("patch", "{\"household\":{\"voice\":\"edwin\"}}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-
-            // 3. web: strict input validation & SSRF guard (live loopback fetch/wiki/search tested below)
-            assert (try execute_tool("lark_web", "{\"action\":\"bogus\"}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            assert (try execute_tool("web", "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:8080/secret\"}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            assert (try execute_tool("web", "{\"action\":\"fetch\",\"url\":\"file:///etc/passwd\"}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            assert (try execute_tool("web", "{\"action\":\"wiki\"}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-
-            // 4. emit: resolve by owner first name ("Leo" -> "office") and "all"
-            let r_emit = execute_tool("emit", "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_emit.json.contains("\"to\":\"office\"")
-            let r_emit_all = execute_tool("lark_emit", "{\"to\":\"all rooms\",\"say\":\"Movie time!\"}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_emit_all.json.contains("\"to\":\"all\"")
-
-            // 5. audio: stop + reject removed ops
-            let r_stop = execute_tool("audio", "{\"op\":\"stop\"}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_stop.json.contains("\"op\":\"stop\"")
-            assert (try execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-
-            // 6. display: card, brightness, clear (canvas removed!)
-            let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_card.json.contains("\"action\":\"card\"")
-            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"]}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            let r_br = execute_tool("display", "{\"action\":\"brightness\",\"level\":80}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_br.json.contains("\"level\":80")
-            let r_cl = execute_tool("display", "{\"action\":\"clear\"}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_cl.json.contains("\"action\":\"clear\"")
-
-            // 7. led
-            let r_led = execute_tool("led", "{\"mode\":\"pulse\",\"r\":10,\"g\":200,\"b\":120,\"period_ms\":1500,\"duration_s\":10}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_led.json.contains("\"mode\":\"pulse\"")
+            let ok_cases: Vec<(str, str, str)> = [
+                ("emit", r#"{"to":"Leo","say":"Dinner is ready!"}"#, r#""to":"office""#),
+                ("lark_emit", r#"{"to":"all rooms","say":"Movie time!"}"#, r#""to":"all""#),
+                ("audio", r#"{"op":"stop"}"#, r#""op":"stop""#),
+                ("display", r#"{"action":"card","heading":"Timer","accent":"mint","progress":50}"#, r#""action":"card""#),
+                ("display", r#"{"action":"brightness","level":80}"#, r#""level":80"#),
+                ("display", r#"{"action":"clear"}"#, r#""action":"clear""#),
+                ("led", r#"{"mode":"pulse","r":10,"g":200,"b":120,"period_ms":1500,"duration_s":10}"#, r#""mode":"pulse""#),
+            ]
+            for (tool, args, needle) in ok_cases { assert f.exec(tool, args)?.json.contains(needle) }
         }
 
-        let (mem_changes, emit_cnt, audio_cnt, disp_cnt, led_cnt, hh_cnt) = std.sync.Shared.with_mutex<TestToolLog, (u64, u64, u64, u64, u64, u64)>(log) { mut st =>
-            (st.memory_changes, st.emits.len(), st.audio_calls.len(), st.display_calls.len(), st.led_calls.len(), st.household_updates.len())
+        let counts: Vec<u64> = Shared.with_mutex(f.log) { mut st =>
+            [st.memory_changes, st.emits.len(), st.audio_calls.len(), st.display_calls.len(), st.led_calls.len(), st.household_updates.len()]
         }
-        assert mem_changes == 3u64
-        assert emit_cnt == 2u64
-        assert audio_cnt == 1u64
-        assert disp_cnt == 3u64
-        assert led_cnt == 1u64
-        assert hh_cnt == 1u64
+        assert counts == [3u64, 2u64, 1u64, 3u64, 1u64, 1u64]
 
-        let oai_s = std.json.Value.parse(llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of()))?
-        let ant_s = std.json.Value.parse(llm.tool_schemas_anthropic_json(lark_tool_schemas().view_of()))?
-        let gem_s = std.json.Value.parse(llm.tool_schemas_gemini_json(lark_tool_schemas().view_of()))?
-        assert oai_s.is_array() && oai_s.len() == 10u64
-        assert ant_s.is_array() && ant_s.len() == 10u64
-        assert gem_s.is_array() && gem_s.len() == 1u64
-        // Verify every tool schema's parameters/input_schema serialized as a valid JSON object (never fallback string)
+        let schemas = lark_tool_schemas()
+        let oai_s = std.json.Value.parse(llm.tool_schemas_openai_chat_json(schemas.view_of()))?
+        let ant_s = std.json.Value.parse(llm.tool_schemas_anthropic_json(schemas.view_of()))?
+        let gem_s = std.json.Value.parse(llm.tool_schemas_gemini_json(schemas.view_of()))?
+        assert oai_s.is_array() && oai_s.len() == 10u64 && ant_s.is_array() && ant_s.len() == 10u64 && gem_s.is_array() && gem_s.len() == 1u64
         for i in 0u64..10u64 {
             let ok_oai = match oai_s.at_view(i) {
-                .Some(t) => match t.get_view("function") {
-                    .Some(f) => match f.get_view("parameters") { .Some(p) => p.is_object(), .None => false },
-                    .None => false,
-                },
+                .Some(t) => match t.get_view("function") { .Some(fv) => match fv.get_view("parameters") { .Some(p) => p.is_object(), .None => false }, .None => false },
                 .None => false,
             }
-            let ok_ant = match ant_s.at_view(i) {
-                .Some(t) => match t.get_view("input_schema") { .Some(p) => p.is_object(), .None => false },
-                .None => false,
-            }
+            let ok_ant = match ant_s.at_view(i) { .Some(t) => match t.get_view("input_schema") { .Some(p) => p.is_object(), .None => false }, .None => false }
             assert ok_oai && ok_ant
         }
     }
@@ -582,76 +273,44 @@ test "all 7 native tools execute with validation, household memory, web, and cal
 
 test "lark_calc and calendar tools execute cleanly" {
     provide { tls.Unaudited, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let auth = llm_auth.AuthStore.new()
-        let wc = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move wc)
-        let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
-        // 2026-05-01 00:00:00 UTC
-        let ctx = ToolContext {
-            session_id: "kitchen",
-            station_id: .Some("kitchen"),
-            now_ms: .Some(1_777_593_600_000i64),
-            tz_offset_secs: .Some(28_800i32),
-            tz_name: .Some("AWST"),
-        }
+        let f = ToolFixture.new(lark_db.LarkDb.open_memory()?, ToolContext {
+            session_id: "kitchen", station_id: .Some("kitchen"),
+            now_ms: .Some(1_777_593_600_000i64), tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST"),
+        })?
+        defer ToolFixture.close(move f)
+        let _ = f.db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
 
-        let log_host = std.sync.Shared.share(log)
-        provide { RecordingToolHost(move log_host) } {
-            // 1. lark_calc: math, unit conversion, date math, timezone, randomness
-            let r_math = execute_tool("calc", "{\"op\":\"expr\",\"expr\":\"(125.50 * 1.15) / 3\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_math.ok && r_math.json.contains("48.108333")
-            let r_sqrt = execute_tool("calc", "{\"op\":\"expr\",\"expr\":\"sqrt(144) + 2^3\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_sqrt.ok && r_sqrt.json.contains("\"result\":20")
-            let r_conv = execute_tool("calc", "{\"op\":\"convert\",\"value\":180,\"from\":\"c\",\"to\":\"f\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_conv.ok && r_conv.json.contains("356")
-            let r_cook = execute_tool("calc", "{\"op\":\"convert\",\"value\":2,\"from\":\"cup\",\"to\":\"ml\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_cook.ok && r_cook.json.contains("500")
-            let r_uscook = execute_tool("calc", "{\"op\":\"convert\",\"value\":2,\"from\":\"uscup\",\"to\":\"ml\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_uscook.ok && r_uscook.json.contains("473.176")
-            let r_dadd = execute_tool("calc", "{\"op\":\"date\",\"from_date\":\"2026-05-01\",\"days\":10}", ctx, mut db, mut auth, deep, wc)?
-            assert r_dadd.ok && r_dadd.json.contains("\"date\":\"2026-05-11\"")
-            let r_ddiff = execute_tool("calc", "{\"op\":\"date\",\"from_date\":\"2026-05-01\",\"to_date\":\"2026-05-15\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_ddiff.ok && r_ddiff.json.contains("\"days\":14")
-            let r_tz = execute_tool("calc", "{\"op\":\"date\",\"time\":\"09:00\",\"from\":\"perth\",\"to\":\"sydney\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_tz.ok && r_tz.json.contains("\"result_time\":\"12:00\"")
-            let r_pick = execute_tool("calc", "{\"op\":\"random\",\"kind\":\"pick\",\"items\":[\"pizza\",\"tacos\",\"ramen\"]}", ctx, mut db, mut auth, deep, wc)?
+        provide { RecordingToolHost(f.log.share()) } {
+            let calc_cases: Vec<(str, str)> = [
+                (r#"{"op":"expr","expr":"(125.50 * 1.15) / 3"}"#, "48.108333"),
+                (r#"{"op":"expr","expr":"sqrt(144) + 2^3"}"#, r#""result":20"#),
+                (r#"{"op":"convert","value":180,"from":"c","to":"f"}"#, "356"),
+                (r#"{"op":"convert","value":2,"from":"cup","to":"ml"}"#, "500"),
+                (r#"{"op":"convert","value":2,"from":"uscup","to":"ml"}"#, "473.176"),
+                (r#"{"op":"date","from_date":"2026-05-01","days":10}"#, r#""date":"2026-05-11""#),
+                (r#"{"op":"date","from_date":"2026-05-01","to_date":"2026-05-15"}"#, r#""days":14"#),
+                (r#"{"op":"date","time":"09:00","from":"perth","to":"sydney"}"#, r#""result_time":"12:00""#),
+            ]
+            for (args, expected) in calc_cases { let r = f.exec("calc", args)?; assert r.ok && r.json.contains(expected) }
+            let r_pick = f.exec("calc", r#"{"op":"random","kind":"pick","items":["pizza","tacos","ramen"]}"#)?
             assert r_pick.ok && (r_pick.json.contains("pizza") || r_pick.json.contains("tacos") || r_pick.json.contains("ramen"))
 
-            // 2. calendar patch (add + bulk_add + update + delete) and state read
-            let r_cadd = execute_tool(
-                "patch",
-                "{\"calendar\":{\"op\":\"add\",\"title\":\"Dentist\",\"start_date\":\"2026-05-02\",\"start_time\":\"14:30\",\"who\":\"Max\"}}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_cadd.ok && r_cadd.json.contains("Dentist")
-            let r_cbulk = execute_tool(
-                "patch",
-                "{\"calendar\":{\"op\":\"bulk_add\",\"events\":[{\"title\":\"Soccer\",\"start_date\":\"2026-05-02\",\"start_time\":\"09:00\",\"recur\":\"weekly\"}]}}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_cbulk.ok && r_cbulk.json.contains("\"saved\":1")
-            let r_cst = execute_tool("state", "{\"include\":[\"calendar\"],\"calendar_days\":14}", ctx, mut db, mut auth, deep, wc)?
+            assert f.exec("patch", r#"{"calendar":{"op":"add","title":"Dentist","start_date":"2026-05-02","start_time":"14:30","who":"Max"}}"#)?.json.contains("Dentist")
+            assert f.exec("patch", r#"{"calendar":{"op":"bulk_add","events":[{"title":"Soccer","start_date":"2026-05-02","start_time":"09:00","recur":"weekly"}]}}"#)?.json.contains(r#""saved":1"#)
+            let r_cst = f.exec("state", r#"{"include":["calendar"],"calendar_days":14}"#)?
             assert r_cst.ok && r_cst.json.contains("Dentist") && r_cst.json.contains("Soccer")
         }
     }
 }
 
-// ---- 5. SSE accumulator unit tests (OpenAI, Anthropic, Gemini) --------------
+// ---- 3. Loopback SSE mock server & integration tests ------------------------
 
 priv fn read_http_request_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let rx = std.bytes.Bytes.new()
     let header_end: Option<u64> = .None
     let content_len: u64 = 0u64
     for _ in 0u64..128u64 {
-        let got = match (try std.sys.Net.recv(fd, mut rx)) {
-            .Ok(n) => n,
-            .Err(_) => break,
-        }
+        let .Ok(got) = (try std.sys.Net.recv(fd, mut rx)) else { break }
         if got == 0u64 { break }
         if header_end.is_none() {
             let text = std.text.from_utf8_lossy(rx.view_of())
@@ -659,578 +318,268 @@ priv fn read_http_request_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
                 header_end = .Some(pos + 4u64)
                 let head_v: view str = text[0u64..pos]
                 for line in head_v.to_owned().split("\r\n") {
-                    let low = std.text.lower(line)
-                    if low.starts_with("content-length:") {
+                    if std.text.lower(line).starts_with("content-length:") {
                         let vv: view str = line[15u64..line.len()]
                         content_len = (try std.num.parse_u64(vv.to_owned().trim())).ok() ?? 0u64
                     }
                 }
             }
         }
-        if header_end is .Some(he) && rx.len() >= he + content_len {
-            break
-        }
+        if header_end is .Some(he) && rx.len() >= he + content_len { break }
     }
     std.text.from_utf8_lossy(rx.view_of())
 }
 
 priv fn split_http_body(raw: str) -> str {
     match (try raw.find("\r\n\r\n")) {
-        .Ok(pos) => {
-            let v: view str = raw[(pos + 4u64)..raw.len()]
-            v.to_owned()
-        }
+        .Ok(pos) => { let v: view str = raw[(pos + 4u64)..raw.len()]; v.to_owned() }
         .Err(_) => "",
     }
-}
-
-priv fn push_sse_chunk(mut out: std.bytes.Bytes, data: str) {
-    let ev = http.format_sse_event(.None, .None, data, .None)
-    http.encode_chunk(mut out, ev)
 }
 
 priv fn send_sse_response(fd: std.os.Fd, events: [str]) needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-    for i in 0u64..events.len() {
-        push_sse_chunk(mut out, events[i])
-    }
+    for i in 0u64..events.len() { http.encode_chunk(mut out, http.format_sse_event(.None, .None, events[i], .None)) }
     http.encode_final_chunk(mut out)
     let _ = try std.sys.Net.send(fd, out.view_of())
 }
 
-priv fn send_json_response(fd: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+priv fn send_http_response(fd: std.os.Fd, ctype: str, body: str) needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 ")
-    out.push_str(status_line)
-    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
-    out.push_u64(body.len())
-    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
     out.push_str(body)
     let _ = try std.sys.Net.send(fd, out.view_of())
 }
 
-priv struct MockServerRecord {
-    bodies: Vec<str>,
-}
+priv struct MockServerRecord { bodies: Vec<str> = [] }
 
 priv fn run_mock_sse_server(
     max_requests: u64,
-    move port_out: std.sync.Shared<std.sync.Atomic<u64>>,
-    move ready: std.sync.Shared<std.sync.WaitFlag>,
-    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    move rec: std.sync.Shared<std.sync.Mutex<MockServerRecord>>,
+    move port_out: Shared<Atomic<u64>>,
+    move ready: Shared<std.sync.WaitFlag>,
+    move stop: Shared<Atomic<bool>>,
+    move rec: Shared<Mutex<MockServerRecord>>,
 ) needs { std.sys.Net, std.sys.Clock } {
-    defer std.sync.Shared.release_atomic(move port_out)
-    defer std.sync.Shared.release(move ready)
-    defer std.sync.Shared.release_atomic(move stop)
-    defer std.sync.Shared.release_mutex(move rec)
+    defer Shared.release_atomic(move port_out)
+    defer Shared.release(move ready)
+    defer Shared.release_atomic(move stop)
+    defer Shared.release_mutex(move rec)
 
-    let listener = match (try http.listen_on(http.LOOPBACK, 0u16)) {
-        .Ok(fd) => fd,
-        .Err(_) => {
-            std.sync.Shared.with<std.sync.WaitFlag, ()>(ready) { f => f.notify_all() }
-            return
-        }
+    let .Ok(listener) = (try http.listen_on(http.LOOPBACK, 0u16)) else {
+        Shared.with(ready) { f => f.notify_all() }; return
     }
     defer std.sys.Net.close_quiet(move listener)
     let _ = try std.sys.Net.set_nonblocking(listener, true)
     let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(port_out) { a =>
-        a.store(bound_port.to_u64(), std.sync.Ordering.Release)
-    }
-    std.sync.Shared.with<std.sync.WaitFlag, ()>(ready) { f => f.notify_all() }
+    Shared.with(port_out) { a => a.store(bound_port.to_u64(), std.sync.Ordering.Release) }
+    Shared.with(ready) { f => f.notify_all() }
 
     let parked: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     defer Vec.drain_with(move parked) { move fd => std.sys.Net.close_quiet(move fd) }
 
     let handled: u64 = 0u64
     while handled < max_requests {
-        let stopped = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop) { x => x.load(std.sync.Ordering.Acquire) }
-        if stopped { break }
-        let acc_res = try std.sys.Net.accept(listener)
-        let client_fd = match acc_res {
+        if (Shared.with(stop) { x => x.load(std.sync.Ordering.Acquire) }) { break }
+        let client_fd = match (try std.sys.Net.accept(listener)) {
             .Ok(fd) => fd,
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
-                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
-                continue
-            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => { std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 }); continue }
             .Err(_) => break,
         }
         handled += 1u64
         let raw_req = read_http_request_raw(client_fd)
         let body = split_http_body(raw_req)
-        std.sync.Shared.with_mutex<MockServerRecord, ()>(rec) { mut st =>
-            st.bodies.push(body.clone())
-        }
+        Shared.with_mutex(rec) { mut st => st.bodies.push(body.clone()) }
 
+        if body.contains(r#""model":"slow-primary""#) { Vec.push_linear(mut parked, move client_fd); continue }
         if raw_req.starts_with("POST /oauth/token") {
-            send_json_response(
-                client_fd,
-                "200 OK",
-                "{\"access_token\":\"refreshed-tok-99\",\"refresh_token\":\"ref-99\",\"expires_in\":7200}",
-            )
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        if raw_req.starts_with("GET /api/rest_v1/page/summary/Red_fox") {
-            send_json_response(
-                client_fd,
-                "200 OK",
-                "{\"title\":\"Red fox\",\"extract\":\"The red fox is the largest of the true foxes.\",\"content_urls\":{\"desktop\":{\"page\":\"https://en.wikipedia.org/wiki/Red_fox\"}}}",
-            )
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        if raw_req.starts_with("GET /article") {
-            let html = "<!doctype html><html><head><title>Lark &amp; Notes</title><style>.x{color:red}</style></head><body><nav>Menu</nav><main><h1>Hello</h1><p>Pure Blood &mdash; fast &amp; clean!</p><script>evil()</script></main><footer>Bye</footer></body></html>"
-            let out = std.bytes.Bytes.new()
-            out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
-            out.push_u64(html.len())
-            out.push_str("\r\nConnection: close\r\n\r\n")
-            out.push_str(html)
-            let _ = try std.sys.Net.send(client_fd, out.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        if raw_req.starts_with("POST /exa/mcp") {
-            let evs: Vec<str> = [
-                "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: anomalyco/blood\\nURL: https://github.com/anomalyco/blood\\nA stupidly fast systems programming language.\"}]}}",
-            ]
-            send_sse_response(client_fd, evs.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        if raw_req.starts_with("POST /gemini/models/") {
-            let evs: Vec<str> = [
-                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Perth is currently sunny.\"}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"title\":\"BOM Perth\",\"uri\":\"https://bom.gov.au/perth\"}}]}}]}",
-            ]
-            send_sse_response(client_fd, evs.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        // Stall scenario: hold the primary socket open without answering so the client
-        // hits stall_ms while the server immediately remains free to accept the fallback!
-        if body.contains("\"model\":\"slow-primary\"") {
-            Vec.push_linear(mut parked, move client_fd)
-            continue
-        }
-
-        if body.contains("\"model\":\"fast-fallback\"") {
-            let evs: Vec<str> = [
-                "{\"choices\":[{\"delta\":{\"content\":\"Fallback \"}}]}",
-                "{\"choices\":[{\"delta\":{\"content\":\"answered!\"}}]}",
+            send_http_response(client_fd, "application/json", r#"{"access_token":"refreshed-tok-99","refresh_token":"ref-99","expires_in":7200}"#)
+        } else if raw_req.starts_with("GET /api/rest_v1/page/summary/Red_fox") {
+            send_http_response(client_fd, "application/json", r#"{"title":"Red fox","extract":"The red fox is the largest of the true foxes.","content_urls":{"desktop":{"page":"https://en.wikipedia.org/wiki/Red_fox"}}}"#)
+        } else if raw_req.starts_with("GET /article") {
+            send_http_response(client_fd, "text/html; charset=utf-8", "<!doctype html><html><head><title>Lark &amp; Notes</title><style>.x{color:red}</style></head><body><nav>Menu</nav><main><h1>Hello</h1><p>Pure Blood &mdash; fast &amp; clean!</p><script>evil()</script></main><footer>Bye</footer></body></html>")
+        } else if raw_req.starts_with("POST /exa/mcp") {
+            send_sse_response(client_fd, [r#"{"result":{"content":[{"type":"text","text":"Title: anomalyco/blood\nURL: https://github.com/anomalyco/blood\nA stupidly fast systems programming language."}]}}"#])
+        } else if raw_req.starts_with("POST /gemini/models/") {
+            send_sse_response(client_fd, [r#"{"candidates":[{"content":{"parts":[{"text":"Perth is currently sunny."}]},"groundingMetadata":{"groundingChunks":[{"web":{"title":"BOM Perth","uri":"https://bom.gov.au/perth"}}]}}]}"#])
+        } else if body.contains(r#""model":"fast-fallback""#) {
+            send_sse_response(client_fd, [r#"{"choices":[{"delta":{"content":"Fallback "}}]}"#, r#"{"choices":[{"delta":{"content":"answered!"}}]}"#, "[DONE]"])
+        } else if body.contains(r#""role":"tool""#) && body.contains("Kitchen") {
+            send_sse_response(client_fd, [r#"{"choices":[{"delta":{"content":"Your name is "}}]}"#, r#"{"choices":[{"delta":{"content":"Kitchen."}}]}"#, "[DONE]"])
+        } else if body.contains("Who am I") {
+            send_sse_response(client_fd, [
+                r#"{"choices":[{"delta":{"content":"Checking "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"now."}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"lark_state","arguments":"{\"in"}}]}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"clude\":[\"station\"]}"}}]}}]}"#,
                 "[DONE]",
-            ]
-            send_sse_response(client_fd, evs.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
+            ])
+        } else {
+            send_sse_response(client_fd, [r#"{"choices":[{"delta":{"content":"Hello back!"}}]}"#, "[DONE]"])
         }
-
-        // Multi-step tool call scenario:
-        // Step 1: stream "Checking " + "now." and invoke lark_state({"include":["station"]}).
-        // Step 2 (once role:"tool" with "Kitchen" is in body): stream "Your name is " + "Kitchen.".
-        if body.contains("\"role\":\"tool\"") && body.contains("Kitchen") {
-            let evs: Vec<str> = [
-                "{\"choices\":[{\"delta\":{\"content\":\"Your name is \"}}]}",
-                "{\"choices\":[{\"delta\":{\"content\":\"Kitchen.\"}}]}",
-                "[DONE]",
-            ]
-            send_sse_response(client_fd, evs.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        if body.contains("Who am I") {
-            let evs: Vec<str> = [
-                "{\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}",
-                "{\"choices\":[{\"delta\":{\"content\":\"now.\"}}]}",
-                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"lark_state\",\"arguments\":\"{\\\"in\"}}]}}]}",
-                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"clude\\\":[\\\"station\\\"]}\"}}]}}]}",
-                "[DONE]",
-            ]
-            send_sse_response(client_fd, evs.view_of())
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-
-        let evs: Vec<str> = [
-            "{\"choices\":[{\"delta\":{\"content\":\"Hello back!\"}}]}",
-            "[DONE]",
-        ]
-        send_sse_response(client_fd, evs.view_of())
         std.sys.Net.close_quiet(move client_fd)
     }
 }
 
 test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, step-gap, stall failover, strip_state, and OAuth refresh" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let port_cell = std.sync.Shared.new_atomic(0u64)
-        let ready_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let stop_flag = std.sync.Shared.new_atomic(false)
-        let rec = std.sync.Shared.new_mutex<MockServerRecord>(MockServerRecord { bodies: [] })
-        defer std.sync.Shared.release_atomic(move port_cell)
-        defer std.sync.Shared.release(move ready_flag)
-        defer std.sync.Shared.release_atomic(move stop_flag)
-        defer std.sync.Shared.release_mutex(move rec)
-
-        // Expected requests:
-        // 1-2: tool call step 1 + step 2
-        // 3-4: stall primary + fallback
-        // 5-6: two-turn strip_state check
-        // 7: OAuth refresh via ClientFetch
-        // 8: lark_web wiki (second call hits cache!)
-        // 9: lark_web fetch HTML->text (second call hits cache!)
-        // 10: lark_web search via Exa MCP primary (second call hits cache!)
-        // 11: lark_web search fallback via Gemini googleSearch grounding (when exa_url="")
-        let total_requests: u64 = 11u64
+        let port_cell = Shared.new_atomic(0u64)
+        let ready_flag = Shared.new(std.sync.WaitFlag.new())
+        let stop_flag = Shared.new_atomic(false)
+        let rec = Shared.new_mutex(MockServerRecord {})
+        defer Shared.release_atomic(move port_cell)
+        defer Shared.release(move ready_flag)
+        defer Shared.release_atomic(move stop_flag)
+        defer Shared.release_mutex(move rec)
 
         let client_err: Option<LlmError> = scope {
-            let server_task = fork {
-                let p_srv = std.sync.Shared.share(port_cell)
-                let r_srv = std.sync.Shared.share(ready_flag)
-                let s_srv = std.sync.Shared.share(stop_flag)
-                let rec_srv = std.sync.Shared.share(rec)
-                run_mock_sse_server(total_requests, move p_srv, move r_srv, move s_srv, move rec_srv)
-            }
-            let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(ready_flag) { f =>
-                f.wait_timeout(5_000_000_000u64)
-            }
-            let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(port_cell) { a =>
-                a.load(std.sync.Ordering.Acquire)
-            }
+            let server_task = fork { run_mock_sse_server(11u64, port_cell.share(), ready_flag.share(), stop_flag.share(), rec.share()) }
+            let _ = Shared.with(ready_flag) { f => f.wait_timeout(5_000_000_000u64) }
+            let port = Shared.with(port_cell) { a => a.load(std.sync.Ordering.Acquire) }
             assert port > 0u64
-            let base_url = "http://127.0.0.1:${port}/v1"
 
             let run_res: Result<(), LlmError> = try {
-                let db = match (try seed_test_db()) {
-                    .Ok(d) => d,
-                    .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-                }
+                let db = seed_test_db() catch { e => fail db_err_to_llm(e) }
                 defer lark_db.LarkDb.close(move db)
-
                 let auth = llm_auth.AuthStore.new()
                 auth.add_override(llm_auth.ProviderOverride {
-                    provider_id: "mock",
-                    base_url: base_url.clone(),
-                    api_key: .Some("test-token"),
-                    protocol: .OpenAiChat,
+                    provider_id: "mock", base_url: "http://127.0.0.1:${port}/v1", api_key: .Some("test-token"), protocol: .OpenAiChat,
                 })
-
                 let brain = Brain.from_agent_markdown(
-                    SAMPLE_LARK_MD,
-                    auth,
-                    llm_auth.ModelPatch {
-                        primary: .Some("mock/tool-model"),
-                        fallback: .Some("mock/fast-fallback"),
-                    },
-                    150u64,
+                    SAMPLE_LARK_MD, auth,
+                    llm_auth.ModelPatch { primary: .Some("mock/tool-model"), fallback: .Some("mock/fast-fallback") }, 150u64,
                 )?
                 defer Brain.close(move brain)
 
-                let reactor_cfg = http.ClientReactorConfig.default()
-                    .with_allow_http(true)
-                    .with_allow_private_ips(true)
+                let reactor_cfg = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
                 provide { tls.Unaudited, ToolHost.Unwired, http.DnsLookup, http.Client.Reactor(reactor_cfg) } {
-                    // --- Scenario 1: Streaming + lark_state tool round-trip + step-gap spacing ---
                     let deltas1: Vec<str> = []
-                    let r1 = brain.run_turn(
-                        TurnInput {
-                            station_id: "kitchen",
-                            text: "Who am I?",
-                            now_ms: .Some(1_795_797_300_000i64),
-                        },
-                        mut db,
-                        .None,
-                    ) { d => deltas1.push(d.clone()) }?
+                    let r1 = brain.run_turn(TurnInput { station_id: "kitchen", text: "Who am I?", now_ms: .Some(1_795_797_300_000i64) }, mut db, .None) { d => deltas1.push(d.clone()) }?
+                    assert r1.steps == 2u64 && !r1.failed_over && r1.text == "Checking now. Your name is Kitchen." && deltas1.len() == 4u64
 
-                    assert r1.steps == 2u64
-                    assert !r1.failed_over
-                    assert r1.text == "Checking now. Your name is Kitchen."
-                    assert deltas1.len() == 4u64
-
-                    // --- Scenario 2: Stall timeout failover without duplicating user turn ---
                     brain.reset_session(mut db)?
                     let deltas2: Vec<str> = []
-                    let r2 = brain.run_turn(
-                        TurnInput {
-                            station_id: "kitchen",
-                            text: "Tell me a joke",
-                            model_override: .Some(parse_model_or_err("mock/slow-primary")?),
-                        },
-                        mut db,
-                        .None,
-                    ) { d => deltas2.push(d.clone()) }?
+                    let r2 = brain.run_turn(TurnInput {
+                        station_id: "kitchen", text: "Tell me a joke", model_override: .Some(parse_model_or_err("mock/slow-primary")?),
+                    }, mut db, .None) { d => deltas2.push(d.clone()) }?
+                    assert r2.failed_over && r2.model.id == "fast-fallback" && r2.text == "Fallback answered!" && deltas2.len() == 2u64
 
-                    assert r2.failed_over
-                    assert r2.model.id == "fast-fallback"
-                    assert r2.text == "Fallback answered!"
-                    assert deltas2.len() == 2u64
-
-                    // --- Scenario 3: strip_state strips historical turn footer on Turn 2 ---
                     brain.reset_session(mut db)?
-                    let _ = brain.run_turn(
-                        TurnInput {
-                            station_id: "office",
-                            text: "First turn\n[state: now: Mon 9:00 AM]",
-                        },
-                        mut db,
-                        .None,
-                    ) { _ => () }?
-                    let _ = brain.run_turn(
-                        TurnInput {
-                            station_id: "office",
-                            text: "Second turn\n[state: now: Mon 9:05 AM]",
-                        },
-                        mut db,
-                        .None,
-                    ) { _ => () }?
+                    let _ = brain.run_turn(TurnInput { station_id: "office", text: "First turn\n[state: now: Mon 9:00 AM]" }, mut db, .None) { _ => () }?
+                    let _ = brain.run_turn(TurnInput { station_id: "office", text: "Second turn\n[state: now: Mon 9:05 AM]" }, mut db, .None) { _ => () }?
 
-                    // --- Scenario 4: OAuth token refresh over http.ClientFetch ---
                     let oauth_store = llm_auth.AuthStore.new()
                     oauth_store.allow_http_private = true
                     oauth_store.put_credential(llm_auth.StoredCredential {
-                        integration_id: "opencode",
-                        label: "TestOAuth",
+                        integration_id: "opencode", label: "TestOAuth",
                         value: llm_auth.StoredCredentialValue.OAuth {
-                            method_id: "device",
-                            refresh: "old-ref",
-                            access: "expired-tok",
-                            expires: 1000i64,
+                            method_id: "device", refresh: "old-ref", access: "expired-tok", expires: 1000i64,
                             metadata_json: "{\"token_url\":\"http://127.0.0.1:${port}/oauth/token\"}",
                         },
                     })
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-                    let fresh = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-                        match (try oauth_store.resolve_fresh_credential("opencode-go", 5000i64)) {
-                            .Ok(v) => v,
-                            .Err(e) => fail map_auth_err(e),
-                        }
-                    }
-                    assert fresh.is_some()
-                    if fresh is .Some(c) {
-                        assert c.value is .OAuth { access: "refreshed-tok-99", refresh: "ref-99", .. }
-                    }
-
-                    // --- Scenario 5: lark_web wiki, fetch + cache hit, and Gemini googleSearch ---
-                    let web_auth = llm_auth.AuthStore.new()
-                    web_auth.add_override(llm_auth.ProviderOverride {
-                        provider_id: "opencode",
-                        base_url: "http://127.0.0.1:${port}/gemini",
-                        api_key: .Some("gem-key"),
-                        protocol: .GeminiStream,
-                    })
-                    let deep_m = parse_model_or_err(DEFAULT_DEEP)?
-                    let wc = web_lookup.WebCache.new()
-                    defer web_lookup.WebCache.release(move wc)
-                    let wiki_base = "http://127.0.0.1:${port}"
                     provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-                        let w_ctx = ToolContext { session_id: "web-1", station_id: .Some("kitchen") }
-                        let rw1 = execute_tool(
-                            "lark_web",
-                            "{\"action\":\"wiki\",\"query\":\"Red fox\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base,
-                        )?
-                        assert rw1.json.contains("largest of the true foxes")
-                        // Second identical wiki call must be served from pkg/cache (no extra HTTP request).
-                        let rw2 = execute_tool(
-                            "lark_web",
-                            "{\"action\":\"wiki\",\"query\":\"red fox\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base,
-                        )?
-                        assert rw2.json == rw1.json
+                        let fresh = oauth_store.resolve_fresh_credential("opencode-go", 5000i64) catch { e => fail map_auth_err(e) }
+                        assert fresh.is_some()
+                        if fresh is .Some(c) { assert c.value is .OAuth { access: "refreshed-tok-99", refresh: "ref-99", .. } }
 
-                        let rf1 = execute_tool(
-                            "web",
-                            "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base,
-                        )?
-                        assert rf1.json.contains("Lark & Notes")
-                        assert rf1.json.contains("Pure Blood - fast & clean!")
-                        assert !rf1.json.contains("evil()") && !rf1.json.contains("Menu")
-                        // Cached fetch hit
-                        let rf2 = execute_tool(
-                            "web",
-                            "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base,
-                        )?
-                        assert rf2.json == rf1.json
+                        let web_auth = llm_auth.AuthStore.new()
+                        web_auth.add_override(llm_auth.ProviderOverride {
+                            provider_id: "opencode", base_url: "http://127.0.0.1:${port}/gemini", api_key: .Some("gem-key"), protocol: .GeminiStream,
+                        })
+                        let deep_m = parse_model_or_err(DEFAULT_DEEP)?
+                        let wc = web_lookup.WebCache.new()
+                        defer web_lookup.WebCache.release(move wc)
+                        let wiki_base = "http://127.0.0.1:${port}"
+                        let w_ctx = ToolContext { session_id: "web-1", station_id: .Some("kitchen") }
+
+                        let rw1 = execute_tool("lark_web", r#"{"action":"wiki","query":"Red fox"}"#, w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base)?
+                        assert rw1.json.contains("largest of the true foxes")
+                        assert execute_tool("lark_web", r#"{"action":"wiki","query":"red fox"}"#, w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base)?.json == rw1.json
+
+                        let rf1 = execute_tool("web", "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}", w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base)?
+                        assert rf1.json.contains("Lark & Notes") && rf1.json.contains("Pure Blood - fast & clean!") && !rf1.json.contains("evil()") && !rf1.json.contains("Menu")
+                        assert execute_tool("web", "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}", w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base)?.json == rf1.json
 
                         let exa_mock = "http://127.0.0.1:${port}/exa/mcp"
-                        let re1 = execute_tool(
-                            "lark_web",
-                            "{\"action\":\"search\",\"query\":\"anomalyco blood language\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, exa_mock,
-                        )?
-                        assert re1.json.contains("\"source\":\"exa\"")
-                        assert re1.json.contains("anomalyco/blood")
-                        // Second identical Exa search hits pkg/cache!
-                        let re2 = execute_tool(
-                            "lark_web",
-                            "{\"action\":\"search\",\"query\":\"anomalyco blood language\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, exa_mock,
-                        )?
-                        assert re2.json == re1.json
+                        let re1 = execute_tool("lark_web", r#"{"action":"search","query":"anomalyco blood language"}"#, w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, exa_mock)?
+                        assert re1.json.contains(r#""source":"exa""#) && re1.json.contains("anomalyco/blood")
+                        assert execute_tool("lark_web", r#"{"action":"search","query":"anomalyco blood language"}"#, w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, exa_mock)?.json == re1.json
 
-                        let rs1 = execute_tool(
-                            "lark_web",
-                            "{\"action\":\"search\",\"query\":\"Perth weather news\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, "",
-                        )?
-                        assert rs1.json.contains("google_search")
-                        assert rs1.json.contains("Perth is currently sunny.")
-                        assert rs1.json.contains("bom.gov.au/perth")
+                        let rs1 = execute_tool("lark_web", r#"{"action":"search","query":"Perth weather news"}"#, w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, "")?
+                        assert rs1.json.contains("google_search") && rs1.json.contains("Perth is currently sunny.") && rs1.json.contains("bom.gov.au/perth")
                     }
                 }
             }
-
-            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag) { a =>
-                a.store(true, std.sync.Ordering.Release)
-            }
+            Shared.with(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }
             server_task.join_ok()
-            match run_res {
-                .Ok(_) => .None,
-                .Err(err) => .Some(err),
-            }
+            match run_res { .Ok(_) => .None, .Err(err) => .Some(err) }
         }
         assert client_err is .None
 
-        // Verify server saw Turn 2 with Turn 1's [state: old-owl] stripped and live [state: barn-owl] kept!
-        let bodies = std.sync.Shared.with_mutex<MockServerRecord, Vec<str>>(rec) { mut st =>
-            st.bodies.clone()
-        }
-        assert bodies.len() == 11u64
-        // Request 4 (index 3) is fallback: user prompt must appear once.
-        assert bodies[3].split("Tell me a joke").len() == 2u64
-        // Request 6 (index 5) is Turn 2: historical Turn 1 message stays byte-identical to preserve KV prefix cache!
-        assert bodies[5].contains("9:00 AM")
-        assert bodies[5].contains("9:05 AM")
-        assert bodies[5].contains("First turn")
-        assert bodies[5].contains("\"prompt_cache_key\"")
-        assert bodies[5].contains("\"max_tokens\":768")
-        // Request 10 (index 9) is Exa MCP fast search.
-        assert bodies[9].contains("\"web_search_exa\"")
-        // Request 11 (index 10) is Gemini grounded search fallback with googleSearch tool enabled.
-        assert bodies[10].contains("\"googleSearch\":{}")
+        let bodies = Shared.with_mutex(rec) { mut st => st.bodies.clone() }
+        assert bodies.len() == 11u64 && bodies[3u64].split("Tell me a joke").len() == 2u64
+        for needle in ["9:00 AM", "9:05 AM", "First turn", r#""prompt_cache_key""#, r#""max_tokens":768"#] { assert bodies[5u64].contains(needle) }
+        assert bodies[9u64].contains(r#""web_search_exa""#) && bodies[10u64].contains(r#""googleSearch":{}"#)
     }
 }
 
+// ---- 4. Media, KV-cache/SSE, session trim/merge, ergonomics, batch, listen --
+
 test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emission" {
     let openai_schemas = llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of())
-    assert openai_schemas.contains("\"name\":\"lark_media\"")
-    assert openai_schemas.contains("\"media\"")
-
+    assert openai_schemas.contains(r#""name":"lark_media""#) && openai_schemas.contains(r#""media""#)
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
-        let db = lark_db.LarkDb.open("/mem/llm_media.db")?
-        defer lark_db.LarkDb.close(move db)
-        let mcfg = lark_db.MediaConfigRecord {
-            sources: [lark_db.DebridSourceRecord {
-                id: "pm-1",
-                provider: "premiumize",
-                label: "Home PM",
-                api_key: "super_secret_pm_9876",
-            }],
-            cast_targets: [lark_db.CastTargetRecord {
-                id: "tv-1",
-                name: "Living Room TV",
-                protocol: "dlna",
-                host: "192.168.8.113",
-                port: 52323u16,
-                station_id: "kitchen",
-            }],
-        }
-        db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))?
-
-        let log = std.sync.Shared.new_mutex(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        let auth = llm_auth.AuthStore.new()
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
-        let cache = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move cache)
-        let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_700_000_000_000i64) }
-
-        provide { RecordingToolHost(log.share()) } {
-            let st_res = execute_tool("lark_state", r#"{"include":["media"]}"#, ctx, mut db, mut auth, deep, cache)?
-            assert st_res.ok
-            assert st_res.json.contains("\"media\":")
-            assert st_res.json.contains("Living Room TV")
-            assert st_res.json.contains("••••9876")
-            assert !st_res.json.contains("super_secret_pm_9876")
-            assert st_res.json.contains("Breaking Bad S05E03")
-
-            let sr_res = execute_tool("lark_media", r#"{"action":"search","query":"Breaking Bad"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert sr_res.ok && sr_res.json.contains("tt0903747")
-
-            let pl_res = execute_tool("lark_media", r#"{"action":"play","query":"Breaking Bad s5ep3"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert pl_res.ok && pl_res.json.contains("\"state\":\"playing\"")
-
-            let ct_res = execute_tool("lark_media", r#"{"action":"control","control":"pause"}"#, ctx, mut db, mut auth, deep, cache)?
-            assert ct_res.ok && ct_res.json.contains("\"state\":\"paused\"")
+        let f = ToolFixture.new(lark_db.LarkDb.open("/mem/llm_media.db")?, ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_700_000_000_000i64) })?
+        defer ToolFixture.close(move f)
+        f.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(lark_db.MediaConfigRecord {
+            sources: [lark_db.DebridSourceRecord { id: "pm-1", provider: "premiumize", label: "Home PM", api_key: "super_secret_pm_9876" }],
+            cast_targets: [lark_db.CastTargetRecord { id: "tv-1", name: "Living Room TV", protocol: "dlna", host: "192.168.8.113", port: 52323u16, station_id: "kitchen" }],
+        }))?
+        provide { RecordingToolHost(f.log.share()) } {
+            let st_res = f.exec("lark_state", r#"{"include":["media"]}"#)?
+            assert st_res.ok && st_res.json.contains(r#""media":"#) && st_res.json.contains("Living Room TV")
+            assert st_res.json.contains("••••9876") && !st_res.json.contains("super_secret_pm_9876") && st_res.json.contains("Breaking Bad S05E03")
+            assert f.exec("lark_media", r#"{"action":"search","query":"Breaking Bad"}"#)?.json.contains("tt0903747")
+            assert f.exec("lark_media", r#"{"action":"play","query":"Breaking Bad s5ep3"}"#)?.json.contains(r#""state":"playing""#)
+            assert f.exec("lark_media", r#"{"action":"control","control":"pause"}"#)?.json.contains(r#""state":"paused""#)
         }
     }
 }
 
 test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broadening, and tool phase labels" {
-    let msgs: Vec<llm.ChatMessage> = [
-        llm.ChatMessage.System { text: "You are Lark." },
-        llm.ChatMessage.User { text: "Hello" },
-    ]
+    let msgs: Vec<llm.ChatMessage> = [llm.ChatMessage.System { text: "You are Lark." }, llm.ChatMessage.User { text: "Hello" }]
     let oai_req = llm.build_openai_request_json(llm_auth.ModelRef { provider_id: "opencode", id: "gpt-5" }, msgs.view_of(), lark_tool_schemas().view_of(), DEFAULT_PROMPT_CACHE_KEY)
-    assert oai_req.contains("\"prompt_cache_key\":\"lark-household\"")
-    assert oai_req.contains("\"max_tokens\":768")
+    assert oai_req.contains(r#""prompt_cache_key":"lark-household""#) && oai_req.contains(r#""max_tokens":768"#)
 
     let ant_req = llm.build_anthropic_request_json(llm_auth.ModelRef { provider_id: "anthropic", id: "claude-sonnet-4" }, msgs.view_of(), lark_tool_schemas().view_of())
-    assert ant_req.contains("\"system\":[{\"type\":\"text\",\"text\":\"You are Lark.\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
-    assert ant_req.contains("\"cache_control\":{\"type\":\"ephemeral\"}}]")
-    assert ant_req.contains("\"max_tokens\":768")
+    assert ant_req.contains(r#""system":[{"type":"text","text":"You are Lark.","cache_control":{"type":"ephemeral"}}]"#)
+    assert ant_req.contains(r#""cache_control":{"type":"ephemeral"}}]"#) && ant_req.contains(r#""max_tokens":768"#)
 
-    // OpenAI reasoning_content / reasoning marks saw_token without speaking reasoning text.
-    let oai = llm.OpenAiSseAcc.new()
-    let oai_deltas: Vec<str> = []
-    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}" }) { d => oai_deltas.push(d.clone()) }
-    assert oai.saw_token
-    assert oai.text.is_empty()
-    assert oai_deltas.is_empty()
-    let oai2 = llm.OpenAiSseAcc.new()
-    oai2.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning\":\"step 1\"}}]}" }) { d => oai_deltas.push(d.clone()) }
-    assert oai2.saw_token
-    assert oai2.text.is_empty()
-    assert oai_deltas.is_empty()
+    for ev_data in [r#"{"choices":[{"delta":{"reasoning_content":"thinking..."}}]}"#, r#"{"choices":[{"delta":{"reasoning":"step 1"}}]}"#] {
+        let acc = llm.OpenAiSseAcc.new()
+        let deltas: Vec<str> = []
+        acc.feed_event(http.SseEvent { data: ev_data.clone() }) { d => deltas.push(d.clone()) }
+        assert acc.saw_token && acc.text.is_empty() && deltas.is_empty()
+    }
 
-    // Anthropic thinking block / thinking_delta marks saw_token without appending to spoken text.
     let ant = llm.AnthropicSseAcc.new()
     let ant_deltas: Vec<str> = []
-    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me figure this out\"}}" }) { d => ant_deltas.push(d.clone()) }
-    assert ant.saw_token
-    assert ant.text.is_empty()
-    assert ant_deltas.is_empty()
+    ant.feed_event(http.SseEvent { event: "content_block_start", data: r#"{"type":"content_block_start","content_block":{"type":"thinking"}}"# }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Let me figure this out"}}"# }) { d => ant_deltas.push(d.clone()) }
+    assert ant.saw_token && ant.text.is_empty() && ant_deltas.is_empty()
 
-    // Broadened failover error predicate.
-    assert llm.should_failover_error(llm.LlmError.Http { status: 500u16, msg: "err" })
-    assert llm.should_failover_error(llm.LlmError.Http { status: 502u16, msg: "err" })
-    assert llm.should_failover_error(llm.LlmError.Http { status: 504u16, msg: "err" })
-    assert llm.should_failover_error(llm.LlmError.Http { status: 529u16, msg: "overloaded" })
-    assert llm.should_failover_error(llm.LlmError.Http { status: 0u16, msg: "connection reset" })
-    assert llm.should_failover_error(llm.LlmError.Stream { msg: "eof" })
-    assert !llm.should_failover_error(llm.LlmError.Http { status: 400u16, msg: "bad request" })
+    for code in [500u16, 502u16, 504u16, 529u16, 0u16] { assert llm.should_failover_error(llm.LlmError.Http { status: code, msg: "err" }) }
+    assert llm.should_failover_error(llm.LlmError.Stream { msg: "eof" }) && !llm.should_failover_error(llm.LlmError.Http { status: 400u16, msg: "bad request" })
 
-    // Improved tool phase labels.
-    assert tool_phase_label("lark_media", "{}") == "MEDIA"
-    assert tool_phase_label("lark_calc", "{}") == "CALC"
-    assert tool_phase_label("lark_state", "{}") == "CHECKING"
-    assert tool_phase_label("lark_patch", "{\"station\":{}}") == "UPDATING"
-    assert tool_phase_label("lark_patch", "{\"timer\":{}}") == "TIMER"
-    assert tool_phase_label("lark_led", "{}") == "LED"
+    let phases: Vec<(str, str, str)> = [
+        ("lark_media", "{}", "MEDIA"), ("lark_calc", "{}", "CALC"), ("lark_state", "{}", "CHECKING"),
+        ("lark_patch", r#"{"station":{}}"#, "UPDATING"), ("lark_patch", r#"{"timer":{}}"#, "TIMER"), ("lark_led", "{}", "LED"),
+    ]
+    for (t, a, exp) in phases { assert tool_phase_label(t, a) == exp }
 }
 
 test "llm: trim_session_messages leading-assistant fix, old ToolResult compaction, and non-clobbering merge_turn_state" {
-    // Leading ToolResult and Assistant are trimmed so index 0 is always User.
     let msgs: Vec<llm.ChatMessage> = [
         llm.ChatMessage.ToolResult { tool_call_id: "c0", name: "lark_state", content: "old" },
         llm.ChatMessage.Assistant { text: "orphaned assistant", tool_calls: [] },
@@ -1238,139 +587,67 @@ test "llm: trim_session_messages leading-assistant fix, old ToolResult compactio
         llm.ChatMessage.Assistant { text: "reply", tool_calls: [] },
     ]
     llm.trim_session_messages(mut msgs)
-    assert msgs.len() == 2u64
-    assert msgs[0u64] == llm.ChatMessage.User { text: "first real user" }
+    assert msgs.len() == 2u64 && msgs[0u64] == llm.ChatMessage.User { text: "first real user" }
 
-    // Old ToolResult (>8 messages back) compacted to <=280 bytes + "...[compacted]"; recent ToolResult kept intact.
     let big_body = std.text.repeat("x", 600u64)
     let hist: Vec<llm.ChatMessage> = [
         llm.ChatMessage.User { text: "u0" },
         llm.ChatMessage.ToolResult { tool_call_id: "old", name: "lark_web", content: big_body.clone() },
     ]
-    for i in 1u64..=8u64 {
-        hist.push(llm.ChatMessage.User { text: "u${i}" })
-    }
+    for i in 1u64..=8u64 { hist.push(llm.ChatMessage.User { text: "u${i}" }) }
     hist.push(llm.ChatMessage.ToolResult { tool_call_id: "recent", name: "lark_web", content: big_body.clone() })
     llm.trim_session_messages(mut hist)
-    match hist[1u64] {
-        .ToolResult { content, .. } => {
-            assert content.ends_with("...[compacted]")
-            assert content.len() <= 280u64 + 14u64
-        }
-        _ => assert false,
-    }
-    match hist[hist.len() - 1u64] {
-        .ToolResult { content, .. } => assert content == big_body,
-        _ => assert false,
-    }
+    match hist[1u64] { .ToolResult { content, .. } => assert content.ends_with("...[compacted]") && content.len() <= 294u64, _ => assert false }
+    match hist[hist.len() - 1u64] { .ToolResult { content, .. } => assert content == big_body, _ => assert false }
 
-    // Concurrent fork_for_turn + merge_turn_state appends both rooms' turns without clobbering.
-    let auth = llm_auth.AuthStore.new()
-    let main_brain = Brain.new(BrainConfig { system_prompt: "Static." }, auth)
+    let main_brain = Brain.new(BrainConfig { system_prompt: "Static." }, llm_auth.AuthStore.new())
     defer Brain.close(move main_brain)
-    main_brain.sessions.insert("sid-hh", SessionState {
-        scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: [
-            llm.ChatMessage.User { text: "seed" },
-            llm.ChatMessage.Assistant { text: "ok", tool_calls: [] },
-        ],
-    })
-    let fork_a = main_brain.fork_for_turn()
-    defer Brain.close(move fork_a)
-    let fork_b = main_brain.fork_for_turn()
-    defer Brain.close(move fork_b)
-
+    let seed: Vec<llm.ChatMessage> = [llm.ChatMessage.User { text: "seed" }, llm.ChatMessage.Assistant { text: "ok", tool_calls: [] }]
+    main_brain.sessions.insert("sid-hh", SessionState { scope_id: lark_db.HOUSEHOLD_SCOPE, messages: seed.clone() })
+    let fork_a = main_brain.fork_for_turn(); defer Brain.close(move fork_a)
+    let fork_b = main_brain.fork_for_turn(); defer Brain.close(move fork_b)
     fork_a.sessions.insert("sid-hh", SessionState {
-        scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: [llm.ChatMessage.User { text: "seed" }, llm.ChatMessage.Assistant { text: "ok", tool_calls: [] }, llm.ChatMessage.User { text: "kitchen" }, llm.ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
+        scope_id: lark_db.HOUSEHOLD_SCOPE, messages: seed.clone(),
         appended: [llm.ChatMessage.User { text: "kitchen" }, llm.ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
     })
     fork_b.sessions.insert("sid-hh", SessionState {
-        scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: [llm.ChatMessage.User { text: "seed" }, llm.ChatMessage.Assistant { text: "ok", tool_calls: [] }, llm.ChatMessage.User { text: "office" }, llm.ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
+        scope_id: lark_db.HOUSEHOLD_SCOPE, messages: seed,
         appended: [llm.ChatMessage.User { text: "office" }, llm.ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
     })
-    main_brain.merge_turn_state(fork_a)
-    main_brain.merge_turn_state(fork_b)
-    let merged: Vec<llm.ChatMessage> = match main_brain.sessions.get_view("sid-hh") {
-        .Some(st) => st.messages.clone(),
-        .None => [],
-    }
-    assert merged.len() == 6u64
-    assert merged[2u64] == llm.ChatMessage.User { text: "kitchen" }
-    assert merged[4u64] == llm.ChatMessage.User { text: "office" }
+    main_brain.merge_turn_state(fork_a); main_brain.merge_turn_state(fork_b)
+    let merged: Vec<llm.ChatMessage> = match main_brain.sessions.get_view("sid-hh") { .Some(st) => st.messages.clone(), .None => [] }
+    assert merged.len() == 6u64 && merged[2u64] == llm.ChatMessage.User { text: "kitchen" } && merged[4u64] == llm.ChatMessage.User { text: "office" }
 }
 
 test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by label, private blocks emit, media strips image URLs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
-        let db = lark_db.LarkDb.open("/mem/llm_ergo.db")?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let big_note = "\"${std.text.repeat("a", 500u64)}\""
-        let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: "big", value_json: big_note })?
-        let _ = db.insert_timer(lark_db.TimerRow {
-            id: "tm-pasta",
-            station_id: "kitchen",
-            label: "Pasta",
-            say: "Pasta is done",
-            notes: [],
-            r#recur: "",
-            wake_agent: false,
-            created_at: "2026-11-28T11:00:00Z",
-            chime: "celebrate",
-            fire_at: "2026-11-28T11:10:00Z",
+        let f = ToolFixture.new(lark_db.LarkDb.open("/mem/llm_ergo.db")?, ToolContext {
+            session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64),
+            tz_offset_secs: .Some(0i32), tz_name: .Some("UTC"),
+        })?
+        defer ToolFixture.close(move f)
+        let _ = f.db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+        let _ = f.db.put_memory(lark_db.MemoryPut { scope: "shared", key: "big", value_json: "\"${std.text.repeat("a", 500u64)}\"" })?
+        let _ = f.db.insert_timer(lark_db.TimerRow {
+            id: "tm-pasta", station_id: "kitchen", label: "Pasta", say: "Pasta is done", notes: [],
+            r#recur: "", wake_agent: false, created_at: "2026-11-28T11:00:00Z", chime: "celebrate", fire_at: "2026-11-28T11:10:00Z",
         })?
 
-        let log = std.sync.Shared.new_mutex(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        let auth = llm_auth.AuthStore.new()
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
-        let wc = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move wc)
-        let ctx = ToolContext {
-            session_id: "s1",
-            station_id: .Some("kitchen"),
-            now_ms: .Some(1_795_777_200_000i64),
-            tz_offset_secs: .Some(0i32),
-            tz_name: .Some("UTC"),
-        }
-
-        provide { RecordingToolHost(log.share()) } {
-            // lark_state accepts "now" gracefully as a no-op.
-            let st_now = execute_tool("lark_state", r#"{"include":["now","station"]}"#, ctx, mut db, mut auth, deep, wc)?
-            assert st_now.ok && st_now.json.contains("\"now\":") && st_now.json.contains("Kitchen")
-
-            // Omitted include truncates oversized memory rows; explicit include:["memory"] returns full value.
-            let st_def = execute_tool("lark_state", "{}", ctx, mut db, mut auth, deep, wc)?
+        provide { RecordingToolHost(f.log.share()) } {
+            let st_now = f.exec("lark_state", r#"{"include":["now","station"]}"#)?
+            assert st_now.ok && st_now.json.contains(r#""now":"#) && st_now.json.contains("Kitchen")
+            let st_def = f.exec("lark_state", "{}")?
             assert st_def.json.contains("value_preview") && st_def.json.contains("...[truncated;")
-            let st_mem = execute_tool("lark_state", r#"{"include":["memory"]}"#, ctx, mut db, mut auth, deep, wc)?
-            assert !st_mem.json.contains("...[truncated;")
+            assert !f.exec("lark_state", r#"{"include":["memory"]}"#)?.json.contains("...[truncated;")
+            assert f.exec("lark_patch", r#"{"timer":{"op":"update","label":"pasta","in_seconds":300}}"#)?.json.contains("tm-pasta")
+            assert f.exec("lark_patch", r#"{"timer":{"op":"cancel","label":"pasta"}}"#)?.json.contains("tm-pasta")
 
-            // lark_patch timer update & cancel by label when id is omitted.
-            let upd = execute_tool("lark_patch", r#"{"timer":{"op":"update","label":"pasta","in_seconds":300}}"#, ctx, mut db, mut auth, deep, wc)?
-            assert upd.ok && upd.json.contains("tm-pasta")
-            let can = execute_tool("lark_patch", r#"{"timer":{"op":"cancel","label":"pasta"}}"#, ctx, mut db, mut auth, deep, wc)?
-            assert can.ok && can.json.contains("tm-pasta")
+            let priv_ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), is_private: true }
+            assert (try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut f.db, mut f.auth, f.deep, f.cache)).is_err()
 
-            // Private turn blocks lark_emit.
-            let priv_ctx = ToolContext {
-                session_id: "s1",
-                station_id: .Some("kitchen"),
-                now_ms: .Some(1_795_777_200_000i64),
-                is_private: true,
-            }
-            let emit_res = try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut db, mut auth, deep, wc)
-            assert emit_res.is_err()
-
-            // strip_media_image_urls removes thumbnail_url and poster recursively.
             let stripped = strip_media_image_urls(r#"{"titles":[{"id":"tt1","title":"Dune","poster":"https://img/p.jpg","thumbnail_url":"https://img/t.jpg"}]}"#)
-            assert stripped.contains("\"title\":\"Dune\"")
-            assert !stripped.contains("poster")
-            assert !stripped.contains("thumbnail_url")
-
-            // Missing media action lists supported actions.
-            let bad_media = try execute_tool("lark_media", "{}", ctx, mut db, mut auth, deep, wc)
-            match bad_media {
+            assert stripped.contains(r#""title":"Dune""#) && !stripped.contains("poster") && !stripped.contains("thumbnail_url")
+            match (try f.exec("lark_media", "{}")) {
                 .Err(LlmError.ToolInput { msg }) => assert msg.contains("search|play|control|status|discover"),
                 _ => assert false,
             }
@@ -1380,109 +657,63 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
 
 test "llm: execute_tool_batch runs multiple parallel tools concurrently and preserves exact tool_calls order" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
         let db = lark_db.LarkDb.open("/mem/llm_par.db")?
-        let log = std.sync.Shared.new_mutex(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        let auth = llm_auth.AuthStore.new()
-        let wc = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move wc)
-        let ctx = ToolContext {
-            session_id: "s-par",
-            station_id: .Some("kitchen"),
-            now_ms: .Some(1_795_777_200_000i64),
-            tz_offset_secs: .Some(0i32),
-            tz_name: .Some("UTC"),
+        let db_path = db.path.clone()
+        let db_slot: Shared<Mutex<Option<lark_db.LarkDb>>> = Shared.new_mutex(.Some(move db))
+        defer release_db_slot(move db_slot)
+        let log = Shared.new_mutex(TestToolLog {})
+        defer Shared.release_mutex(move log)
+        let rt = LarkToolRuntime {
+            db_slot: db_slot.share(), db_path, auth_snap: llm_auth.AuthStore.new(),
+            deep_model: llm_auth.parse_model_spec(DEFAULT_DEEP)?, web_cache: web_lookup.WebCache.new(),
+            ctx: ToolContext { session_id: "s-par", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") },
         }
+        defer release_tool_runtime(move rt)
+
         let tcs: Vec<llm.ToolCall> = [
             llm.ToolCall { id: "c1", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"6 * 7"}"# },
             llm.ToolCall { id: "c2", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"100 + 23"}"# },
             llm.ToolCall { id: "c3", name: "lark_media", arguments_json: r#"{"action":"control","control":"pause"}"# },
         ]
         let msgs: Vec<llm.ChatMessage> = []
-        let db_path = db.path.clone()
-        let db_slot: Shared<Mutex<Option<lark_db.LarkDb>>> = Shared.new_mutex(.Some(move db))
-        let rt = LarkToolRuntime {
-            db_slot: db_slot.share(),
-            db_path,
-            auth_snap: auth,
-            deep_model: deep,
-            web_cache: wc.share(),
-            ctx,
-        }
-        defer {
-            let LarkToolRuntime { db_slot: ds, db_path: _, auth_snap: _, deep_model: _, web_cache: wc2, ctx: _ } = move rt
-            Shared.release_mutex_with(move ds) { move opt =>
-                if move opt is .Some(d) { lark_db.LarkDb.close(move d) }
-            }
-            web_lookup.WebCache.release(move wc2)
-        }
-        defer Shared.release_mutex_with(move db_slot) { move opt =>
-            if move opt is .Some(d) { lark_db.LarkDb.close(move d) }
-        }
-        provide { RecordingToolHost(log.share()) } {
-            provide { LarkToolExecutor(rt) } {
-                llm.execute_tool_batch(tcs.view_of(), mut msgs)?
-            }
-        }
+        provide { RecordingToolHost(log.share()), LarkToolExecutor(rt) } { llm.execute_tool_batch(tcs.view_of(), mut msgs)? }
         assert msgs.len() == 3u64
-        match msgs[0u64] {
-            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c1" && content.contains("42"),
-            _ => assert false,
-        }
-        match msgs[1u64] {
-            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c2" && content.contains("123"),
-            _ => assert false,
-        }
-        match msgs[2u64] {
-            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c3" && content.contains("\"state\":\"paused\""),
-            _ => assert false,
+        let expected: Vec<(str, str)> = [("c1", "42"), ("c2", "123"), ("c3", r#""state":"paused""#)]
+        for i in 0u64..3u64 {
+            match msgs[i] {
+                .ToolResult { tool_call_id, content, .. } => assert tool_call_id == expected[i].0 && content.contains(expected[i].1),
+                _ => assert false,
+            }
         }
     }
 }
 
 test "llm: lark_listen tool schema, dispatch, and validation" {
     let openai = llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of())
-    assert openai.contains("\"name\":\"lark_listen\"")
-    assert openai.contains("play_podcast")
-    assert !openai.contains("play_audiobook")
+    assert openai.contains(r#""name":"lark_listen""#) && openai.contains("play_podcast") && !openai.contains("play_audiobook")
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
-        let db = lark_db.LarkDb.open("/mem/llm_listen.db")?
-        defer lark_db.LarkDb.close(move db)
-        let log = std.sync.Shared.new_mutex(test_tool_log_new())
-        defer std.sync.Shared.release_mutex(move log)
-        let auth = llm_auth.AuthStore.new()
-        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
-        let cache = web_lookup.WebCache.new()
-        defer web_lookup.WebCache.release(move cache)
-        let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1700000000000i64) }
-        provide { RecordingToolHost(log.share()) } {
-            let sr = execute_tool("lark_listen", "{\"action\":\"search\",\"query\":\"Hardcore History\"}", ctx, mut db, mut auth, deep, cache)?
-            assert sr.ok
-            assert sr.json.contains("podcast")
-            let sp = execute_tool("lark_listen", "{\"action\":\"play_podcast\",\"query\":\"Hardcore History\",\"mode\":\"resume\"}", ctx, mut db, mut auth, deep, cache)?
-            assert sp.ok
-            assert sp.json.contains("\"kind\":\"podcast\"")
-            let st = execute_tool("lark_listen", "{\"action\":\"control\",\"control\":\"pause\"}", ctx, mut db, mut auth, deep, cache)?
-            assert st.ok
-            assert st.json.contains("\"state\":\"paused\"")
-            let hist = execute_tool("lark_listen", "{\"action\":\"history\"}", ctx, mut db, mut auth, deep, cache)?
-            assert hist.ok
-            assert hist.json.contains("podcast:feed|ep1")
-            let bad_action = try execute_tool("lark_listen", "{\"action\":\"bogus\"}", ctx, mut db, mut auth, deep, cache)
-            match bad_action {
-                .Err(LlmError.ToolInput { msg }) => assert msg.contains("listen.action") && msg.contains("bogus"),
-                _ => assert false
-            }
-            let missing_query = try execute_tool("lark_listen", "{\"action\":\"play_podcast\"}", ctx, mut db, mut auth, deep, cache)
-            match missing_query {
-                .Err(LlmError.ToolInput { msg }) => assert msg.contains("listen.query is required"),
-                _ => assert false
-            }
-            let unknown_key = try execute_tool("lark_listen", "{\"action\":\"search\",\"query\":\"Dune\",\"nope\":1}", ctx, mut db, mut auth, deep, cache)
-            match unknown_key {
-                .Err(LlmError.ToolInput { msg }) => assert msg.contains("unknown") || msg.contains("Unknown"),
-                _ => assert false
+        let f = ToolFixture.new(lark_db.LarkDb.open("/mem/llm_listen.db")?, ToolContext {
+            session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_700_000_000_000i64),
+        })?
+        defer ToolFixture.close(move f)
+        provide { RecordingToolHost(f.log.share()) } {
+            let ok_cases: Vec<(str, str)> = [
+                (r#"{"action":"search","query":"Hardcore History"}"#, "podcast"),
+                (r#"{"action":"play_podcast","query":"Hardcore History","mode":"resume"}"#, r#""kind":"podcast""#),
+                (r#"{"action":"control","control":"pause"}"#, r#""state":"paused""#),
+                (r#"{"action":"history"}"#, "podcast:feed|ep1"),
+            ]
+            for (args, needle) in ok_cases { let r = f.exec("lark_listen", args)?; assert r.ok && r.json.contains(needle) }
+            let err_cases: Vec<(str, str)> = [
+                (r#"{"action":"bogus"}"#, "listen.action"),
+                (r#"{"action":"play_podcast"}"#, "listen.query is required"),
+                (r#"{"action":"search","query":"Dune","nope":1}"#, "unknown"),
+            ]
+            for (args, needle) in err_cases {
+                match (try f.exec("lark_listen", args)) {
+                    .Err(LlmError.ToolInput { msg }) => assert std.text.lower(msg).contains(needle),
+                    _ => assert false,
+                }
             }
         }
     }

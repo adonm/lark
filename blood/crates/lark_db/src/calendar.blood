@@ -39,30 +39,18 @@ pub struct CalendarOccurrence {
 pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) -> bool {
     ics.rule_occurs_on_day(
         ev.start_date,
-        ics.RecurrenceRule {
-            freq: ev.r#recur.clone(),
-            by_day: ev.recur_days.clone(),
-            until_date: ev.until_date.clone(),
-        },
-        y,
-        m,
-        d,
-        day_num,
+        ics.RecurrenceRule { freq: ev.r#recur.clone(), by_day: ev.recur_days.clone(), until_date: ev.until_date.clone() },
+        y, m, d, day_num,
     )
 }
 
 /// Expands all `events` into concrete chronologically sorted occurrences across
 /// `[from_ymd .. from_ymd + days_ahead)` (inclusive of `from_ymd`).
-pub fn expand_calendar_occurrences(
-    events: [CalendarEvent],
-    from_ymd: str,
-    days_ahead: i64,
-) -> Vec<CalendarOccurrence> {
+pub fn expand_calendar_occurrences(events: [CalendarEvent], from_ymd: str, days_ahead: i64) -> Vec<CalendarOccurrence> {
     let out: Vec<CalendarOccurrence> = []
     let .Some((fy, fm, fd)) = date.parse_ymd(from_ymd) else { return out }
-    let span = if days_ahead < 1i64 { 1i64 } else if days_ahead > 90i64 { 90i64 } else { days_ahead }
     let base_day = date.ymd_to_days(fy, fm, fd)
-    for offset in 0i64..span {
+    for offset in 0i64..clamp_i64(days_ahead, 1i64, 90i64) {
         let day_num = base_day + offset
         let (y, m, d) = date.days_to_ymd(day_num)
         let date_s = date.format_ymd(y, m, d)
@@ -71,16 +59,9 @@ pub fn expand_calendar_occurrences(
             let ev = events[i]
             if event_occurs_on(ev, y, m, d, day_num) {
                 out.push(CalendarOccurrence {
-                    event_id: ev.id.clone(),
-                    title: ev.title.clone(),
-                    date: date_s.clone(),
-                    weekday: wd.clone(),
-                    start_time: ev.start_time.clone(),
-                    end_time: ev.end_time.clone(),
-                    who: ev.who.clone(),
-                    location: ev.location.clone(),
-                    notes: ev.notes.clone(),
-                    r#recur: ev.r#recur.clone(),
+                    event_id: ev.id.clone(), title: ev.title.clone(), date: date_s.clone(), weekday: wd.clone(),
+                    start_time: ev.start_time.clone(), end_time: ev.end_time.clone(), who: ev.who.clone(),
+                    location: ev.location.clone(), notes: ev.notes.clone(), r#recur: ev.r#recur.clone(),
                 })
             }
         }
@@ -96,6 +77,8 @@ pub fn expand_calendar_occurrences(
 }
 
 // ---- SQLite (`bsqlite`) CRUD for calendar_events ----------------------------
+
+priv const CALENDAR_COLS: str = "id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at"
 
 priv fn calendar_event_from_row(row: bsqlite.OutRow) -> CalendarEvent {
     CalendarEvent {
@@ -118,124 +101,66 @@ priv fn calendar_event_from_row(row: bsqlite.OutRow) -> CalendarEvent {
 @overflow(wrap)
 priv fn fnv1a_64(s: str) -> u64 {
     let h: u64 = 14695981039346656037u64
-    for i in 0u64..s.len() {
-        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
-    }
+    for i in 0u64..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
     h
 }
 
 priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str {
-    let base = std.text.lower("${start_date}|${start_time}|${title}")
-    let h = fnv1a_64(base)
-    let id: str = "cal-"
-    std.text.push_u64(mut id, h % 1_000_000_000u64)
-    if id == "cal-0" {
-        std.text.push_i64(mut id, now_ms)
-    }
-    id
+    let h = fnv1a_64(std.text.lower("${start_date}|${start_time}|${title}")) % 1_000_000_000u64
+    if h == 0u64 { "cal-0${now_ms}" } else { "cal-${h}" }
+}
+
+priv fn norm_hhmm(raw: str) -> str {
+    match date.normalize_hhmm(raw) { .Some(t) => t, .None => raw.trim() }
 }
 
 pub fn LarkDb.list_calendar_events(mut ldb: LarkDb) -> Vec<CalendarEvent> needs { std.sys.Fs } fails { DbError } {
-    let rows = db_query_params(
-        mut ldb,
-        "SELECT id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at FROM calendar_events ORDER BY start_date ASC, start_time ASC, title ASC",
-        [],
-    )?
-    let out: Vec<CalendarEvent> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
-        out.push(calendar_event_from_row(row))
-    }
-    out
+    query_all(mut ldb, "SELECT ${CALENDAR_COLS} FROM calendar_events ORDER BY start_date ASC, start_time ASC, title ASC", [], calendar_event_from_row)?
 }
 
 pub fn LarkDb.get_calendar_event(mut ldb: LarkDb, id: str) -> Option<CalendarEvent> needs { std.sys.Fs } fails { DbError } {
-    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
-    let rows = db_query_params(
-        mut ldb,
-        "SELECT id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at FROM calendar_events WHERE id = ?",
-        params.view_of(),
-    )?
-    if rows.is_empty() { return .None }
-    .Some(calendar_event_from_row(rows.rows[0]))
+    query_one(mut ldb, "SELECT ${CALENDAR_COLS} FROM calendar_events WHERE id = ?", [val_text(id)], calendar_event_from_row)?
 }
 
 /// Inserts or updates a `CalendarEvent` in `lark.db`. When `ev.id` is empty, derives a deterministic
 /// ID from `(start_date, start_time, lower(title))` so re-importing a wall-calendar list deduplicates cleanly.
-pub fn LarkDb.upsert_calendar_event(
-    mut ldb: LarkDb,
-    ev: CalendarEvent,
-    now_ms: i64,
-) -> CalendarEvent needs { std.sys.Fs } fails { DbError } {
+pub fn LarkDb.upsert_calendar_event(mut ldb: LarkDb, ev: CalendarEvent, now_ms: i64) -> CalendarEvent needs { std.sys.Fs } fails { DbError } {
     let title = ev.title.trim()
     let start_date = ev.start_date.trim()
-    let start_time = match date.normalize_hhmm(ev.start_time) {
-        .Some(t) => t,
-        .None => ev.start_time.trim(),
-    }
-    let eff_id = if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() }
-    let end_time = match date.normalize_hhmm(ev.end_time) {
-        .Some(t) => t,
-        .None => ev.end_time.trim(),
-    }
-    let r#recur = std.text.lower(ev.r#recur.trim())
-    let recur_days = std.text.lower(ev.recur_days.trim())
-    let until_date = ev.until_date.trim()
-    let who = ev.who.trim()
-    let location = ev.location.trim()
-    let notes = ev.notes.trim()
-    let source = if ev.source.trim().is_empty() { "manual" } else { ev.source.trim() }
-    let ts = if ev.updated_at > 0i64 { ev.updated_at } else { now_ms }
-
-    let params: Vec<bsqlite.OwnedVal> = [
-        val_text(eff_id),
-        val_text(title),
-        val_text(start_date),
-        val_text(start_time),
-        val_text(end_time),
-        val_text(r#recur),
-        val_text(recur_days),
-        val_text(until_date),
-        val_text(who),
-        val_text(location),
-        val_text(notes),
-        val_text(source),
-        bsqlite.OwnedVal.Int(ts),
-    ]
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO calendar_events (id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, start_date = excluded.start_date, start_time = excluded.start_time, end_time = excluded.end_time, recur = excluded.recur, recur_days = excluded.recur_days, until_date = excluded.until_date, who = excluded.who, location = excluded.location, notes = excluded.notes, source = excluded.source, updated_at = excluded.updated_at",
-        params.view_of(),
-    )?
-    CalendarEvent {
-        id: eff_id,
+    let start_time = norm_hhmm(ev.start_time)
+    let saved = CalendarEvent {
+        id: if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() },
         title,
         start_date,
         start_time,
-        end_time,
-        r#recur,
-        recur_days,
-        until_date,
-        who,
-        location,
-        notes,
-        source,
-        updated_at: ts,
+        end_time: norm_hhmm(ev.end_time),
+        r#recur: std.text.lower(ev.r#recur.trim()),
+        recur_days: std.text.lower(ev.recur_days.trim()),
+        until_date: ev.until_date.trim(),
+        who: ev.who.trim(),
+        location: ev.location.trim(),
+        notes: ev.notes.trim(),
+        source: if ev.source.trim().is_empty() { "manual" } else { ev.source.trim() },
+        updated_at: if ev.updated_at > 0i64 { ev.updated_at } else { now_ms },
     }
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO calendar_events (${CALENDAR_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, start_date = excluded.start_date, start_time = excluded.start_time, end_time = excluded.end_time, recur = excluded.recur, recur_days = excluded.recur_days, until_date = excluded.until_date, who = excluded.who, location = excluded.location, notes = excluded.notes, source = excluded.source, updated_at = excluded.updated_at",
+        [
+            val_text(saved.id), val_text(saved.title), val_text(saved.start_date), val_text(saved.start_time),
+            val_text(saved.end_time), val_text(saved.r#recur), val_text(saved.recur_days), val_text(saved.until_date),
+            val_text(saved.who), val_text(saved.location), val_text(saved.notes), val_text(saved.source),
+            val_int(saved.updated_at),
+        ],
+    )?
+    saved
 }
 
 pub fn LarkDb.delete_calendar_event(mut ldb: LarkDb, id: str) -> bool needs { std.sys.Fs } fails { DbError } {
-    let exists = ldb.get_calendar_event(id)?.is_some()
-    if !exists { return false }
-    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
-    let _ = db_exec_params(mut ldb, "DELETE FROM calendar_events WHERE id = ?", params.view_of())?
-    true
+    db_exec_params(mut ldb, "DELETE FROM calendar_events WHERE id = ?", [val_text(id)])? > 0i64
 }
 
-pub fn LarkDb.upcoming_calendar_occurrences(
-    mut ldb: LarkDb,
-    from_ymd: str,
-    days_ahead: i64,
-) -> Vec<CalendarOccurrence> needs { std.sys.Fs } fails { DbError } {
+pub fn LarkDb.upcoming_calendar_occurrences(mut ldb: LarkDb, from_ymd: str, days_ahead: i64) -> Vec<CalendarOccurrence> needs { std.sys.Fs } fails { DbError } {
     let all = ldb.list_calendar_events()?
     expand_calendar_occurrences(all.view_of(), from_ymd, days_ahead)
 }

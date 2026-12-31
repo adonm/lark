@@ -1,25 +1,26 @@
 /// Read-only `lark_state` tool implementation.
 namespace lark_llm
 
-// ---- Tool 1: state (read-only) ----------------------------------------------
-
 priv const STATE_KEYS: [str; 9] = [
     "station_id", "include", "messages_limit", "messages_cursor",
     "channel", "sender", "memory_query", "memory_scope", "calendar_days",
 ]
-priv const STATE_INCLUDES: [str; 9] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "media"]
+priv const STATE_INCLUDES: [str; 9] = [
+    "station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "media",
+]
 priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
 priv fn resolve_tool_station_id(obj: std.json.Value, ctx: ToolContext, tool_name: str) -> str fails { LlmError } {
-    let sid_opt = opt_str_field(obj, "station_id", tool_name, 0u64, 64u64)?
-    match sid_opt {
-        .Some(v) => std.text.lower(v),
-        .None => match ctx.station_id {
-            .Some(v) => std.text.lower(v),
-            .None => lark_db.HOUSEHOLD_SCOPE,
-        },
-    }
+    if opt_str_field(obj, "station_id", tool_name, 0u64, 64u64)? is .Some(v) { return std.text.lower(v) }
+    if ctx.station_id is .Some(v) { return std.text.lower(v) }
+    lark_db.HOUSEHOLD_SCOPE
+}
+
+priv fn write_hw_fields(mut w: std.json.Writer, hw: HardwareInfo, include_online: bool) {
+    if include_online { w.field_bool("online", hw.online) }
+    write_raw_field(mut w, "capabilities", hw.capabilities_json)
+    if hw.sensors_json is .Some(sj) { write_raw_field(mut w, "sensors", sj) }
 }
 
 priv fn run_state_tool(
@@ -27,37 +28,25 @@ priv fn run_state_tool(
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
 ) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let obj = expect_json_object(args_json, "state")?
-    check_only_keys(obj, STATE_KEYS, "state")?
-
+    let obj = parse_obj_keys(args_json, STATE_KEYS, "state")?
     let station_id = resolve_tool_station_id(obj, ctx, "state")?
 
     let memory_query = opt_str_field(obj, "memory_query", "state", 0u64, 200u64)?
     let memory_scope = opt_str_field(obj, "memory_scope", "state", 0u64, 16u64)?
-    if memory_scope is .Some(ms) {
-        check_one_of(ms, STATE_MEM_SCOPES, "state.memory_scope")?
-    }
+    if memory_scope is .Some(ms) { check_one_of(ms, STATE_MEM_SCOPES, "state.memory_scope")? }
 
     let include: Vec<str> = []
     let explicit_memory = false
     if obj.get_view("include") is .Some(inc_v) {
-        if !inc_v.is_array() {
-            fail LlmError.ToolInput { msg: "state.include must be an array" }
-        }
+        if !inc_v.is_array() { fail tool_err("state.include must be an array") }
         let n = inc_v.len()
-        if n > 11u64 {
-            fail LlmError.ToolInput { msg: "state.include must contain at most 11 entries" }
-        }
+        if n > 11u64 { fail tool_err("state.include must contain at most 11 entries") }
         for i in 0u64..n {
             if inc_v.at_view(i) is .Some(item) {
                 let s = parse_str_val(item, "state.include", 1u64, 32u64)?
-                if s == "now" {
-                    continue
-                }
+                if s == "now" { continue }
                 check_one_of(s, STATE_INCLUDES, "state.include")?
-                if s == "memory" {
-                    explicit_memory = true
-                }
+                if s == "memory" { explicit_memory = true }
                 include.push(s)
             }
         }
@@ -65,30 +54,21 @@ priv fn run_state_tool(
         explicit_memory = true
         include.push("memory")
     } else {
-        include.push("station")
-        include.push("household")
-        include.push("messages")
-        include.push("memory")
-        include.push("timers")
+        include = ["station", "household", "messages", "memory", "timers"]
     }
 
-    let msg_limit = opt_int_field(obj, "messages_limit", "state", true, 1i64, true, 30i64)? ?? 10i64
+    let msg_limit = opt_int_field(obj, "messages_limit", "state", .Some(1i64), .Some(30i64))? ?? 10i64
     let channel = opt_str_field(obj, "channel", "state", 0u64, 64u64)?
     let sender = opt_str_field(obj, "sender", "state", 0u64, 128u64)?
     let msg_cursor: Option<lark_db.MessageCursor> = match obj.get_view("messages_cursor") {
         .None => .None,
         .Some(cv) => {
-            let cur_obj = expect_json_object(cv.encode(), "state.messages_cursor")?
-            check_only_keys(cur_obj, CURSOR_KEYS, "state.messages_cursor")?
-            let .Some(bts) = opt_int_field(cur_obj, "before_ts", "state.messages_cursor", false, 0i64, false, 0i64)? else {
-                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
+            let cur_obj = parse_obj_keys(cv.encode(), CURSOR_KEYS, "state.messages_cursor")?
+            let .Some(bts) = opt_int_field(cur_obj, "before_ts", "state.messages_cursor")? else {
+                fail tool_err("messages_cursor requires before_ts and before_id")
             }
-            let .Some(bid) = opt_str_field(cur_obj, "before_id", "state.messages_cursor", 0u64, 512u64)? else {
-                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
-            }
-            if bid.is_empty() {
-                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
-            }
+            let bid = req_str_field(cur_obj, "before_id", "state.messages_cursor", 0u64, 512u64, "messages_cursor requires before_ts and before_id")?
+            if bid.is_empty() { fail tool_err("messages_cursor requires before_ts and before_id") }
             .Some(lark_db.MessageCursor { before_ts: bts, before_id: bid })
         }
     }
@@ -114,45 +94,22 @@ priv fn run_state_tool(
     w.end_object()
 
     if include.contains("station") && station_id != lark_db.HOUSEHOLD_SCOPE {
-        let st_opt = match (try db.get_station(station_id)) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
-        if st_opt is .Some(st) {
+        if (db.get_station(station_id) catch { e => fail db_err_to_llm(e) }) is .Some(st) {
             w.field("station", st)
         }
     }
-
     if include.contains("household") {
-        let hh = match (try db.get_household_settings()) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
-        w.field("household", hh)
+        w.field("household", db.get_household_settings() catch { e => fail db_err_to_llm(e) })
     }
-
     if include.contains("stations") {
-        let all_st = match (try db.list_stations()) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
-        w.field("stations", all_st)
+        w.field("stations", db.list_stations() catch { e => fail db_err_to_llm(e) })
     }
-
     if ToolHost.terminal_for_station(station_id) is .Some(tid) {
-        if ToolHost.hardware_info(tid) is .Some(hw) {
-            write_raw_field(mut w, "capabilities", hw.capabilities_json)
-            if hw.sensors_json is .Some(sj) {
-                write_raw_field(mut w, "sensors", sj)
-            }
-        }
+        if ToolHost.hardware_info(tid) is .Some(hw) { write_hw_fields(mut w, hw, false) }
     }
 
     if include.contains("terminals") {
-        let rows = match (try db.list_terminals_with_volume(station_id)) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
+        let rows = db.list_terminals_with_volume(station_id) catch { e => fail db_err_to_llm(e) }
         w.key("terminals")
         w.begin_array()
         for row in rows {
@@ -165,34 +122,19 @@ priv fn run_state_tool(
             w.field_i64("last_seen", row.last_seen)
             w.field_str("created_at", row.created_at)
             w.field_i64("volume", row.volume)
-            if ToolHost.hardware_info(row.id) is .Some(hw) {
-                w.field_bool("online", hw.online)
-                write_raw_field(mut w, "capabilities", hw.capabilities_json)
-                if hw.sensors_json is .Some(sj) {
-                    write_raw_field(mut w, "sensors", sj)
-                }
-            }
+            if ToolHost.hardware_info(row.id) is .Some(hw) { write_hw_fields(mut w, hw, true) }
             w.end_object()
         }
         w.end_array()
     }
 
     if include.contains("messages") {
-        let page = match (try db.list_messages(lark_db.MessageQuery {
-            station_id: .None,
-            limit: msg_limit,
-            cursor: msg_cursor,
-            channel,
-            sender,
-        })) {
-            .Ok(p) => p,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
+        let page = db.list_messages(lark_db.MessageQuery {
+            station_id: .None, limit: msg_limit, cursor: msg_cursor, channel, sender,
+        }) catch { e => fail db_err_to_llm(e) }
         w.field("messages", page.messages)
         w.field_bool("messages_has_more", page.has_more)
-        if page.next_cursor is .Some(nc) {
-            w.field("messages_next_cursor", nc)
-        }
+        if page.next_cursor is .Some(nc) { w.field("messages_next_cursor", nc) }
     }
 
     if include.contains("memory") || memory_query.is_some() || memory_scope.is_some() {
@@ -202,17 +144,11 @@ priv fn run_state_tool(
             _ => if station_id == lark_db.HOUSEHOLD_SCOPE { ["shared"] } else { ["shared", "station:${station_id}"] },
         }
         let rows: Vec<lark_db.MemoryRow> = match memory_query {
-            .Some(q) if !q.trim().is_empty() => match (try db.search_memory(scopes.view_of(), q, 20i64)) {
-                .Ok(r) => r,
-                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-            },
+            .Some(q) if !q.trim().is_empty() => db.search_memory(scopes.view_of(), q, 20i64) catch { e => fail db_err_to_llm(e) },
             _ => {
                 let all_mem: Vec<lark_db.MemoryRow> = []
                 for sc in scopes {
-                    let part = match (try db.list_memory(sc)) {
-                        .Ok(r) => r,
-                        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-                    }
+                    let part = db.list_memory(sc) catch { e => fail db_err_to_llm(e) }
                     Vec.append_move(mut all_mem, move part)
                 }
                 all_mem
@@ -223,8 +159,7 @@ priv fn run_state_tool(
         w.begin_array()
         for row in rows {
             if trim_mem && row.value_json.len() > 256u64 {
-                let cut = row.value_json.floor_char_boundary(240u64)
-                let head: view str = row.value_json[0u64..cut]
+                let head: view str = row.value_json[0u64..row.value_json.floor_char_boundary(240u64)]
                 w.begin_object()
                 w.field_str("scope", row.scope)
                 w.field_str("key", row.key)
@@ -244,10 +179,7 @@ priv fn run_state_tool(
         match ToolHost.timer_list(station_id)? {
             .Some(raw_timers) => write_raw_field(mut w, "timers", raw_timers),
             .None => {
-                let rows = match (try db.list_timers(.None)) {
-                    .Ok(r) => r,
-                    .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-                }
+                let rows = db.list_timers(.None) catch { e => fail db_err_to_llm(e) }
                 w.key("timers")
                 w.begin_array()
                 for row in rows {
@@ -259,13 +191,9 @@ priv fn run_state_tool(
     }
 
     if include.contains("calendar") {
-        let cal_days = opt_int_field(obj, "calendar_days", "state", true, 1i64, true, 60i64)? ?? 14i64
-        let tz_s = (eff_tz_off ?? 0i32).to_i64()
-        let today = date.local_ymd_from_ms(now_ms, tz_s)
-        let occs = match (try db.upcoming_calendar_occurrences(today, cal_days)) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
+        let cal_days = opt_int_field(obj, "calendar_days", "state", .Some(1i64), .Some(60i64))? ?? 14i64
+        let today = date.local_ymd_from_ms(now_ms, (eff_tz_off ?? 0i32).to_i64())
+        let occs = db.upcoming_calendar_occurrences(today, cal_days) catch { e => fail db_err_to_llm(e) }
         w.key("calendar")
         w.begin_object()
         w.field_str("today", today)
@@ -275,17 +203,14 @@ priv fn run_state_tool(
     }
 
     if include.contains("media") {
-        let mpub = match (try db.get_media_config()) {
-            .Ok(cfg) => cfg.to_public(),
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
+        let cfg = db.get_media_config() catch { e => fail db_err_to_llm(e) }
         w.key("media")
         w.begin_object()
-        w.field("config", mpub)
+        w.field("config", cfg.to_public())
         write_raw_field(mut w, "playback", ToolHost.media_playback_snapshot())
         w.end_object()
     }
 
     w.end_object()
-    ToolResult { ok: true, json: w.finish() }
+    ok_json(w.finish())
 }

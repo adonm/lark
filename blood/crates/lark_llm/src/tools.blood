@@ -6,17 +6,11 @@ pub const MAX_MEMORY_BYTES: u64 = 16_384u64
 
 /// Output returned by every native Lark tool execution.
 @derive(std.Eq, std.Show, std.Json)
-pub struct ToolResult {
-    pub ok: bool,
-    pub json: str,
-}
+pub struct ToolResult { pub ok: bool, pub json: str }
 
 /// Spoken announcement event emitted by the `emit` tool.
 @derive(std.Eq, std.Show, std.Json)
-pub struct EmitEvent {
-    pub to: Option<str> = .None,
-    pub say: Option<str> = .None,
-}
+pub struct EmitEvent { pub to: Option<str> = .None, pub say: Option<str> = .None }
 
 /// Status card screen payload for `display` (`action: "card"`).
 @derive(std.Eq, std.Show, std.Json)
@@ -103,38 +97,23 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn playback_play_next(station_id: str) -> str fails { LlmError };
 }
 
+priv fn tool_err(msg: str) -> LlmError { LlmError.ToolInput { msg: msg.clone() } }
+priv fn ok_json(json: str) -> ToolResult { ToolResult { ok: true, json: json.clone() } }
+
 /// Default `ToolHost` layer where optional hardware/timer backends report unavailable
 /// and pure DB/memory/web tools operate standalone.
 pub layer ToolHost.Unwired: ToolHost {
     fn on_emit(_event: EmitEvent) fails { LlmError } {}
     fn on_tool_phase(_station_id: str, _phase: str) {}
-    fn audio_stop(_station_id: str) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "audio is unavailable" }
-    }
-    fn display_card(_station_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn display_brightness(_station_id: str, _level: i64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn display_clear(_station_id: str) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn led_set(_station_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "led is unavailable" }
-    }
-    fn timer_list(_station_id: str) -> Option<str> fails { LlmError } {
-        .None
-    }
-    fn timer_set(_station_id: str, _edit: TimerEdit) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "timers are unavailable" }
-    }
-    fn timer_update(_id: str, _station_id: str, _edit: TimerEdit) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "timers are unavailable" }
-    }
-    fn timer_cancel(_station_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } {
-        fail LlmError.ToolInput { msg: "timers are unavailable" }
-    }
+    fn audio_stop(_station_id: str) -> str fails { LlmError } { fail tool_err("audio is unavailable") }
+    fn display_card(_station_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } { fail tool_err("display is unavailable") }
+    fn display_brightness(_station_id: str, _level: i64) -> str fails { LlmError } { fail tool_err("display is unavailable") }
+    fn display_clear(_station_id: str) -> str fails { LlmError } { fail tool_err("display is unavailable") }
+    fn led_set(_station_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } { fail tool_err("led is unavailable") }
+    fn timer_list(_station_id: str) -> Option<str> fails { LlmError } { .None }
+    fn timer_set(_station_id: str, _edit: TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
+    fn timer_update(_id: str, _station_id: str, _edit: TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
+    fn timer_cancel(_station_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } { fail tool_err("timers are unavailable") }
     fn terminal_for_station(_station_id: str) -> Option<str> { .None }
     fn hardware_info(_terminal_id: str) -> Option<HardwareInfo> { .None }
     fn set_volume(_terminal_id: str, _volume: i64) -> bool { false }
@@ -142,111 +121,61 @@ pub layer ToolHost.Unwired: ToolHost {
     fn on_memory_change() {}
     fn on_station_updated(_session_id: str, _station: lark_db.Station) {}
     fn on_household_updated(_household: lark_db.HouseholdSettings) {}
-    fn media_search(_query: str, _limit: u64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "media search is unavailable" }
-    }
-    fn media_play(_req: MediaToolPlayRequest) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "media playback is unavailable" }
-    }
-    fn media_control(_target: str, _station_id: str, _action: str, _value: f64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "media control is unavailable" }
-    }
-    fn media_discover() -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "media discovery is unavailable" }
-    }
-    fn media_playback_snapshot() -> str {
-        "[]"
-    }
-    fn listen_search(_query: str, _limit: u64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "listening search is unavailable" }
-    }
-    fn listen_play_podcast(_req: ListenPodcastPlayRequest) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "podcast playback is unavailable" }
-    }
-    fn listen_history() -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "listening history is unavailable" }
-    }
-    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "playback handoff is unavailable" }
-    }
-    fn playback_play_next(_station_id: str) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "playback queue is unavailable" }
-    }
+    fn media_search(_query: str, _limit: u64) -> str fails { LlmError } { fail tool_err("media search is unavailable") }
+    fn media_play(_req: MediaToolPlayRequest) -> str fails { LlmError } { fail tool_err("media playback is unavailable") }
+    fn media_control(_target: str, _station_id: str, _action: str, _value: f64) -> str fails { LlmError } { fail tool_err("media control is unavailable") }
+    fn media_discover() -> str fails { LlmError } { fail tool_err("media discovery is unavailable") }
+    fn media_playback_snapshot() -> str { "[]" }
+    fn listen_search(_query: str, _limit: u64) -> str fails { LlmError } { fail tool_err("listening search is unavailable") }
+    fn listen_play_podcast(_req: ListenPodcastPlayRequest) -> str fails { LlmError } { fail tool_err("podcast playback is unavailable") }
+    fn listen_history() -> str fails { LlmError } { fail tool_err("listening history is unavailable") }
+    fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } { fail tool_err("playback handoff is unavailable") }
+    fn playback_play_next(_station_id: str) -> str fails { LlmError } { fail tool_err("playback queue is unavailable") }
 }
 
-// ---- Memory scope & station target resolution -------------------------------
-
-priv const SHARED_SCOPE_ALIASES: [str; 7] = [
-    "", "shared", "family", "household", "house", "all", "board",
-]
-
-priv const STATION_SCOPE_ALIASES: [str; 4] = [
-    "station", "room", "mine", "local",
-]
+priv const SHARED_SCOPE_ALIASES: [str; 7] = ["", "shared", "family", "household", "house", "all", "board"]
+priv const STATION_SCOPE_ALIASES: [str; 4] = ["station", "room", "mine", "local"]
 
 /// Normalizes a memory scope alias to `"shared"` (default household notes/lists) or `"station:<id>"`.
 pub fn resolve_memory_scope(raw: Option<str>, station_id: str) -> str fails { LlmError } {
     let id = std.text.lower(station_id)
     let .Some(s) = raw else { return "shared" }
     let norm = std.text.lower(s.trim())
-    for alias in SHARED_SCOPE_ALIASES {
-        if norm == alias { return "shared" }
-    }
+    for alias in SHARED_SCOPE_ALIASES { if norm == alias { return "shared" } }
     for alias in STATION_SCOPE_ALIASES {
-        if norm == alias {
-            if id.is_empty() || id == lark_db.HOUSEHOLD_SCOPE { return "shared" }
-            return "station:${id}"
-        }
+        if norm == alias { return if id.is_empty() || id == lark_db.HOUSEHOLD_SCOPE { "shared" } else { "station:${id}" } }
     }
-    if norm == id || norm == "station:${id}" {
-        return "station:${id}"
-    }
-    fail LlmError.ToolInput {
-        msg: "memory.scope must be \"shared\" or \"station\" (got \"${s}\")",
-    }
+    if norm == id || norm == "station:${id}" { return "station:${id}" }
+    fail tool_err("memory.scope must be \"shared\" or \"station\" (got \"${s}\")")
 }
 
 priv fn normalize_target_name(raw: str) -> str {
-    let words = std.text.split_whitespace(std.text.lower(raw.trim()))
-    std.text.join(words, " ")
+    std.text.join(std.text.split_whitespace(std.text.lower(raw.trim())), " ")
 }
 
 /// Resolves a station by ID, room name, owner name, or unambiguous owner first name.
 pub fn resolve_station_target(mut db: lark_db.LarkDb, raw: str) -> Option<lark_db.Station> needs { std.sys.Fs } fails { LlmError } {
     let query = normalize_target_name(raw)
     if query.is_empty() { return .None }
-    let all = match (try db.list_stations()) {
-        .Ok(v) => v,
-        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-    }
-    for s in all {
-        if std.text.lower(s.id) == query { return .Some(s.clone()) }
-    }
+    let all = db.list_stations() catch { e => fail db_err_to_llm(e) }
     let by_name: Vec<lark_db.Station> = []
-    for s in all {
-        if normalize_target_name(s.name) == query { by_name.push(s.clone()) }
-    }
-    if by_name.len() == 1u64 { return .Some(by_name[0].clone()) }
     let by_owner: Vec<lark_db.Station> = []
-    for s in all {
-        if !s.owner_name.trim().is_empty() && normalize_target_name(s.owner_name) == query {
-            by_owner.push(s.clone())
-        }
-    }
-    if by_owner.len() == 1u64 { return .Some(by_owner[0].clone()) }
     let by_first: Vec<lark_db.Station> = []
     for s in all {
+        if std.text.lower(s.id) == query { return .Some(s.clone()) }
+        if normalize_target_name(s.name) == query { by_name.push(s.clone()) }
         let norm_owner = normalize_target_name(s.owner_name)
-        let parts = std.text.split_whitespace(norm_owner)
-        if !parts.is_empty() && parts[0] == query {
-            by_first.push(s.clone())
+        if !norm_owner.is_empty() {
+            if norm_owner == query { by_owner.push(s.clone()) }
+            let parts = std.text.split_whitespace(norm_owner)
+            if !parts.is_empty() && parts[0u64] == query { by_first.push(s.clone()) }
         }
     }
-    if by_first.len() == 1u64 { return .Some(by_first[0].clone()) }
+    if by_name.len() == 1u64 { return .Some(by_name[0u64].clone()) }
+    if by_owner.len() == 1u64 { return .Some(by_owner[0u64].clone()) }
+    if by_first.len() == 1u64 { return .Some(by_first[0u64].clone()) }
     .None
 }
-
-// ---- Local clock formatting via pkg/time ------------------------------------
 
 /// Local wall-clock breakdown returned in `state.now`.
 @derive(std.Eq, std.Show, std.Json)
@@ -259,33 +188,26 @@ pub struct ClockParts {
     pub timezone: str,
 }
 
-pub fn pad2_u64(n: u64) -> str {
-    let s: str = ""
-    if n < 10u64 { s.push("0") }
-    std.text.push_u64(mut s, n)
-    s
-}
+pub fn pad2_u64(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
 
 pub fn pad4_i32(y: i32) -> str {
     let neg = y < 0i32
     let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
-    let s: str = ""
-    if neg { s.push("-") }
-    if mag < 1000u64 { s.push("0") }
-    if mag < 100u64 { s.push("0") }
-    if mag < 10u64 { s.push("0") }
-    std.text.push_u64(mut s, mag)
-    s
+    let pad = if mag < 10u64 { "000" } else if mag < 100u64 { "00" } else if mag < 1000u64 { "0" } else { "" }
+    "${if neg { "-" } else { "" }}${pad}${mag}"
 }
 
-priv fn load_etc_localtime() -> Option<time.TimeZone> needs { std.sys.Fs } {
-    try {
-        let bytes = std.sys.Fs.read("/etc/localtime")?
-        .Some(time.TimeZone.parse(bytes.view_of())?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        time.TzError { .. } => .None,
+priv fn detect_host_tz(ts: std.time.Timestamp) -> (time.TimeZone, i32, str) needs { std.sys.Fs, std.sys.Clock } {
+    let local_tz: Option<time.TimeZone> = try {
+        .Some(time.TimeZone.parse(std.sys.Fs.read("/etc/localtime")?.view_of())?)
+    } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
+    if local_tz is .Some(tz) {
+        let info = tz.offset_at_timestamp(ts)
+        return (tz, info.offset_secs, if info.abbrev.is_empty() { "local" } else { info.abbrev })
     }
+    let off_opt: Option<i64> = try { .Some(std.sys.Clock.zone_offset(ts)?) } catch { std.sys.IoError { .. } => .None }
+    if off_opt is .Some(off) { return (time.TimeZone.fixed(off.to_i32(), "local"), off.to_i32(), "local") }
+    (time.TimeZone.utc(), 0i32, "UTC")
 }
 
 pub fn resolve_local_timezone(
@@ -294,54 +216,24 @@ pub fn resolve_local_timezone(
     tz_name: Option<str>,
 ) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
     if tz_offset_secs is .Some(off) {
-        let label = match tz_name {
-            .Some(n) if !n.trim().is_empty() => n.trim(),
-            _ => "local",
-        }
+        let label = match tz_name { .Some(n) if !n.trim().is_empty() => n.trim(), _ => "local" }
         return (time.TimeZone.fixed(off, label), label)
     }
     if tz_name is .Some(name) {
         let trimmed = name.trim()
         if !trimmed.is_empty() && time.is_valid_zone_name(trimmed) {
-            if (try time.load_system(trimmed)).ok() is .Some(tz) {
-                return (tz, trimmed)
-            }
+            if (try time.load_system(trimmed)).ok() is .Some(tz) { return (tz, trimmed) }
         }
     }
-    if load_etc_localtime() is .Some(tz) {
-        let info = tz.offset_at_timestamp(ts)
-        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
-        return (tz, label)
-    }
-    let off_opt: Option<i64> = try {
-        .Some(std.sys.Clock.zone_offset(ts)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if off_opt is .Some(off) {
-        return (time.TimeZone.fixed(off.to_i32(), "local"), "local")
-    }
-    (time.TimeZone.utc(), "UTC")
+    let (tz, _, label) = detect_host_tz(ts)
+    (tz, label)
 }
 
 /// Detects the host's local UTC offset (seconds) and abbreviation once at startup (or per tool call)
 /// so repeated clock and timer formatting avoids re-reading `/etc/localtime` from disk.
 pub fn detect_local_timezone(epoch_ms: i64) -> (Option<i32>, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
-    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
-    if load_etc_localtime() is .Some(tz) {
-        let info = tz.offset_at_timestamp(ts)
-        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
-        return (.Some(info.offset_secs), .Some(label))
-    }
-    let off_opt: Option<i64> = try {
-        .Some(std.sys.Clock.zone_offset(ts)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if off_opt is .Some(off) {
-        return (.Some(off.to_i32()), .Some("local"))
-    }
-    (.Some(0i32), .Some("UTC"))
+    let (_, off, label) = detect_host_tz(std.time.Timestamp { ns: epoch_ms * 1_000_000i64 })
+    (.Some(off), .Some(label))
 }
 
 /// Computes local wall-clock parts for `epoch_ms` using `pkg/time`.
@@ -354,91 +246,60 @@ pub fn format_clock_parts(
     let (tz, label) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
     let dt = tz.date_time_at(ts)
     let wd = std.time.weekday(dt.date)
-    let weekday = std.time.weekday_long(wd)
-    let weekday_short = std.time.weekday_short(wd)
-    let yyyy = pad4_i32(dt.date.year)
-    let mm = pad2_u64(dt.date.month.to_u64())
-    let dd = pad2_u64(dt.date.day.to_u64())
     let hh = dt.time.hour.to_u64()
     let mi = dt.time.minute.to_u64()
-    let ss = dt.time.second.to_u64()
-    let date = "${yyyy}-${mm}-${dd}"
-    let local = "${date}T${pad2_u64(hh)}:${pad2_u64(mi)}:${pad2_u64(ss)}"
+    let date_s = "${pad4_i32(dt.date.year)}-${pad2_u64(dt.date.month.to_u64())}-${pad2_u64(dt.date.day.to_u64())}"
     let h12 = if hh % 12u64 == 0u64 { 12u64 } else { hh % 12u64 }
-    let ampm = if hh < 12u64 { "AM" } else { "PM" }
-    let h12_str: str = ""
-    std.text.push_u64(mut h12_str, h12)
-    let time_12 = "${h12_str}:${pad2_u64(mi)} ${ampm}"
     ClockParts {
-        local,
-        weekday,
-        weekday_short,
-        date,
-        time: time_12,
+        local: "${date_s}T${pad2_u64(hh)}:${pad2_u64(mi)}:${pad2_u64(dt.time.second.to_u64())}",
+        weekday: std.time.weekday_long(wd),
+        weekday_short: std.time.weekday_short(wd),
+        date: date_s,
+        time: "${h12}:${pad2_u64(mi)} ${if hh < 12u64 { "AM" } else { "PM" }}",
         timezone: label,
     }
 }
 
 priv fn current_now_ms(ctx: ToolContext) -> i64 needs { std.sys.Clock } {
-    match ctx.now_ms {
-        .Some(v) => v,
-        .None => std.time.wall_ns() / 1_000_000i64,
-    }
+    ctx.now_ms ?? (std.time.wall_ns() / 1_000_000i64)
 }
 
-// ---- Strict JSON input validation helpers -----------------------------------
+// ---- Strict JSON input validation & row writers -----------------------------
 
 priv fn write_raw_field(mut w: std.json.Writer, key: str, raw_json: str) {
     let res = try w.field_raw(key, raw_json)
-    if res.is_err() {
-        w.field_str(key, raw_json)
-    }
+    if res.is_err() { w.field_str(key, raw_json) }
 }
 
 priv fn expect_json_object(raw_json: str, name: str) -> std.json.Value fails { LlmError } {
     let trimmed = raw_json.trim()
-    let text = if trimmed.is_empty() { "{}" } else { trimmed }
-    let val = try {
-        std.json.Value.parse(text)?
-    } catch {
-        std.json.Bad { .. } => fail LlmError.ToolInput { msg: "${name} must be a valid JSON object" },
+    let val = std.json.Value.parse(if trimmed.is_empty() { "{}" } else { trimmed }) catch {
+        std.json.Bad { .. } => fail tool_err("${name} must be a valid JSON object"),
     }
-    if !val.is_object() {
-        fail LlmError.ToolInput { msg: "${name} must be an object" }
-    }
+    if !val.is_object() { fail tool_err("${name} must be an object") }
     val
 }
 
 priv fn check_only_keys(obj: std.json.Value, allowed: [str], name: str) fails { LlmError } {
-    if obj is .Object { keys, .. } {
-        let n = std.buf.len(keys)
-        for i in 0u64..n {
-            let k = std.buf.get(keys, i)
-            let ok = for j in 0u64..allowed.len() {
-                if k == allowed[j] { break true }
-            } else {
-                false
-            }
-            if !ok {
-                fail LlmError.ToolInput { msg: "${name} has unknown field \"${k}\"" }
-            }
-        }
-    } else {
-        fail LlmError.ToolInput { msg: "${name} must be an object" }
+    let .Object { keys, .. } = obj else { fail tool_err("${name} must be an object") }
+    for i in 0u64..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        let ok = for j in 0u64..allowed.len() { if k == allowed[j] { break true } } else { false }
+        if !ok { fail tool_err("${name} has unknown field \"${k}\"") }
     }
 }
 
+priv fn parse_obj_keys(raw_json: str, allowed: [str], name: str) -> std.json.Value fails { LlmError } {
+    let obj = expect_json_object(raw_json, name)?
+    check_only_keys(obj, allowed, name)?
+    obj
+}
+
 priv fn parse_str_val(v: view std.json.Value, name: str, min_len: u64, max_len: u64) -> str fails { LlmError } {
-    let .Some(s) = v.as_str() else {
-        fail LlmError.ToolInput { msg: "${name} must be a string" }
-    }
+    let .Some(s) = v.as_str() else { fail tool_err("${name} must be a string") }
     let chars = std.text.char_count(s)
-    if min_len > 0u64 && chars < min_len {
-        fail LlmError.ToolInput { msg: "${name} must be at least ${min_len} characters" }
-    }
-    if max_len > 0u64 && chars > max_len {
-        fail LlmError.ToolInput { msg: "${name} exceeds ${max_len} characters" }
-    }
+    if min_len > 0u64 && chars < min_len { fail tool_err("${name} must be at least ${min_len} characters") }
+    if max_len > 0u64 && chars > max_len { fail tool_err("${name} exceeds ${max_len} characters") }
     s
 }
 
@@ -447,81 +308,89 @@ priv fn opt_str_field(obj: std.json.Value, key: str, parent: str, min_len: u64, 
     .Some(parse_str_val(v, "${parent}.${key}", min_len, max_len)?)
 }
 
-priv fn parse_int_val(v: view std.json.Value, name: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> i64 fails { LlmError } {
-    if !v.is_number() {
-        fail LlmError.ToolInput { msg: "${name} must be an integer" }
-    }
+priv fn req_str_field(obj: std.json.Value, key: str, parent: str, min_len: u64, max_len: u64, missing_msg: str) -> str fails { LlmError } {
+    let .Some(s) = opt_str_field(obj, key, parent, min_len, max_len)? else { fail tool_err(missing_msg) }
+    s
+}
+
+priv fn check_one_of(val: str, choices: [str], name: str) fails { LlmError } {
+    for i in 0u64..choices.len() { if val == choices[i] { return } }
+    fail tool_err("${name} has invalid value \"${val}\"")
+}
+
+priv fn req_enum_field(obj: std.json.Value, key: str, parent: str, max_len: u64, choices: [str], missing_msg: str) -> str fails { LlmError } {
+    let val = req_str_field(obj, key, parent, 1u64, max_len, missing_msg)?
+    check_one_of(val, choices, "${parent}.${key}")?
+    val
+}
+
+priv fn opt_enum_field(obj: std.json.Value, key: str, parent: str, max_len: u64, choices: [str], default_val: str) -> str fails { LlmError } {
+    let val = opt_str_field(obj, key, parent, 1u64, max_len)? ?? default_val.clone()
+    check_one_of(val, choices, "${parent}.${key}")?
+    val
+}
+
+priv fn opt_int_field(
+    obj: std.json.Value,
+    key: str,
+    parent: str,
+    min_v: Option<i64> = .None,
+    max_v: Option<i64> = .None,
+) -> Option<i64> fails { LlmError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let name = "${parent}.${key}"
+    if !v.is_number() { fail tool_err("${name} must be an integer") }
     let n = match v.as_i64() {
         .Some(iv) => iv,
         .None => match v.as_f64() {
             .Some(fv) => {
-                if fv.is_nan() || fv.is_infinite() || fv != fv.to_i64().to_f64() {
-                    fail LlmError.ToolInput { msg: "${name} must be an integer" }
-                }
+                if fv.is_nan() || fv.is_infinite() || fv != fv.to_i64().to_f64() { fail tool_err("${name} must be an integer") }
                 fv.to_i64()
             }
-            .None => fail LlmError.ToolInput { msg: "${name} must be an integer" },
+            .None => fail tool_err("${name} must be an integer"),
         },
     }
-    if (has_min && n < min_v) || (has_max && n > max_v) {
-        fail LlmError.ToolInput { msg: "${name} out of range (${min_v}..${max_v})" }
+    if (min_v is .Some(lo) && n < lo) || (max_v is .Some(hi) && n > hi) {
+        fail tool_err("${name} out of range (${min_v ?? 0i64}..${max_v ?? 0i64})")
     }
-    n
+    .Some(n)
 }
 
-priv fn opt_int_field(obj: std.json.Value, key: str, parent: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> Option<i64> fails { LlmError } {
+priv fn opt_num_field(
+    obj: std.json.Value,
+    key: str,
+    parent: str,
+    min_v: Option<f64> = .None,
+    max_v: Option<f64> = .None,
+) -> Option<f64> fails { LlmError } {
     let .Some(v) = obj.get_view(key) else { return .None }
-    .Some(parse_int_val(v, "${parent}.${key}", has_min, min_v, has_max, max_v)?)
-}
-
-priv fn parse_num_val(v: view std.json.Value, name: str, has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> f64 fails { LlmError } {
-    if !v.is_number() {
-        fail LlmError.ToolInput { msg: "${name} must be a number" }
-    }
+    let name = "${parent}.${key}"
+    if !v.is_number() { fail tool_err("${name} must be a number") }
     let n = match v.as_f64() {
         .Some(fv) => fv,
-        .None => match v.as_i64() {
-            .Some(iv) => iv.to_f64(),
-            .None => fail LlmError.ToolInput { msg: "${name} must be a number" },
-        },
+        .None => match v.as_i64() { .Some(iv) => iv.to_f64(), .None => fail tool_err("${name} must be a number") },
     }
-    if n.is_nan() || n.is_infinite() {
-        fail LlmError.ToolInput { msg: "${name} must be a finite number" }
-    }
-    if (has_min && n < min_v) || (has_max && n > max_v) {
-        fail LlmError.ToolInput { msg: "${name} out of range" }
-    }
-    n
-}
-
-priv fn opt_num_field(obj: std.json.Value, key: str, parent: str, has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> Option<f64> fails { LlmError } {
-    let .Some(v) = obj.get_view(key) else { return .None }
-    .Some(parse_num_val(v, "${parent}.${key}", has_min, min_v, has_max, max_v)?)
+    if n.is_nan() || n.is_infinite() { fail tool_err("${name} must be a finite number") }
+    if (min_v is .Some(lo) && n < lo) || (max_v is .Some(hi) && n > hi) { fail tool_err("${name} out of range") }
+    .Some(n)
 }
 
 priv fn opt_bool_field(obj: std.json.Value, key: str, parent: str) -> Option<bool> fails { LlmError } {
     let .Some(v) = obj.get_view(key) else { return .None }
-    let .Some(b) = v.as_bool() else {
-        fail LlmError.ToolInput { msg: "${parent}.${key} must be a boolean" }
-    }
+    let .Some(b) = v.as_bool() else { fail tool_err("${parent}.${key} must be a boolean") }
     .Some(b)
 }
 
-priv fn check_one_of(val: str, choices: [str], name: str) fails { LlmError } {
-    for i in 0u64..choices.len() {
-        if val == choices[i] { return }
-    }
-    fail LlmError.ToolInput { msg: "${name} has invalid value \"${val}\"" }
+priv fn req_station_id(ctx: ToolContext) -> str fails { LlmError } {
+    let .Some(sid) = ctx.station_id else { fail tool_err("station_id is required") }
+    std.text.lower(sid)
 }
 
 priv fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
     w.begin_object()
-    w.field_str("scope", row.scope)
-    w.field_str("key", row.key)
+    w.field_str("scope", row.scope); w.field_str("key", row.key)
     write_raw_field(mut w, "value", row.value_json)
-    w.field_i64("version", row.version)
-    w.field_i64("updated_at", row.updated_at)
-    w.field_str("updated_by", row.updated_by)
+    w.field_i64("version", row.version); w.field_i64("updated_at", row.updated_at); w.field_str("updated_by", row.updated_by)
     w.end_object()
 }
 
@@ -532,28 +401,15 @@ priv fn write_timer_row_state_json(
     tz_offset_secs: Option<i32>,
     tz_name: Option<str>,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let fire_ms: i64 = match (try std.time.parse_rfc3339(row.fire_at)) {
-        .Ok(ts) => ts.ns / 1_000_000i64,
-        .Err(_) => now_ms,
-    }
-    let diff_ms = if fire_ms > now_ms { fire_ms - now_ms } else { 0i64 }
-    let remaining_s = (diff_ms + 999i64) / 1000i64
-    let fire_clock = format_clock_parts(fire_ms, tz_offset_secs, tz_name)
-
+    let fire_ms = match (try std.time.parse_rfc3339(row.fire_at)) { .Ok(ts) => ts.ns / 1_000_000i64, .Err(_) => now_ms }
+    let remaining_s = (if fire_ms > now_ms { fire_ms - now_ms } else { 0i64 } + 999i64) / 1000i64
     w.begin_object()
-    w.field_str("id", row.id)
-    w.field_str("station_id", row.station_id)
-    w.field_str("label", row.label)
-    w.field_str("say", row.say)
-    w.field("notes", row.notes)
-    if !row.r#recur.is_empty() {
-        w.field_str("recur", row.r#recur)
-    }
-    w.field_bool("wake_agent", row.wake_agent)
-    w.field_str("created_at", row.created_at)
-    w.field_str("chime", row.chime)
-    w.field_str("fire_at", row.fire_at)
-    w.field_str("fire_at_local", fire_clock.local)
+    w.field_str("id", row.id); w.field_str("station_id", row.station_id)
+    w.field_str("label", row.label); w.field_str("say", row.say); w.field("notes", row.notes)
+    if !row.r#recur.is_empty() { w.field_str("recur", row.r#recur) }
+    w.field_bool("wake_agent", row.wake_agent); w.field_str("created_at", row.created_at)
+    w.field_str("chime", row.chime); w.field_str("fire_at", row.fire_at)
+    w.field_str("fire_at_local", format_clock_parts(fire_ms, tz_offset_secs, tz_name).local)
     w.field_i64("remaining_s", remaining_s)
     w.end_object()
 }
@@ -563,111 +419,62 @@ priv fn write_timer_row_state_json(
 priv const WEB_KEYS: [str; 3] = ["action", "query", "url"]
 priv const WEB_ACTIONS: [str; 3] = ["search", "wiki", "fetch"]
 
-priv fn lark_web_config(
-    wiki_base: str,
-    exa_url: str,
-    allow_private: bool,
-) -> web_lookup.WebConfig {
-    web_lookup.WebConfig {
-        user_agent: "Lark/0.41 (+https://github.com/adonm/lark)",
-        exa_mcp_url: exa_url.clone(),
-        wikipedia_base_url: wiki_base.clone(),
-        allow_private_urls: allow_private,
-    }
-}
-
 priv fn run_lark_web_search(
     query: str,
     mut auth: llm_auth.AuthStore,
     deep_model: llm_auth.ModelRef,
     web_cache: web_lookup.WebCache,
     now_ms: i64,
-    wiki_base: str,
-    exa_url: str,
+    cfg: web_lookup.WebConfig,
 ) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let trimmed = query.trim()
-    if trimmed.is_empty() {
-        fail LlmError.ToolInput { msg: "web.query is required for search" }
-    }
+    if trimmed.is_empty() { fail tool_err("web.query is required for search") }
     let now_ns = std.sys.Clock.now()
-    let cache_key = "lark_search:${exa_url}:${std.text.lower(trimmed)}"
-    if web_cache.get(cache_key, now_ns) is .Some(hit) {
-        return hit
-    }
+    let cache_key = "lark_search:${cfg.exa_mcp_url}:${std.text.lower(trimmed)}"
+    if web_cache.get(cache_key, now_ns) is .Some(hit) { return hit }
 
-    if !exa_url.trim().is_empty() {
-        let exa_cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
-        if (try web_lookup.search_exa(trimmed, web_cache, exa_cfg)).ok() is .Some(out) {
-            if !out.is_empty() {
-                web_cache.put(cache_key, out, now_ns)
-                return out
-            }
+    if !cfg.exa_mcp_url.trim().is_empty() {
+        if (try web_lookup.search_exa(trimmed, web_cache, cfg)).ok() is .Some(out) && !out.is_empty() {
+            web_cache.put(cache_key, out, now_ns); return out
         }
     }
 
-    let candidate_models: Vec<llm_auth.ModelRef> = []
+    let cands: Vec<llm_auth.ModelRef> = []
     let dp = std.text.lower(deep_model.provider_id)
-    if dp == "google-ai-plan" || dp == "google" || deep_model.id.starts_with("gemini-") {
-        candidate_models.push(deep_model.clone())
+    if dp == "google-ai-plan" || dp == "google" || deep_model.id.starts_with("gemini-") { cands.push(deep_model.clone()) }
+    for pid in ["google-ai-plan", "google"] {
+        if dp != pid { cands.push(llm_auth.ModelRef { provider_id: pid.clone(), id: "gemini-2.5-flash" }) }
     }
-    if dp != "google-ai-plan" {
-        candidate_models.push(llm_auth.ModelRef { provider_id: "google-ai-plan", id: "gemini-2.5-flash" })
-    }
-    if dp != "google" {
-        candidate_models.push(llm_auth.ModelRef { provider_id: "google", id: "gemini-2.5-flash" })
-    }
-
-    for cand in candidate_models {
+    for cand in cands {
         let ov = auth.find_override(cand.provider_id)
         let cred = (try auth.resolve_fresh_credential(cand.provider_id, now_ms)).ok() ?? .None
         if cred.is_none() && ov.is_none() { continue }
-        let ep = match (try llm_auth.resolve_endpoint(
-            cand,
-            cred,
-            ov,
-            auth.env_base_url,
-            auth.default_session_id,
-            auth.client_name,
-            auth.user_agent,
-        )) {
-            .Ok(e) => e,
-            .Err(_) => continue,
-        }
+        let .Ok(ep) = (try llm_auth.resolve_endpoint(
+            cand, cred, ov, auth.env_base_url, auth.default_session_id, auth.client_name, auth.user_agent,
+        )) else { continue }
         if ep.protocol != llm_auth.ProviderProtocol.GeminiStream { continue }
-        if (try llm.gemini_grounded_search(ep, cand, trimmed)).ok() is .Some((answer, sources)) {
-            if !answer.is_empty() {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_str("source", "google_search")
-                w.field_str("query", trimmed)
-                w.field_str("answer", web_lookup.clamp_text_chars(answer, 2_500u64))
-                if !sources.is_empty() {
-                    w.key("sources")
-                    w.begin_array()
-                    for src in sources {
-                        w.begin_object()
-                        if !src.title.is_empty() {
-                            w.field_str("title", src.title)
-                        }
-                        w.field_str("url", src.url)
-                        w.end_object()
-                    }
-                    w.end_array()
+        if (try llm.gemini_grounded_search(ep, cand, trimmed)).ok() is .Some((answer, sources)) && !answer.is_empty() {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true); w.field_str("source", "google_search"); w.field_str("query", trimmed)
+            w.field_str("answer", web_lookup.clamp_text_chars(answer, 2_500u64))
+            if !sources.is_empty() {
+                w.key("sources"); w.begin_array()
+                for src in sources {
+                    w.begin_object()
+                    if !src.title.is_empty() { w.field_str("title", src.title) }
+                    w.field_str("url", src.url); w.end_object()
                 }
-                w.end_object()
-                let out = w.finish()
-                web_cache.put(cache_key, out, now_ns)
-                return out
+                w.end_array()
             }
+            w.end_object()
+            let out = w.finish()
+            web_cache.put(cache_key, out, now_ns)
+            return out
         }
     }
 
-    let cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
-    let wiki_out = match (try web_lookup.wiki(trimmed, web_cache, cfg)) {
-        .Ok(s) => s,
-        .Err(e) => fail map_web_err(e),
-    }
+    let wiki_out = web_lookup.wiki(trimmed, web_cache, cfg) catch { e => fail map_web_err(e) }
     web_cache.put(cache_key, wiki_out, now_ns)
     wiki_out
 }
@@ -681,205 +488,115 @@ priv fn run_web_tool(
     wiki_base: str,
     exa_url: str,
 ) -> ToolResult needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let obj = expect_json_object(args_json, "web")?
-    check_only_keys(obj, WEB_KEYS, "web")?
-    let .Some(action) = opt_str_field(obj, "action", "web", 1u64, 16u64)? else {
-        fail LlmError.ToolInput { msg: "web.action is required" }
-    }
-    check_one_of(action, WEB_ACTIONS, "web.action")?
+    let obj = parse_obj_keys(args_json, WEB_KEYS, "web")?
+    let action = req_enum_field(obj, "action", "web", 16u64, WEB_ACTIONS, "web.action is required")?
     let query = opt_str_field(obj, "query", "web", 0u64, 500u64)?
     let url = opt_str_field(obj, "url", "web", 0u64, 2000u64)?
-    let cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
-
+    let cfg = web_lookup.WebConfig {
+        user_agent: "Lark/0.41 (+https://github.com/adonm/lark)",
+        exa_mcp_url: exa_url.clone(), wikipedia_base_url: wiki_base.clone(), allow_private_urls: auth.allow_http_private,
+    }
     if action == "wiki" {
-        let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for wiki" } }
-        let json = match (try web_lookup.wiki(q, web_cache, cfg)) {
-            .Ok(s) => s,
-            .Err(e) => fail map_web_err(e),
-        }
-        return ToolResult { ok: true, json }
+        let .Some(q) = query else { fail tool_err("web.query is required for wiki") }
+        return ok_json(web_lookup.wiki(q, web_cache, cfg) catch { e => fail map_web_err(e) })
     }
     if action == "fetch" {
-        let .Some(u) = url else { fail LlmError.ToolInput { msg: "web.url is required for fetch" } }
-        let json = match (try web_lookup.fetch(u, web_cache, cfg)) {
-            .Ok(s) => s,
-            .Err(e) => fail map_web_err(e),
-        }
-        return ToolResult { ok: true, json }
+        let .Some(u) = url else { fail tool_err("web.url is required for fetch") }
+        return ok_json(web_lookup.fetch(u, web_cache, cfg) catch { e => fail map_web_err(e) })
     }
-    let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for search" } }
-    let now_ms = current_now_ms(ctx)
-    let json = run_lark_web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base, exa_url)?
-    ToolResult { ok: true, json }
+    let .Some(q) = query else { fail tool_err("web.query is required for search") }
+    ok_json(run_lark_web_search(q, mut auth, deep_model, web_cache, current_now_ms(ctx), cfg)?)
 }
-// ---- Tool 4: emit (mutating) ------------------------------------------------
+
+// ---- Tools 4-7: emit, audio, display, led (mutating) ------------------------
 
 priv const EMIT_KEYS: [str; 2] = ["to", "say"]
-
-priv fn run_emit_tool(
-    args_json: str,
-    ctx: ToolContext,
-    mut db: lark_db.LarkDb,
-) -> ToolResult needs { ToolHost, std.sys.Fs } fails { LlmError } {
-    if ctx.is_private {
-        fail LlmError.ToolInput { msg: "lark_emit is disabled during private turns" }
-    }
-    let obj = expect_json_object(args_json, "emit")?
-    check_only_keys(obj, EMIT_KEYS, "emit")?
-    let raw_to = opt_str_field(obj, "to", "emit", 0u64, 128u64)?
-    let say_opt = opt_str_field(obj, "say", "emit", 0u64, 1000u64)?
-    let .Some(say) = say_opt else {
-        fail LlmError.ToolInput { msg: "emit needs say" }
-    }
-
-    let resolved_to: Option<str> = match raw_to {
-        .Some(raw) => {
-            let trimmed = raw.trim()
-            let lower = std.text.lower(trimmed)
-            if lower == "all" || lower == "everyone" || lower == "all rooms" {
-                .Some("all")
-            } else if !trimmed.is_empty() {
-                match resolve_station_target(mut db, trimmed)? {
-                    .Some(s) => .Some(s.id),
-                    .None => .Some(trimmed),
-                }
-            } else {
-                .None
-            }
-        }
-        .None => .None,
-    }
-    let final_to: Option<str> = match resolved_to {
-        .Some(t) => .Some(t),
-        .None => ctx.station_id.clone(),
-    }
-
-    let ev = EmitEvent { to: final_to.clone(), say: .Some(say.clone()) }
-    ToolHost.on_emit(ev)?
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    if final_to is .Some(t) {
-        w.field_str("to", t)
-    }
-    w.field_str("say", say)
-    w.end_object()
-    ToolResult { ok: true, json: w.finish() }
-}
-
-// ---- Tool 5: audio (mutating) -----------------------------------------------
-
 priv const AUDIO_OPS: [str; 1] = ["stop"]
 priv const AUDIO_STOP_KEYS: [str; 1] = ["op"]
-
-priv fn run_audio_tool(
-    args_json: str,
-    ctx: ToolContext,
-) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let obj = expect_json_object(args_json, "audio")?
-    let .Some(op) = opt_str_field(obj, "op", "audio", 1u64, 32u64)? else {
-        fail LlmError.ToolInput { msg: "audio.op is required" }
-    }
-    check_one_of(op, AUDIO_OPS, "audio.op")?
-    check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
-
-    let .Some(sid) = ctx.station_id else {
-        fail LlmError.ToolInput { msg: "station_id is required" }
-    }
-    let station_id = std.text.lower(sid)
-
-    let out = ToolHost.audio_stop(station_id)?
-    ToolResult { ok: true, json: out }
-}
-
-// ---- Tool 6: display (mutating) ---------------------------------------------
-
 priv const DISPLAY_ACTIONS: [str; 3] = ["card", "brightness", "clear"]
 priv const DISPLAY_CARD_KEYS: [str; 7] = ["action", "heading", "title", "body", "accent", "progress", "duration_s"]
 priv const DISPLAY_BRIGHT_KEYS: [str; 2] = ["action", "level"]
 priv const DISPLAY_CLEAR_KEYS: [str; 1] = ["action"]
 priv const CUSTOM_ACCENTS: [str; 5] = ["mint", "peach", "sky", "warn", "danger"]
-
-priv fn run_display_tool(
-    args_json: str,
-    ctx: ToolContext,
-) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let obj = expect_json_object(args_json, "display")?
-    let .Some(action) = opt_str_field(obj, "action", "display", 1u64, 32u64)? else {
-        fail LlmError.ToolInput { msg: "display.action is required" }
-    }
-    check_one_of(action, DISPLAY_ACTIONS, "display.action")?
-    if action == "card" {
-        check_only_keys(obj, DISPLAY_CARD_KEYS, "display")?
-    } else if action == "brightness" {
-        check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")?
-    } else {
-        check_only_keys(obj, DISPLAY_CLEAR_KEYS, "display")?
-    }
-
-    let .Some(sid) = ctx.station_id else {
-        fail LlmError.ToolInput { msg: "station_id is required" }
-    }
-    let station_id = std.text.lower(sid)
-
-    if action == "card" {
-        let .Some(raw_heading) = opt_str_field(obj, "heading", "display", 1u64, 120u64)? else {
-            fail LlmError.ToolInput { msg: "display.heading is required for card" }
-        }
-        let heading = raw_heading.trim()
-        if heading.is_empty() {
-            fail LlmError.ToolInput { msg: "display.heading is required for card" }
-        }
-        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)?
-        let body = opt_str_field(obj, "body", "display", 0u64, 500u64)?
-        let accent = opt_str_field(obj, "accent", "display", 1u64, 16u64)?
-        if accent is .Some(ac) { check_one_of(ac, CUSTOM_ACCENTS, "display.accent")? }
-        let progress = opt_int_field(obj, "progress", "display", true, 0i64, true, 100i64)?
-        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
-        let out = ToolHost.display_card(station_id, DisplayCard { heading, title, body, accent, progress }, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if action == "brightness" {
-        let .Some(level) = opt_int_field(obj, "level", "display", true, 0i64, true, 100i64)? else {
-            fail LlmError.ToolInput { msg: "display.level is required for brightness" }
-        }
-        let out = ToolHost.display_brightness(station_id, level)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    let out = ToolHost.display_clear(station_id)?
-    ToolResult { ok: true, json: out }
-}
-
-// ---- Tool 7: led (mutating) -------------------------------------------------
-
 priv const LED_KEYS: [str; 6] = ["mode", "r", "g", "b", "period_ms", "duration_s"]
 priv const LED_MODES: [str; 5] = ["off", "on", "blink_slow", "blink_fast", "pulse"]
 
-priv fn run_led_tool(
-    args_json: str,
-    ctx: ToolContext,
-) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let obj = expect_json_object(args_json, "led")?
-    check_only_keys(obj, LED_KEYS, "led")?
-    let .Some(mode) = opt_str_field(obj, "mode", "led", 1u64, 32u64)? else {
-        fail LlmError.ToolInput { msg: "led.mode is required" }
-    }
-    check_one_of(mode, LED_MODES, "led.mode")?
-    let r = opt_int_field(obj, "r", "led", true, 0i64, true, 255i64)?
-    let g = opt_int_field(obj, "g", "led", true, 0i64, true, 255i64)?
-    let b = opt_int_field(obj, "b", "led", true, 0i64, true, 255i64)?
-    let period_ms = opt_int_field(obj, "period_ms", "led", true, 100i64, true, 10000i64)?
-    let duration_s = opt_num_field(obj, "duration_s", "led", true, 0.0, true, 300.0)?
-    let .Some(sid) = ctx.station_id else {
-        fail LlmError.ToolInput { msg: "station_id is required" }
-    }
-    let station_id = std.text.lower(sid)
+priv fn run_emit_tool(args_json: str, ctx: ToolContext, mut db: lark_db.LarkDb) -> ToolResult needs { ToolHost, std.sys.Fs } fails { LlmError } {
+    if ctx.is_private { fail tool_err("lark_emit is disabled during private turns") }
+    let obj = parse_obj_keys(args_json, EMIT_KEYS, "emit")?
+    let raw_to = opt_str_field(obj, "to", "emit", 0u64, 128u64)?
+    let say = req_str_field(obj, "say", "emit", 0u64, 1000u64, "emit needs say")?
 
-    let out = ToolHost.led_set(station_id, LedCommand { mode, r, g, b, period_ms }, duration_s)?
-    ToolResult { ok: true, json: out }
+    let resolved_to: Option<str> = match raw_to {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let lower = std.text.lower(trimmed)
+            if lower == "all" || lower == "everyone" || lower == "all rooms" { .Some("all") }
+            else if !trimmed.is_empty() {
+                match resolve_station_target(mut db, trimmed)? { .Some(s) => .Some(s.id), .None => .Some(trimmed) }
+            } else { .None }
+        }
+        .None => .None,
+    }
+    let final_to: Option<str> = match resolved_to { .Some(t) => .Some(t), .None => ctx.station_id.clone() }
+    ToolHost.on_emit(EmitEvent { to: final_to.clone(), say: .Some(say.clone()) })?
+
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_bool("ok", true)
+    if final_to is .Some(t) { w.field_str("to", t) }
+    w.field_str("say", say); w.end_object()
+    ok_json(w.finish())
+}
+
+priv fn run_audio_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
+    let obj = expect_json_object(args_json, "audio")?
+    let _ = req_enum_field(obj, "op", "audio", 32u64, AUDIO_OPS, "audio.op is required")?
+    check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
+    ok_json(ToolHost.audio_stop(req_station_id(ctx)?)?)
+}
+
+priv fn run_display_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
+    let obj = expect_json_object(args_json, "display")?
+    let action = req_enum_field(obj, "action", "display", 32u64, DISPLAY_ACTIONS, "display.action is required")?
+    if action == "card" { check_only_keys(obj, DISPLAY_CARD_KEYS, "display")? }
+    else if action == "brightness" { check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")? }
+    else { check_only_keys(obj, DISPLAY_CLEAR_KEYS, "display")? }
+    let station_id = req_station_id(ctx)?
+
+    if action == "card" {
+        let heading = req_str_field(obj, "heading", "display", 1u64, 120u64, "display.heading is required for card")?.trim()
+        if heading.is_empty() { fail tool_err("display.heading is required for card") }
+        let accent = opt_str_field(obj, "accent", "display", 1u64, 16u64)?
+        if accent is .Some(ac) { check_one_of(ac, CUSTOM_ACCENTS, "display.accent")? }
+        let card = DisplayCard {
+            heading,
+            title: opt_str_field(obj, "title", "display", 0u64, 60u64)?,
+            body: opt_str_field(obj, "body", "display", 0u64, 500u64)?,
+            accent,
+            progress: opt_int_field(obj, "progress", "display", .Some(0i64), .Some(100i64))?,
+        }
+        return ok_json(ToolHost.display_card(station_id, card, opt_num_field(obj, "duration_s", "display", .Some(0.0), .Some(300.0))? ?? 30.0)?)
+    }
+    if action == "brightness" {
+        let .Some(level) = opt_int_field(obj, "level", "display", .Some(0i64), .Some(100i64))? else {
+            fail tool_err("display.level is required for brightness")
+        }
+        return ok_json(ToolHost.display_brightness(station_id, level)?)
+    }
+    ok_json(ToolHost.display_clear(station_id)?)
+}
+
+priv fn run_led_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
+    let obj = parse_obj_keys(args_json, LED_KEYS, "led")?
+    let mode = req_enum_field(obj, "mode", "led", 32u64, LED_MODES, "led.mode is required")?
+    let cmd = LedCommand {
+        mode,
+        r: opt_int_field(obj, "r", "led", .Some(0i64), .Some(255i64))?,
+        g: opt_int_field(obj, "g", "led", .Some(0i64), .Some(255i64))?,
+        b: opt_int_field(obj, "b", "led", .Some(0i64), .Some(255i64))?,
+        period_ms: opt_int_field(obj, "period_ms", "led", .Some(100i64), .Some(10000i64))?,
+    }
+    ok_json(ToolHost.led_set(req_station_id(ctx)?, cmd, opt_num_field(obj, "duration_s", "led", .Some(0.0), .Some(300.0))?)?)
 }
 
 // ---- Tool dispatch ----------------------------------------------------------
@@ -887,10 +604,7 @@ priv fn run_led_tool(
 /// Canonicalizes a tool name (`"lark_state"` or `"state"` -> `"state"`).
 pub fn canonical_tool_name(name: str) -> str {
     let low = std.text.lower(name.trim())
-    if low.starts_with("lark_") {
-        let rest: view str = low[5u64..low.len()]
-        return rest.to_owned()
-    }
+    if low.starts_with("lark_") { let rest: view str = low[5u64..low.len()]; return rest.to_owned() }
     low
 }
 
@@ -907,36 +621,17 @@ pub fn execute_tool(
     wiki_base: str = web_lookup.DEFAULT_WIKIPEDIA_BASE_URL,
     exa_url: str = web_lookup.DEFAULT_EXA_MCP_URL,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let canon = canonical_tool_name(name)
-    if canon == "state" {
-        return run_state_tool(args_json, ctx, mut db)?
+    match canonical_tool_name(name) {
+        "state" => run_state_tool(args_json, ctx, mut db)?,
+        "patch" => run_patch_tool(args_json, ctx, mut db)?,
+        "web" => run_web_tool(args_json, ctx, mut auth, deep_model, web_cache, wiki_base, exa_url)?,
+        "emit" => run_emit_tool(args_json, ctx, mut db)?,
+        "audio" => run_audio_tool(args_json, ctx)?,
+        "display" => run_display_tool(args_json, ctx)?,
+        "led" => run_led_tool(args_json, ctx)?,
+        "calc" => run_calc_tool(args_json, ctx)?,
+        "media" => run_media_tool(args_json, ctx)?,
+        "listen" => run_listen_tool(args_json, ctx)?,
+        _ => fail tool_err("unknown tool \"${name}\""),
     }
-    if canon == "patch" {
-        return run_patch_tool(args_json, ctx, mut db)?
-    }
-    if canon == "web" {
-        return run_web_tool(args_json, ctx, mut auth, deep_model, web_cache, wiki_base, exa_url)?
-    }
-    if canon == "emit" {
-        return run_emit_tool(args_json, ctx, mut db)?
-    }
-    if canon == "audio" {
-        return run_audio_tool(args_json, ctx)?
-    }
-    if canon == "display" {
-        return run_display_tool(args_json, ctx)?
-    }
-    if canon == "led" {
-        return run_led_tool(args_json, ctx)?
-    }
-    if canon == "calc" {
-        return run_calc_tool(args_json, ctx)?
-    }
-    if canon == "media" {
-        return run_media_tool(args_json, ctx)?
-    }
-    if canon == "listen" {
-        return run_listen_tool(args_json, ctx)?
-    }
-    fail LlmError.ToolInput { msg: "unknown tool \"${name}\"" }
 }

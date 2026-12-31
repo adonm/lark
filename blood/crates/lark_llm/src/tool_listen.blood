@@ -5,13 +5,7 @@ namespace lark_llm
 priv const LISTEN_TOOL_KEYS: [str; 7] = [
     "action", "query", "mode", "target", "protocol", "control", "value",
 ]
-priv const LISTEN_ACTIONS: [str; 5] = [
-    "search", "play_podcast", "control", "status", "history",
-]
-priv const LISTEN_CONTROLS: [str; 10] = [
-    "pause", "resume", "toggle", "stop", "seek", "seek_delta",
-    "volume", "volume_delta", "mute", "unmute",
-]
+priv const LISTEN_ACTIONS: [str; 5] = ["search", "play_podcast", "control", "status", "history"]
 
 /// Typed payload passed from `lark_listen` to `ToolHost.listen_play_podcast`.
 @derive(std.Eq, std.Show)
@@ -23,75 +17,26 @@ pub struct ListenPodcastPlayRequest {
     pub protocol: str = "",
 }
 
-priv fn run_listen_tool(
-    args_json: str,
-    ctx: ToolContext,
-) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let obj = expect_json_object(args_json, "listen")?
-    check_only_keys(obj, LISTEN_TOOL_KEYS, "listen")?
-
-    let action_opt = opt_str_field(obj, "action", "listen", 1u64, 24u64)?
-    let action = match action_opt {
-        .Some(a) => std.text.lower(a.trim()),
-        .None => fail LlmError.ToolInput {
-            msg: "listen.action is required (search|play_podcast|control|status|history)",
-        },
+priv fn run_listen_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
+    let call = parse_playback_call(
+        args_json, LISTEN_TOOL_KEYS, LISTEN_ACTIONS, "listen",
+        "listen.action is required (search|play_podcast|control|status|history)", ctx,
+    )?
+    let raw = if run_playback_control_or_status(call)? is .Some(res) {
+        res
+    } else if call.action == "search" {
+        let query = req_str_field(call.obj, "query", "listen", 1u64, 240u64, "listen.query is required for action=search")?
+        ToolHost.listen_search(query, 8u64)?
+    } else if call.action == "play_podcast" {
+        let query = req_str_field(call.obj, "query", "listen", 1u64, 2048u64, "listen.query is required for action=play_podcast")?
+        let mode = std.text.lower((opt_str_field(call.obj, "mode", "listen", 0u64, 16u64)? ?? "latest").trim())
+        if !(mode == "latest" || mode == "resume") { fail tool_err("listen.mode must be latest or resume") }
+        let protocol = opt_str_field(call.obj, "protocol", "listen", 0u64, 24u64)? ?? ""
+        ToolHost.listen_play_podcast(ListenPodcastPlayRequest {
+            query, mode, target: call.target, station_id: call.station_id, protocol,
+        })?
+    } else {
+        ToolHost.listen_history()?
     }
-    check_one_of(action, LISTEN_ACTIONS, "listen.action")?
-
-    let station_id = match ctx.station_id {
-        .Some(s) => std.text.lower(s),
-        .None => "",
-    }
-    let target = opt_str_field(obj, "target", "listen", 0u64, 120u64)? ?? ""
-
-    if action == "search" {
-        let query = opt_str_field(obj, "query", "listen", 1u64, 240u64)? ?? ""
-        if query.is_empty() {
-            fail LlmError.ToolInput { msg: "listen.query is required for action=search" }
-        }
-        let json = strip_media_image_urls(ToolHost.listen_search(query, 8u64)?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "play_podcast" {
-        let query = opt_str_field(obj, "query", "listen", 1u64, 2048u64)? ?? ""
-        if query.is_empty() {
-            fail LlmError.ToolInput { msg: "listen.query is required for action=play_podcast" }
-        }
-        let mode_raw = opt_str_field(obj, "mode", "listen", 0u64, 16u64)? ?? "latest"
-        let mode = std.text.lower(mode_raw.trim())
-        if !(mode == "latest" || mode == "resume") {
-            fail LlmError.ToolInput { msg: "listen.mode must be latest or resume" }
-        }
-        let protocol = opt_str_field(obj, "protocol", "listen", 0u64, 24u64)? ?? ""
-        let json = strip_media_image_urls(ToolHost.listen_play_podcast(ListenPodcastPlayRequest {
-            query,
-            mode,
-            target,
-            station_id,
-            protocol,
-        })?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "control" {
-        let ctrl_opt = opt_str_field(obj, "control", "listen", 1u64, 24u64)?
-        let ctrl = match ctrl_opt {
-            .Some(c) => std.text.lower(c.trim()),
-            .None => fail LlmError.ToolInput { msg: "listen.control is required for action=control" },
-        }
-        check_one_of(ctrl, LISTEN_CONTROLS, "listen.control")?
-        let val = opt_num_field(obj, "value", "listen", false, 0.0, false, 0.0)? ?? 0.0
-        let json = strip_media_image_urls(ToolHost.media_control(target, station_id, ctrl, val)?)
-        return ToolResult { ok: true, json }
-    }
-
-    if action == "status" {
-        let json = strip_media_image_urls(ToolHost.media_control(target, station_id, "status", 0.0)?)
-        return ToolResult { ok: true, json }
-    }
-
-    let json = strip_media_image_urls(ToolHost.listen_history()?)
-    ToolResult { ok: true, json }
+    ok_json(strip_media_image_urls(raw))
 }

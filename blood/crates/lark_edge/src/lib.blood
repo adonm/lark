@@ -1,10 +1,8 @@
-/// Unified `Edge` handle exposing hardware, pixel rendering, audio playback,
-/// voice capture, STT, TTS, and portrait normalization operations for `lark_core`.
+/// Unified `Edge` handle exposing hardware, UI rendering, audio playback,
+/// voice capture, STT, and TTS operations for `lark_core`.
 namespace lark_edge
 
-/// Unified in-process hardware and media Edge handle.
-/// Structurally linear (owns shared registry, event channel, wakers, and cancellation source);
-/// share handles with `Edge.share(edge)` and release every handle with `Edge.release(move edge)`.
+/// Unified in-process hardware and media Edge handle (linear: share with `.share()`, free with `.release()`).
 pub linear struct Edge {
     priv config: EdgeConfig
     priv reg: Shared<Mutex<ServerRegistry>>
@@ -25,31 +23,20 @@ pub linear struct Edge {
 pub fn Edge.new(config: EdgeConfig) -> Edge {
     let raw_chan: std.sync.Channel<EdgeEvent> = std.sync.Channel.new(256)
     let event_sink = raw_chan.sink()
-    let event_chan = Shared.new(move raw_chan)
-    let reg = Shared.new_mutex(new_server_registry(config))
-    let stt: Shared<Mutex<Option<Shared<SttBackend>>>> = Shared.new_mutex(.None)
-    let tts_phonon: Shared<Mutex<Option<Shared<phonon.PhononEngine>>>> = Shared.new_mutex(.None)
-    let tts_synthetic: Shared<Mutex<Option<Vec<u8>>>> = Shared.new_mutex(.None)
-    let silero: Shared<Mutex<Option<vad.SileroEngine>>> = Shared.new_mutex(.None)
-    let smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>> = Shared.new_mutex(.None)
-    let wakers = Shared.new_mutex(new_waker_table())
-    let cancels = Shared.new_mutex(new_playback_cancel_table())
-    let cancel_src = std.tasks.CancelSource.new()
-    let stream_ids = Shared.new(StreamIdAllocator.new())
     Edge {
         config: config.clone(),
-        reg: move reg,
-        stt: move stt,
-        tts_phonon: move tts_phonon,
-        tts_synthetic: move tts_synthetic,
-        silero: move silero,
-        smart_turn: move smart_turn,
-        wakers: move wakers,
-        cancels: move cancels,
-        event_chan: move event_chan,
+        reg: Shared.new_mutex(new_server_registry(config)),
+        stt: Shared.new_mutex(.None),
+        tts_phonon: Shared.new_mutex(.None),
+        tts_synthetic: Shared.new_mutex(.None),
+        silero: Shared.new_mutex(.None),
+        smart_turn: Shared.new_mutex(.None),
+        wakers: Shared.new_mutex(new_waker_table()),
+        cancels: Shared.new_mutex(new_playback_cancel_table()),
+        event_chan: Shared.new(move raw_chan),
         event_sink: move event_sink,
-        cancel_src: move cancel_src,
-        stream_ids: move stream_ids,
+        cancel_src: std.tasks.CancelSource.new(),
+        stream_ids: Shared.new(StreamIdAllocator.new()),
     }
 }
 
@@ -57,23 +44,16 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
 pub fn Edge.share(edge: Edge) -> Edge {
     Edge {
         config: edge.config.clone(),
-        reg: edge.reg.share(),
-        stt: edge.stt.share(),
-        tts_phonon: edge.tts_phonon.share(),
-        tts_synthetic: edge.tts_synthetic.share(),
-        silero: edge.silero.share(),
-        smart_turn: edge.smart_turn.share(),
-        wakers: edge.wakers.share(),
-        cancels: edge.cancels.share(),
-        event_chan: edge.event_chan.share(),
-        event_sink: edge.event_sink.share(),
-        cancel_src: edge.cancel_src.share(),
-        stream_ids: edge.stream_ids.share(),
+        reg: edge.reg.share(), stt: edge.stt.share(),
+        tts_phonon: edge.tts_phonon.share(), tts_synthetic: edge.tts_synthetic.share(),
+        silero: edge.silero.share(), smart_turn: edge.smart_turn.share(),
+        wakers: edge.wakers.share(), cancels: edge.cancels.share(),
+        event_chan: edge.event_chan.share(), event_sink: edge.event_sink.share(),
+        cancel_src: edge.cancel_src.share(), stream_ids: edge.stream_ids.share(),
     }
 }
 
-/// Binds the TCP v2 terminal server socket and returns an `EdgeRunner` whose `.serve()`
-/// runs the concurrent scoped accept/worker tasks.
+/// Binds the TCP v2 terminal server socket and returns an `EdgeRunner`.
 pub fn Edge.start(edge: Edge) -> EdgeRunner needs { std.sys.Net } fails { EdgeError } {
     let bind_addr = resolve_bind_addr(edge.config.host, edge.config.port)?
     let listener = try {
@@ -81,57 +61,37 @@ pub fn Edge.start(edge: Edge) -> EdgeRunner needs { std.sys.Net } fails { EdgeEr
     } catch {
         std.sys.IoError { kind, .. } => fail .Io { msg: "bind ${edge.config.host}:${edge.config.port}: ${kind.message()}" }
     }
-    let port_res = try std.sys.Net.local_port(listener)
-    let port: u16 = match port_res {
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
         .Ok(p) => p
         .Err(std.sys.IoError { kind, .. }) => {
             std.sys.Net.close_quiet(move listener)
             fail .Io { msg: "local_port failed: ${kind.message()}" }
         }
     }
-
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.started = true
-        r.bound_port = port
-    }
-
+    Shared.with_mutex(edge.reg) { mut r => r.started = true; r.bound_port = port }
     EdgeRunner {
-        listener: move listener,
-        reg: edge.reg.share(),
-        stt: edge.stt.share(),
-        silero: edge.silero.share(),
-        smart_turn: edge.smart_turn.share(),
-        wakers: edge.wakers.share(),
-        cancels: edge.cancels.share(),
-        events: edge.event_sink.share(),
-        cancel_src: edge.cancel_src.share(),
+        listener: move listener, reg: edge.reg.share(), stt: edge.stt.share(),
+        silero: edge.silero.share(), smart_turn: edge.smart_turn.share(),
+        wakers: edge.wakers.share(), cancels: edge.cancels.share(),
+        events: edge.event_sink.share(), cancel_src: edge.cancel_src.share(),
     }
 }
 
-/// Signals clean shutdown of the TCP server, cancels all active playback, wakes all sockets,
-/// and closes the event stream. Idempotent.
+/// Signals clean shutdown of the TCP server, cancels all playback, wakes all sockets, and closes events.
 pub fn Edge.close(edge: Edge) {
     edge.cancel_src.cancel()
     cancel_all_playback(edge.cancels)
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.closed = true
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.closed = true }
     wake_all(edge.wakers)
     std.sync.Sink.close(edge.event_sink)
-    Shared.with(edge.event_chan) { ch =>
-        std.sync.Channel.close(ch)
-    }
+    Shared.with(edge.event_chan) { ch => std.sync.Channel.close(ch) }
 }
 
 /// Releases this `Edge` handle, freeing owned linear resources on the last reference.
-/// Call `Edge.close(edge)` explicitly before releasing to shut down active sockets.
 pub fn Edge.release(move edge: Edge) {
     let Edge { reg, stt, tts_phonon, tts_synthetic, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
     std.sync.Sink.release(move event_sink)
-    Shared.release_with(move event_chan) { move ch =>
-        std.sync.Channel.close(ch)
-        std.sync.Channel.release(move ch)
-    }
+    Shared.release_with(move event_chan) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
     release_stt_slot(move stt)
     release_phonon_slot(move tts_phonon)
     Shared.release_mutex(move tts_synthetic)
@@ -140,191 +100,153 @@ pub fn Edge.release(move edge: Edge) {
     Shared.release(move stream_ids)
 }
 
-/// Returns the actual bound TCP port (useful when configured with `port: 0`).
-pub fn Edge.bound_port(edge: Edge) -> u16 {
-    Shared.with_mutex(edge.reg) { mut r => r.bound_port }
-}
-
-/// Shares the edge's event `Channel<EdgeEvent>` directly for `recv` / `try_recv` / `recv_timeout`.
-pub fn Edge.events(edge: Edge) -> Shared<std.sync.Channel<EdgeEvent>> {
-    edge.event_chan.share()
-}
-
-/// Waits up to `timeout_ms` for the next `EdgeEvent`.
+pub fn Edge.bound_port(edge: Edge) -> u16 { Shared.with_mutex(edge.reg) { mut r => r.bound_port } }
+pub fn Edge.events(edge: Edge) -> Shared<std.sync.Channel<EdgeEvent>> { edge.event_chan.share() }
 pub fn Edge.recv_event_timeout(edge: Edge, timeout_ms: u64) -> Option<EdgeEvent> {
-    Shared.with(edge.event_chan) { ch =>
-        (ch.recv_timeout(timeout_ms * 1_000_000)).ok()
-    }
+    Shared.with(edge.event_chan) { ch => (ch.recv_timeout(timeout_ms * 1_000_000)).ok() }
 }
-
-/// Allocates the next monotonic positive `StreamId`.
-pub fn Edge.next_stream_id(edge: Edge) -> u32 {
-    Shared.with(edge.stream_ids) { alloc => alloc.next() }
-}
-
-/// Disconnects an active terminal connection (if online), closing its TCP socket cleanly.
+pub fn Edge.next_stream_id(edge: Edge) -> u32 { Shared.with(edge.stream_ids) { alloc => alloc.next() } }
 pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
-    registry_disconnect_terminal(edge.reg, edge.wakers, edge.cancels, terminal_id)
+    let cid_opt: Option<u64> = Shared.with_mutex(edge.reg) { mut r =>
+        match r.terminals.remove(terminal_id) { .Some(st) => .Some(st.conn_id), .None => .None }
+    }
+    if cid_opt is .Some(cid) { cancel_playback_for(edge.cancels, terminal_id); wake_conn(edge.wakers, cid); return true }
+    false
 }
-
-/// Updates the household hotword phrases gently boosted during blood-stt decoding
-/// (room station names, owner names, and household terms).
 pub fn Edge.set_stt_hotwords(edge: Edge, move hotwords: Vec<str>) {
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.stt_hotwords = move hotwords
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.stt_hotwords = move hotwords }
 }
 
-/// Attaches an in-process STT backend (blood-stt Cohere Transcribe 2.0 Nano Q4 or synthetic test backend).
+/// Attaches an in-process STT backend (blood-stt Cohere Transcribe 2.0 Nano Q4 or synthetic).
 pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
-    let wrapped: Shared<SttBackend> = Shared.new(move backend)
+    let wrapped = Shared.new(move backend)
     Shared.with_mutex(edge.stt) { mut opt =>
-        let prev = std.mem.replace(mut opt, .Some(move wrapped))
-        if move prev is .Some(old) {
-            release_stt_handle(move old)
-        }
+        if move (std.mem.replace(mut opt, .Some(move wrapped))) is .Some(old) { release_stt_handle(move old) }
     }
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.stt_status = ModelStatus { state: "ready" }
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.stt_status = ModelStatus { state: "ready" } }
 }
 
-/// Attaches an in-process TTS backend (Gradium Phonon 31M EN or synthetic test backend).
+/// Attaches an in-process TTS backend (Gradium Phonon 31M EN or synthetic).
 pub fn Edge.configure_tts(edge: Edge, move backend: TtsBackend) {
     match move backend {
         .Phonon { engine } => {
-            let wrapped: Shared<phonon.PhononEngine> = Shared.new(move engine)
+            let wrapped = Shared.new(move engine)
             Shared.with_mutex(edge.tts_phonon) { mut opt =>
-                let prev = std.mem.replace(mut opt, .Some(move wrapped))
-                if move prev is .Some(old) {
-                    release_phonon_handle(move old)
-                }
+                if move (std.mem.replace(mut opt, .Some(move wrapped))) is .Some(old) { release_phonon_handle(move old) }
             }
             Shared.with_mutex(edge.tts_synthetic) { mut opt => opt = .None }
         }
         .Synthetic { pcm16 } => {
             Shared.with_mutex(edge.tts_synthetic) { mut opt => opt = .Some(move pcm16) }
             Shared.with_mutex(edge.tts_phonon) { mut opt =>
-                let prev = std.mem.replace(mut opt, .None)
-                if move prev is .Some(old) {
-                    release_phonon_handle(move old)
-                }
+                if move (std.mem.replace(mut opt, .None)) is .Some(old) { release_phonon_handle(move old) }
             }
         }
     }
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.tts_status = ModelStatus { state: "ready" }
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.tts_status = ModelStatus { state: "ready" } }
 }
 
-/// Attaches the pure-Blood Silero VAD v6.3 engine used to drive live voice capture endpointing.
+/// Attaches the pure-Blood Silero VAD v6.3 engine used for live voice capture endpointing.
 pub fn Edge.configure_silero(edge: Edge, move engine: vad.SileroEngine) {
     Shared.with_mutex(edge.silero) { mut opt =>
-        let prev = std.mem.replace(mut opt, .Some(move engine))
-        if move prev is .Some(old) {
-            vad.SileroEngine.close(move old)
-        }
+        if move (std.mem.replace(mut opt, .Some(move engine))) is .Some(old) { vad.SileroEngine.close(move old) }
     }
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.silero_status = ModelStatus { state: "ready" }
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.silero_status = ModelStatus { state: "ready" } }
 }
 
 /// Attaches the pure-Blood Smart Turn v3.2 semantic end-of-turn engine used on quiet probes.
 pub fn Edge.configure_smart_turn(edge: Edge, move engine: vad.SmartTurnEngine) {
     Shared.with_mutex(edge.smart_turn) { mut opt =>
-        let prev = std.mem.replace(mut opt, .Some(move engine))
-        if move prev is .Some(old) {
-            vad.SmartTurnEngine.close(move old)
-        }
+        if move (std.mem.replace(mut opt, .Some(move engine))) is .Some(old) { vad.SmartTurnEngine.close(move old) }
     }
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.smart_turn_status = ModelStatus { state: "ready" }
-    }
+    Shared.with_mutex(edge.reg) { mut r => r.smart_turn_status = ModelStatus { state: "ready" } }
 }
 
 // ---- Display rendering & hardware control ----------------------------------
 
-/// Encodes `screen` into `lark_ui.UiState` and pushes `MSG_UI_STATE` to `terminal_id`.
 pub fn Edge.render(edge: Edge, terminal_id: str, screen: ScreenSpec) -> u16 fails { EdgeError } {
-    registry_render_screen(edge.reg, edge.wakers, terminal_id, screen, false)?
+    wake_result(edge.wakers, Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
+        let next_rev = st.rev + 1u32
+        let rev_lo = (next_rev & 0xffffu32).to_u16()
+        let ui_st = screen_spec_to_ui_state(screen, rev_lo)
+        let payload = lark_ui.encode_ui_state(ui_st)
+        st.rev = next_rev; st.active_ui_state = .Some(move ui_st)
+        st.action_rev = rev_lo; st.has_action_rev = true; st.sent_rev += 1u32
+        let _ = push_ctrl_packet(mut st, lark_proto.MSG_UI_STATE, payload.view_of())
+        .Ok(rev_lo)
+    }})?
 }
 
-/// Plays a built-in hardware chime (`MSG_CHIME`) on `terminal_id`.
 pub fn Edge.chime(edge: Edge, terminal_id: str, kind: ChimeKind) -> () fails { EdgeError } {
     let payload = lark_proto.encode_chime(lark_proto.ChimeMsg { kind: kind.code() })
     registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_CHIME, payload.view_of())?
 }
 
-/// Sets backlight / display power level `0..=100` (`MSG_POWER`) on `terminal_id`.
 pub fn Edge.power(edge: Edge, terminal_id: str, level: u8) -> () fails { EdgeError } {
     let clamped: u8 = if level > 100 { 100 } else { level }
-    Shared.with_mutex(edge.reg) { mut r =>
-        if r.terminals.remove(terminal_id) is .Some(st) {
-            st.asleep = clamped == 0
-            r.terminals.insert(terminal_id.clone(), move st)
-        }
-    }
     let payload = lark_proto.encode_power(lark_proto.PowerMsg { level: clamped })
-    registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_POWER, payload.view_of())?
+    wake_result(edge.wakers, Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
+        st.asleep = clamped == 0
+        if push_ctrl_packet(mut st, lark_proto.MSG_POWER, payload.view_of()) { .Ok(()) }
+        else { .Err(.Io { msg: "control output queue full for $terminal_id" }) }
+    }})?
 }
 
-/// Sets speaker volume `0..=100` (`MSG_VOLUME`) on `terminal_id`.
 pub fn Edge.volume(edge: Edge, terminal_id: str, level: u8) -> () fails { EdgeError } {
-    let clamped: u8 = if level > 100 { 100 } else { level }
-    let payload = lark_proto.encode_volume(lark_proto.VolumeMsg { level: clamped })
+    let payload = lark_proto.encode_volume(lark_proto.VolumeMsg { level: if level > 100 { 100 } else { level } })
     registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_VOLUME, payload.view_of())?
 }
 
-/// Sends an RGB LED animation command (`MSG_LED`) to `terminal_id`.
 pub fn Edge.led(edge: Edge, terminal_id: str, cmd: LedCommand) -> () fails { EdgeError } {
     let payload = lark_proto.encode_led(lark_proto.LedMsg {
-        mode: cmd.mode.code(),
-        r: cmd.r,
-        g: cmd.g,
-        b: cmd.b,
-        period_ms: cmd.period_ms,
+        mode: cmd.mode.code(), r: cmd.r, g: cmd.g, b: cmd.b, period_ms: cmd.period_ms,
     })
     registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_LED, payload.view_of())?
 }
 
-/// Updates the live scrolling caption ticker on `terminal_id` via `MSG_UI_STATE`.
 pub fn Edge.start_ticker(
-    edge: Edge,
-    terminal_id: str,
-    caption: str,
-    hold_ms: u16 = 200u16,
-    elapsed_ms: u64 = 0u64,
+    edge: Edge, terminal_id: str, caption: str, hold_ms: u16 = 200u16, elapsed_ms: u64 = 0u64,
 ) -> () fails { EdgeError } {
-    registry_start_ticker(edge.reg, edge.wakers, terminal_id, caption, hold_ms, elapsed_ms)?
+    let clean = caption.trim()
+    let (cid, updated) = unwrap_edge(Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
+        let .Some(prev) = st.active_ui_state else { return .Ok(false) }
+        let next_st = prev.clone()
+        next_st.caption = clean.clone()
+        if clean.is_empty() {
+            next_st.ticker_speed_px_s = 0u16; next_st.ticker_hold_ms = 0u16; next_st.ticker_elapsed_ms = 0u64
+        } else {
+            next_st.ticker_speed_px_s = compute_ticker_speed_px_s(clean, lark_ui.measure_text(clean, 2u32).to_u16())
+            next_st.ticker_hold_ms = hold_ms; next_st.ticker_elapsed_ms = elapsed_ms
+        }
+        let payload = lark_ui.encode_ui_state(next_st)
+        st.active_ui_state = .Some(move next_st)
+        let _ = push_ctrl_packet(mut st, lark_proto.MSG_UI_STATE, payload.view_of())
+        .Ok(true)
+    }})?
+    if updated { wake_conn(edge.wakers, cid) }
 }
 
 // ---- Microphone recording control ------------------------------------------
 
-/// Starts a new voice capture session in either manual-tap (`follow_up: false`) or
-/// guarded hands-free follow-up (`follow_up: true`) mode, seeding room-floor & proximity gates.
 pub fn Edge.rec_start_mode(edge: Edge, terminal_id: str, follow_up: bool) -> u16 fails { EdgeError } {
-    registry_rec_start_mode(edge.reg, edge.wakers, edge.event_sink, terminal_id, follow_up)?
+    let session = wake_result(edge.wakers, Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
+        if st.active_capture is .Some(prev_cap) { let _ = push_rec_ctrl(mut st, lark_proto.REC_OP_CANCEL, prev_cap.session) }
+        let sess = next_rec_session(mut st)
+        let floor_opt: Option<f64> = if st.room_floor_ready && st.room_floor > 0.0 { .Some(st.room_floor) } else { .None }
+        let cap_cfg = if follow_up { CaptureConfig.follow_up_profile(floor_opt, st.last_tap_speech_rms) } else { CaptureConfig { initial_room_floor: floor_opt } }
+        st.active_capture = .Some(CaptureSession.new(terminal_id, sess, cap_cfg))
+        if push_rec_ctrl(mut st, lark_proto.REC_OP_START, sess) { .Ok(sess) }
+        else { .Err(.Io { msg: "failed to enqueue REC_OP_START" }) }
+    }})?
+    emit_event(edge.event_sink, .RecStart { terminal_id: terminal_id.clone(), session })
+    session
 }
 
-/// Cancels microphone recording on `terminal_id` (`REC_OP_CANCEL`).
 pub fn Edge.rec_cancel(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
     registry_rec_finish_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.REC_OP_CANCEL)?
 }
 
 // ---- Speech & PCM audio playback -------------------------------------------
-
-/// Starts a TTS playback stream on `terminal_id` (`TTS_OP_START`), allocating a monotonic
-/// `stream_id` if `0` is passed. Returns the active `stream_id`.
-priv fn take_terminal_locked(mut r: ServerRegistry, terminal_id: str) -> Result<TerminalState, EdgeError> {
-    if r.closed {
-        return .Err(.Closed)
-    }
-    let .Some(st) = r.terminals.remove(terminal_id) else {
-        return .Err(.NotFound { id: terminal_id.clone() })
-    }
-    .Ok(move st)
-}
 
 priv fn active_stream_info(
     reg: view Shared<Mutex<ServerRegistry>>,
@@ -332,12 +254,19 @@ priv fn active_stream_info(
     stream_id: u32,
 ) -> (str, bool) fails { EdgeError } {
     let info_res: Result<(str, bool), EdgeError> = Shared.with_mutex(reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
+        if r.closed { return .Err(.Closed) }
         r.terminals.stream_info(terminal_id, stream_id)
     }
     unwrap_edge(move info_res)?
+}
+
+priv fn open_playback_cancel(
+    cancels: view Shared<Mutex<PlaybackCancelTable>>,
+    terminal_id: str,
+    stream_id: u32,
+) -> std.tasks.CancelSource fails { EdgeError } {
+    let .Some(src) = share_playback_cancel(cancels, terminal_id, stream_id) else { fail .Cancelled }
+    src
 }
 
 priv struct SpeakMeter {
@@ -358,12 +287,9 @@ priv fn SpeakMeter.push_frame(
         let now_ns = std.sys.Clock.now()
         if meter.last_ns == 0u64 || now_ns.saturating_sub(meter.last_ns) >= 120_000_000u64 {
             meter.last_ns = now_ns
-            let bars = pcm16_audio_bars(meter.pcm.view_of())
             emit_event(sink, .AudioLevel {
-                terminal_id: terminal_id.clone(),
-                speaking: true,
-                bars: move bars,
-                voiced: true,
+                terminal_id: terminal_id.clone(), speaking: true,
+                bars: pcm16_audio_bars(meter.pcm.view_of()), voiced: true,
             })
         }
         meter.pcm.clear()
@@ -371,33 +297,31 @@ priv fn SpeakMeter.push_frame(
     }
 }
 
+priv fn send_paced_frame(
+    edge: Edge,
+    terminal_id: str,
+    local_anim: bool,
+    frame: [u8],
+    mut pacer: TtsPacer,
+    cancel_tok: std.tasks.CancelToken,
+    mut meter: SpeakMeter,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if !pacer.wait_and_commit(frame.len(), cancel_tok) { return false }
+    if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame) { return false }
+    if !local_anim { meter.push_frame(frame, edge.event_sink, terminal_id) }
+    true
+}
+
+/// Starts a TTS playback stream on `terminal_id` (`TTS_OP_START`), returning active `stream_id`.
 pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str) -> u32 fails { EdgeError } {
     let sid = if stream_id == 0 { edge.next_stream_id() } else { stream_id }
-    let cancel_handle = install_playback_cancel(edge.cancels, terminal_id, sid)
-    std.tasks.CancelSource.close(move cancel_handle)
-
-    let res: Result<u64, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        let st = match take_terminal_locked(mut r, terminal_id) {
-            .Ok(st) => move st
-            .Err(e) => return .Err(e)
-        }
+    std.tasks.CancelSource.close(install_playback_cancel(edge.cancels, terminal_id, sid))
+    wake_result(edge.wakers, Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         st.active_stream_id = sid
         st.active_voice = if voice.trim().is_empty() { lark_api.DEFAULT_VOICE } else { voice.trim() }
-        let payload = lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg {
-            op: lark_proto.TTS_OP_START,
-            audio_id: sid,
-        })
-        let ok = push_pcm_packet(mut st, lark_proto.MSG_TTS_CTRL, payload.view_of())
-        let cid = st.conn_id
-        r.terminals.insert(terminal_id.clone(), move st)
-        if !ok {
-            return .Err(.Io { msg: "failed to enqueue TTS_OP_START" })
-        }
-        .Ok(cid)
-    }
-    let conn_id = unwrap_edge(move res)?
-    wake_conn(edge.wakers, conn_id)
-    sid
+        if push_tts_ctrl(mut st, true, PCM_QUEUE_CAP, lark_proto.TTS_OP_START, sid) { .Ok(sid) }
+        else { .Err(.Io { msg: "failed to enqueue TTS_OP_START" }) }
+    }})?
 }
 
 priv fn stream_tts_with_backend(
@@ -407,17 +331,10 @@ priv fn stream_tts_with_backend(
     voice_id: str,
     cancel: std.tasks.CancelToken,
     on_chunk: |[u8]| -> bool from { on_chunk },
-) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel }
-    fails { EdgeError } {
-    if cancel.is_cancelled() {
-        fail .Cancelled
-    }
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { EdgeError } {
+    if cancel.is_cancelled() { fail .Cancelled }
     let handle_opt: Option<Shared<phonon.PhononEngine>> = Shared.with_mutex(tts_phonon) { mut opt =>
-        match opt {
-            .Some(h) => .Some(h.share())
-            .None => .None
-        }
+        match opt { .Some(h) => .Some(h.share()), .None => .None }
     }
     if move handle_opt is .Some(handle) {
         defer release_phonon_handle(move handle)
@@ -431,46 +348,31 @@ priv fn stream_tts_with_backend(
             }
         }
         let total = unwrap_edge(move res)?
-        if cancel.is_cancelled() {
-            fail .Cancelled
-        }
+        if cancel.is_cancelled() { fail .Cancelled }
         return total
     }
-
     let synth_opt: Option<Vec<u8>> = Shared.with_mutex(tts_synthetic) { mut opt =>
         if opt is .Some(pcm) { .Some(pcm.clone()) } else { .None }
     }
-    let .Some(pcm16) = move synth_opt else {
-        fail .Tts { msg: "TTS engine not configured" }
-    }
+    let .Some(pcm16) = move synth_opt else { fail .Tts { msg: "TTS engine not configured" } }
     let emitted: u64 = 0u64
     if !pcm16.is_empty() && !cancel.is_cancelled() {
         let _ = on_chunk(pcm16.view_of())
         emitted = pcm16.len()
     }
-    if cancel.is_cancelled() {
-        fail .Cancelled
-    }
+    if cancel.is_cancelled() { fail .Cancelled }
     emitted
 }
 
-/// Synthesizes `text` via the pure-Blood Phonon TTS engine into a complete 16 kHz mono s16le PCM buffer.
-/// Used for 1-ahead sentence prefetch and single-synth parallel multi-room intercom broadcasts.
+/// Synthesizes `text` via Phonon TTS into a complete 16 kHz mono s16le PCM buffer.
 pub fn Edge.synthesize_tts(
     edge: Edge,
     text: str,
     voice_id: str,
     cancel: std.tasks.CancelToken,
-) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel }
-    fails { EdgeError } {
-    if !has_speakable_text(text.trim()) {
-        return []
-    }
-    let closed = Shared.with_mutex(edge.reg) { mut r => r.closed }
-    if closed {
-        fail .Closed
-    }
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { EdgeError } {
+    if !has_speakable_text(text.trim()) { return [] }
+    if (Shared.with_mutex(edge.reg) { mut r => r.closed }) { fail .Closed }
     let out = std.bytes.Bytes.new()
     let _ = stream_tts_with_backend(edge.tts_phonon, edge.tts_synthetic, text, voice_id, cancel) { pcm16 =>
         out.push_bytes(pcm16)
@@ -479,220 +381,132 @@ pub fn Edge.synthesize_tts(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Streams a pre-synthesized 16 kHz mono s16le PCM chunk onto an already-open `stream_id`
-/// using the caller's continuous `pacer` (for 1-ahead prefetched sentences or multi-room fan-out).
+/// Streams a pre-synthesized 16 kHz mono s16le PCM chunk onto an already-open `stream_id`.
 pub fn Edge.speak_pcm_paced(
     edge: Edge,
     terminal_id: str,
     stream_id: u32,
     pcm16: [u8],
     mut pacer: TtsPacer,
-) -> u64
-    needs { std.sys.Clock, std.tasks.Tasks }
-    fails { EdgeError } {
-    if pcm16.is_empty() {
-        return 0u64
-    }
+) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { EdgeError } {
+    if pcm16.is_empty() { return 0u64 }
     let (_, local_anim) = active_stream_info(edge.reg, terminal_id, stream_id)?
-
-    let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
-    let .Some(cancel_src) = cancel_opt else {
-        fail .Cancelled
-    }
+    let cancel_src = open_playback_cancel(edge.cancels, terminal_id, stream_id)?
     defer std.tasks.CancelSource.close(move cancel_src)
     let cancel_tok = cancel_src.token()
-
     let sent_bytes: u64 = 0u64
     let off: u64 = 0u64
     let meter = SpeakMeter {}
-
     while off < pcm16.len() {
         let end = if off + TTS_WIRE_CHUNK_BYTES > pcm16.len() { pcm16.len() } else { off + TTS_WIRE_CHUNK_BYTES }
         let frame = pcm16[off..end]
-        if !pacer.wait_and_commit(frame.len(), cancel_tok) {
-            fail .Cancelled
-        }
-        if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
-            fail .Cancelled
-        }
-        if !local_anim {
-            meter.push_frame(frame, edge.event_sink, terminal_id)
-        }
+        if !send_paced_frame(edge, terminal_id, local_anim, frame, mut pacer, cancel_tok, mut meter) { fail .Cancelled }
         sent_bytes += frame.len()
         off = end
     }
     sent_bytes
 }
 
-/// Synthesizes `text` via the pure-Blood Phonon TTS engine and streams paced 1280-byte
-/// `MSG_TTS_PCM` frames to `terminal_id` using `mut pacer`.
+/// Synthesizes `text` and streams paced 1280-byte `MSG_TTS_PCM` frames using `mut pacer`.
 pub fn Edge.speak_chunk_paced(
     edge: Edge,
     terminal_id: str,
     stream_id: u32,
     text: str,
     mut pacer: TtsPacer,
-) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
-    fails { EdgeError } {
-    if !has_speakable_text(text.trim()) {
-        return 0
-    }
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } fails { EdgeError } {
+    if !has_speakable_text(text.trim()) { return 0 }
     let (voice_id, local_anim) = active_stream_info(edge.reg, terminal_id, stream_id)?
-
-    let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
-    let .Some(cancel_src) = cancel_opt else {
-        fail .Cancelled
-    }
+    let cancel_src = open_playback_cancel(edge.cancels, terminal_id, stream_id)?
     defer std.tasks.CancelSource.close(move cancel_src)
     let cancel_tok = cancel_src.token()
-
     let pending = std.bytes.Bytes.new()
     let sent_bytes: u64 = 0
     let meter = SpeakMeter {}
-
-    let _ = stream_tts_with_backend(
-        edge.tts_phonon,
-        edge.tts_synthetic,
-        text,
-        voice_id,
-        cancel_tok,
-    ) { pcm16 =>
+    let _ = stream_tts_with_backend(edge.tts_phonon, edge.tts_synthetic, text, voice_id, cancel_tok) { pcm16 =>
         pending.push_bytes(pcm16)
         while pending.len() >= TTS_WIRE_CHUNK_BYTES {
-            if !pacer.wait_and_commit(TTS_WIRE_CHUNK_BYTES, cancel_tok) {
-                return false
-            }
             let frame = pending.view_range(0, TTS_WIRE_CHUNK_BYTES)
-            if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
-                return false
-            }
-            if !local_anim {
-                meter.push_frame(frame, edge.event_sink, terminal_id)
-            }
+            if !send_paced_frame(edge, terminal_id, local_anim, frame, mut pacer, cancel_tok, mut meter) { return false }
             pending.consume(TTS_WIRE_CHUNK_BYTES)
             sent_bytes += TTS_WIRE_CHUNK_BYTES
         }
         true
     }?
-
     if !pending.is_empty() && !cancel_tok.is_cancelled() {
         let rem = pending.len()
-        if pacer.wait_and_commit(rem, cancel_tok) {
-            if registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, pending.view_of(), false) {
-                sent_bytes += rem
-            }
+        if pacer.wait_and_commit(rem, cancel_tok)
+            && registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, pending.view_of()) {
+            sent_bytes += rem
         }
     }
     sent_bytes
 }
 
-/// Synthesizes `text` via the pure-Blood Phonon TTS engine and streams paced PCM frames to `terminal_id`.
 pub fn Edge.speak_chunk(
     edge: Edge,
     terminal_id: str,
     stream_id: u32,
     text: str,
-) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
-    fails { EdgeError } {
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } fails { EdgeError } {
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
     edge.speak_chunk_paced(terminal_id, stream_id, text, mut pacer)?
 }
 
-/// Closes a TTS playback stream on `terminal_id` by enqueueing `TTS_OP_END` strictly behind PCM.
+/// Closes a TTS playback stream by enqueueing `TTS_OP_END` strictly behind PCM.
 pub fn Edge.speak_end(edge: Edge, terminal_id: str, stream_id: u32) -> () fails { EdgeError } {
-    let res: Result<u64, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        let .Some(st) = r.terminals.remove(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
-        }
+    wake_result(edge.wakers, Shared.with_mutex(edge.reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         let sid = if stream_id != 0 { stream_id } else { st.active_stream_id }
         if sid != 0 {
             st.active_stream_id = 0
             st.await_ack_id = sid
-            let payload = lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg {
-                op: lark_proto.TTS_OP_END,
-                audio_id: sid,
-            })
-            let _ = push_pcm_end_packet(mut st, lark_proto.MSG_TTS_CTRL, payload.view_of())
+            let _ = push_tts_ctrl(mut st, true, PCM_QUEUE_CAP + 1, lark_proto.TTS_OP_END, sid)
         }
-        let cid = st.conn_id
-        r.terminals.insert(terminal_id.clone(), move st)
-        .Ok(cid)
-    }
-    let conn_id = unwrap_edge(move res)?
-    wake_conn(edge.wakers, conn_id)
+        .Ok(())
+    }})?
 }
 
-/// Immediately aborts active audio playback on `terminal_id` (barge-in), drains queued PCM,
-/// sends `TTS_OP_STOP`, and emits `EdgeEvent.PlaybackDone { aborted: true }`.
+/// Immediately aborts active audio playback (barge-in), draining queued PCM and sending `TTS_OP_STOP`.
 pub fn Edge.stop_audio(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
     registry_stop_audio(edge.reg, edge.wakers, edge.cancels, edge.event_sink, terminal_id)?
 }
 
 // ---- STT utilities ---------------------------------------------------------
 
-/// Trims leading and trailing non-speech using Silero VAD (keeping 250 ms pre-roll
-/// and 350 ms post-roll) so raw browser captures match the hardware CaptureSession span.
 priv fn trim_pcm16_with_silero(
     silero: view Shared<Mutex<Option<vad.SileroEngine>>>,
     pcm16: [u8],
 ) -> Option<(u64, u64)> {
-    let win_bytes: u64 = vad.SILERO_WINDOW * 2u64 // 512 samples = 1024 bytes (32 ms)
-    if pcm16.len() < win_bytes * 8u64 {
-        return .None
-    }
-    let span: Option<(u64, u64)> = Shared.with_mutex(silero) { mut opt =>
-        let taken = std.mem.replace(mut opt, .None)
-        match move taken {
-            .Some(eng) => {
-                let vad_st = vad.SileroVadState.with_config(vad.VadConfig { min_speech_windows: 2u64 })
-                let first_speech: Option<u64> = .None
-                let last_speech: u64 = 0u64
-                let off: u64 = 0u64
-                while off + win_bytes <= pcm16.len() {
-                    let frame = pcm16[off..(off + win_bytes)]
-                    let is_speech = (try eng.detect_pcm16(mut vad_st, frame)).ok() ?? false
-                    if is_speech {
-                        if first_speech.is_none() {
-                            first_speech = .Some(off)
-                        }
-                        last_speech = off + win_bytes
-                    }
-                    off += win_bytes
-                }
-                let extra = std.mem.replace(mut opt, .Some(move eng))
-                if move extra is .Some(old) { vad.SileroEngine.close(move old) }
-                match first_speech {
-                    .Some(s0) if last_speech > s0 => {
-                        let pre: u64 = 8_000u64   // 250 ms @ 16 kHz s16le
-                        let post: u64 = 11_200u64 // 350 ms @ 16 kHz s16le
-                        let start = if s0 > pre { s0 - pre } else { 0u64 }
-                        let end = if last_speech + post < pcm16.len() { last_speech + post } else { pcm16.len() }
-                        .Some((start, end))
-                    }
-                    _ => .None,
-                }
+    let win_bytes: u64 = vad.SILERO_WINDOW * 2u64
+    if pcm16.len() < win_bytes * 8u64 { return .None }
+    Shared.with_mutex(silero) { mut opt =>
+        let .Some(eng) = std.mem.replace(mut opt, .None) else { return .None }
+        let vad_st = vad.SileroVadState.with_config(vad.VadConfig { min_speech_windows: 2u64 })
+        let first_speech: Option<u64> = .None
+        let last_speech: u64 = 0u64
+        let off: u64 = 0u64
+        while off + win_bytes <= pcm16.len() {
+            if (try eng.detect_pcm16(mut vad_st, pcm16[off..(off + win_bytes)])).ok() ?? false {
+                if first_speech.is_none() { first_speech = .Some(off) }
+                last_speech = off + win_bytes
             }
-            .None => .None,
+            off += win_bytes
+        }
+        if move (std.mem.replace(mut opt, .Some(move eng))) is .Some(old) { vad.SileroEngine.close(move old) }
+        match first_speech {
+            .Some(s0) if last_speech > s0 => .Some((
+                s0.saturating_sub(8_000u64),
+                if last_speech + 11_200u64 < pcm16.len() { last_speech + 11_200u64 } else { pcm16.len() },
+            ))
+            _ => .None,
         }
     }
-    span
 }
 
-/// Transcribes raw 16 kHz mono s16le PCM bytes through the pure-Blood STT engine (`blood-stt`).
-/// When Silero VAD is loaded, trims leading/trailing silence first so browser mic captures
-/// get the same speech-only normalization window as hardware ESP-VoCat capture sessions.
-pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
-    needs { std.tasks.Tasks }
-    fails { EdgeError } {
+/// Transcribes raw 16 kHz mono s16le PCM bytes through `blood-stt` (Silero-trimmed when loaded).
+pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str needs { std.tasks.Tasks } fails { EdgeError } {
     let (closed, hotwords) = Shared.with_mutex(edge.reg) { mut r => (r.closed, r.stt_hotwords.clone()) }
-    if closed {
-        fail .Closed
-    }
+    if closed { fail .Closed }
     if trim_pcm16_with_silero(edge.silero, pcm16) is .Some((start, end)) && end > start {
         return transcribe_with_stt_backend(edge.stt, pcm16[start..end], hotwords.view_of())?
     }

@@ -1,10 +1,7 @@
 /// Household media & casting configuration stored in `meta["media_config"]`.
 ///
-/// API keys, Stremio addon URLs (which often embed encoded credentials), and
-/// paired AirPlay Ed25519 credentials live only inside `MediaConfigRecord` in
-/// SQLite (`UMask=0077`). Every `/remote` and SSE view passes through
-/// `MediaConfigRecord.to_public()`, which strips raw secrets and exposes only
-/// masked hints and non-secret capability/status metadata.
+/// Secrets live only inside `MediaConfigRecord` in SQLite (`UMask=0077`);
+/// `/remote` and SSE views pass through `MediaConfigRecord.to_public()`.
 namespace lark_db
 
 pub const MEDIA_CONFIG_META_KEY: str = "media_config"
@@ -15,96 +12,64 @@ pub fn normalize_cast_protocol(raw: str) -> Option<str> {
     let lower = std.text.ascii_lower_str(raw.trim())
     if lower == "dlna" || lower == "upnp" { return .Some("dlna") }
     if lower == "airplay" || lower == "airplay2" || lower == "airplay-2" { return .Some("airplay") }
-    if lower == "cast" || lower == "chromecast" || lower == "googlecast" || lower == "google-cast" {
-        return .Some("cast")
-    }
+    if lower == "cast" || lower == "chromecast" || lower == "googlecast" || lower == "google-cast" { return .Some("cast") }
     .None
 }
 
 /// Returns the standard default port for a canonical cast protocol.
 pub fn default_port_for_protocol(protocol: str) -> u16 {
-    if protocol == "airplay" { return 7000u16 }
-    if protocol == "cast" { return 8009u16 }
-    52323u16
+    if protocol == "airplay" { 7000u16 } else if protocol == "cast" { 8009u16 } else { 52323u16 }
 }
 
 /// Normalizes the preferred max video quality cap (`2160p`, `1080p`, `720p`).
 pub fn normalize_max_quality(raw: str) -> str {
     let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "720p" || lower == "hd" { return "720p" }
-    if lower == "1080p" || lower == "fhd" { return "1080p" }
-    "2160p"
+    if lower == "720p" || lower == "hd" { "720p" } else if lower == "1080p" || lower == "fhd" { "1080p" } else { "2160p" }
 }
 
-/// Normalizes a protocol priority list so it always contains each canonical
-/// protocol (`dlna`, `airplay`, `cast`) exactly once.
 priv fn normalize_protocol_priority(order: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for raw in order {
-        if normalize_cast_protocol(raw) is .Some(p) {
-            if !out.contains(p) {
-                out.push(p)
-            }
-        }
+        if normalize_cast_protocol(raw) is .Some(p) && !out.contains(p) { out.push(p) }
     }
     let defaults: [str; 3] = ["dlna", "airplay", "cast"]
     for d in defaults {
-        if !out.contains(d) {
-            out.push(d.clone())
-        }
+        if !out.contains(d) { out.push(d.clone()) }
     }
     out
 }
 
-/// Redacts a secret API key into a non-sensitive hint (`••••abcd`).
+priv fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match (try s.find(sep)) {
+        .Ok(idx) => .Some((s[0u64..idx].clone(), s[idx + sep.len()..s.len()].clone())),
+        .Err(_) => .None,
+    }
+}
+
 priv fn mask_secret(secret: str) -> str {
     let trimmed = secret.trim()
     if trimmed.is_empty() { return "" }
     let len = trimmed.len()
     if len <= 4u64 { return "••••" }
     let start = trimmed.floor_char_boundary(len - 4u64)
-    let tail: view str = trimmed[start..len]
-    "••••${tail}"
+    "••••${trimmed[start..len]}"
 }
 
-/// Masks path segments of a Stremio addon or custom endpoint URL while keeping
-/// the scheme, host, and trailing `/manifest.json` recognizable.
 priv fn mask_endpoint_url(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return "" }
-    let (scheme_prefix, after_scheme) = match (try trimmed.find("://")) {
-        .Ok(idx) => {
-            let s_end = idx + 3u64
-            (trimmed[0u64..s_end].clone(), trimmed[s_end..trimmed.len()].clone())
-        }
-        .Err(_) => ("", trimmed.clone()),
+    let (scheme_prefix, after_scheme) = match split_once(trimmed, "://") {
+        .Some((sc, rest)) => ("${sc}://", rest),
+        .None => ("", trimmed.clone()),
     }
-    let no_frag = match (try after_scheme.find("#")) {
-        .Ok(idx) => after_scheme[0u64..idx].clone(),
-        .Err(_) => after_scheme.clone(),
-    }
-    let (before_query, had_query) = match (try no_frag.find("?")) {
-        .Ok(idx) => (no_frag[0u64..idx].clone(), true),
-        .Err(_) => (no_frag, false),
-    }
-    let (authority_raw, path_part) = match (try before_query.find("/")) {
-        .Ok(idx) => (before_query[0u64..idx].clone(), before_query[idx..before_query.len()].clone()),
-        .Err(_) => (before_query, ""),
-    }
-    let host_clean = match (try authority_raw.find("@")) {
-        .Ok(idx) => authority_raw[idx + 1u64..authority_raw.len()].clone(),
-        .Err(_) => authority_raw,
-    }
+    let no_frag = match split_once(after_scheme, "#") { .Some((h, _)) => h, .None => after_scheme }
+    let (before_query, had_query) = match split_once(no_frag, "?") { .Some((h, _)) => (h, true), .None => (no_frag, false) }
+    let (authority_raw, path_part) = match split_once(before_query, "/") { .Some((h, t)) => (h, "/${t}"), .None => (before_query, "") }
+    let host_clean = match split_once(authority_raw, "@") { .Some((_, t)) => t, .None => authority_raw }
     let origin = "${scheme_prefix}${host_clean}"
-    if path_part.is_empty() {
-        return if had_query { "${origin}/…" } else { origin }
-    }
-    if !had_query && (path_part == "/" || path_part == "/manifest.json") {
-        return "${origin}${path_part}"
-    }
-    if path_part.ends_with("/manifest.json") {
-        return "${origin}/…/manifest.json"
-    }
+    if path_part.is_empty() { return if had_query { "${origin}/…" } else { origin } }
+    if !had_query && (path_part == "/" || path_part == "/manifest.json") { return "${origin}${path_part}" }
+    if path_part.ends_with("/manifest.json") { return "${origin}/…/manifest.json" }
     "${origin}/…"
 }
 
@@ -170,32 +135,19 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> lark_api.MediaC
     for src in config.sources {
         let key_trimmed = src.api_key.trim()
         sources.push(lark_api.DebridSourcePublic {
-            id: src.id.clone(),
-            provider: src.provider.clone(),
-            label: src.label.clone(),
-            has_api_key: !key_trimmed.is_empty(),
-            key_hint: mask_secret(key_trimmed),
-            endpoint_hint: mask_endpoint_url(src.endpoint_url),
-            enabled: src.enabled,
-            status: src.status.clone(),
-            status_detail: src.status_detail.clone(),
-            checked_at_ms: src.checked_at_ms,
+            id: src.id.clone(), provider: src.provider.clone(), label: src.label.clone(),
+            has_api_key: !key_trimmed.is_empty(), key_hint: mask_secret(key_trimmed),
+            endpoint_hint: mask_endpoint_url(src.endpoint_url), enabled: src.enabled,
+            status: src.status.clone(), status_detail: src.status_detail.clone(), checked_at_ms: src.checked_at_ms,
         })
     }
     let targets: Vec<lark_api.CastTargetPublic> = Vec.with_capacity(config.cast_targets.len())
     for t in config.cast_targets {
         targets.push(lark_api.CastTargetPublic {
-            id: t.id.clone(),
-            name: t.name.clone(),
-            protocol: t.protocol.clone(),
-            host: t.host.clone(),
-            port: t.port,
-            location_url: t.location_url.clone(),
-            model: t.model.clone(),
-            device_id: t.device_id.clone(),
-            station_id: t.station_id.clone(),
-            enabled: t.enabled,
-            airplay_requires_pin: t.airplay_requires_pin,
+            id: t.id.clone(), name: t.name.clone(), protocol: t.protocol.clone(),
+            host: t.host.clone(), port: t.port, location_url: t.location_url.clone(),
+            model: t.model.clone(), device_id: t.device_id.clone(), station_id: t.station_id.clone(),
+            enabled: t.enabled, airplay_requires_pin: t.airplay_requires_pin,
             airplay_paired: !t.airplay_creds_json.trim().is_empty(),
         })
     }
@@ -210,21 +162,20 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> lark_api.MediaC
 
 /// Loads the persisted household media & casting configuration from `meta["media_config"]`.
 pub fn LarkDb.get_media_config(mut ldb: LarkDb) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
-    let raw_opt = ldb.get_meta(MEDIA_CONFIG_META_KEY)?
-    let .Some(raw) = raw_opt else {
-        return MediaConfigRecord {}
-    }
-    if raw.trim().is_empty() {
-        return MediaConfigRecord {}
-    }
-    let parsed: MediaConfigRecord = try {
-        std.json.decode<MediaConfigRecord>(raw)?
-    } catch {
+    let .Some(raw) = ldb.get_meta(MEDIA_CONFIG_META_KEY)? else { return MediaConfigRecord {} }
+    if raw.trim().is_empty() { return MediaConfigRecord {} }
+    let parsed: MediaConfigRecord = try { std.json.decode<MediaConfigRecord>(raw)? } catch {
         e => fail DbError.InvalidJson { msg: "corrupt media_config JSON: ${std.text.show(e)}" },
     }
     parsed.protocol_priority = normalize_protocol_priority(parsed.protocol_priority.view_of())
     parsed.max_quality = normalize_max_quality(parsed.max_quality)
     parsed
+}
+
+priv const CHECKPOINT_COLS: str = "media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms"
+
+priv fn clamp_u32_col(n: i64) -> u32 {
+    if n <= 0i64 { 0u32 } else if n > 4_294_967_295i64 { 4_294_967_295u32 } else { n.to_u32() }
 }
 
 priv fn playback_checkpoint_from_row(row: bsqlite.OutRow) -> PlaybackCheckpoint {
@@ -242,66 +193,32 @@ priv fn playback_checkpoint_from_row(row: bsqlite.OutRow) -> PlaybackCheckpoint 
     }
 }
 
-priv fn clamp_u32_col(n: i64) -> u32 {
-    if n <= 0i64 { 0u32 } else if n > 4_294_967_295i64 { 4_294_967_295u32 } else { n.to_u32() }
-}
-
 /// Loads the persisted checkpoint for `media_key`, if any.
-pub fn LarkDb.get_playback_checkpoint(
-    mut ldb: LarkDb,
-    media_key: str,
-) -> Option<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError } {
+pub fn LarkDb.get_playback_checkpoint(mut ldb: LarkDb, media_key: str) -> Option<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError } {
     let key = media_key.trim()
     if key.is_empty() { return .None }
-    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
-    let rows = db_query_params(
-        mut ldb,
-        "SELECT media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms FROM playback_checkpoints WHERE media_key = ?",
-        params.view_of(),
-    )?
-    if rows.is_empty() { return .None }
-    .Some(playback_checkpoint_from_row(rows.rows[0]))
+    query_one(mut ldb, "SELECT ${CHECKPOINT_COLS} FROM playback_checkpoints WHERE media_key = ?", [val_text(key)], playback_checkpoint_from_row)?
 }
 
-priv fn prune_playback_checkpoints(
-    mut ldb: LarkDb,
-    max_rows: u64,
-) needs { std.sys.Fs } fails { DbError }
+priv fn prune_playback_checkpoints(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError }
     requires max_rows > 0u64 {
-    prune_keyed_table(
-        mut ldb,
-        "SELECT COUNT(*) FROM playback_checkpoints",
-        "SELECT media_key FROM playback_checkpoints ORDER BY CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC, updated_at_ms ASC, media_key ASC LIMIT ?",
-        "DELETE FROM playback_checkpoints WHERE media_key = ?",
-        max_rows,
-    )?
+    prune_media_table(mut ldb, "playback_checkpoints", "CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC", max_rows)?
 }
 
 /// Saves or updates one playback checkpoint, then prunes overflow beyond
 /// [[MAX_PLAYBACK_CHECKPOINTS]] (2000), evicting finished/reset rows oldest-first
 /// before any in-progress checkpoints.
-pub fn LarkDb.save_playback_checkpoint(
-    mut ldb: LarkDb,
-    cp: PlaybackCheckpoint,
-) needs { std.sys.Fs } fails { DbError } {
+pub fn LarkDb.save_playback_checkpoint(mut ldb: LarkDb, cp: PlaybackCheckpoint) needs { std.sys.Fs } fails { DbError } {
     let key = cp.media_key.trim()
     if key.is_empty() { return }
-    let params: Vec<bsqlite.OwnedVal> = [
-        val_text(key),
-        val_text(cp.title.trim()),
-        val_text(cp.kind.trim()),
-        val_text(cp.imdb_id.trim()),
-        bsqlite.OwnedVal.Int(cp.season.to_i64()),
-        bsqlite.OwnedVal.Int(cp.episode.to_i64()),
-        val_text(cp.source_url.trim()),
-        bsqlite.OwnedVal.Real(cp.position_secs),
-        bsqlite.OwnedVal.Real(cp.duration_secs),
-        bsqlite.OwnedVal.Int(cp.updated_at_ms),
-    ]
     let _ = db_exec_params(
         mut ldb,
-        "INSERT INTO playback_checkpoints (media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
-        params.view_of(),
+        "INSERT INTO playback_checkpoints (${CHECKPOINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(key), val_text(cp.title.trim()), val_text(cp.kind.trim()), val_text(cp.imdb_id.trim()),
+            val_int(cp.season.to_i64()), val_int(cp.episode.to_i64()), val_text(cp.source_url.trim()),
+            val_real(cp.position_secs), val_real(cp.duration_secs), val_int(cp.updated_at_ms),
+        ],
     )?
     prune_playback_checkpoints(mut ldb, MAX_PLAYBACK_CHECKPOINTS)?
 }
@@ -312,28 +229,16 @@ pub fn LarkDb.list_playback_checkpoints(
     limit: u64 = MAX_PLAYBACK_CHECKPOINTS,
 ) -> Vec<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError }
     ensures { rows => rows.len() <= MAX_PLAYBACK_CHECKPOINTS && (limit == 0u64 || rows.len() <= limit) } {
-    let cap = if limit == 0u64 || limit > MAX_PLAYBACK_CHECKPOINTS { MAX_PLAYBACK_CHECKPOINTS } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap.to_i64())]
-    let rows = db_query_params(
+    let cap = cap_limit(limit, MAX_PLAYBACK_CHECKPOINTS)
+    query_all(
         mut ldb,
-        "SELECT media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms FROM playback_checkpoints ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?",
-        params.view_of(),
+        "SELECT ${CHECKPOINT_COLS} FROM playback_checkpoints ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?",
+        [val_int(cap.to_i64())],
+        playback_checkpoint_from_row,
     )?
-    let out: Vec<PlaybackCheckpoint> = Vec.with_capacity(rows.rows.len())
-    for row in rows.rows {
-        out.push(playback_checkpoint_from_row(row))
-    }
-    out
 }
 
 /// Deletes one playback checkpoint by `media_key`, returning whether a row was removed.
-pub fn LarkDb.delete_playback_checkpoint(
-    mut ldb: LarkDb,
-    media_key: str,
-) -> bool needs { std.sys.Fs } fails { DbError } {
-    let key = media_key.trim()
-    if key.is_empty() { return false }
-    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
-    let n = db_exec_params(mut ldb, "DELETE FROM playback_checkpoints WHERE media_key = ?", params.view_of())?
-    n > 0i64
+pub fn LarkDb.delete_playback_checkpoint(mut ldb: LarkDb, media_key: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    db_delete_by_key(mut ldb, "DELETE FROM playback_checkpoints WHERE media_key = ?", media_key)?
 }

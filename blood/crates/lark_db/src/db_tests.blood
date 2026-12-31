@@ -3,55 +3,58 @@ namespace lark_db
 priv fn col_names(mut ldb: LarkDb, table: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
     let rows = ldb.query_raw("PRAGMA table_info(${table})")?
     let out: Vec<str> = []
-    for row in rows.rows {
-        out.push(col_str(row, 1u64))
-    }
+    for row in rows.rows { out.push(col_str(row, 1u64)) }
     out
 }
 
 priv fn make_msg(id: str, station_id: str, ts_ms: i64) -> Message {
-    Message {
-        id: id.clone(),
-        station_id: station_id.clone(),
-        role: "user",
-        sender: "Kate",
-        text: "message ${id}",
-        source: "voice",
-        channel: "in_person",
-        card_title: "",
-        ts_ms,
-        peer: "",
+    Message { id: id.clone(), station_id: station_id.clone(), role: "user", sender: "Kate", text: "message ${id}", source: "voice", channel: "in_person", ts_ms }
+}
+
+priv fn make_term(id: str, station_id: str, ip: str, last_seen: i64) -> Terminal {
+    Terminal { id: id.clone(), kind: "esp-vocat", station_id: .Some(station_id.clone()), ip: ip.clone(), port: 8080i64, last_seen, created_at: "2026-11-26T00:00:00Z" }
+}
+
+priv fn make_timer(id: str, station_id: str, label: str, fire_at: str) -> TimerRow {
+    TimerRow { id: id.clone(), station_id: station_id.clone(), label: label.clone(), say: label.clone(), chime: "c", created_at: "2026-12-01T10:00:00Z", fire_at: fire_at.clone() }
+}
+
+priv fn make_checkpoint(i: u64) -> PlaybackCheckpoint {
+    PlaybackCheckpoint {
+        media_key: "k${i}", title: "Video ${i}", kind: "url", source_url: "https://cdn.example/v${i}.mp4",
+        position_secs: if i % 2u64 == 0u64 { 0.0 } else { 120.0 + i.to_f64() },
+        duration_secs: 1000.0, updated_at_ms: i.to_i64() * 1000i64,
     }
+}
+
+priv fn make_listening(i: u64) -> ListeningProgress {
+    ListeningProgress {
+        media_key: "listen:${i}", kind: if i % 2u64 == 0u64 { "podcast" } else { "audiobook" },
+        title: "Title ${i}", author: "Author ${i}", feed_url: "https://feeds.example/${i}.xml",
+        episode_guid: "guid-${i}", source_url: "https://cdn.example/${i}.mp3",
+        files_json: "[{\"url\":\"https://cdn.example/${i}.mp3\"}]",
+        position_secs: i.to_f64() * 10.0, duration_secs: 3600.0,
+        finished: i % 2u64 == 0u64, updated_at_ms: i.to_i64() * 1000i64,
+    }
+}
+
+priv fn mem_ver(mut db: LarkDb, scope: str, key: str) -> i64 needs { std.sys.Fs } fails { DbError } {
+    match db.get_memory(scope, key)? { .Some(r) => r.version, .None => 0i64 }
 }
 
 test "schema exposes every station-first table with clean column shapes" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
         let rows = db.query_raw("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         let tables: Vec<str> = []
-        for row in rows.rows {
-            tables.push(col_str(row, 0u64))
-        }
-        for want in SCHEMA_TABLES {
-            assert tables.contains(want)
-        }
-
-        let st_cols = col_names(mut db, "stations")?
-        assert st_cols == ["id", "name", "voice", "owner_name", "auto_listen", "updated_at"]
-
-        let msg_cols = col_names(mut db, "messages")?
-        assert msg_cols == ["id", "station_id", "role", "sender", "text", "source", "card_title", "ts_ms", "channel", "peer"]
-
-        let term_cols = col_names(mut db, "terminals")?
-        assert term_cols == ["id", "kind", "station_id", "ip", "port", "last_seen", "created_at"]
-
-        let pc_cols = col_names(mut db, "playback_checkpoints")?
-        assert pc_cols == ["media_key", "title", "kind", "imdb_id", "season", "episode", "source_url", "position_secs", "duration_secs", "updated_at_ms"]
-
-        let lp_cols = col_names(mut db, "listening_progress")?
-        assert lp_cols == ["media_key", "kind", "title", "author", "feed_url", "episode_guid", "work_id", "release_key", "source_url", "files_json", "file_index", "file_count", "position_secs", "duration_secs", "finished", "updated_at_ms"]
+        for row in rows.rows { tables.push(col_str(row, 0u64)) }
+        for want in SCHEMA_TABLES { assert tables.contains(want) }
+        assert col_names(mut db, "stations")? == ["id", "name", "voice", "owner_name", "auto_listen", "updated_at"]
+        assert col_names(mut db, "messages")? == ["id", "station_id", "role", "sender", "text", "source", "card_title", "ts_ms", "channel", "peer"]
+        assert col_names(mut db, "terminals")? == ["id", "kind", "station_id", "ip", "port", "last_seen", "created_at"]
+        assert col_names(mut db, "playback_checkpoints")? == ["media_key", "title", "kind", "imdb_id", "season", "episode", "source_url", "position_secs", "duration_secs", "updated_at_ms"]
+        assert col_names(mut db, "listening_progress")? == ["media_key", "kind", "title", "author", "feed_url", "episode_guid", "work_id", "release_key", "source_url", "files_json", "file_index", "file_count", "position_secs", "duration_secs", "finished", "updated_at_ms"]
     }
 }
 
@@ -59,26 +62,15 @@ test "household settings default and patch cleanly" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
         let d = db.get_household_settings()?
-        assert d.voice == DEFAULT_VOICE
-        assert d.dc_account_id == 0i64
-        assert d.weather_location == DEFAULT_WEATHER_LOCATION
-        assert d.weather_lat == DEFAULT_WEATHER_LAT
-        assert d.weather_lon == DEFAULT_WEATHER_LON
-
+        assert d.voice == DEFAULT_VOICE && d.dc_account_id == 0i64 && d.weather_location == DEFAULT_WEATHER_LOCATION
+        assert d.weather_lat == DEFAULT_WEATHER_LAT && d.weather_lon == DEFAULT_WEATHER_LON
         let upd = db.patch_household_settings(HouseholdPatch {
-            voice: .Some("sterling"),
-            dc_account_id: .Some(42i64),
-            weather_location: .Some("Fremantle"),
-            weather_lat: .Some("-32.0569"),
-            weather_lon: .Some("115.7439"),
+            voice: .Some("sterling"), dc_account_id: .Some(42i64),
+            weather_location: .Some("Fremantle"), weather_lat: .Some("-32.0569"), weather_lon: .Some("115.7439"),
         })?
-        assert upd.voice == "sterling"
-        assert upd.dc_account_id == 42i64
-        assert upd.weather_location == "Fremantle"
-        assert upd.weather_lat == "-32.0569"
-        assert upd.weather_lon == "115.7439"
+        assert upd.voice == "sterling" && upd.dc_account_id == 42i64 && upd.weather_location == "Fremantle"
+        assert upd.weather_lat == "-32.0569" && upd.weather_lon == "115.7439"
     }
 }
 
@@ -86,59 +78,28 @@ test "stations upsert, patch, list, and delete cascade without harming shared ho
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
-        let created = db.upsert_station(StationUpsert {
-            id: "Kitchen",
-            name: "Kitchen",
-            voice: "",
-            owner_name: "Sam",
-            auto_listen: true,
-            updated_at: .Some(1000i64),
-        })?
-        assert created.id == "kitchen"
-        assert created.owner_name == "Sam"
-        assert created.auto_listen
-
-        let patched = db.patch_station("kitchen", StationPatch {
-            name: .Some("Main Kitchen"),
-            voice: .Some("zoey"),
-            auto_listen: .Some(false),
-            updated_at: .Some(2000i64),
-        })?
-        let .Some(p) = patched else { assert false; return }
-        assert p.name == "Main Kitchen"
-        assert p.voice == "zoey"
-        assert !p.auto_listen
-        assert p.updated_at == 2000i64
+        let created = db.upsert_station(StationUpsert { id: "Kitchen", name: "Kitchen", owner_name: "Sam", updated_at: .Some(1000i64) })?
+        assert created.id == "kitchen" && created.owner_name == "Sam" && created.auto_listen
+        let .Some(p) = db.patch_station("kitchen", StationPatch {
+            name: .Some("Main Kitchen"), voice: .Some("zoey"), auto_listen: .Some(false), updated_at: .Some(2000i64),
+        })? else { assert false; return }
+        assert p.name == "Main Kitchen" && p.voice == "zoey" && !p.auto_listen && p.updated_at == 2000i64
         assert db.patch_station("missing", StationPatch { name: .Some("x") })? is .None
 
         let _ = db.upsert_station(StationUpsert { id: "desk", name: "Desk", updated_at: .Some(100i64) })?
         let all = db.list_stations()?
-        assert all.len() == 2u64
-        assert all[0].id == "desk"
-        assert all[1].id == "kitchen"
+        assert all.len() == 2u64 && all[0].id == "desk" && all[1].id == "kitchen"
 
-        // Seed station-owned and shared household state, then delete station.
         db.put_session(SessionRow { scope_id: HOUSEHOLD_SCOPE, session_id: "s1", updated_at: 10i64 })?
         let _ = db.put_memory(MemoryPut { scope: "station:desk", key: "k", value_json: "\"v\"", updated_at: .Some(10i64) })?
         let _ = db.put_memory(MemoryPut { scope: "shared", key: "keep", value_json: "\"yes\"", updated_at: .Some(10i64) })?
-        db.insert_timer(TimerRow {
-            id: "t1", station_id: "desk", label: "tea", say: "tea", chime: "ding",
-            created_at: "2026-01-01T00:00:00Z", fire_at: "2026-01-01T00:05:00Z",
-        })?
-        let _ = db.upsert_terminal(Terminal {
-            id: "vocat-1111", kind: "esp-vocat", station_id: .Some("desk"),
-            ip: "10.0.0.1", port: 8080i64, last_seen: 1i64, created_at: "2026-01-01T00:00:00Z",
-        })?
+        db.insert_timer(make_timer("t1", "desk", "tea", "2026-01-01T00:05:00Z"))?
+        let _ = db.upsert_terminal(make_term("vocat-1111", "desk", "10.0.0.1", 1i64))?
 
         db.delete_station("desk")?
-
         assert db.get_station("desk")? is .None
-        assert db.list_memory("station:desk")?.is_empty()
-        assert db.list_timers(.Some("desk"))?.is_empty()
-        // Shared household session and memory survive station removal.
-        assert db.get_session(HOUSEHOLD_SCOPE)? is .Some
-        assert db.get_memory("shared", "keep")? is .Some
+        assert db.list_memory("station:desk")?.is_empty() && db.list_timers(.Some("desk"))?.is_empty()
+        assert db.get_session(HOUSEHOLD_SCOPE)? is .Some && db.get_memory("shared", "keep")? is .Some
         let .Some(term) = db.get_terminal("vocat-1111")? else { assert false; return }
         assert term.station_id is .None
     }
@@ -148,21 +109,13 @@ test "terminals keep foreign keys, volume clamps, and snapshot joins" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
         let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(1i64) })?
-        let _ = db.upsert_terminal(Terminal {
-            id: "vocat-a", kind: "esp-vocat", station_id: .Some("kitchen"),
-            ip: "10.0.0.5", port: 8080i64, last_seen: 1234i64, created_at: "2026-11-26T00:00:00Z",
-        })?
-        let _ = db.upsert_terminal(Terminal {
-            id: "vocat-b", kind: "esp-vocat", station_id: .Some("kitchen"),
-            ip: "10.0.0.6", port: 8080i64, last_seen: 1235i64, created_at: "2026-11-26T00:00:00Z",
-        })?
+        let _ = db.upsert_terminal(make_term("vocat-a", "kitchen", "10.0.0.5", 1234i64))?
+        let _ = db.upsert_terminal(make_term("vocat-b", "kitchen", "10.0.0.6", 1235i64))?
 
         let .Some(k) = db.get_terminal("vocat-a")? else { assert false; return }
         assert k.station_id == .Some("kitchen")
-        assert db.get_terminal_volume("vocat-a")? == 55i64
-        assert db.get_terminal_volume("web-virtual")? == 100i64
+        assert db.get_terminal_volume("vocat-a")? == 55i64 && db.get_terminal_volume("web-virtual")? == 100i64
 
         db.set_terminal_volume("vocat-a", 140i64)?
         assert db.get_terminal_volume("vocat-a")? == 100i64
@@ -171,18 +124,15 @@ test "terminals keep foreign keys, volume clamps, and snapshot joins" {
         db.set_terminal_volume("vocat-a", 70i64)?
 
         let with_vol = db.list_terminals_with_volume("kitchen")?
-        assert with_vol.len() == 2u64
-        assert with_vol[0].id == "vocat-a" && with_vol[0].volume == 70i64
+        assert with_vol.len() == 2u64 && with_vol[0].id == "vocat-a" && with_vol[0].volume == 70i64
         assert with_vol[1].id == "vocat-b" && with_vol[1].volume == 55i64
 
         db.set_terminal_volume("live-only", 33i64)?
-        let vols = db.get_terminal_volumes(["live-only", "vocat-b"])?
-        assert vols.lookup("live-only") == .Some(33i64)
+        assert db.get_terminal_volumes(["live-only", "vocat-b"])?.lookup("live-only") == .Some(33i64)
 
         db.delete_station("kitchen")?
         let .Some(k2) = db.get_terminal("vocat-a")? else { assert false; return }
         assert k2.station_id is .None
-
         db.delete_terminal("vocat-b")?
         assert db.list_terminals()?.len() == 1u64
     }
@@ -192,67 +142,36 @@ test "sessions, meta, and timers round trip" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
-        db.put_session(SessionRow {
-            scope_id: HOUSEHOLD_SCOPE,
-            session_id: "ses_123",
-            updated_at: 42i64,
-            contract_hash: "hash",
-            context_after_ms: 999i64,
-        })?
-        let want = SessionRow {
-            scope_id: HOUSEHOLD_SCOPE,
-            session_id: "ses_123",
-            updated_at: 42i64,
-            contract_hash: "hash",
-            context_after_ms: 999i64,
-        }
-        assert db.get_session(HOUSEHOLD_SCOPE)? == .Some(want.clone())
+        let want = SessionRow { scope_id: HOUSEHOLD_SCOPE, session_id: "ses_123", updated_at: 42i64, contract_hash: "hash", context_after_ms: 999i64 }
+        db.put_session(want)?
+        assert db.get_session(HOUSEHOLD_SCOPE)? == .Some(want)
         db.delete_session(HOUSEHOLD_SCOPE)?
         assert db.get_session(HOUSEHOLD_SCOPE)? is .None
 
         db.set_meta("schema_version", "2")?
-        assert db.get_meta("schema_version")? == .Some("2")
-        assert db.list_meta_keys("schema_%")? == ["schema_version"]
+        assert db.get_meta("schema_version")? == .Some("2") && db.list_meta_keys("schema_%")? == ["schema_version"]
         db.delete_meta("schema_version")?
         assert db.get_meta("schema_version")? is .None
 
-        let t1 = TimerRow {
-            id: "tm1", station_id: "Kitchen", label: "Pasta", say: "Pasta is done",
-            chime: "bell", wake_agent: true, created_at: "2026-12-01T10:00:00Z",
-            fire_at: "2026-12-01T10:10:00Z", notes: ["drain", "sauce"], r#recur: "daily",
-        }
-        db.insert_timer(t1)?
-        assert db.count_timers(.None)? == 1i64
-        assert db.count_timers(.Some("kitchen"))? == 1i64
+        db.insert_timer(TimerRow {
+            id: "tm1", station_id: "Kitchen", label: "Pasta", say: "Pasta is done", chime: "bell",
+            wake_agent: true, created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:10:00Z",
+            notes: ["drain", "sauce"], r#recur: "daily",
+        })?
+        assert db.count_timers(.None)? == 1i64 && db.count_timers(.Some("kitchen"))? == 1i64
         let .Some(got_t) = db.get_timer("tm1")? else { assert false; return }
-        assert got_t.station_id == "kitchen"
-        assert got_t.wake_agent
-        assert got_t.notes == ["drain", "sauce"]
-        assert got_t.r#recur == "daily"
+        assert got_t.station_id == "kitchen" && got_t.wake_agent && got_t.notes == ["drain", "sauce"] && got_t.r#recur == "daily"
 
         db.update_timer(TimerRow {
-            id: "tm1", station_id: "kitchen", label: "Pasta Updated", say: "Done!",
-            chime: "chime", wake_agent: false, created_at: "2026-12-01T10:00:00Z",
-            fire_at: "2026-12-01T10:12:00Z", notes: ["serve"], r#recur: "",
+            id: "tm1", station_id: "kitchen", label: "Pasta Updated", say: "Done!", chime: "chime",
+            wake_agent: false, created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:12:00Z", notes: ["serve"],
         })?
         let .Some(upd_t) = db.get_timer("tm1")? else { assert false; return }
-        assert upd_t.label == "Pasta Updated"
-        assert !upd_t.wake_agent
-        assert upd_t.notes == ["serve"]
+        assert upd_t.label == "Pasta Updated" && !upd_t.wake_agent && upd_t.notes == ["serve"]
+        assert db.claim_timer("tm1")? is .Some && db.count_timers(.None)? == 0i64
 
-        let claimed = db.claim_timer("tm1")?
-        assert claimed is .Some
-        assert db.count_timers(.None)? == 0i64
-
-        db.insert_timer(TimerRow {
-            id: "tm2", station_id: "kitchen", label: "A", say: "A", chime: "c",
-            created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:01:00Z",
-        })?
-        db.insert_timer(TimerRow {
-            id: "tm3", station_id: "office", label: "B", say: "B", chime: "c",
-            created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:02:00Z",
-        })?
+        db.insert_timer(make_timer("tm2", "kitchen", "A", "2026-12-01T10:01:00Z"))?
+        db.insert_timer(make_timer("tm3", "office", "B", "2026-12-01T10:02:00Z"))?
         db.delete_timer("tm2")?
         assert db.count_timers(.None)? == 1i64
         db.delete_timer("tm3")?
@@ -264,64 +183,31 @@ test "memory optimistic versions, atomic append/remove, and shared-first search"
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
-        let first = db.put_memory(MemoryPut {
-            scope: "shared", key: "bins", value_json: "{\"day\":\"Tuesday\"}", updated_at: .Some(1i64),
-        })?
+        let first = db.put_memory(MemoryPut { scope: "shared", key: "bins", value_json: "{\"day\":\"Tuesday\"}", updated_at: .Some(1i64) })?
         assert first.version == 1i64
-        let second = db.put_memory(MemoryPut {
-            scope: "shared", key: "bins", value_json: "{\"day\":\"Wednesday\"}",
-            expected_version: .Some(1i64), updated_at: .Some(2i64),
-        })?
+        let second = db.put_memory(MemoryPut { scope: "shared", key: "bins", value_json: "{\"day\":\"Wednesday\"}", expected_version: .Some(1i64), updated_at: .Some(2i64) })?
         assert second.version == 2i64
-        assert (try db.put_memory(MemoryPut {
-            scope: "shared", key: "bins", value_json: "{}", expected_version: .Some(1i64),
-        })) is .Err(.VersionConflict { expected: 1i64, actual: 2i64, .. })
-        assert (try db.put_memory(MemoryPut {
-            scope: "shared", key: "bad", value_json: "{not json",
-        })) is .Err(.InvalidJson { .. })
+        assert (try db.put_memory(MemoryPut { scope: "shared", key: "bins", value_json: "{}", expected_version: .Some(1i64) })) is .Err(.VersionConflict { expected: 1i64, actual: 2i64, .. })
+        assert (try db.put_memory(MemoryPut { scope: "shared", key: "bad", value_json: "{not json" })) is .Err(.InvalidJson { .. })
         db.delete_memory("shared", "bins")?
 
-        let a1 = db.append_memory(MemoryAppend {
-            scope: "shared", key: "groceries", value_json: "\"milk\"",
-            updated_by: " Kitchen ", updated_at: .Some(10i64),
-        })?
-        assert a1.value_json == "[\"milk\"]"
-        assert a1.version == 1i64
-        assert a1.updated_by == "Kitchen"
-
-        let a2 = db.append_memory(MemoryAppend {
-            scope: "shared", key: "groceries", value_json: "[\"eggs\",\"oats\"]",
-            expected_version: .Some(1i64), updated_by: "Office", updated_at: .Some(20i64),
-        })?
-        assert a2.value_json == "[\"milk\",\"eggs\",\"oats\"]"
-        assert a2.version == 2i64
+        let a1 = db.append_memory(MemoryAppend { scope: "shared", key: "groceries", value_json: "\"milk\"", updated_by: " Kitchen ", updated_at: .Some(10i64) })?
+        assert a1.value_json == "[\"milk\"]" && a1.version == 1i64 && a1.updated_by == "Kitchen"
+        let a2 = db.append_memory(MemoryAppend { scope: "shared", key: "groceries", value_json: "[\"eggs\",\"oats\"]", expected_version: .Some(1i64), updated_by: "Office", updated_at: .Some(20i64) })?
+        assert a2.value_json == "[\"milk\",\"eggs\",\"oats\"]" && a2.version == 2i64
 
         let big_str = "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
-        assert (try db.append_memory(MemoryAppend {
-            scope: "shared", key: "groceries", value_json: big_str, max_bytes: .Some(50u64),
-        })) is .Err(.SizeExceeded { max_bytes: 50u64 })
+        assert (try db.append_memory(MemoryAppend { scope: "shared", key: "groceries", value_json: big_str, max_bytes: .Some(50u64) })) is .Err(.SizeExceeded { max_bytes: 50u64 })
 
-        let r1 = db.remove_memory_item(MemoryRemove {
-            scope: "shared", key: "groceries", value_json: "\"EGGS\"",
-            updated_by: "Kitchen", updated_at: .Some(50i64),
-        })?
+        let r1 = db.remove_memory_item(MemoryRemove { scope: "shared", key: "groceries", value_json: "\"EGGS\"", updated_by: "Kitchen", updated_at: .Some(50i64) })?
         assert r1.removed == 1u64
         let .Some(r1_row) = r1.row else { assert false; return }
-        assert r1_row.value_json == "[\"milk\",\"oats\"]"
-        assert r1_row.version == 3i64
+        assert r1_row.value_json == "[\"milk\",\"oats\"]" && r1_row.version == 3i64
 
-        let _ = db.put_memory(MemoryPut {
-            scope: "station:kitchen", key: "milk_snack", value_json: "\"warm milk 100%\"",
-            updated_by: "Kitchen", updated_at: .Some(80i64),
-        })?
+        let _ = db.put_memory(MemoryPut { scope: "station:kitchen", key: "milk_snack", value_json: "\"warm milk 100%\"", updated_by: "Kitchen", updated_at: .Some(80i64) })?
         let hits = db.search_memory(["shared", "station:kitchen"], "milk kitchen", 20i64)?
-        assert hits.len() == 2u64
-        assert "${hits[0].scope}/${hits[0].key}" == "shared/groceries"
-        assert "${hits[1].scope}/${hits[1].key}" == "station:kitchen/milk_snack"
-
-        let pct_hits = db.search_memory(["station:kitchen"], "100%", 20i64)?
-        assert pct_hits.len() == 1u64
+        assert hits.len() == 2u64 && "${hits[0].scope}/${hits[0].key}" == "shared/groceries" && "${hits[1].scope}/${hits[1].key}" == "station:kitchen/milk_snack"
+        assert db.search_memory(["station:kitchen"], "100%", 20i64)?.len() == 1u64
     }
 }
 
@@ -329,57 +215,35 @@ test "messages unify household history across stations and isolate remote peers"
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
         for i in 1i64..=6i64 {
-            let sid = if i % 2i64 == 0i64 { "office" } else { "kitchen" }
-            db.append_message(make_msg("m${i}", sid, 1000i64 + i))?
+            db.append_message(make_msg("m${i}", if i % 2i64 == 0i64 { "office" } else { "kitchen" }, 1000i64 + i))?
         }
-        // Unified household pagination across both stations
-        let first = db.list_messages(MessageQuery { limit: 2i64 })?
-        assert first.messages.len() == 2u64
-        assert first.messages[0].id == "m5" && first.messages[1].id == "m6"
-        assert first.has_more
+        let p1 = db.list_messages(MessageQuery { limit: 2i64 })?
+        assert p1.messages.len() == 2u64 && p1.messages[0].id == "m5" && p1.messages[1].id == "m6" && p1.has_more
+        let p2 = db.list_messages(MessageQuery { limit: 2i64, cursor: p1.next_cursor })?
+        assert p2.messages[0].id == "m3" && p2.messages[1].id == "m4"
+        let p3 = db.list_messages(MessageQuery { limit: 2i64, cursor: p2.next_cursor })?
+        assert p3.messages[0].id == "m1" && p3.messages[1].id == "m2" && !p3.has_more
+        assert db.list_messages(MessageQuery { station_id: .Some("office"), limit: 10i64 })?.messages.len() == 3u64
 
-        let second = db.list_messages(MessageQuery { limit: 2i64, cursor: first.next_cursor })?
-        assert second.messages[0].id == "m3" && second.messages[1].id == "m4"
+        db_exec(mut db, "DELETE FROM messages")?
+        let seed: [Message; 7] = [
+            Message { id: "room1", station_id: "kitchen", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 },
+            Message { id: "room2", station_id: "kitchen", role: "assistant", sender: "Lark", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 },
+            Message { id: "virt1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "virtual timer", source: "voice", channel: "remote", ts_ms: 3001i64 },
+            Message { id: "sam1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "pancakes?", source: "deltachat", channel: "deltachat", ts_ms: 3002i64, peer: "sam@example.org" },
+            Message { id: "sam2", station_id: HOUSEHOLD_SCOPE, role: "assistant", sender: "Lark", text: "yes pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3003i64, peer: "sam@example.org" },
+            Message { id: "alex1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Alex", text: "secret pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3004i64, peer: "alex@example.org" },
+            Message { id: "unpeered", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "unpeered", source: "deltachat", channel: "deltachat", ts_ms: 3006i64 },
+        ]
+        for m in seed { db.append_message(m)? }
 
-        let third = db.list_messages(MessageQuery { limit: 2i64, cursor: second.next_cursor })?
-        assert third.messages[0].id == "m1" && third.messages[1].id == "m2"
-        assert !third.has_more
-
-        // Optional station filter
-        let only_office = db.list_messages(MessageQuery { station_id: .Some("office"), limit: 10i64 })?
-        assert only_office.messages.len() == 3u64
-
-        // Remote peer isolation across household history
-        let _ = db_exec(mut db, "DELETE FROM messages")?
-        db.append_message(Message { id: "room1", station_id: "kitchen", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 })?
-        db.append_message(Message { id: "room2", station_id: "kitchen", role: "assistant", sender: "Lark", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 })?
-        db.append_message(Message { id: "virt1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "virtual timer", source: "voice", channel: "remote", ts_ms: 3001i64 })?
-        db.append_message(Message { id: "sam1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "pancakes?", source: "deltachat", channel: "deltachat", ts_ms: 3002i64, peer: "sam@example.org" })?
-        db.append_message(Message { id: "sam2", station_id: HOUSEHOLD_SCOPE, role: "assistant", sender: "Lark", text: "yes pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3003i64, peer: "sam@example.org" })?
-        db.append_message(Message { id: "alex1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Alex", text: "secret pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3004i64, peer: "alex@example.org" })?
-        db.append_message(Message { id: "unpeered", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "unpeered", source: "deltachat", channel: "deltachat", ts_ms: 3006i64, peer: "" })?
-
-        let all_sam = db.list_remote_messages(RemoteHistoryQuery {
-            channel: .All, contact: "SAM@example.org", q: "", limit: 20i64,
-        })?
-        assert all_sam.messages.len() == 5u64
-        assert all_sam.messages[0].id == "room1"
-        assert all_sam.messages[2].id == "virt1"
-        assert all_sam.messages[4].id == "sam2"
-
-        let voice_only = db.list_remote_messages(RemoteHistoryQuery {
-            channel: .InPerson, contact: "sam@example.org", q: "", limit: 20i64,
-        })?
-        assert voice_only.messages.len() == 3u64
-        assert voice_only.messages[2].id == "virt1"
-
-        let dc_sam = db.list_remote_messages(RemoteHistoryQuery {
-            channel: .DeltaChat, contact: "sam@example.org", q: "PANCAKES", limit: 20i64,
-        })?
-        assert dc_sam.messages.len() == 2u64
-        assert dc_sam.messages[0].id == "sam1" && dc_sam.messages[1].id == "sam2"
+        let all_sam = db.list_remote_messages(RemoteHistoryQuery { channel: .All, contact: "SAM@example.org", limit: 20i64 })?
+        assert all_sam.messages.len() == 5u64 && all_sam.messages[0].id == "room1" && all_sam.messages[2].id == "virt1" && all_sam.messages[4].id == "sam2"
+        let voice_only = db.list_remote_messages(RemoteHistoryQuery { channel: .InPerson, contact: "sam@example.org", limit: 20i64 })?
+        assert voice_only.messages.len() == 3u64 && voice_only.messages[2].id == "virt1"
+        let dc_sam = db.list_remote_messages(RemoteHistoryQuery { channel: .DeltaChat, contact: "sam@example.org", q: "PANCAKES", limit: 20i64 })?
+        assert dc_sam.messages.len() == 2u64 && dc_sam.messages[0].id == "sam1" && dc_sam.messages[1].id == "sam2"
     }
 }
 
@@ -393,10 +257,9 @@ test "file-backed WAL database persists stations and household settings across r
             defer LarkDb.close(move db)
             let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(100i64) })?
             let _ = db.patch_household_settings(HouseholdPatch { voice: .Some("zoey"), weather_location: .Some("Perth") })?
-            let (busy, _log, _ckpt) = db.checkpoint(false)?
-            assert busy == 0i64
-            let (t_busy, _t_log, _t_ckpt) = db.checkpoint(true)?
-            assert t_busy == 0i64
+            let (busy, _, _) = db.checkpoint(false)?
+            let (t_busy, _, _) = db.checkpoint(true)?
+            assert busy == 0i64 && t_busy == 0i64
         }
         {
             let db = LarkDb.open(db_path)?
@@ -410,218 +273,121 @@ test "file-backed WAL database persists stations and household settings across r
 
 // ---- pkg/verify stateful simulation ---------------------------------------
 
+priv fn run_db_verify_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let db = LarkDb.open_memory()?
+    defer LarkDb.close(move db)
+    let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Sam", updated_at: .Some(1i64) })?
+    let msg_seq: i64 = 0i64
+    let ts_ms: i64 = 1000i64
+    for _step in 0..16u64 {
+        let op = t.pick(16u64)
+        if op == 0u64 || op == 1u64 {
+            let scope = if op == 0u64 { "shared" } else { "station:kitchen" }
+            let key = if op == 0u64 { "fav" } else { "note" }
+            let prev = mem_ver(mut db, scope, key)?
+            let exp: Option<i64> = if op == 0u64 { .Some(prev) } else { .None }
+            let saved = db.put_memory(MemoryPut { scope, key, value_json: "\"tea\"", expected_version: exp, updated_by: "Kitchen", updated_at: .Some(ts_ms) })?
+            if !rt.always("memory-version-monotonic", saved.version > prev) {
+                return verify.Check.fail("put_mem", .Custom("version-monotonic"), "version did not increase")
+            }
+        } else if op == 2u64 {
+            let prev = mem_ver(mut db, "shared", "fav")?
+            let is_conflict = (try db.put_memory(MemoryPut { scope: "shared", key: "fav", value_json: "\"coffee\"", expected_version: .Some(prev + 1i64), updated_at: .Some(ts_ms) })) is .Err(.VersionConflict { .. })
+            let _ = rt.sometimes("saw-put-conflict", is_conflict)
+            if !rt.always("stale-version-rejected", is_conflict) {
+                return verify.Check.fail("put_mem", .Custom("stale-accepted"), "stale expected_version accepted")
+            }
+        } else if op == 3u64 || op == 4u64 {
+            let prev = mem_ver(mut db, "shared", "list")?
+            let exp: Option<i64> = if prev > 0i64 { .Some(prev) } else { .None }
+            let saved = db.append_memory(MemoryAppend { scope: "shared", key: "list", value_json: "\"milk\"", expected_version: exp, updated_by: "Kitchen", updated_at: .Some(ts_ms) })?
+            if !rt.always("append-version-monotonic", saved.version > prev) {
+                return verify.Check.fail("append_mem", .Custom("version-monotonic"), "append version did not increase")
+            }
+        } else if op == 5u64 {
+            let prev = mem_ver(mut db, "shared", "list")?
+            let is_conflict = (try db.append_memory(MemoryAppend { scope: "shared", key: "list", value_json: "\"eggs\"", expected_version: .Some(prev + 1i64), updated_at: .Some(ts_ms) })) is .Err(.VersionConflict { .. })
+            if !rt.always("stale-append-rejected", is_conflict) {
+                return verify.Check.fail("append_mem", .Custom("stale-accepted"), "stale append accepted")
+            }
+        } else if op == 6u64 {
+            let prev = mem_ver(mut db, "shared", "list")?
+            let exp: Option<i64> = if prev > 0i64 { .Some(prev) } else { .None }
+            let res = db.remove_memory_item(MemoryRemove { scope: "shared", key: "list", value_json: "\"MILK\"", expected_version: exp, updated_by: "Office", updated_at: .Some(ts_ms) })?
+            if res.removed > 0u64 {
+                let _ = rt.sometimes("saw-remove-hit", true)
+                if res.row is .Some(r) && !rt.always("remove-version-monotonic", r.version > prev) {
+                    return verify.Check.fail("remove_mem", .Custom("version-monotonic"), "remove version did not increase")
+                }
+            }
+        } else if op == 7u64 {
+            db.delete_memory("shared", "fav")?
+        } else if op == 8u64 {
+            db.delete_memory("shared", "list")?
+        } else if op >= 9u64 && op <= 12u64 {
+            msg_seq += 1i64
+            if op == 9u64 || op == 11u64 { ts_ms += 10i64 }
+            let is_dc = op == 11u64 || op == 12u64
+            let peer = if op == 11u64 { "sam@x" } else if op == 12u64 { "alex@x" } else { "" }
+            let id = "m-${msg_seq}"
+            db.append_message(Message {
+                id: id.clone(), station_id: if is_dc { HOUSEHOLD_SCOPE } else { "kitchen" }, role: "user",
+                sender: if peer.is_empty() { "Sam" } else { peer.clone() }, text: "msg ${id}",
+                source: if is_dc { "deltachat" } else { "voice" }, channel: if is_dc { "deltachat" } else { "in_person" },
+                ts_ms, peer,
+            })?
+        } else if op == 13u64 || op == 14u64 {
+            db.delete_station("kitchen")?
+            let _ = rt.sometimes("saw-delete-cascade", true)
+            let clean = db.list_memory("station:kitchen")?.is_empty() && db.list_timers(.Some("kitchen"))?.is_empty()
+            if !rt.always("delete-cascade-complete", clean) {
+                return verify.Check.fail("delete_station", .Custom("cascade-leak"), "station state survived delete")
+            }
+        } else {
+            let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(ts_ms) })?
+        }
+
+        for m in db.list_remote_messages(RemoteHistoryQuery { channel: .All, contact: "sam@x", limit: 50i64 })?.messages {
+            if !rt.always("remote-history-peer-isolated", m.channel != "deltachat" || m.peer == "sam@x") {
+                return verify.Check.fail("remote_hist", .Custom("peer-leak"), "sam@x saw peer=${m.peer}")
+            }
+        }
+        let all_msgs = db.list_messages(MessageQuery { limit: 200i64 })?.messages
+        let seen: Set<str> = Set.new()
+        let visited: u64 = 0u64
+        let cursor: Option<MessageCursor> = .None
+        for _guard in 0..100u64 {
+            let page = db.list_messages(MessageQuery { limit: 2i64, cursor: cursor.clone() })?
+            for m in page.messages { visited += 1u64; let _ = seen.insert(m.id.clone()) }
+            if !page.has_more { break }
+            cursor = page.next_cursor
+        }
+        if !rt.always("cursor-pagination-exact", visited == all_msgs.len() && seen.len() == visited) {
+            return verify.Check.fail("page_msgs", .Custom("pagination-drift"), "visited=${visited} unique=${seen.len()} total=${all_msgs.len()}")
+        }
+        let seen_non_shared = false
+        for hit in db.search_memory(["shared", "station:kitchen"], "", 50i64)? {
+            if hit.scope != "shared" { seen_non_shared = true }
+            else if !rt.always("search-shared-first", !seen_non_shared) {
+                return verify.Check.fail("search_mem", .Custom("order-bug"), "shared appeared after station memory")
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
 priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = match (try LarkDb.open_memory()) {
-            .Ok(d) => d,
-            .Err(e) => return verify.Check.fail("open", .Custom("open-failed"), std.text.show(e)),
-        }
-        defer LarkDb.close(move db)
-
-        if (try db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Sam", updated_at: .Some(1i64) })) is .Err(e) {
-            return verify.Check.fail("seed", .Custom("seed-failed"), std.text.show(e))
-        }
-
-        let msg_seq: i64 = 0i64
-        let ts_ms: i64 = 1000i64
-        let steps: u64 = 16u64
-        for _step in 0..steps {
-            let op = t.pick(16u64)
-            if op == 0u64 || op == 1u64 {
-                let scope = if op == 0u64 { "shared" } else { "station:kitchen" }
-                let key = if op == 0u64 { "fav" } else { "note" }
-                let cur = match (try db.get_memory(scope, key)) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let exp: Option<i64> = if op == 0u64 { .Some(prev_ver) } else { .None }
-                match (try db.put_memory(MemoryPut {
-                    scope: scope.clone(), key, value_json: "\"tea\"", expected_version: exp,
-                    updated_by: "Kitchen", updated_at: .Some(ts_ms),
-                })) {
-                    .Ok(saved) => {
-                        if !rt.always("memory-version-monotonic", saved.version > prev_ver) {
-                            return verify.Check.fail("put_mem", .Custom("version-monotonic"), "version did not increase")
-                        }
-                    }
-                    .Err(e) => return verify.Check.fail("put_mem", .Custom("unexpected-err"), std.text.show(e)),
-                }
-            } else if op == 2u64 {
-                let cur = match (try db.get_memory("shared", "fav")) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let res = try db.put_memory(MemoryPut {
-                    scope: "shared", key: "fav", value_json: "\"coffee\"",
-                    expected_version: .Some(prev_ver + 1i64), updated_at: .Some(ts_ms),
-                })
-                let is_conflict = res is .Err(.VersionConflict { .. })
-                let _ = rt.sometimes("saw-put-conflict", is_conflict)
-                if !rt.always("stale-version-rejected", is_conflict) {
-                    return verify.Check.fail("put_mem", .Custom("stale-accepted"), "stale expected_version accepted")
-                }
-            } else if op == 3u64 || op == 4u64 {
-                let cur = match (try db.get_memory("shared", "list")) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let exp: Option<i64> = match cur { .Some(r) => .Some(r.version), .None => .None }
-                match (try db.append_memory(MemoryAppend {
-                    scope: "shared", key: "list", value_json: "\"milk\"",
-                    expected_version: exp, updated_by: "Kitchen", updated_at: .Some(ts_ms),
-                })) {
-                    .Ok(saved) => {
-                        if !rt.always("append-version-monotonic", saved.version > prev_ver) {
-                            return verify.Check.fail("append_mem", .Custom("version-monotonic"), "append version did not increase")
-                        }
-                    }
-                    .Err(e) => return verify.Check.fail("append_mem", .Custom("unexpected-err"), std.text.show(e)),
-                }
-            } else if op == 5u64 {
-                let cur = match (try db.get_memory("shared", "list")) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let res = try db.append_memory(MemoryAppend {
-                    scope: "shared", key: "list", value_json: "\"eggs\"",
-                    expected_version: .Some(prev_ver + 1i64), updated_at: .Some(ts_ms),
-                })
-                let is_conflict = res is .Err(.VersionConflict { .. })
-                if !rt.always("stale-append-rejected", is_conflict) {
-                    return verify.Check.fail("append_mem", .Custom("stale-accepted"), "stale append accepted")
-                }
-            } else if op == 6u64 {
-                let cur = match (try db.get_memory("shared", "list")) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let exp: Option<i64> = match cur { .Some(r) => .Some(r.version), .None => .None }
-                match (try db.remove_memory_item(MemoryRemove {
-                    scope: "shared", key: "list", value_json: "\"MILK\"",
-                    expected_version: exp, updated_by: "Office", updated_at: .Some(ts_ms),
-                })) {
-                    .Ok(res) => {
-                        if res.removed > 0u64 {
-                            let _ = rt.sometimes("saw-remove-hit", true)
-                            if res.row is .Some(r) {
-                                if !rt.always("remove-version-monotonic", r.version > prev_ver) {
-                                    return verify.Check.fail("remove_mem", .Custom("version-monotonic"), "remove version did not increase")
-                                }
-                            }
-                        }
-                    }
-                    .Err(e) => return verify.Check.fail("remove_mem", .Custom("unexpected-err"), std.text.show(e)),
-                }
-            } else if op == 7u64 {
-                let _ = try db.delete_memory("shared", "fav")
-            } else if op == 8u64 {
-                let _ = try db.delete_memory("shared", "list")
-            } else if op >= 9u64 && op <= 12u64 {
-                msg_seq += 1i64
-                if op == 9u64 || op == 11u64 { ts_ms += 10i64 }
-                let is_dc = op == 11u64 || op == 12u64
-                let peer = if op == 11u64 { "sam@x" } else if op == 12u64 { "alex@x" } else { "" }
-                let id = "m-${msg_seq}"
-                if (try db.append_message(Message {
-                    id: id.clone(), station_id: if is_dc { HOUSEHOLD_SCOPE } else { "kitchen" }, role: "user",
-                    sender: if peer.is_empty() { "Sam" } else { peer.clone() },
-                    text: "msg ${id}",
-                    source: if is_dc { "deltachat" } else { "voice" },
-                    channel: if is_dc { "deltachat" } else { "in_person" },
-                    ts_ms,
-                    peer,
-                })) is .Err(e) {
-                    return verify.Check.fail("append_msg", .Custom("sql"), std.text.show(e))
-                }
-            } else if op == 13u64 || op == 14u64 {
-                let _ = try db.delete_station("kitchen")
-                let _ = rt.sometimes("saw-delete-cascade", true)
-                let clean = match (try {
-                    let mem = db.list_memory("station:kitchen")?
-                    let tm = db.list_timers(.Some("kitchen"))?
-                    mem.is_empty() && tm.is_empty()
-                }) {
-                    .Ok(v) => v,
-                    .Err(_) => false,
-                }
-                if !rt.always("delete-cascade-complete", clean) {
-                    return verify.Check.fail("delete_station", .Custom("cascade-leak"), "station state survived delete")
-                }
-            } else {
-                let _ = try db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(ts_ms) })
-            }
-
-            // Global invariants
-            let sam_hist = match (try db.list_remote_messages(RemoteHistoryQuery {
-                channel: .All, contact: "sam@x", q: "", limit: 50i64,
-            })) {
-                .Ok(p) => p,
-                .Err(e) => return verify.Check.fail("remote_hist", .Custom("sql"), std.text.show(e)),
-            }
-            for m in sam_hist.messages {
-                if !rt.always("remote-history-peer-isolated", m.channel != "deltachat" || m.peer == "sam@x") {
-                    return verify.Check.fail("remote_hist", .Custom("peer-leak"), "sam@x saw peer=${m.peer}")
-                }
-            }
-
-            let all_msgs = match (try db.list_messages(MessageQuery { limit: 200i64 })) {
-                .Ok(p) => p.messages,
-                .Err(e) => return verify.Check.fail("list_msgs", .Custom("sql"), std.text.show(e)),
-            }
-            let seen: Set<str> = Set.new()
-            let visited: u64 = 0u64
-            let cursor: Option<MessageCursor> = .None
-            for _guard in 0..100u64 {
-                let page = match (try db.list_messages(MessageQuery { limit: 2i64, cursor: cursor.clone() })) {
-                    .Ok(p) => p,
-                    .Err(e) => return verify.Check.fail("page_msgs", .Custom("sql"), std.text.show(e)),
-                }
-                for m in page.messages {
-                    visited += 1u64
-                    let _ = seen.insert(m.id.clone())
-                }
-                if !page.has_more { break }
-                cursor = page.next_cursor
-            }
-            if !rt.always("cursor-pagination-exact", visited == all_msgs.len() && seen.len() == visited) {
-                return verify.Check.fail("page_msgs", .Custom("pagination-drift"), "visited=${visited} unique=${seen.len()} total=${all_msgs.len()}")
-            }
-
-            let scopes: [str; 2] = ["shared", "station:kitchen"]
-            let all_hits = match (try db.search_memory(scopes, "", 50i64)) {
-                .Ok(h) => h,
-                .Err(e) => return verify.Check.fail("search_mem", .Custom("sql"), std.text.show(e)),
-            }
-            let seen_non_shared = false
-            for hit in all_hits {
-                if hit.scope != "shared" {
-                    seen_non_shared = true
-                } else if !rt.always("search-shared-first", !seen_non_shared) {
-                    return verify.Check.fail("search_mem", .Custom("order-bug"), "shared appeared after station memory")
-                }
-            }
-        }
-        verify.Check.Pass
+        try { run_db_verify_body(mut t, mut rt)? } catch { e => verify.Check.fail("db", .Custom("sql"), std.text.show(e)) }
     }
 }
 
 test "verify simulation: memory concurrency, pagination, peer isolation, and delete cascade" {
     let reach = verify.ReachTracker.new()
-    reach.expect(.Always, "memory-version-monotonic")
-    reach.expect(.Always, "stale-version-rejected")
-    reach.expect(.Always, "remote-history-peer-isolated")
-    reach.expect(.Always, "cursor-pagination-exact")
-    reach.expect(.Always, "search-shared-first")
-    reach.expect(.Always, "delete-cascade-complete")
-    reach.expect(.Sometimes, "saw-put-conflict")
-    reach.expect(.Sometimes, "saw-remove-hit")
-    reach.expect(.Sometimes, "saw-delete-cascade")
-
+    for name in ["memory-version-monotonic", "stale-version-rejected", "remote-history-peer-isolated", "cursor-pagination-exact", "search-shared-first", "delete-cascade-complete"] {
+        reach.expect(.Always, name)
+    }
+    for name in ["saw-put-conflict", "saw-remove-hit", "saw-delete-cascade"] { reach.expect(.Sometimes, name) }
     let proof = verify.simulate_with(
         "lark_db_invariants",
         verify.CampaignOptions { seed: 42u64, trials: 16u64, shrink_replays: 16u64 },
@@ -636,49 +402,15 @@ test "lark_db: calendar_events CRUD and recurrence expansion" {
     provide { std.sys.Host } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
-        // 1. Add one-off + recurring weekly + weekdays events
-        let e1 = db.upsert_calendar_event(CalendarEvent {
-            title: "Dentist",
-            start_date: "2026-12-28",
-            start_time: "10:00am",
-            who: "Lyra",
-            location: "Subiaco",
-        }, 1000i64)?
+        let e1 = db.upsert_calendar_event(CalendarEvent { title: "Dentist", start_date: "2026-12-28", start_time: "10:00am", who: "Lyra", location: "Subiaco" }, 1000i64)?
         assert e1.start_time == "10:00"
-        // Re-importing same event with empty id deduplicates cleanly
-        let e1_dup = db.upsert_calendar_event(CalendarEvent {
-            title: "Dentist",
-            start_date: "2026-12-28",
-            start_time: "10:00",
-            who: "Lyra",
-            location: "Subiaco Clinic",
-        }, 2000i64)?
+        let e1_dup = db.upsert_calendar_event(CalendarEvent { title: "Dentist", start_date: "2026-12-28", start_time: "10:00", who: "Lyra", location: "Subiaco Clinic" }, 2000i64)?
         assert e1_dup.id == e1.id && db.list_calendar_events()?.len() == 1u64
-
-        let _ = db.upsert_calendar_event(CalendarEvent {
-            title: "Swimming",
-            start_date: "2026-12-24",
-            start_time: "3:30pm",
-            r#recur: "weekly",
-            who: "Lyra",
-        }, 1000i64)?
-        let _ = db.upsert_calendar_event(CalendarEvent {
-            title: "Bin night",
-            start_date: "2026-12-24",
-            r#recur: "weekly",
-            recur_days: "mon,thu",
-            until_date: "2026-12-31",
-        }, 1000i64)?
-
+        let _ = db.upsert_calendar_event(CalendarEvent { title: "Swimming", start_date: "2026-12-24", start_time: "3:30pm", r#recur: "weekly", who: "Lyra" }, 1000i64)?
+        let _ = db.upsert_calendar_event(CalendarEvent { title: "Bin night", start_date: "2026-12-24", r#recur: "weekly", recur_days: "mon,thu", until_date: "2026-12-31" }, 1000i64)?
         let occs = db.upcoming_calendar_occurrences("2026-12-24", 10i64)?
-        // Swimming on Thu Dec 24 & Thu Dec 31; Dentist on Mon Dec 28; Bin night on Thu 24, Mon 28, Thu 31
-        assert occs.len() == 6u64
-        assert occs[0u64].date == "2026-12-24" && occs[0u64].weekday == "Thu"
-
-        // 2. Delete event
-        assert db.delete_calendar_event(e1.id)?
-        assert !db.delete_calendar_event(e1.id)?
+        assert occs.len() == 6u64 && occs[0u64].date == "2026-12-24" && occs[0u64].weekday == "Thu"
+        assert db.delete_calendar_event(e1.id)? && !db.delete_calendar_event(e1.id)?
     }
 }
 
@@ -686,137 +418,64 @@ test "media config loading, normalization, and secret redaction" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open("/mem/media.db")?
         defer LarkDb.close(move db)
-
         let init = db.get_media_config()?
-        assert init.sources.is_empty()
-        assert init.cast_targets.is_empty()
-        assert init.protocol_priority == ["dlna", "airplay", "cast"]
-        assert init.prefer_cached_only
-        assert init.max_quality == "2160p"
+        assert init.sources.is_empty() && init.cast_targets.is_empty()
+        assert init.protocol_priority == ["dlna", "airplay", "cast"] && init.prefer_cached_only && init.max_quality == "2160p"
 
         let cfg = MediaConfigRecord {
             sources: [
-                DebridSourceRecord {
-                    id: "pm-1",
-                    provider: "premiumize",
-                    label: "Primary PM",
-                    api_key: "pm_secret_key_9876",
-                    status: "ok",
-                    status_detail: "Premium active",
-                    checked_at_ms: 1700000i64,
-                },
-                DebridSourceRecord {
-                    id: "st-1",
-                    provider: "stremio",
-                    label: "Comet AIO",
-                    endpoint_url: "https://comet.example.org/eyJhbGciOiJIUzI1NiJ9/manifest.json",
-                    enabled: false,
-                },
+                DebridSourceRecord { id: "pm-1", provider: "premiumize", label: "Primary PM", api_key: "pm_secret_key_9876", status: "ok", status_detail: "Premium active", checked_at_ms: 1700000i64 },
+                DebridSourceRecord { id: "st-1", provider: "stremio", label: "Comet AIO", endpoint_url: "https://comet.example.org/eyJhbGciOiJIUzI1NiJ9/manifest.json", enabled: false },
             ],
             cast_targets: [
-                CastTargetRecord {
-                    id: "atv-1",
-                    name: "Living Room Apple TV",
-                    protocol: "airplay",
-                    host: "192.168.8.135",
-                    port: 7000u16,
-                    model: "AppleTV14,1",
-                    airplay_requires_pin: true,
-                    airplay_creds_json: "{\"client_sk_hex\":\"deadbeef\"}",
-                },
-                CastTargetRecord {
-                    id: "bravia-1",
-                    name: "Bravia 75",
-                    protocol: "dlna",
-                    host: "192.168.8.113",
-                    port: 52323u16,
-                    location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
-                    station_id: "living-room",
-                },
+                CastTargetRecord { id: "atv-1", name: "Living Room Apple TV", protocol: "airplay", host: "192.168.8.135", port: 7000u16, model: "AppleTV14,1", airplay_requires_pin: true, airplay_creds_json: "{\"client_sk_hex\":\"deadbeef\"}" },
+                CastTargetRecord { id: "bravia-1", name: "Bravia 75", protocol: "dlna", host: "192.168.8.113", port: 52323u16, location_url: "http://192.168.8.113:52323/MediaRenderer.xml", station_id: "living-room" },
             ],
-            protocol_priority: ["airplay", "dlna"],
-            prefer_cached_only: false,
-            max_quality: "fhd",
+            protocol_priority: ["airplay", "dlna"], prefer_cached_only: false, max_quality: "fhd",
         }
         db.set_meta(MEDIA_CONFIG_META_KEY, std.json.encode(cfg))?
-
         let loaded = db.get_media_config()?
-        assert loaded.protocol_priority == ["airplay", "dlna", "cast"]
-        assert loaded.max_quality == "1080p"
-        assert !loaded.prefer_cached_only
+        assert loaded.protocol_priority == ["airplay", "dlna", "cast"] && loaded.max_quality == "1080p" && !loaded.prefer_cached_only
 
-        // Verify redaction strips raw keys, secret URL paths, and AirPlay credentials
         let pub_cfg = loaded.to_public()
         assert pub_cfg.sources.len() == 2u64
-        assert pub_cfg.sources[0u64].has_api_key
-        assert pub_cfg.sources[0u64].key_hint == "••••9876"
-        assert pub_cfg.sources[0u64].status == "ok"
-        assert pub_cfg.sources[1u64].endpoint_hint == "https://comet.example.org/…/manifest.json"
-        assert !pub_cfg.sources[1u64].enabled
+        assert pub_cfg.sources[0u64].has_api_key && pub_cfg.sources[0u64].key_hint == "••••9876" && pub_cfg.sources[0u64].status == "ok"
+        assert pub_cfg.sources[1u64].endpoint_hint == "https://comet.example.org/…/manifest.json" && !pub_cfg.sources[1u64].enabled
         assert pub_cfg.cast_targets[0u64].airplay_paired
         let pub_json = std.json.encode(pub_cfg)
-        assert !pub_json.contains("pm_secret_key_9876")
-        assert !pub_json.contains("eyJhbGciOiJIUzI1NiJ9")
-        assert !pub_json.contains("deadbeef")
+        for secret in ["pm_secret_key_9876", "eyJhbGciOiJIUzI1NiJ9", "deadbeef"] { assert !pub_json.contains(secret) }
     }
 }
 
 test "playback checkpoints persist across reopen, update in place, and delete" {
     provide { std.sys.MemFs } {
         let path = "/mem/playback_persist.db"
-        {
-            let db = LarkDb.open(path)?
-            defer LarkDb.close(move db)
-            db.save_playback_checkpoint(PlaybackCheckpoint {
-                media_key: "imdb:tt0903747:s5:e3",
-                title: "Breaking Bad S05E03",
-                kind: "series",
-                imdb_id: "tt0903747",
-                season: 5u32,
-                episode: 3u32,
-                source_url: "",
-                position_secs: 125.5,
-                duration_secs: 2832.0,
-                updated_at_ms: 1_700_000_000_000i64,
-            })?
-            let got = db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?
-            let .Some(cp) = got else { assert false; return }
-            assert cp.title == "Breaking Bad S05E03"
-            assert cp.kind == "series"
-            assert cp.imdb_id == "tt0903747"
-            assert cp.season == 5u32 && cp.episode == 3u32
-            assert cp.position_secs == 125.5 && cp.duration_secs == 2832.0
-            assert cp.updated_at_ms == 1_700_000_000_000i64
-            assert db.get_playback_checkpoint("")?.is_none()
+        let base = PlaybackCheckpoint {
+            media_key: "imdb:tt0903747:s5:e3", title: "Breaking Bad S05E03", kind: "series", imdb_id: "tt0903747",
+            season: 5u32, episode: 3u32, position_secs: 125.5, duration_secs: 2832.0, updated_at_ms: 1_700_000_000_000i64,
         }
         {
             let db = LarkDb.open(path)?
             defer LarkDb.close(move db)
-            let got2 = db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?
-            let .Some(cp2) = got2 else { assert false; return }
+            db.save_playback_checkpoint(base)?
+            let .Some(cp) = db.get_playback_checkpoint(base.media_key)? else { assert false; return }
+            assert cp.title == "Breaking Bad S05E03" && cp.kind == "series" && cp.imdb_id == "tt0903747"
+            assert cp.season == 5u32 && cp.episode == 3u32 && cp.position_secs == 125.5 && cp.duration_secs == 2832.0
+            assert cp.updated_at_ms == 1_700_000_000_000i64 && db.get_playback_checkpoint("")?.is_none()
+        }
+        {
+            let db = LarkDb.open(path)?
+            defer LarkDb.close(move db)
+            let .Some(cp2) = db.get_playback_checkpoint(base.media_key)? else { assert false; return }
             assert cp2.position_secs == 125.5
-
-            // Same media key updates in place rather than duplicating.
-            db.save_playback_checkpoint(PlaybackCheckpoint {
-                media_key: "imdb:tt0903747:s5:e3",
-                title: "Breaking Bad S05E03",
-                kind: "series",
-                imdb_id: "tt0903747",
-                season: 5u32,
-                episode: 3u32,
-                source_url: "",
-                position_secs: 180.0,
-                duration_secs: 2832.0,
-                updated_at_ms: 1_700_000_030_000i64,
-            })?
+            let upd = base.clone()
+            upd.position_secs = 180.0
+            upd.updated_at_ms = 1_700_000_030_000i64
+            db.save_playback_checkpoint(upd)?
             let all = db.list_playback_checkpoints()?
-            assert all.len() == 1u64
-            assert all[0u64].position_secs == 180.0
-            assert all[0u64].updated_at_ms == 1_700_000_030_000i64
-
-            assert db.delete_playback_checkpoint("imdb:tt0903747:s5:e3")?
-            assert !db.delete_playback_checkpoint("imdb:tt0903747:s5:e3")?
-            assert db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?.is_none()
+            assert all.len() == 1u64 && all[0u64].position_secs == 180.0 && all[0u64].updated_at_ms == 1_700_000_030_000i64
+            assert db.delete_playback_checkpoint(base.media_key)? && !db.delete_playback_checkpoint(base.media_key)?
+            assert db.get_playback_checkpoint(base.media_key)?.is_none()
         }
     }
 }
@@ -826,57 +485,25 @@ test "playback checkpoints retain >100 rows and prune finished rows before in-pr
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-        for i in 0u64..120u64 {
-            db.save_playback_checkpoint(PlaybackCheckpoint {
-                media_key: "k${i}",
-                title: "Video ${i}",
-                kind: "url",
-                source_url: "https://cdn.example/v${i}.mp4",
-                position_secs: if i % 2u64 == 0u64 { 0.0 } else { 120.0 + i.to_f64() },
-                duration_secs: 1000.0,
-                updated_at_ms: i.to_i64() * 1000i64,
-            })?
-        }
+        for i in 0u64..120u64 { db.save_playback_checkpoint(make_checkpoint(i))? }
         let all = db.list_playback_checkpoints(200u64)?
-        assert all.len() == 120u64
-        assert all[0u64].media_key == "k119"
-        assert all[119u64].media_key == "k0"
+        assert all.len() == 120u64 && all[0u64].media_key == "k119" && all[119u64].media_key == "k0"
         let page = db.list_playback_checkpoints(50u64)?
-        assert page.len() == 50u64
-        assert page[0u64].media_key == "k119"
-        assert page[49u64].media_key == "k70"
+        assert page.len() == 50u64 && page[0u64].media_key == "k119" && page[49u64].media_key == "k70"
 
-        // Re-saving an existing video moves it to newest without changing row count.
         db.save_playback_checkpoint(PlaybackCheckpoint {
-            media_key: "k50",
-            title: "Updated",
-            kind: "url",
-            source_url: "https://cdn.example/v50.mp4",
-            position_secs: 450.0,
-            duration_secs: 1000.0,
-            updated_at_ms: 999_000i64,
+            media_key: "k50", title: "Updated", kind: "url", source_url: "https://cdn.example/v50.mp4",
+            position_secs: 450.0, duration_secs: 1000.0, updated_at_ms: 999_000i64,
         })?
         let after_update = db.list_playback_checkpoints()?
-        assert after_update.len() == 120u64
-        assert after_update[0u64].media_key == "k50"
+        assert after_update.len() == 120u64 && after_update[0u64].media_key == "k50"
 
-        // Pruning evicts finished/reset (position_secs <= 1.0) rows oldest-first before
-        // evicting any in-progress (position_secs > 1.0) videos, even older ones.
-        // Here 59 rows have position_secs == 0.0 (evens except k50) and 61 are in-progress.
         prune_playback_checkpoints(mut db, 62u64)?
-        let after_prune1 = db.list_playback_checkpoints()?
-        assert after_prune1.len() == 62u64
-        assert db.get_playback_checkpoint("k0")?.is_none()
-        assert db.get_playback_checkpoint("k116")?.is_none()
-        // Newest finished row (k118) and oldest in-progress row (k1) both survive.
-        assert db.get_playback_checkpoint("k118")?.is_some()
-        assert db.get_playback_checkpoint("k1")?.is_some()
-
-        // Pruning below in-progress count removes the remaining finished row, then oldest in-progress.
+        assert db.list_playback_checkpoints()?.len() == 62u64
+        assert db.get_playback_checkpoint("k0")?.is_none() && db.get_playback_checkpoint("k116")?.is_none()
+        assert db.get_playback_checkpoint("k118")?.is_some() && db.get_playback_checkpoint("k1")?.is_some()
         prune_playback_checkpoints(mut db, 60u64)?
-        assert db.get_playback_checkpoint("k118")?.is_none()
-        assert db.get_playback_checkpoint("k1")?.is_none()
-        assert db.get_playback_checkpoint("k3")?.is_some()
+        assert db.get_playback_checkpoint("k118")?.is_none() && db.get_playback_checkpoint("k1")?.is_none() && db.get_playback_checkpoint("k3")?.is_some()
     }
 }
 
@@ -885,73 +512,28 @@ test "listening progress persists, updates, deletes, retains >100 rows, and prun
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-        for i in 0u64..120u64 {
-            db.save_listening_progress(ListeningProgress {
-                media_key: "listen:${i}",
-                kind: if i % 2u64 == 0u64 { "podcast" } else { "audiobook" },
-                title: "Title ${i}",
-                author: "Author ${i}",
-                feed_url: "https://feeds.example/${i}.xml",
-                episode_guid: "guid-${i}",
-                work_id: "",
-                release_key: "",
-                source_url: "https://cdn.example/${i}.mp3",
-                files_json: "[{\"url\":\"https://cdn.example/${i}.mp3\"}]",
-                file_index: 0i64,
-                file_count: 1i64,
-                position_secs: i.to_f64() * 10.0,
-                duration_secs: 3600.0,
-                finished: i % 2u64 == 0u64,
-                updated_at_ms: i.to_i64() * 1000i64,
-            })?
-        }
+        for i in 0u64..120u64 { db.save_listening_progress(make_listening(i))? }
         let all = db.list_listening_progress(200u64)?
-        assert all.len() == 120u64
-        assert all[0u64].media_key == "listen:119"
-        assert all[119u64].media_key == "listen:0"
+        assert all.len() == 120u64 && all[0u64].media_key == "listen:119" && all[119u64].media_key == "listen:0"
         let .Some(kept) = db.get_listening_progress("listen:1")? else { assert false; return }
-        assert kept.title == "Title 1"
-        assert kept.position_secs == 10.0
+        assert kept.title == "Title 1" && kept.position_secs == 10.0
 
         db.save_listening_progress(ListeningProgress {
-            media_key: "listen:50",
-            kind: "audiobook",
-            title: "Updated",
-            author: "Author",
-            work_id: "OL1W",
-            release_key: "hash123",
+            media_key: "listen:50", kind: "audiobook", title: "Updated", author: "Author", work_id: "OL1W", release_key: "hash123",
             files_json: "[{\"url\":\"https://cdn.example/a.mp3\"},{\"url\":\"https://cdn.example/b.mp3\"}]",
-            file_index: 1i64,
-            file_count: 2i64,
-            position_secs: 77.5,
-            duration_secs: 1800.0,
-            finished: false,
-            updated_at_ms: 999_000i64,
+            file_index: 1i64, file_count: 2i64, position_secs: 77.5, duration_secs: 1800.0, finished: false, updated_at_ms: 999_000i64,
         })?
         let newest = db.list_listening_progress()?
-        assert newest.len() == 120u64
-        assert newest[0u64].media_key == "listen:50"
-        assert newest[0u64].file_index == 1i64 && newest[0u64].file_count == 2i64
-        assert newest[0u64].position_secs == 77.5
+        assert newest.len() == 120u64 && newest[0u64].media_key == "listen:50"
+        assert newest[0u64].file_index == 1i64 && newest[0u64].file_count == 2i64 && newest[0u64].position_secs == 77.5
 
-        // Pruning evicts finished rows oldest-first before any in-progress audiobook/podcast.
-        // 59 finished (evens except 50) + 61 unfinished.
         prune_listening_progress(mut db, 62u64)?
         assert db.list_listening_progress()?.len() == 62u64
-        assert db.get_listening_progress("listen:0")?.is_none()
-        assert db.get_listening_progress("listen:116")?.is_none()
-        assert db.get_listening_progress("listen:118")?.is_some()
-        assert db.get_listening_progress("listen:1")?.is_some()
-
-        // Pruning past finished rows evicts remaining finished row, then oldest unfinished.
+        assert db.get_listening_progress("listen:0")?.is_none() && db.get_listening_progress("listen:116")?.is_none()
+        assert db.get_listening_progress("listen:118")?.is_some() && db.get_listening_progress("listen:1")?.is_some()
         prune_listening_progress(mut db, 60u64)?
-        assert db.get_listening_progress("listen:118")?.is_none()
-        assert db.get_listening_progress("listen:1")?.is_none()
-        assert db.get_listening_progress("listen:3")?.is_some()
-
-        assert db.delete_listening_progress("listen:50")?
-        assert !db.delete_listening_progress("listen:50")?
-        assert db.get_listening_progress("listen:50")?.is_none()
+        assert db.get_listening_progress("listen:118")?.is_none() && db.get_listening_progress("listen:1")?.is_none() && db.get_listening_progress("listen:3")?.is_some()
+        assert db.delete_listening_progress("listen:50")? && !db.delete_listening_progress("listen:50")? && db.get_listening_progress("listen:50")?.is_none()
     }
 }
 
@@ -959,54 +541,20 @@ test "lark_db: persistent playback_queue enqueue, play_next, reorder, pop, remov
     provide { std.sys.Host } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-
-        let _ = db.enqueue_playback_item(PlaybackQueueRow {
-            id: "q-1",
-            kind: "movie",
-            media_key: "movie:tt0133093",
-            title: "The Matrix",
-            imdb_id: "tt0133093",
-            added_at_ms: 1000i64,
-        }, .Back)?
-        let _ = db.enqueue_playback_item(PlaybackQueueRow {
-            id: "q-2",
-            kind: "series",
-            media_key: "imdb:tt0903747:s1:e1",
-            title: "Pilot",
-            imdb_id: "tt0903747",
-            season: 1i64,
-            episode: 1i64,
-            added_at_ms: 2000i64,
-        }, .Back)?
-        let _ = db.enqueue_playback_item(PlaybackQueueRow {
-            id: "q-3",
-            kind: "audiobook",
-            media_key: "audiobook:local:dune",
-            title: "Dune",
-            book_id: "dune",
-            added_at_ms: 3000i64,
-        }, .Next)?
+        let _ = db.enqueue_playback_item(PlaybackQueueRow { id: "q-1", kind: "movie", media_key: "movie:tt0133093", title: "The Matrix", imdb_id: "tt0133093", added_at_ms: 1000i64 }, .Back)?
+        let _ = db.enqueue_playback_item(PlaybackQueueRow { id: "q-2", kind: "series", media_key: "imdb:tt0903747:s1:e1", title: "Pilot", imdb_id: "tt0903747", season: 1i64, episode: 1i64, added_at_ms: 2000i64 }, .Back)?
+        let _ = db.enqueue_playback_item(PlaybackQueueRow { id: "q-3", kind: "audiobook", media_key: "audiobook:local:dune", title: "Dune", book_id: "dune", added_at_ms: 3000i64 }, .Next)?
 
         let items = db.list_playback_queue()?
-        assert items.len() == 3u64
-        assert items[0].id == "q-3" && items[1].id == "q-1" && items[2].id == "q-2"
-
-        // Move q-2 up one slot -> [q-3, q-2, q-1]
+        assert items.len() == 3u64 && items[0].id == "q-3" && items[1].id == "q-1" && items[2].id == "q-2"
         assert db.move_playback_queue_item("q-2", -1i64)?
         let moved = db.list_playback_queue()?
         assert moved[0].id == "q-3" && moved[1].id == "q-2" && moved[2].id == "q-1"
-
-        // Pop head -> q-3
         let head = db.pop_next_playback_item()?
         assert head is .Some(h) && h.id == "q-3" && h.book_id == "dune"
-
-        // Remove q-1 -> leaves q-2
         assert db.remove_playback_queue_item("q-1")?
         let rem = db.list_playback_queue()?
         assert rem.len() == 1u64 && rem[0].id == "q-2"
-
-        // Clear
-        assert db.clear_playback_queue()? == 1u64
-        assert db.list_playback_queue()?.is_empty()
+        assert db.clear_playback_queue()? == 1u64 && db.list_playback_queue()?.is_empty()
     }
 }
