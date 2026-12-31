@@ -6,67 +6,56 @@ namespace lark_core
 /// Runtime configuration options for `Router`.
 @derive(std.Eq, std.Show)
 pub struct RouterConfig {
-    pub data_dir: str = "",
-    pub http_port: u16 = 8765u16,
-    pub opentunnel_bin: Option<str> = .None,
-    pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
-    pub tz_offset_secs: Option<i32> = .None,
-    pub tz_name: Option<str> = .None,
+    pub data_dir: str = "", pub http_port: u16 = 8765u16,
+    pub opentunnel_bin: Option<str> = .None, pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
+    pub tz_offset_secs: Option<i32> = .None, pub tz_name: Option<str> = .None,
     pub timer_min_seconds: f64 = 1.0,
 }
 
-priv struct TurnCancelEntry {
-    pub terminal_id: str,
-    pub source: std.tasks.CancelSource,
-}
+priv struct TurnCancelEntry { pub terminal_id: str, pub source: std.tasks.CancelSource }
+priv struct TurnCancelTable { pub entries: Vec<TurnCancelEntry> }
 
-priv struct TurnCancelTable {
-    pub entries: Vec<TurnCancelEntry>,
-}
+priv fn new_turn_cancel_table() -> TurnCancelTable { TurnCancelTable { entries: Vec.new_linear() } }
 
-priv fn new_turn_cancel_table() -> TurnCancelTable {
-    TurnCancelTable { entries: Vec.new_linear() }
-}
-
-priv fn release_turn_cancel_table(move tbl: TurnCancelTable) {
-    let TurnCancelTable { entries } = move tbl
-    entries.drain_with { move e =>
-        e.source.cancel()
-        std.tasks.CancelSource.close(move e.source)
-    }
-}
-
-priv fn install_turn_cancel(
-    tbl_shared: view Shared<Mutex<TurnCancelTable>>,
-    terminal_id: str,
-) -> std.tasks.CancelSource {
-    let src = std.tasks.CancelSource.new()
-    let handle = src.share()
-    Shared.with_mutex(tbl_shared) { mut tbl =>
-        cancel_turn_entries_locked(mut tbl, terminal_id)
-        tbl.entries.push_linear(TurnCancelEntry {
-            terminal_id: terminal_id.clone(),
-            source: move src,
-        })
-    }
-    handle
-}
-
-priv fn cancel_turn_entries_locked(mut tbl: TurnCancelTable, terminal_id: str) {
-    let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+priv fn drain_cancel_entries(move old: Vec<TurnCancelEntry>, keep_into: Option<str>, mut keep: Vec<TurnCancelEntry>) {
     old.drain_with { move e =>
-        if e.terminal_id == terminal_id {
+        if keep_into is .Some(tid) && e.terminal_id != tid {
+            keep.push_linear(move e)
+        } else {
             e.source.cancel()
             std.tasks.CancelSource.close(move e.source)
-        } else {
-            tbl.entries.push_linear(move e)
         }
     }
 }
 
-priv fn cancel_turn_for(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) {
+priv fn release_turn_cancel_table(move tbl: TurnCancelTable) {
+    let TurnCancelTable { entries } = move tbl
+    entries.drain_with { move e => e.source.cancel(); std.tasks.CancelSource.close(move e.source) }
+}
+
+priv fn cancel_turn_entries_locked(mut tbl: TurnCancelTable, terminal_id: str) {
+    let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+    drain_cancel_entries(move old, .Some(terminal_id.clone()), mut tbl.entries)
+}
+
+priv fn install_turn_cancel(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) -> std.tasks.CancelSource {
+    let src = std.tasks.CancelSource.new()
+    let handle = src.share()
     Shared.with_mutex(tbl_shared) { mut tbl =>
         cancel_turn_entries_locked(mut tbl, terminal_id)
+        tbl.entries.push_linear(TurnCancelEntry { terminal_id: terminal_id.clone(), source: move src })
+    }
+    handle
+}
+
+priv fn cancel_turn_for(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) {
+    Shared.with_mutex(tbl_shared) { mut tbl => cancel_turn_entries_locked(mut tbl, terminal_id) }
+}
+
+priv fn cancel_all_turns(tbl_shared: view Shared<Mutex<TurnCancelTable>>) {
+    Shared.with_mutex(tbl_shared) { mut tbl =>
+        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        drain_cancel_entries(move old, .None, mut tbl.entries)
     }
 }
 
@@ -78,33 +67,17 @@ pub fn slugify_ascii_kebab(input: str, max_len: u64) -> str {
         if out.len() >= max_len { break }
         let b = std.text.ascii_lower(input.byte(i))
         if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-            out.push_byte(b)
-            prev_dash = false
+            out.push_byte(b); prev_dash = false
         } else if !prev_dash && !out.is_empty() {
-            out.push_byte('-')
-            prev_dash = true
+            out.push_byte('-'); prev_dash = true
         }
     }
-    while !out.is_empty() && out.view_of()[out.len() - 1u64] == '-' {
-        out.truncate(out.len() - 1u64)
-    }
+    while !out.is_empty() && out.view_of()[out.len() - 1u64] == '-' { out.truncate(out.len() - 1u64) }
     (try out.to_str()).ok() ?? ""
 }
 
-priv fn cancel_all_turns(tbl_shared: view Shared<Mutex<TurnCancelTable>>) {
-    Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move e =>
-            e.source.cancel()
-            std.tasks.CancelSource.close(move e.source)
-        }
-    }
-}
-
 priv struct BrainSlot {
-    brain: Option<lark_llm.Brain>,
-    turn_db: Option<lark_db.LarkDb>,
-    db_path: str,
+    brain: Option<lark_llm.Brain>, turn_db: Option<lark_db.LarkDb>, db_path: str,
 }
 
 priv struct RouterState {
@@ -153,54 +126,24 @@ pub fn Router.new(
     let db_path = db.path.clone()
     let remote = RemoteManager.new(mut db, config.http_port, config.opentunnel_bin)
     let timers = TimerScheduler.new(TimerSchedulerConfig {
-        min_seconds: config.timer_min_seconds,
-        tz_offset_secs: config.tz_offset_secs,
-        tz_name: config.tz_name.clone(),
+        min_seconds: config.timer_min_seconds, tz_offset_secs: config.tz_offset_secs, tz_name: config.tz_name.clone(),
     })
-    let dc_opt: Option<DcService> = if !config.data_dir.is_empty() {
-        .Some(DcService.new(
-            std.path.join(config.data_dir, "deltachat"),
-            config.dc_relay,
-        ))
-    } else {
-        .None
-    }
-
+    let dc: Option<DcService> = if !config.data_dir.is_empty() {
+        .Some(DcService.new(std.path.join(config.data_dir, "deltachat"), config.dc_relay))
+    } else { .None }
     let (env_models, auth_store, brain_opt): (llm_auth.ModelPatch, Option<llm_auth.AuthStore>, Option<lark_llm.Brain>) =
         match move brain {
-            .Some(b) => {
-                let em = b.config.env_models.clone()
-                let a = b.auth.clone()
-                (em, .Some(a), .Some(move b))
-            }
+            .Some(b) => { let em = b.config.env_models.clone(); let a = b.auth.clone(); (em, .Some(a), .Some(move b)) }
             .None => (llm_auth.ModelPatch {}, .None, .None),
         }
-
     let st = RouterState {
-        db: move db,
-        env_models,
-        auth_store,
-        timers,
-        remote,
-        dc: move dc_opt,
-        terminals: Map.new(),
-        virtual_terminals: Map.new(),
-        last_screens: Map.new(),
-        models: Map.new(),
-        weather: .None,
-        next_stream: 1u32,
-        tz_offset_secs: config.tz_offset_secs,
-        tz_name: config.tz_name.clone(),
-        closed: false,
-    }
-    let bslot = BrainSlot {
-        brain: move brain_opt,
-        turn_db: .None,
-        db_path,
+        db: move db, env_models, auth_store, timers, remote, dc: move dc,
+        terminals: Map.new(), virtual_terminals: Map.new(), last_screens: Map.new(), models: Map.new(),
+        weather: .None, next_stream: 1u32, tz_offset_secs: config.tz_offset_secs, tz_name: config.tz_name.clone(), closed: false,
     }
     Router {
         state: Shared.new_mutex(move st),
-        brain_slot: Shared.new_mutex(move bslot),
+        brain_slot: Shared.new_mutex(BrainSlot { brain: move brain_opt, turn_db: .None, db_path }),
         turn_cancels: Shared.new_mutex(new_turn_cancel_table()),
         edge: Shared.new_mutex(move edge),
         media_sessions: Shared.new_mutex(new_live_cast_session_table()),
@@ -217,18 +160,10 @@ pub fn Router.new(
 /// Shares another thread-safe handle to the same live `Router`.
 pub fn Router.share(r: Router) -> Router {
     Router {
-        state: r.state.share(),
-        brain_slot: r.brain_slot.share(),
-        turn_cancels: r.turn_cancels.share(),
-        edge: r.edge.share(),
-        media_sessions: r.media_sessions.share(),
-        media_playback: r.media_playback.share(),
-        playback_tracks: r.playback_tracks.share(),
-        listening_queues: r.listening_queues.share(),
-        media_proxy: r.media_proxy.share(),
-        notifier: r.notifier.share(),
-        metrics: r.metrics.share(),
-        tracer: r.tracer.share(),
+        state: r.state.share(), brain_slot: r.brain_slot.share(), turn_cancels: r.turn_cancels.share(),
+        edge: r.edge.share(), media_sessions: r.media_sessions.share(), media_playback: r.media_playback.share(),
+        playback_tracks: r.playback_tracks.share(), listening_queues: r.listening_queues.share(),
+        media_proxy: r.media_proxy.share(), notifier: r.notifier.share(), metrics: r.metrics.share(), tracer: r.tracer.share(),
     }
 }
 
@@ -239,19 +174,11 @@ pub fn Router.close(r: Router) {
         st.closed = true
         st.timers.stop()
         st.remote.close()
-        let tids: Vec<str> = []
-        st.terminals.for_each { k, _v => tids.push(k.clone()) }
-        for tid in tids {
-            if st.terminals.remove(tid) is .Some(t) {
-                abort_terminal(mut t)
-            }
+        for tid in terminal_ids_locked(st) {
+            if st.terminals.remove(tid) is .Some(t) { abort_terminal(mut t) }
         }
     }
-    Shared.with_mutex(r.edge) { mut edge_opt =>
-        if edge_opt is .Some(e) {
-            e.close()
-        }
-    }
+    Shared.with_mutex(r.edge) { mut edge_opt => if edge_opt is .Some(e) { e.close() } }
     r.notifier.close()
 }
 
@@ -264,70 +191,43 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Net } {
     Shared.release_mutex(move playback_tracks)
     Shared.release_mutex(move listening_queues)
     Shared.release_mutex_with(move media_proxy) { move ps => release_media_proxy_state(move ps) }
-    Shared.release_mutex_with(move edge) { move edge_opt =>
-        if move edge_opt is .Some(e) {
-            lark_edge.Edge.release(move e)
-        }
-    }
+    Shared.release_mutex_with(move edge) { move opt => if move opt is .Some(e) { lark_edge.Edge.release(move e) } }
     Shared.release_mutex_with(move brain_slot) { move bs =>
         let BrainSlot { brain, turn_db, .. } = move bs
         if move brain is .Some(b) { lark_llm.Brain.close(move b) }
         if move turn_db is .Some(tdb) { lark_db.LarkDb.close(move tdb) }
     }
-    Shared.release_mutex_with(move state) { move st =>
-        let RouterState { db, .. } = move st
-        lark_db.LarkDb.close(move db)
-    }
+    Shared.release_mutex_with(move state) { move st => let RouterState { db, .. } = move st; lark_db.LarkDb.close(move db) }
     ChangeNotifier.release(move notifier)
     LarkMetrics.close(move metrics)
     LarkTracer.release(move tracer)
 }
 
 /// Returns a JSON-serializable summary of live `pkg/metrics` counters, gauges, and latency histograms.
-pub fn Router.metrics_summary(r: Router) -> lark_api.MetricsSummary {
-    r.metrics.summary()
-}
-
+pub fn Router.metrics_summary(r: Router) -> lark_api.MetricsSummary { r.metrics.summary() }
 /// Exports all live `pkg/metrics` instruments in Prometheus text exposition format.
-pub fn Router.metrics_prometheus(r: Router) -> str {
-    r.metrics.export_prometheus()
-}
-
+pub fn Router.metrics_prometheus(r: Router) -> str { r.metrics.export_prometheus() }
 /// Records an observed endpointing silence wait (`ms`) into `LarkMetrics.endpoint_wait_ms`.
 pub fn Router.observe_endpoint_wait_ms(r: Router, wait_ms: u64) {
-    if wait_ms > 0u64 && wait_ms <= 30_000u64 {
-        r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64())
-    }
+    if wait_ms > 0u64 && wait_ms <= 30_000u64 { r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64()) }
 }
-
 /// Records an OpenTelemetry media-remux span into this Router's `pkg/otel` batch.
 pub fn Router.record_media_remux_trace(r: Router, token: str, container: str, trace: MediaRemuxTrace) {
     r.tracer.record_media_remux(token, container, trace)
 }
-
 /// Returns a shared handle to the Router's `pkg/otel` trace batch processor for OTLP export.
-pub fn Router.otel_batch(r: Router) -> otel.SharedBatchProcessor {
-    r.tracer.batch.share()
-}
+pub fn Router.otel_batch(r: Router) -> otel.SharedBatchProcessor { r.tracer.batch.share() }
 
 // ---- SSE ChangeNotifier forwarding ------------------------------------------
 
 /// Returns the current monotonic state change version for SSE `/remote/events`.
-pub fn Router.subscribe_version(r: Router) -> u64 {
-    r.notifier.version()
-}
-
+pub fn Router.subscribe_version(r: Router) -> u64 { r.notifier.version() }
 /// Notifies all SSE listeners that household/station/timer/memory/weather state changed.
-pub fn Router.notify(r: Router) -> u64 {
-    r.notifier.notify()
-}
-
+pub fn Router.notify(r: Router) -> u64 { r.notifier.notify() }
 /// Blocks up to `timeout_ns` until state version advances past `since`.
-pub fn Router.wait_change(r: Router, since: u64, timeout_ns: u64) -> Option<u64> {
-    r.notifier.wait_since(since, timeout_ns)
-}
+pub fn Router.wait_change(r: Router, since: u64, timeout_ns: u64) -> Option<u64> { r.notifier.wait_since(since, timeout_ns) }
 
-// ---- Internal Effect & Edge dispatch ----------------------------------------
+// ---- Internal Effect, Lock & Edge Helpers -----------------------------------
 
 /// Background follow-up work produced by fast edge event handling (so the event pump never blocks).
 pub struct FastEventWork {
@@ -336,150 +236,97 @@ pub struct FastEventWork {
 }
 
 priv fn share_edge(r: Router) -> Option<lark_edge.Edge> {
-    Shared.with_mutex(r.edge) { mut edge_opt =>
-        match edge_opt {
-            .Some(e) => .Some(e.share()),
-            .None => .None,
+    Shared.with_mutex(r.edge) { mut opt => match opt { .Some(e) => .Some(e.share()), .None => .None } }
+}
+
+priv fn terminal_ids_locked(st: RouterState) -> Vec<str> {
+    let tids: Vec<str> = []
+    st.terminals.for_each { tid, _t => tids.push(tid.clone()) }
+    tids
+}
+
+priv fn find_station_terminal_locked(st: RouterState, station_id: str) -> Option<str> {
+    let sid = std.text.lower(station_id)
+    let found: Option<str> = .None
+    st.terminals.for_each { tid, t =>
+        if found.is_none() && std.text.lower(t.station_id) == sid { found = .Some(tid.clone()) }
+    }
+    found
+}
+
+priv fn dispatch_edge_effect(e: lark_edge.Edge, eff: UiEffect, defer_tap_chime: bool, mut delayed_recs: Vec<(str, bool, u64)>) {
+    match eff {
+        .Render { terminal_id, screen } => if (try e.render(terminal_id, screen)) is .Err(_) { () },
+        .Power { terminal_id, level } => if (try e.power(terminal_id, level)) is .Err(_) { () },
+        .Volume { terminal_id, level } => if (try e.volume(terminal_id, level)) is .Err(_) { () },
+        .Chime { terminal_id, kind } => if (try e.chime(terminal_id, kind)) is .Err(_) { () },
+        .Led { terminal_id, cmd } => if (try e.led(terminal_id, cmd)) is .Err(_) { () },
+        .StartTicker { terminal_id, caption, hold_ms, elapsed_ms } => if (try e.start_ticker(terminal_id, caption, hold_ms, elapsed_ms)) is .Err(_) { () },
+        .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
+            if tap_chime && defer_tap_chime { delayed_recs.push((terminal_id.clone(), follow_up, listen_gen)) }
+            else if (try e.rec_start_mode(terminal_id, follow_up)) is .Err(_) { () }
         }
+        .CancelRec { terminal_id } => if (try e.rec_cancel(terminal_id)) is .Err(_) { () },
+        .StopAudio { terminal_id } => if (try e.stop_audio(terminal_id)) is .Err(_) { () },
+        .Notify => (),
     }
 }
 
-priv fn apply_ui_effects_detailed(
-    r: Router,
-    effects: Vec<UiEffect>,
-    defer_tap_chime: bool,
-) -> Vec<(str, bool, u64)> {
+priv fn apply_ui_effects_detailed(r: Router, effects: Vec<UiEffect>, defer_tap_chime: bool) -> Vec<(str, bool, u64)> {
     let should_notify = false
     let delayed_recs: Vec<(str, bool, u64)> = []
     let edge_opt = share_edge(r)
-    defer {
-        if move edge_opt is .Some(e) {
-            lark_edge.Edge.release(move e)
-        }
-    }
+    defer if move edge_opt is .Some(e) { lark_edge.Edge.release(move e) }
     for eff in effects {
         match eff {
             .Render { terminal_id, screen } => {
-                Shared.with_mutex(r.state) { mut st =>
-                    st.last_screens.insert(terminal_id.clone(), screen.clone())
-                }
-                if edge_opt is .Some(e) {
-                    if (try e.render(terminal_id, screen)) is .Err(_) { () }
-                }
+                Shared.with_mutex(r.state) { mut st => st.last_screens.insert(terminal_id.clone(), screen.clone()) }
                 should_notify = true
             }
-            .Power { terminal_id, level } => {
-                if edge_opt is .Some(e) {
-                    if (try e.power(terminal_id, level)) is .Err(_) { () }
-                }
-            }
-            .Volume { terminal_id, level } => {
-                if edge_opt is .Some(e) {
-                    if (try e.volume(terminal_id, level)) is .Err(_) { () }
-                }
-            }
-            .Chime { terminal_id, kind } => {
-                if edge_opt is .Some(e) {
-                    if (try e.chime(terminal_id, kind)) is .Err(_) { () }
-                }
-            }
-            .Led { terminal_id, cmd } => {
-                if edge_opt is .Some(e) {
-                    if (try e.led(terminal_id, cmd)) is .Err(_) { () }
-                }
-            }
-            .StartTicker { terminal_id, caption, hold_ms, elapsed_ms } => {
-                if edge_opt is .Some(e) {
-                    if (try e.start_ticker(terminal_id, caption, hold_ms, elapsed_ms)) is .Err(_) { () }
-                }
-            }
-            .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
-                cancel_turn_for(r.turn_cancels, terminal_id)
-                if edge_opt is .Some(e) {
-                    if tap_chime && defer_tap_chime {
-                        delayed_recs.push((terminal_id.clone(), follow_up, listen_gen))
-                    } else {
-                        if (try e.rec_start_mode(terminal_id, follow_up)) is .Err(_) { () }
-                    }
-                }
-            }
-            .CancelRec { terminal_id } => {
-                cancel_turn_for(r.turn_cancels, terminal_id)
-                if edge_opt is .Some(e) {
-                    if (try e.rec_cancel(terminal_id)) is .Err(_) { () }
-                }
-            }
-            .StopAudio { terminal_id } => {
-                cancel_turn_for(r.turn_cancels, terminal_id)
-                if edge_opt is .Some(e) {
-                    if (try e.stop_audio(terminal_id)) is .Err(_) { () }
-                }
-            }
+            .StartRec { terminal_id, .. } | .CancelRec { terminal_id } | .StopAudio { terminal_id } => cancel_turn_for(r.turn_cancels, terminal_id),
             .Notify => { should_notify = true }
+            _ => (),
         }
+        if edge_opt is .Some(e) { dispatch_edge_effect(e, eff, defer_tap_chime, mut delayed_recs) }
     }
-    if should_notify {
-        let _ = r.notifier.notify()
-    }
+    if should_notify { let _ = r.notifier.notify() }
     delayed_recs
 }
 
-priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
-    let _ = apply_ui_effects_detailed(r, effects, false)
-}
+priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) { let _ = apply_ui_effects_detailed(r, effects, false) }
 
-/// Waits for the hardware Tap chime + speaker PA mute settle, then opens mic capture
-/// only if `terminal_id` is still in the matching recording generation.
-pub fn Router.complete_delayed_rec(
-    r: Router,
-    terminal_id: str,
-    follow_up: bool,
-    expected_gen: u64,
-) needs { std.sys.Clock } {
-    let elapsed: u64 = 0u64
-    let step_ms: u64 = 15u64
-    while elapsed < TAP_CHIME_SETTLE_MS {
-        let still_ok = Shared.with_mutex(r.state) { mut st =>
-            if st.closed { return false }
-            match st.terminals.get_view(terminal_id) {
-                .Some(t) => t.listen_gen == expected_gen && (t.mode is .Recording { .. }),
-                .None => false,
-            }
-        }
-        if !still_ok { return }
-        let rem = TAP_CHIME_SETTLE_MS - elapsed
-        let wait_ms = if rem < step_ms { rem } else { step_ms }
-        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-        elapsed += wait_ms
-    }
-    let ready = Shared.with_mutex(r.state) { mut st =>
+priv fn is_recording_gen(r: Router, terminal_id: str, expected_gen: u64) -> bool {
+    Shared.with_mutex(r.state) { mut st =>
         if st.closed { return false }
         match st.terminals.get_view(terminal_id) {
             .Some(t) => t.listen_gen == expected_gen && (t.mode is .Recording { .. }),
             .None => false,
         }
     }
-    if !ready { return }
-    let edge_opt = share_edge(r)
-    defer {
-        if move edge_opt is .Some(e) {
-            lark_edge.Edge.release(move e)
-        }
+}
+
+/// Waits for the hardware Tap chime + speaker PA mute settle, then opens mic capture
+/// only if `terminal_id` is still in the matching recording generation.
+pub fn Router.complete_delayed_rec(r: Router, terminal_id: str, follow_up: bool, expected_gen: u64) needs { std.sys.Clock } {
+    let elapsed: u64 = 0u64
+    while elapsed < TAP_CHIME_SETTLE_MS {
+        if !is_recording_gen(r, terminal_id, expected_gen) { return }
+        let rem = TAP_CHIME_SETTLE_MS - elapsed
+        let wait_ms = if rem < 15u64 { rem } else { 15u64 }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        elapsed += wait_ms
     }
-    if edge_opt is .Some(e) {
+    if !is_recording_gen(r, terminal_id, expected_gen) { return }
+    if move share_edge(r) is .Some(e) {
+        defer lark_edge.Edge.release(move e)
         if (try e.rec_start_mode(terminal_id, follow_up)) is .Err(_) { () }
     }
 }
 
 priv fn build_ui_env(st: RouterState, now_ms: i64) -> UiRenderEnv needs { std.sys.Fs, std.sys.Clock } {
     let online_ids: Vec<str> = []
-    st.terminals.for_each { _tid, t =>
-        online_ids.push(t.station_id.clone())
-    }
-    let weather_text = match st.weather {
-        .Some(wx) => wx.to_display_line(),
-        .None => "",
-    }
+    st.terminals.for_each { _tid, t => online_ids.push(t.station_id.clone()) }
+    let weather_text = match st.weather { .Some(wx) => wx.to_display_line(), .None => "" }
     UiRenderEnv {
         now_ms,
         tz_offset_secs: resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name),
@@ -502,71 +349,44 @@ priv fn effective_voice_locked(mut st: RouterState, station_id: str) -> str need
 
 priv fn occupied_stations_locked(mut st: RouterState, exclude_terminal_id: str) -> Set<str> needs { std.sys.Fs } {
     let occupied: Set<str> = Set.new()
-    let rows = (try st.db.list_terminals()).ok() ?? []
-    for row in rows {
-        if row.id == exclude_terminal_id { continue }
-        if row.station_id is .Some(sid) && !sid.trim().is_empty() {
+    for row in (try st.db.list_terminals()).ok() ?? [] {
+        if row.id != exclude_terminal_id && row.station_id is .Some(sid) && !sid.trim().is_empty() {
             let _ = occupied.insert(std.text.lower(sid))
         }
     }
     st.terminals.for_each { tid, t =>
-        if tid != exclude_terminal_id && !t.station_id.trim().is_empty() {
-            let _ = occupied.insert(std.text.lower(t.station_id))
-        }
+        if tid != exclude_terminal_id && !t.station_id.trim().is_empty() { let _ = occupied.insert(std.text.lower(t.station_id)) }
     }
     occupied
 }
 
 priv fn first_unassigned_station_locked(mut st: RouterState, exclude_terminal_id: str) -> Option<str> needs { std.sys.Fs } {
     let occupied = occupied_stations_locked(mut st, exclude_terminal_id)
-    let stations = (try st.db.list_stations()).ok() ?? []
-    for s in stations {
-        if !occupied.contains(std.text.lower(s.id)) {
-            return .Some(s.id.clone())
-        }
+    for s in (try st.db.list_stations()).ok() ?? [] {
+        if !occupied.contains(std.text.lower(s.id)) { return .Some(s.id.clone()) }
     }
     .None
 }
 
 priv fn station_slug_for_terminal(terminal_id: str) -> (str, str) {
     let low = std.text.lower(terminal_id.trim())
-    let body = if low.starts_with("vocat-") && low.len() > 6u64 {
-        let tail: view str = low[6u64..low.len()]
-        tail.to_owned()
-    } else {
-        low
-    }
+    let body = if low.starts_with("vocat-") && low.len() > 6u64 { low[6u64..low.len()].clone() } else { low.clone() }
     let cleaned = slugify_ascii_kebab(body, 24u64)
-    if cleaned.is_empty() {
-        return ("station-1", "Station 1")
-    }
+    if cleaned.is_empty() { return ("station-1", "Station 1") }
     let slug = if cleaned.starts_with("station-") { cleaned.clone() } else { "station-${cleaned}" }
     let suffix = if cleaned.starts_with("station-") && cleaned.len() > 8u64 {
-        let t: view str = cleaned[8u64..cleaned.len()]
-        std.text.upper(t.to_owned())
-    } else {
-        std.text.upper(cleaned)
-    }
+        std.text.upper(cleaned[8u64..cleaned.len()])
+    } else { std.text.upper(cleaned) }
     (slug, "Station ${suffix}")
 }
 
 priv fn create_auto_station_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let (base, display_name) = station_slug_for_terminal(terminal_id)
-    let cand = base.clone()
-    let name = display_name.clone()
-    let suffix: u64 = 2u64
+    let (cand, name, suffix) = (base.clone(), display_name.clone(), 2u64)
     while ((try st.db.get_station(cand)).ok() ?? .None).is_some() {
-        cand = "${base}-${suffix}"
-        name = "${display_name} ${suffix}"
-        suffix += 1u64
+        cand = "${base}-${suffix}"; name = "${display_name} ${suffix}"; suffix += 1u64
     }
-    match (try st.db.upsert_station(lark_db.StationUpsert {
-        id: cand.clone(),
-        name,
-        voice: "",
-        owner_name: "",
-        auto_listen: true,
-    })) {
+    match (try st.db.upsert_station(lark_db.StationUpsert { id: cand, name, voice: "", owner_name: "", auto_listen: true })) {
         .Ok(s) => .Some(s.id),
         .Err(_) => .None,
     }
@@ -574,25 +394,57 @@ priv fn create_auto_station_locked(mut st: RouterState, terminal_id: str) -> Opt
 
 priv fn terminal_station_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if ((try st.db.get_terminal(terminal_id)).ok() ?? .None) is .Some(row) {
-        if row.station_id is .Some(sid) {
-            if ((try st.db.get_station(sid)).ok() ?? .None).is_some() {
-                return .Some(sid)
-            }
-        }
+        if row.station_id is .Some(sid) && ((try st.db.get_station(sid)).ok() ?? .None).is_some() { return .Some(sid) }
     }
-    if first_unassigned_station_locked(mut st, terminal_id) is .Some(free_sid) {
-        return .Some(free_sid)
+    match first_unassigned_station_locked(mut st, terminal_id) { .Some(s) => .Some(s), .None => create_auto_station_locked(mut st, terminal_id) }
+}
+
+priv fn persist_terminal_record_locked(
+    mut st: RouterState,
+    id: str,
+    info: lark_edge.TerminalInfo,
+    station_id: Option<str>,
+    prev_opt: Option<lark_db.Terminal>,
+    now_ms: i64,
+    fallback_kind: str,
+) needs { std.sys.Fs } {
+    let saved_ip = if !info.ip.is_empty() { info.ip.clone() } else { match prev_opt { .Some(p) => p.ip.clone(), .None => "" } }
+    let saved_created = match prev_opt { .Some(p) if !p.created_at.is_empty() => p.created_at.clone(), _ => format_rfc3339_ms(now_ms) }
+    let kind = if !info.board.is_empty() {
+        info.board.clone()
+    } else {
+        match prev_opt { .Some(p) if !p.kind.is_empty() => p.kind.clone(), _ => fallback_kind }
     }
-    create_auto_station_locked(mut st, terminal_id)
+    if (try st.db.upsert_terminal(lark_db.Terminal {
+        id: id.clone(), kind, station_id: station_id.clone(), ip: saved_ip, port: 0i64, last_seen: now_ms, created_at: saved_created,
+    })) is .Err(_) { () }
+}
+
+priv fn rebind_online_terminal_locked(
+    mut st: RouterState,
+    tid: str,
+    new_sid: str,
+    prev_opt: Option<lark_db.Terminal>,
+    now_ms: i64,
+    mut effects: Vec<UiEffect>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(t) = st.terminals.remove(tid) else { return false }
+    t.station_id = new_sid.clone()
+    t.reply = .None
+    if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) {
+        transition_mode(mut t, TerminalMode.Idle, "", mut effects)
+    }
+    persist_terminal_record_locked(mut st, tid, t.info, .Some(new_sid.clone()), prev_opt, now_ms, "terminal")
+    emit_render_home(mut st.db, mut t, status_of(t), .None, build_ui_env(st, now_ms), mut effects)
+    st.terminals.insert(tid.clone(), move t)
+    true
 }
 
 priv fn live_state_locked(st: RouterState, station_id: str) -> str {
     let sid = std.text.lower(station_id)
     let found: Option<str> = .None
     st.terminals.for_each { _tid, t =>
-        if found.is_none() && std.text.lower(t.station_id) == sid {
-            found = .Some(status_of(t).as_str())
-        }
+        if found.is_none() && std.text.lower(t.station_id) == sid { found = .Some(status_of(t).as_str()) }
     }
     found ?? "offline"
 }
@@ -601,181 +453,112 @@ priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> 
     let db_rows = (try st.db.list_terminals()).ok() ?? []
     let ids: Vec<str> = []
     for row in db_rows { ids.push(row.id.clone()) }
-    st.terminals.for_each { tid, _t =>
-        if !ids.contains(tid) { ids.push(tid.clone()) }
-    }
+    st.terminals.for_each { tid, _t => if !ids.contains(tid) { ids.push(tid.clone()) } }
     let vol_map = (try st.db.get_terminal_volumes(ids.view_of())).ok() ?? Map.new()
 
     let seen: Set<str> = Set.new()
     let out: Vec<RemoteTerminal> = []
     st.terminals.for_each { tid, t =>
         let _ = seen.insert(tid.clone())
-        let vol = vol_map.lookup(tid) ?? lark_db.DEFAULT_TERMINAL_VOLUME
-        let (bat, chg): (Option<i8>, Option<bool>) = match t.telemetry {
+        let (battery_pct, charging): (Option<i8>, Option<bool>) = match t.telemetry {
             .Some(tel) => (.Some(tel.battery_pct), .Some(tel.charging)),
             .None => (.None, .None),
         }
         out.push(RemoteTerminal {
-            id: tid.clone(),
-            station_id: t.station_id.clone(),
-            online: true,
-            volume: vol,
-            battery_pct: bat,
-            charging: chg,
-            capabilities: .Some(t.capabilities),
-            sensors: t.sensors.clone(),
+            id: tid.clone(), station_id: t.station_id.clone(), online: true,
+            volume: vol_map.lookup(tid) ?? lark_db.DEFAULT_TERMINAL_VOLUME,
+            battery_pct, charging, capabilities: .Some(t.capabilities), sensors: t.sensors.clone(),
         })
     }
     for row in db_rows {
         if seen.contains(row.id) { continue }
-        let vol = vol_map.lookup(row.id) ?? lark_db.DEFAULT_TERMINAL_VOLUME
-        let sid = match row.station_id {
-            .Some(s) => s.clone(),
-            .None => "",
-        }
         out.push(RemoteTerminal {
-            id: row.id.clone(),
-            station_id: sid,
-            online: false,
-            volume: vol,
+            id: row.id.clone(), station_id: match row.station_id { .Some(s) => s.clone(), .None => "" }, online: false,
+            volume: vol_map.lookup(row.id) ?? lark_db.DEFAULT_TERMINAL_VOLUME,
         })
     }
     out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
 
+priv fn build_remote_stations_locked(mut st: RouterState, all_terms: [RemoteTerminal], hh_voice: str) -> Vec<RemoteStation> needs { std.sys.Fs } {
+    let db_stations = (try st.db.list_stations()).ok() ?? []
+    let stations: Vec<RemoteStation> = Vec.with_capacity(db_stations.len())
+    for s in db_stations {
+        let sid_low = std.text.lower(s.id)
+        let primary_term: Option<RemoteTerminal> = .None
+        for i in 0u64..all_terms.len() {
+            let tm = all_terms[i]
+            if std.text.lower(tm.station_id) == sid_low && (tm.online || primary_term.is_none()) {
+                primary_term = .Some(tm.clone())
+                if tm.online { break }
+            }
+        }
+        let eff_voice = if !s.voice.trim().is_empty() { s.voice.trim() } else { hh_voice.clone() }
+        let row = RemoteStation {
+            id: s.id.clone(), name: s.name.clone(), owner_name: s.owner_name.clone(),
+            voice: s.voice.clone(), effective_voice: eff_voice, auto_listen: s.auto_listen,
+        }
+        if primary_term is .Some(pt) {
+            row.online = pt.online; row.live_state = live_state_locked(st, s.id)
+            row.terminal_id = .Some(pt.id); row.volume = .Some(pt.volume)
+            row.battery_pct = pt.battery_pct; row.charging = pt.charging
+            row.capabilities = pt.capabilities; row.sensors = pt.sensors
+        }
+        stations.push(row)
+    }
+    stations
+}
+
 priv fn voice_options_all() -> Vec<VoiceOption> {
     let catalog = phonon.voice_catalog()
     let out: Vec<VoiceOption> = Vec.with_capacity(catalog.len())
-    for v in catalog {
-        out.push(VoiceOption { id: v.id.clone(), name: v.name.clone() })
-    }
+    for v in catalog { out.push(VoiceOption { id: v.id.clone(), name: v.name.clone() }) }
     out
 }
 
 // ---- Public snapshots, history, diagnostics ---------------------------------
 
 /// Builds the full household `/remote` snapshot at `now_ms`.
-pub fn Router.snapshot(
-    r: Router,
-    now_ms_opt: Option<i64> = .None,
-) -> RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.snapshot(r: Router, now_ms_opt: Option<i64> = .None) -> RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let media_pb = r.media_playback_snapshot()
+    let media_playback = r.media_playback_snapshot()
     let media_history = r.media_history_snapshot()
     Shared.with_mutex(r.state) { mut st =>
         let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
-        let dc_addr_live = match st.dc {
-            .Some(d) => d.household_address(),
-            .None => "",
-        }
-        let dc_addr = if !dc_addr_live.is_empty() {
-            dc_addr_live
-        } else {
-            ((try st.db.get_meta("dc_address")).ok() ?? .None) ?? ""
-        }
-        let all_terms = remote_terminals_all_locked(mut st)
-        let db_stations = (try st.db.list_stations()).ok() ?? []
-        let stations: Vec<RemoteStation> = Vec.with_capacity(db_stations.len())
-        for s in db_stations {
-            let sid_low = std.text.lower(s.id)
-            let primary_term: Option<RemoteTerminal> = .None
-            for tm in all_terms {
-                if std.text.lower(tm.station_id) == sid_low {
-                    if tm.online || primary_term.is_none() {
-                        primary_term = .Some(tm.clone())
-                        if tm.online { break }
-                    }
-                }
-            }
-            let eff_voice = if !s.voice.trim().is_empty() { s.voice.trim() } else { hh.voice.clone() }
-            let row = RemoteStation {
-                id: s.id.clone(),
-                name: s.name.clone(),
-                owner_name: s.owner_name.clone(),
-                voice: s.voice.clone(),
-                effective_voice: eff_voice,
-                auto_listen: s.auto_listen,
-                online: false,
-                live_state: "offline",
-            }
-            if primary_term is .Some(pt) {
-                row.online = pt.online
-                row.live_state = live_state_locked(st, s.id)
-                row.terminal_id = .Some(pt.id)
-                row.volume = .Some(pt.volume)
-                row.battery_pct = pt.battery_pct
-                row.charging = pt.charging
-                row.capabilities = pt.capabilities
-                row.sensors = pt.sensors
-            }
-            stations.push(row)
-        }
+        let dc_live = match st.dc { .Some(d) => d.household_address(), .None => "" }
+        let dc_address = if !dc_live.is_empty() { dc_live } else { ((try st.db.get_meta("dc_address")).ok() ?? .None) ?? "" }
+        let terminals = remote_terminals_all_locked(mut st)
+        let stations = build_remote_stations_locked(mut st, terminals.view_of(), hh.voice)
 
         let timer_rows = (try st.db.list_timers(.None)).ok() ?? []
         let timers: Vec<RemoteTimerEntry> = Vec.with_capacity(timer_rows.len())
         for row in timer_rows {
             let ts = timer_state_from_row(row, now_ms, st.tz_offset_secs, st.tz_name)
             timers.push(RemoteTimerEntry {
-                id: ts.id,
-                station_id: ts.station_id,
-                label: ts.label,
-                say: ts.say,
-                chime: ts.chime,
-                fire_at: ts.fire_at,
-                fire_at_local: ts.fire_at_local,
-                remaining_s: ts.remaining_s,
-                r#recur: ts.r#recur,
+                id: ts.id, station_id: ts.station_id, label: ts.label, say: ts.say, chime: ts.chime,
+                fire_at: ts.fire_at, fire_at_local: ts.fire_at_local, remaining_s: ts.remaining_s, r#recur: ts.r#recur,
             })
         }
-
         let shared_mem = (try st.db.list_memory("shared")).ok() ?? []
         let memories: Vec<RemoteMemoryEntry> = Vec.with_capacity(shared_mem.len())
         for m in shared_mem {
             memories.push(RemoteMemoryEntry {
-                scope: m.scope.clone(),
-                key: m.key.clone(),
-                value_json: m.value_json.clone(),
-                version: m.version,
-                updated_at: m.updated_at,
-                updated_by: if m.updated_by.is_empty() { .None } else { .Some(m.updated_by.clone()) },
+                scope: m.scope.clone(), key: m.key.clone(), value_json: m.value_json.clone(), version: m.version,
+                updated_at: m.updated_at, updated_by: if m.updated_by.is_empty() { .None } else { .Some(m.updated_by.clone()) },
             })
         }
-
-        let media_pub = match (try st.db.get_media_config()) {
-            .Ok(mc) => mc.to_public(),
-            .Err(_) => lark_api.MediaConfigPublic {},
-        }
-
-        let models_opt: Option<RemoteModelsSnapshot> = match (try lark_llm.load_model_config(mut st.db, st.env_models)) {
-            .Ok(mv) => .Some(RemoteModelsSnapshot {
-                primary: mv.primary,
-                fallback: mv.fallback,
-                deep: mv.deep,
-                defaults: mv.defaults,
-            }),
+        let media = match (try st.db.get_media_config()) { .Ok(mc) => mc.to_public(), .Err(_) => lark_api.MediaConfigPublic {} }
+        let models: Option<RemoteModelsSnapshot> = match (try lark_llm.load_model_config(mut st.db, st.env_models)) {
+            .Ok(mv) => .Some(RemoteModelsSnapshot { primary: mv.primary, fallback: mv.fallback, deep: mv.deep, defaults: mv.defaults }),
             .Err(_) => .None,
         }
-
         RemoteSnapshot {
             household: RemoteHousehold {
-                voice: hh.voice,
-                weather_location: hh.weather_location,
-                weather_lat: hh.weather_lat,
-                weather_lon: hh.weather_lon,
-                weather: st.weather.clone(),
-                dc_account_id: hh.dc_account_id,
-                dc_address: dc_addr,
+                voice: hh.voice, weather_location: hh.weather_location, weather_lat: hh.weather_lat,
+                weather_lon: hh.weather_lon, weather: st.weather.clone(), dc_account_id: hh.dc_account_id, dc_address,
             },
-            stations,
-            terminals: all_terms,
-            timers,
-            memories,
-            voices: voice_options_all(),
-            models: models_opt,
-            media: media_pub,
-            media_playback: media_pb,
-            media_history,
+            stations, terminals, timers, memories, voices: voice_options_all(), models, media, media_playback, media_history,
         }
     }
 }
@@ -790,82 +573,42 @@ pub fn Router.history(
     limit: i64 = 50i64,
     cursor_token: Option<str> = .None,
 ) -> HistoryPage needs { std.sys.Fs } {
-    let cursor: Option<lark_db.MessageCursor> = match cursor_token {
-        .Some(tok) => decode_history_cursor(tok),
-        .None => .None,
-    }
+    let cursor: Option<lark_db.MessageCursor> = match cursor_token { .Some(tok) => decode_history_cursor(tok), .None => .None }
     Shared.with_mutex(r.state) { mut st =>
         let page = (try st.db.list_remote_messages(lark_db.RemoteHistoryQuery {
-            station_id: station_id.clone(),
-            channel,
-            contact: contact.clone(),
-            q: q.clone(),
-            limit,
-            cursor,
+            station_id: station_id.clone(), channel, contact: contact.clone(), q: q.clone(), limit, cursor,
         })).ok() ?? lark_db.MessagePage { messages: [], has_more: false }
         let items: Vec<HistoryItem> = Vec.with_capacity(page.messages.len())
         for msg in page.messages {
-            let speaker = if msg.role == "assistant" {
-                "Lark"
-            } else {
-                msg.sender.clone()
-            }
             items.push(HistoryItem {
-                id: msg.id.clone(),
-                role: msg.role.clone(),
-                speaker,
-                station_id: msg.station_id.clone(),
-                channel: msg.channel.clone(),
-                text: msg.text.trim(),
-                ts_ms: msg.ts_ms,
+                id: msg.id.clone(), role: msg.role.clone(),
+                speaker: if msg.role == "assistant" { "Lark" } else { msg.sender.clone() },
+                station_id: msg.station_id.clone(), channel: msg.channel.clone(), text: msg.text.trim(), ts_ms: msg.ts_ms,
             })
         }
-        let next_cursor: Option<str> = match page.next_cursor {
-            .Some(nc) => .Some(encode_history_cursor(nc)),
-            .None => .None,
-        }
-        HistoryPage {
-            items,
-            has_more: page.has_more,
-            next_cursor,
-        }
+        let next_cursor: Option<str> = match page.next_cursor { .Some(nc) => .Some(encode_history_cursor(nc)), .None => .None }
+        HistoryPage { items, has_more: page.has_more, next_cursor }
     }
 }
 
 /// Builds a live daemon diagnostics snapshot.
 pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
-        let station_cnt = ((try st.db.list_stations()).ok() ?? []).len()
+        let stations = ((try st.db.list_stations()).ok() ?? []).len()
         let timers = ((try st.db.list_timers(.None)).ok() ?? []).len()
-        let terms: Vec<TerminalDiagnostic> = []
+        let terminals: Vec<TerminalDiagnostic> = []
         st.terminals.for_each { _tid, t =>
-            let drawer_s = match t.mode {
-                .Drawer { drawer, .. } => drawer.as_str(),
-                _ => "",
-            }
-            let busy = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
-            terms.push(TerminalDiagnostic {
-                id: t.id.clone(),
-                station_id: t.station_id.clone(),
-                board: t.info.board.clone(),
-                firmware: t.info.firmware.clone(),
-                reconnects: t.info.reconnects,
+            let drawer = match t.mode { .Drawer { drawer, .. } => drawer.as_str(), _ => "" }
+            terminals.push(TerminalDiagnostic {
+                id: t.id.clone(), station_id: t.station_id.clone(), board: t.info.board.clone(),
+                firmware: t.info.firmware.clone(), reconnects: t.info.reconnects,
                 recording: t.mode is .Recording { .. },
-                busy,
-                speaking: t.mode is .Speaking { .. },
-                drawer: drawer_s,
-                custom: t.mode is .Custom { .. },
-                capabilities: t.capabilities,
-                sensors: t.sensors.clone(),
+                busy: (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }),
+                speaking: t.mode is .Speaking { .. }, drawer, custom: t.mode is .Custom { .. },
+                capabilities: t.capabilities, sensors: t.sensors.clone(),
             })
         }
-        DiagnosticsSnapshot {
-            stations: station_cnt,
-            terminals: terms,
-            models: st.models.clone(),
-            timers,
-            weather: st.weather.clone(),
-        }
+        DiagnosticsSnapshot { stations, terminals, models: st.models.clone(), timers, weather: st.weather.clone() }
     }
 }
 
@@ -873,26 +616,13 @@ pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs }
 pub fn Router.hardware_info(r: Router, terminal_id: str) -> Option<TerminalHardwareInfo> {
     Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.get_view(terminal_id) else { return .None }
-        .Some(TerminalHardwareInfo {
-            online: true,
-            capabilities: t.capabilities,
-            sensors: t.sensors.clone(),
-        })
+        .Some(TerminalHardwareInfo { online: true, capabilities: t.capabilities, sensors: t.sensors.clone() })
     }
 }
 
 /// Finds the first online terminal attached to `station_id`.
 pub fn Router.terminal_for_station(r: Router, station_id: str) -> Option<str> {
-    let sid = std.text.lower(station_id)
-    Shared.with_mutex(r.state) { mut st =>
-        let found: Option<str> = .None
-        st.terminals.for_each { tid, t =>
-            if found.is_none() && std.text.lower(t.station_id) == sid {
-                found = .Some(tid.clone())
-            }
-        }
-        found
-    }
+    Shared.with_mutex(r.state) { mut st => find_station_terminal_locked(st, station_id) }
 }
 
 /// Lists all room stations persisted in `LarkDb`.
@@ -915,10 +645,7 @@ pub fn Router.upsert_station(r: Router, input: lark_db.StationUpsert) -> lark_db
 /// Patches a room station record, refreshes its screen, and notifies SSE listeners.
 pub fn Router.patch_station(r: Router, id: str, patch: lark_db.StationPatch) -> Option<lark_db.Station> needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let st_rec = Shared.with_mutex(r.state) { mut st => st.db.patch_station(id, patch)? }
-    if st_rec is .Some(s) {
-        r.refresh_station(s.id)
-        return .Some(s)
-    }
+    if st_rec is .Some(s) { r.refresh_station(s.id); return .Some(s) }
     .None
 }
 
@@ -941,25 +668,16 @@ pub fn Router.patch_household_settings(r: Router, patch: lark_db.HouseholdPatch)
 }
 
 /// Updates the cached Open-Meteo weather snapshot, redraws all Idle station faces, and notifies SSE.
-pub fn Router.set_weather(
-    r: Router,
-    weather: Option<open_meteo.WeatherSnapshot>,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.set_weather(r: Router, weather: Option<open_meteo.WeatherSnapshot>, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let changed = st.weather != weather
+        if st.weather == weather { return }
         st.weather = weather.clone()
-        if !changed { return }
         let env = build_ui_env(st, now_ms)
-        let tids: Vec<str> = []
-        st.terminals.for_each { tid, _t => tids.push(tid.clone()) }
-        for tid in tids {
+        for tid in terminal_ids_locked(st) {
             if st.terminals.remove(tid) is .Some(t) {
-                if t.mode is .Idle {
-                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
-                }
+                if t.mode is .Idle { emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects) }
                 st.terminals.insert(tid.clone(), move t)
             }
         }
@@ -972,101 +690,60 @@ pub fn Router.set_weather(
 pub fn Router.list_terminals(r: Router) -> Vec<lark_db.Terminal> needs { std.sys.Fs } fails { lark_db.DbError } {
     Shared.with_mutex(r.state) { mut st => st.db.list_terminals()? }
 }
-
 /// Lists memory rows for `scope` (`"shared"` or `"station:<id>"`).
 pub fn Router.list_memory(r: Router, scope: str) -> Vec<lark_db.MemoryRow> needs { std.sys.Fs } fails { lark_db.DbError } {
     Shared.with_mutex(r.state) { mut st => st.db.list_memory(scope)? }
 }
-
 /// Writes or updates a memory entry and notifies SSE listeners.
 pub fn Router.put_memory(r: Router, input: lark_db.MemoryPut) -> lark_db.MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let row = Shared.with_mutex(r.state) { mut st => st.db.put_memory(input)? }
     let _ = r.notifier.notify()
     row
 }
-
 /// Appends to a list memory entry and notifies SSE listeners.
 pub fn Router.append_memory(r: Router, input: lark_db.MemoryAppend) -> lark_db.MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let row = Shared.with_mutex(r.state) { mut st => st.db.append_memory(input)? }
     let _ = r.notifier.notify()
     row
 }
-
 /// Removes an item from a list memory entry and notifies SSE listeners.
 pub fn Router.remove_memory_item(r: Router, input: lark_db.MemoryRemove) -> lark_db.RemoveMemoryResult needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let res = Shared.with_mutex(r.state) { mut st => st.db.remove_memory_item(input)? }
     let _ = r.notifier.notify()
     res
 }
-
 /// Deletes a memory entry and notifies SSE listeners.
 pub fn Router.delete_memory(r: Router, scope: str, key: str) needs { std.sys.Fs } fails { lark_db.DbError } {
     Shared.with_mutex(r.state) { mut st => st.db.delete_memory(scope, key)? }
     let _ = r.notifier.notify()
 }
-
 /// Updates a model health state entry (e.g. `"stt": "ready"`, `"tts": "ready"`).
 pub fn Router.set_model_status(r: Router, name: str, status: str) {
-    Shared.with_mutex(r.state) { mut st =>
-        st.models.insert(name.clone(), status.clone())
-    }
+    Shared.with_mutex(r.state) { mut st => st.models.insert(name.clone(), status.clone()) }
     let _ = r.notifier.notify()
 }
 
 // ---- Terminal lifecycle, live ~12 Hz equalizer & input handlers -------------
 
 /// Registers a newly connected hardware terminal, restores volume/brightness, and renders Idle face.
-pub fn Router.on_terminal_connected(
-    r: Router,
-    info: lark_edge.TerminalInfo,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.on_terminal_connected(r: Router, info: lark_edge.TerminalInfo, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         let .Some(sid) = terminal_station_locked(mut st, info.id) else { return }
-        if st.terminals.remove(info.id) is .Some(prev) {
-            abort_terminal(mut prev)
-        }
+        if st.terminals.remove(info.id) is .Some(prev) { abort_terminal(mut prev) }
         let caps = if info.flags == 0u8 { default_capabilities(info.board) } else { info.capabilities }
         let tstate = TerminalState {
-            id: info.id.clone(),
-            station_id: sid.clone(),
-            info: info.clone(),
-            capabilities: caps,
-            mode: TerminalMode.Idle,
-            previous_brightness: DEFAULT_BRIGHTNESS,
+            id: info.id.clone(), station_id: sid.clone(), info: info.clone(),
+            capabilities: caps, mode: TerminalMode.Idle, previous_brightness: DEFAULT_BRIGHTNESS,
         }
         let prev_term = (try st.db.get_terminal(info.id)).ok() ?? .None
-        let saved_ip = if !info.ip.is_empty() {
-            info.ip.clone()
-        } else {
-            match prev_term {
-                .Some(p) => p.ip.clone(),
-                .None => "",
-            }
-        }
-        let saved_created = match prev_term {
-            .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
-            _ => format_rfc3339_ms(now_ms),
-        }
-        let kind = if info.board.is_empty() { "terminal" } else { info.board.clone() }
-        if (try st.db.upsert_terminal(lark_db.Terminal {
-            id: info.id.clone(),
-            kind,
-            station_id: .Some(sid.clone()),
-            ip: saved_ip,
-            port: 0i64,
-            last_seen: now_ms,
-            created_at: saved_created,
-        })) is .Err(_) { () }
+        persist_terminal_record_locked(mut st, info.id, info, .Some(sid), prev_term, now_ms, "terminal")
         let saved_vol = (try st.db.get_terminal_volume(info.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
         if (try st.db.set_terminal_volume(info.id, saved_vol)) is .Err(_) { () }
-        let clamped_vol: u8 = if saved_vol < 0i64 { 0u8 } else if saved_vol > 100i64 { 100u8 } else { saved_vol.to_u8() }
         effects.push(UiEffect.Power { terminal_id: info.id.clone(), level: DEFAULT_BRIGHTNESS })
-        effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamped_vol })
-        let env = build_ui_env(st, now_ms)
-        emit_render_home(mut st.db, mut tstate, LiveStatus.Idle, .None, env, mut effects)
+        effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamp_i64(saved_vol, 0i64, 100i64).to_u8() })
+        emit_render_home(mut st.db, mut tstate, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
         st.terminals.insert(info.id.clone(), move tstate)
         r.metrics.terminals_online.set(st.terminals.len().to_i64())
         effects.push(UiEffect.Notify)
@@ -1075,42 +752,15 @@ pub fn Router.on_terminal_connected(
 }
 
 /// Handles terminal disconnection, persisting `last_seen` and resetting runtime state.
-pub fn Router.on_terminal_disconnected(
-    r: Router,
-    terminal_id: str,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.on_terminal_disconnected(r: Router, terminal_id: str, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     cancel_turn_for(r.turn_cancels, terminal_id)
     let now_ms = now_ms_opt ?? wall_now_ms()
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(terminal_id) is .Some(t) {
             abort_terminal(mut t)
             let existing = (try st.db.get_terminal(t.id)).ok() ?? .None
-            let sid_opt: Option<str> = match existing {
-                .Some(e) => e.station_id,
-                .None => .Some(t.station_id.clone()),
-            }
-            let created = match existing {
-                .Some(e) if !e.created_at.is_empty() => e.created_at,
-                _ => format_rfc3339_ms(now_ms),
-            }
-            let keep_ip = if !t.info.ip.is_empty() {
-                t.info.ip
-            } else {
-                match existing {
-                    .Some(e) => e.ip,
-                    .None => "",
-                }
-            }
-            if (try st.db.upsert_terminal(lark_db.Terminal {
-                id: t.id,
-                kind: t.info.board,
-                station_id: sid_opt,
-                ip: keep_ip,
-                port: 0i64,
-                last_seen: now_ms,
-                created_at: created,
-            })) is .Err(_) { () }
+            let sid_opt: Option<str> = match existing { .Some(e) => e.station_id, .None => .Some(t.station_id.clone()) }
+            persist_terminal_record_locked(mut st, t.id, t.info, sid_opt, existing, now_ms, "")
             r.metrics.terminals_online.set(st.terminals.len().to_i64())
         }
     }
@@ -1124,71 +774,50 @@ pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalT
     let now_ms = wall_now_ms()
     let updated = Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        let changed = match t.telemetry {
-            .Some(prev) => prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || prev.sleeping != tel.sleeping,
-            .None => true,
-        }
-        let refresh_badge = match t.telemetry {
-            .Some(prev) => prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping),
-            .None => tel.battery_pct >= 0i8,
+        let (changed, refresh_badge) = match t.telemetry {
+            .Some(prev) => (
+                prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || prev.sleeping != tel.sleeping,
+                prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping),
+            ),
+            .None => (true, tel.battery_pct >= 0i8),
         }
         t.telemetry = .Some(tel)
         if refresh_badge && !tel.sleeping && t.capabilities.battery && (t.mode is .Idle) {
-            let env = build_ui_env(st, now_ms)
-            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
         }
         st.terminals.insert(terminal_id.clone(), move t)
         changed
     }
-    if !effects.is_empty() {
-        apply_ui_effects(r, effects)
-    }
+    if !effects.is_empty() { apply_ui_effects(r, effects) }
     if updated { let _ = r.notifier.notify() }
 }
 
+priv fn opt_f64_delta_ge(a: Option<f64>, b: Option<f64>, delta: f64) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => (if x >= y { x - y } else { y - x }) >= delta,
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
 /// Updates terminal sensors (`MSG_SENSORS`), coalescing sub-threshold temperature/humidity jitter.
-pub fn Router.on_sensors(
-    r: Router,
-    terminal_id: str,
-    sensors: lark_edge.TerminalSensors,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Clock } {
+pub fn Router.on_sensors(r: Router, terminal_id: str, sensors: lark_edge.TerminalSensors, now_ms_opt: Option<i64> = .None) needs { std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let should_notify = Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return false }
         let prev_opt = t.sensors.clone()
         let next = TerminalSensorsSnapshot {
-            temp_c: sensors.temp_c,
-            humidity_pct: sensors.humidity_pct,
-            battery_mv: sensors.battery_mv,
-            muted: sensors.muted,
-            env_valid: sensors.env_valid,
-            imu_valid: sensors.imu_valid,
+            temp_c: sensors.temp_c, humidity_pct: sensors.humidity_pct, battery_mv: sensors.battery_mv,
+            muted: sensors.muted, env_valid: sensors.env_valid, imu_valid: sensors.imu_valid,
             updated_at: format_rfc3339_ms(now_ms),
         }
         t.sensors = .Some(next.clone())
         st.terminals.insert(terminal_id.clone(), move t)
         match prev_opt {
             .None => true,
-            .Some(prev) => {
-                let temp_changed = match (prev.temp_c, next.temp_c) {
-                    (.Some(a), .Some(b)) => {
-                        let d = if a >= b { a - b } else { b - a }
-                        d >= SENSOR_TEMP_NOTIFY_DELTA
-                    }
-                    (.None, .None) => false,
-                    _ => true,
-                }
-                let hum_changed = match (prev.humidity_pct, next.humidity_pct) {
-                    (.Some(a), .Some(b)) => {
-                        let d = if a >= b { a - b } else { b - a }
-                        d >= SENSOR_HUMIDITY_NOTIFY_DELTA
-                    }
-                    (.None, .None) => false,
-                    _ => true,
-                }
-                prev.muted != next.muted || prev.env_valid != next.env_valid || prev.imu_valid != next.imu_valid || temp_changed || hum_changed
-            }
+            .Some(prev) => prev.muted != next.muted || prev.env_valid != next.env_valid || prev.imu_valid != next.imu_valid
+                || opt_f64_delta_ge(prev.temp_c, next.temp_c, SENSOR_TEMP_NOTIFY_DELTA)
+                || opt_f64_delta_ge(prev.humidity_pct, next.humidity_pct, SENSOR_HUMIDITY_NOTIFY_DELTA),
         }
     }
     if should_notify { let _ = r.notifier.notify() }
@@ -1196,19 +825,11 @@ pub fn Router.on_sensors(
 
 /// Source of a live `AudioLevel` meter update (making speaker vs mic-voiced states unambiguous).
 @derive(Copy, Eq, Show)
-pub enum AudioLevelSource {
-    MicIdle,
-    MicVoiced,
-    Speaker,
-}
+pub enum AudioLevelSource { MicIdle, MicVoiced, Speaker }
 
 /// Promotes subtle hands-free follow-up Recording to active Recording when Silero VAD detects voice.
 pub fn Router.on_audio_level(
-    r: Router,
-    terminal_id: str,
-    source: AudioLevelSource,
-    _bars: Vec<u8>,
-    now_ms_opt: Option<i64> = .None,
+    r: Router, terminal_id: str, source: AudioLevelSource, _bars: Vec<u8>, now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
     if !(source is .MicVoiced) { return }
     let now_ms = now_ms_opt ?? wall_now_ms()
@@ -1216,29 +837,17 @@ pub fn Router.on_audio_level(
     Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return }
         if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
-            t.mode = TerminalMode.Recording {
-                intercom_target: intercom_target.clone(),
-                follow_up: true,
-                speech_detected: true,
-            }
-            let env = build_ui_env(st, now_ms)
-            emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
+            t.mode = TerminalMode.Recording { intercom_target: intercom_target.clone(), follow_up: true, speech_detected: true }
+            emit_render_home_cached(mut t, LiveStatus.Recording, build_ui_env(st, now_ms), mut effects)
         }
         st.terminals.insert(terminal_id.clone(), move t)
     }
-    if !effects.is_empty() {
-        apply_ui_effects(r, effects)
-    }
+    if !effects.is_empty() { apply_ui_effects(r, effects) }
 }
 
 /// Updates the live tool execution phase indicator (`WIKI`, `TIMER`, `NOTE`, `INTERCOM`, `CARD`, etc.)
 /// on any Thinking terminal belonging to `station_id`.
-pub fn Router.on_tool_phase(
-    r: Router,
-    station_id: str,
-    phase: str,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.on_tool_phase(r: Router, station_id: str, phase: str, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let sid = std.text.lower(station_id.trim())
     let clean_phase = std.text.upper(phase.trim())
@@ -1247,9 +856,7 @@ pub fn Router.on_tool_phase(
         let env = build_ui_env(st, now_ms)
         let tids: Vec<str> = []
         st.terminals.for_each { tid, t =>
-            if (sid.is_empty() || std.text.lower(t.station_id) == sid) && (t.mode is .Thinking { .. }) {
-                tids.push(tid.clone())
-            }
+            if (sid.is_empty() || std.text.lower(t.station_id) == sid) && (t.mode is .Thinking { .. }) { tids.push(tid.clone()) }
         }
         for tid in tids {
             if st.terminals.remove(tid) is .Some(t) {
@@ -1261,19 +868,12 @@ pub fn Router.on_tool_phase(
             }
         }
     }
-    if !effects.is_empty() {
-        apply_ui_effects(r, effects)
-    }
+    if !effects.is_empty() { apply_ui_effects(r, effects) }
 }
 
 /// Reattaches a terminal (online or offline) to `station_id`, persisting the mapping to SQLite,
 /// preventing duplicate station-to-terminal assignments, and re-rendering Home when online.
-pub fn Router.attach_terminal(
-    r: Router,
-    terminal_id: str,
-    station_id: str,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.attach_terminal(r: Router, terminal_id: str, station_id: str, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let sid = std.text.lower(station_id)
     let effects: Vec<UiEffect> = []
@@ -1282,130 +882,38 @@ pub fn Router.attach_terminal(
         let prev_sid: Option<str> = match st.terminals.get_view(terminal_id) {
             .Some(live_t) if !live_t.station_id.trim().is_empty() => .Some(std.text.lower(live_t.station_id)),
             _ => match prev_term {
-                .Some(p) => match p.station_id {
-                    .Some(ps) if !ps.trim().is_empty() => .Some(std.text.lower(ps)),
-                    _ => .None,
-                },
+                .Some(p) => match p.station_id { .Some(ps) if !ps.trim().is_empty() => .Some(std.text.lower(ps)), _ => .None },
                 .None => .None,
             },
         }
-
         let displaced_online: Vec<str> = []
         st.terminals.for_each { other_tid, other_t =>
-            if other_tid != terminal_id && std.text.lower(other_t.station_id) == sid {
-                displaced_online.push(other_tid.clone())
+            if other_tid != terminal_id && std.text.lower(other_t.station_id) == sid { displaced_online.push(other_tid.clone()) }
+        }
+        for row in (try st.db.list_terminals()).ok() ?? [] {
+            if row.id != terminal_id && !st.terminals.contains(row.id) && row.station_id is .Some(rs) && std.text.lower(rs) == sid {
+                if (try st.db.upsert_terminal(lark_db.Terminal { station_id: .None, ..row.clone() })) is .Err(_) { () }
             }
         }
-        let all_rows = (try st.db.list_terminals()).ok() ?? []
-        for row in all_rows {
-            if row.id == terminal_id || st.terminals.contains(row.id) { continue }
-            if row.station_id is .Some(rs) && std.text.lower(rs) == sid {
-                if (try st.db.upsert_terminal(lark_db.Terminal {
-                    id: row.id.clone(),
-                    kind: row.kind.clone(),
-                    station_id: .None,
-                    ip: row.ip.clone(),
-                    port: row.port,
-                    last_seen: row.last_seen,
-                    created_at: row.created_at.clone(),
-                })) is .Err(_) { () }
+        if !rebind_online_terminal_locked(mut st, terminal_id, sid, prev_term, now_ms, mut effects) {
+            if prev_term is .Some(p) {
+                if (try st.db.upsert_terminal(lark_db.Terminal { station_id: .Some(sid.clone()), ..p })) is .Err(_) { () }
             }
         }
-
-        if st.terminals.remove(terminal_id) is .Some(t) {
-            t.station_id = sid.clone()
-            t.reply = .None
-            if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) {
-                transition_mode(mut t, TerminalMode.Idle, "", mut effects)
-            }
-            let saved_ip = if !t.info.ip.is_empty() {
-                t.info.ip.clone()
-            } else {
-                match prev_term { .Some(p) => p.ip.clone(), .None => "" }
-            }
-            let saved_created = match prev_term {
-                .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
-                _ => format_rfc3339_ms(now_ms),
-            }
-            let kind = if !t.info.board.is_empty() {
-                t.info.board.clone()
-            } else {
-                match prev_term { .Some(p) if !p.kind.is_empty() => p.kind.clone(), _ => "terminal" }
-            }
-            if (try st.db.upsert_terminal(lark_db.Terminal {
-                id: terminal_id.clone(),
-                kind,
-                station_id: .Some(sid.clone()),
-                ip: saved_ip,
-                port: 0i64,
-                last_seen: now_ms,
-                created_at: saved_created,
-            })) is .Err(_) { () }
-            let env = build_ui_env(st, now_ms)
-            emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
-            st.terminals.insert(terminal_id.clone(), move t)
-        } else if prev_term is .Some(p) {
-            if (try st.db.upsert_terminal(lark_db.Terminal {
-                station_id: .Some(sid.clone()),
-                ..p
-            })) is .Err(_) { () }
-        }
-
         for other_tid in displaced_online {
-            let swap_sid_opt: Option<str> = if prev_sid is .Some(old_s) && old_s != sid {
-                let exists = ((try st.db.get_station(old_s)).ok() ?? .None).is_some()
-                if exists && !occupied_stations_locked(mut st, other_tid).contains(old_s) {
-                    .Some(old_s.clone())
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-            let target_sid_opt: Option<str> = match swap_sid_opt {
+            let swap_sid: Option<str> = if prev_sid is .Some(old_s) && old_s != sid
+                && ((try st.db.get_station(old_s)).ok() ?? .None).is_some()
+                && !occupied_stations_locked(mut st, other_tid).contains(old_s) {
+                .Some(old_s.clone())
+            } else { .None }
+            let target_sid: Option<str> = match swap_sid {
                 .Some(s) => .Some(s),
-                .None => match first_unassigned_station_locked(mut st, other_tid) {
-                    .Some(free_s) => .Some(free_s),
-                    .None => create_auto_station_locked(mut st, other_tid),
-                },
+                .None => match first_unassigned_station_locked(mut st, other_tid) { .Some(f) => .Some(f), .None => create_auto_station_locked(mut st, other_tid) },
             }
-            let .Some(new_sid) = target_sid_opt else { continue }
+            let .Some(new_sid) = target_sid else { continue }
             let other_prev = (try st.db.get_terminal(other_tid)).ok() ?? .None
-            if st.terminals.remove(other_tid) is .Some(ot) {
-                ot.station_id = new_sid.clone()
-                ot.reply = .None
-                if (ot.mode is .Drawer { .. }) || (ot.mode is .Recording { .. }) || (ot.mode is .Custom { .. }) {
-                    transition_mode(mut ot, TerminalMode.Idle, "", mut effects)
-                }
-                let saved_ip = if !ot.info.ip.is_empty() {
-                    ot.info.ip.clone()
-                } else {
-                    match other_prev { .Some(p) => p.ip.clone(), .None => "" }
-                }
-                let saved_created = match other_prev {
-                    .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
-                    _ => format_rfc3339_ms(now_ms),
-                }
-                let kind = if !ot.info.board.is_empty() {
-                    ot.info.board.clone()
-                } else {
-                    match other_prev { .Some(p) if !p.kind.is_empty() => p.kind.clone(), _ => "terminal" }
-                }
-                if (try st.db.upsert_terminal(lark_db.Terminal {
-                    id: other_tid.clone(),
-                    kind,
-                    station_id: .Some(new_sid.clone()),
-                    ip: saved_ip,
-                    port: 0i64,
-                    last_seen: now_ms,
-                    created_at: saved_created,
-                })) is .Err(_) { () }
-                let env = build_ui_env(st, now_ms)
-                emit_render_home(mut st.db, mut ot, status_of(ot), .None, env, mut effects)
-                st.terminals.insert(other_tid.clone(), move ot)
-            }
+            let _ = rebind_online_terminal_locked(mut st, other_tid, new_sid, other_prev, now_ms, mut effects)
         }
-
         effects.push(UiEffect.Notify)
     }
     apply_ui_effects(r, effects)
@@ -1416,57 +924,32 @@ pub fn Router.attach_terminal(
 pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.sys.Fs } {
     cancel_turn_for(r.turn_cancels, terminal_id)
     let existed = Shared.with_mutex(r.state) { mut st =>
-        let was_online = if st.terminals.remove(terminal_id) is .Some(prev) {
-            abort_terminal(mut prev)
-            true
-        } else {
-            false
-        }
+        let was_online = if st.terminals.remove(terminal_id) is .Some(prev) { abort_terminal(mut prev); true } else { false }
         let was_in_db = ((try st.db.get_terminal(terminal_id)).ok() ?? .None).is_some()
-        if was_in_db || was_online {
-            if (try st.db.delete_terminal(terminal_id)) is .Err(_) { () }
-        }
+        if was_in_db || was_online { if (try st.db.delete_terminal(terminal_id)) is .Err(_) { () } }
         was_online || was_in_db
     }
-    let disconnected = Shared.with_mutex(r.edge) { mut edge_opt =>
-        match edge_opt {
-            .Some(e) => e.disconnect_terminal(terminal_id),
-            .None => false,
-        }
-    }
-    if existed || disconnected {
-        let _ = r.notifier.notify()
-    }
+    let disconnected = Shared.with_mutex(r.edge) { mut opt => match opt { .Some(e) => e.disconnect_terminal(terminal_id), .None => false } }
+    if existed || disconnected { let _ = r.notifier.notify() }
     existed || disconnected
 }
 
 /// Sets terminal speaker volume (`0..=100`), persists in `db`, pushes `MSG_VOLUME`, and notifies.
 pub fn Router.set_volume(r: Router, terminal_id: str, level: i64) needs { std.sys.Fs } {
-    let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
-    Shared.with_mutex(r.state) { mut st =>
-        if (try st.db.set_terminal_volume(terminal_id, clamped)) is .Err(_) { () }
-    }
-    Shared.with_mutex(r.edge) { mut edge_opt =>
-        if edge_opt is .Some(e) {
-            if (try e.volume(terminal_id, clamped.to_u8())) is .Err(_) { () }
-        }
-    }
+    let clamped = clamp_i64(level, 0i64, 100i64)
+    Shared.with_mutex(r.state) { mut st => if (try st.db.set_terminal_volume(terminal_id, clamped)) is .Err(_) { () } }
+    Shared.with_mutex(r.edge) { mut opt => if opt is .Some(e) { if (try e.volume(terminal_id, clamped.to_u8())) is .Err(_) { () } } }
     let _ = r.notifier.notify()
 }
 
 /// Updates the shared household default TTS voice (validating against `phonon.voice_by_id`)
 /// and clears any legacy per-station overrides so the whole household speaks consistently.
 pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
-    if phonon.voice_by_id(voice_id).is_none() {
-        fail CoreError.BadRequest { msg: "Unknown voice" }
-    }
+    if phonon.voice_by_id(voice_id).is_none() { fail CoreError.BadRequest { msg: "Unknown voice" } }
     Shared.with_mutex(r.state) { mut st =>
         if (try st.db.patch_household_settings(lark_db.HouseholdPatch { voice: .Some(voice_id.clone()) })) is .Err(_) { () }
-        let stations = (try st.db.list_stations()).ok() ?? []
-        for s in stations {
-            if !s.voice.trim().is_empty() {
-                if (try st.db.patch_station(s.id, lark_db.StationPatch { voice: .Some("") })) is .Err(_) { () }
-            }
+        for s in (try st.db.list_stations()).ok() ?? [] {
+            if !s.voice.trim().is_empty() { if (try st.db.patch_station(s.id, lark_db.StationPatch { voice: .Some("") })) is .Err(_) { () } }
         }
     }
     let _ = r.notifier.notify()
@@ -1475,35 +958,22 @@ pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, 
 /// Updates a station's optional TTS voice override (`""` clears override to use household voice).
 pub fn Router.set_station_voice(r: Router, station_id: str, voice_id: str) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let clean = voice_id.trim()
-    if !clean.is_empty() && phonon.voice_by_id(clean).is_none() {
-        fail CoreError.BadRequest { msg: "Unknown voice" }
-    }
-    Shared.with_mutex(r.state) { mut st =>
-        if (try st.db.patch_station(station_id, lark_db.StationPatch { voice: .Some(clean) })) is .Err(_) { () }
-    }
+    if !clean.is_empty() && phonon.voice_by_id(clean).is_none() { fail CoreError.BadRequest { msg: "Unknown voice" } }
+    Shared.with_mutex(r.state) { mut st => if (try st.db.patch_station(station_id, lark_db.StationPatch { voice: .Some(clean) })) is .Err(_) { () } }
     let _ = r.notifier.notify()
 }
 
 /// Refreshes attached screens for `station_id` (or all stations if empty).
-pub fn Router.refresh_station(
-    r: Router,
-    station_id: str,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.refresh_station(r: Router, station_id: str, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let sid = std.text.lower(station_id.trim())
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         let env = build_ui_env(st, now_ms)
-        let tids: Vec<str> = []
-        st.terminals.for_each { tid, t =>
-            if sid.is_empty() || std.text.lower(t.station_id) == sid {
-                tids.push(tid.clone())
-            }
-        }
-        for tid in tids {
+        for tid in terminal_ids_locked(st) {
             if st.terminals.remove(tid) is .Some(t) {
-                if !(t.mode is .Drawer { .. }) && !(t.mode is .Custom { .. }) && !(t.mode is .TimerAlert { .. }) {
+                if (sid.is_empty() || std.text.lower(t.station_id) == sid)
+                    && !(t.mode is .Drawer { .. }) && !(t.mode is .Custom { .. }) && !(t.mode is .TimerAlert { .. }) {
                     emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
                 }
                 st.terminals.insert(tid.clone(), move t)
@@ -1517,7 +987,5 @@ pub fn Router.refresh_station(
 /// Runs a SQLite WAL checkpoint on the router's database (`truncate = false` uses non-blocking
 /// `PASSIVE` for background ticks; `truncate = true` flushes and shrinks `-wal` on clean shutdown).
 pub fn Router.checkpoint_db(r: Router, truncate: bool = false) -> bool needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        (try st.db.checkpoint(truncate)).is_ok()
-    }
+    Shared.with_mutex(r.state) { mut st => (try st.db.checkpoint(truncate)).is_ok() }
 }
