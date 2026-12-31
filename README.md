@@ -17,10 +17,11 @@ media and streams podcasts & audiobooks, and talks to round 360 × 360
   with optional Vulkan 1.3 GPU acceleration (`lark_vk` + `bnaga`).
 - **One native Blood binary.** `ldd larkd` links only `libc` and `libm`
   (optional runtime `dlopen("libvulkan.so.1")` in `lark_vk`) and runs the TCP
-  terminal server, shared `lark_ui` state engine, 12-table SQLite WAL v2 store,
-  direct TLS LLM streaming, `bloodstream` casting & HLS proxy, pure-Blood
-  podcast/audiobook listening, Open-Meteo weather, timers, calendar, routines,
-  Delta Chat bot, and `/remote` web UI in one process.
+  terminal server, shared `lark_ui` state engine, 18-table SQLite WAL v2 store,
+  direct TLS LLM streaming, unified playback queue & cross-device handoff,
+  `bloodstream` casting & `bs_proxy` HLS proxy, pure-Blood podcast/audiobook
+  listening & local audiobook library, Open-Meteo weather, timers, calendar,
+  routines, Delta Chat bot, and `/remote` web UI in one process.
 - **Instrument-first room faces.** ESP-VoCat v1.2 renders the Braun/TE face
   locally at 60 FPS (`lark_ui` compiled to Xtensa LX7 Blood) from ~250 B
   `UI_STATE` updates — instant touch highlights, 100 Hz audio VU bars, full-face
@@ -124,7 +125,7 @@ link.
 ./blood/bin/lark hooks install
 ```
 
-Runs `bandage`, the full **14-crate** Blood check/lint/test/build suite (zero lint advice),
+Runs `bandage`, the full **15-crate** Blood check/lint/test/build suite (zero lint advice),
 firmware tests + C ABI smoke, repo hygiene & doc-sync, SVG diagram validation,
 in-repo Bloody docs validation (`bloody check --strict` when installed), and
 `arbitre` workflow lint when installed. See
@@ -228,10 +229,10 @@ bloody check --strict # validate links, images, components, and config
 bloody build          # write static site + search + llms.txt to docs/out/
 ```
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 14-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
-- [ROADMAP.md](ROADMAP.md) — prioritized Blood-alignment roadmap (Phases 1–4).
-- [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — Blood `0.0.28` package map, FFI fences, lint discipline, and verification patterns.
-- [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — `bloodstream` casting, HLS remuxing, pure-Blood listening, and history retention.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 15-crate workspace (0 `unsafe`), capability fences, voice pipeline, unified media/listening, 20-message wire v2, 18-table data model, and invariants.
+- [ROADMAP.md](ROADMAP.md) — active Blood-native hardening roadmap (Phases B1–B6) and completed milestones (Phases 1–5, M0–M4, R0–R5).
+- [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — measured Blood `0.0.28` alignment scorecard, package map, FFI fences, lint discipline, and next-frontier targets.
+- [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — unified playback/queue/handoff, `bloodstream`/`bs_proxy` HLS remuxing, local audiobook library, and deploy auto-resume.
 - [docs/content/reference/operations.md](docs/content/reference/operations.md) — onboarding, push OTA, `pkg/metrics`, debug audio ring, and triage.
 - [docs/content/reference/endpointing.md](docs/content/reference/endpointing.md) — VAD, Smart Turn policy, and tap-to-talk flow.
 - [docs/content/reference/protocol.md](docs/content/reference/protocol.md) — terminal wire protocol v2 specification (20 messages).

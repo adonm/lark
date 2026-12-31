@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 606" width="920" height="606" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
-  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded with ffmpeg and transcribed locally with pure-Blood Parakeet STT, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
+  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with Parakeet STT, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -147,6 +147,6 @@
   <text x="802" y="481" text-anchor="middle" class="body">Stations</text>
   <text x="802" y="497" text-anchor="middle" class="tiny">live controls</text>
 
-  <text x="50" y="536" class="small">Four tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan class="b">Stations</tspan> (intercom, volume, timers), <tspan class="b">Notes</tspan>, <tspan class="b">Log</tspan>, and <tspan class="b">System</tspan> (voice, weather, pairing QR, models).</text>
+  <text x="50" y="536" class="small">Five tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan class="b">Home</tspan>, <tspan class="b">Listen</tspan> (podcasts/audiobooks), <tspan class="b">Watch</tspan> (TV cast/queue), <tspan class="b">Plan</tspan> (Cal/Notes), and <tspan class="b">System</tspan>.</text>
   <text x="50" y="556" class="small">Each <tspan class="mono">/remote</tspan> rotates the token; <tspan class="mono">/remote off</tspan> or revoke stops the tunnel and invalidates every token.</text>
 </svg>

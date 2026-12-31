@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 578" width="920" height="578" role="img" aria-labelledby="wire-title wire-desc">
   <title id="wire-title">Terminal wire protocol v2</title>
-  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope (magic 0x4C, type, seq, length) carries all 23 message types: 10 terminal-to-host and 13 host-to-terminal including compact binary UI_STATE (0x90) for on-device lark_ui rendering, LZ4 RGB565 FRAME, TICKER, VU, and FIFO 20 ms PCM audio. Fresh HELLO atomically replaces any prior connection; WELCOME clears OTA rollback.</desc>
+  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope (magic 0x4C, type, seq, length) carries all 20 message types: 10 terminal-to-host and 10 host-to-terminal including compact binary UI_STATE (0x90) for on-device lark_ui rendering and FIFO 20 ms PCM audio. Fresh HELLO atomically replaces any prior connection; WELCOME clears OTA rollback.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -56,7 +56,7 @@
 
   <rect x="0" y="0" width="920" height="578" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
   <text x="32" y="34" class="eyebrow mono">WIRE PROTOCOL V2</text>
-  <text x="32" y="56" class="title">One TCP socket on :8766 carries all 23 message types</text>
+  <text x="32" y="56" class="title">One TCP socket on :8766 carries all 20 message types</text>
   <text x="888" y="54" text-anchor="end" class="small mono">zero UDP · zero RESUME · max 320 KiB</text>
 
   <!-- 8-BYTE ENVELOPE BIT LAYOUT -->
@@ -79,7 +79,7 @@
 
   <rect x="616" y="96" width="272" height="42" class="env" stroke-dasharray="4 3"/>
   <text x="752" y="114" text-anchor="middle" class="body mono">payload (0..327,680 B)</text>
-  <text x="752" y="130" text-anchor="middle" class="tiny mono">UI_STATE · PCM · LZ4 FRAME · ctrl</text>
+  <text x="752" y="130" text-anchor="middle" class="tiny mono">UI_STATE · 20 ms PCM · ctrl</text>
 
   <!-- UPLINK / DOWNLINK BOXES WITH ALIGNED 2-COLUMN OPCODE GRIDS -->
   <rect x="32" y="158" width="360" height="236" class="box device"/>
@@ -99,23 +99,20 @@
   <text x="50" y="370" class="small">a 32-slot PSRAM SPSC ring, terminated by REC_END.</text>
 
   <rect x="528" y="158" width="360" height="236" class="box speech"/>
-  <text x="546" y="184" class="label">Host → Terminal (13 messages)</text>
+  <text x="546" y="184" class="label">Host → Terminal (10 messages)</text>
   <text x="546" y="208" class="op mono">0x81 WELCOME</text>
   <text x="716" y="208" class="op mono">0x82 REJECT</text>
   <text x="546" y="226" class="op-accent mono">0x90 UI_STATE</text>
-  <text x="716" y="226" class="op mono">0x83 FRAME (LZ4)</text>
-  <text x="546" y="244" class="op mono">0x8E TICKER</text>
-  <text x="716" y="244" class="op mono">0x8F VU</text>
-  <text x="546" y="262" class="op mono">0x86 REC_CTRL</text>
-  <text x="716" y="262" class="op mono">0x87 TTS_CTRL</text>
-  <text x="546" y="280" class="op mono">0x88 TTS_PCM</text>
-  <text x="716" y="280" class="op mono">0x8A CHIME</text>
-  <text x="546" y="298" class="op mono">0x8B POWER</text>
-  <text x="716" y="298" class="op mono">0x8C VOLUME</text>
-  <text x="546" y="316" class="op mono">0x8D LED</text>
+  <text x="716" y="226" class="op mono">0x86 REC_CTRL</text>
+  <text x="546" y="244" class="op mono">0x87 TTS_CTRL</text>
+  <text x="716" y="244" class="op mono">0x88 TTS_PCM</text>
+  <text x="546" y="262" class="op mono">0x8A CHIME</text>
+  <text x="716" y="262" class="op mono">0x8B POWER</text>
+  <text x="546" y="280" class="op mono">0x8C VOLUME</text>
+  <text x="716" y="280" class="op mono">0x8D LED</text>
   <line x1="546" y1="332" x2="870" y2="332" stroke="var(--speech-line)" stroke-opacity="0.35"/>
   <text x="546" y="352" class="small">Priority scheduler: PING/PONG &gt; control &gt; TTS PCM</text>
-  <text x="546" y="370" class="small">interleaved with latest coalesced UI_STATE / FRAME.</text>
+  <text x="546" y="370" class="small">interleaved with latest coalesced UI_STATE (~250 B).</text>
 
   <path d="M398 236 L522 236" class="arrow" marker-end="url(#a)"/>
   <text x="460" y="227" text-anchor="middle" class="tiny mono">uplink</text>

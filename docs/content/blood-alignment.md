@@ -1,62 +1,86 @@
 ---
 title: Blood Alignment
-description: How Lark aligns with Blood 0.0.28 capabilities, first-party packages, Bandage fences, linear types, contracts, and verification.
-keywords: [blood, capabilities, bandage, lint, budget, verify, pkg, abi, otel, semver, ffi]
+description: Measured Blood 0.0.28 alignment scorecard, capability fences, first-party packages, Bandage rules, linear types, contracts, and next-frontier adoption plan.
+keywords: [blood, capabilities, bandage, lint, budget, verify, pkg, abi, otel, semver, ffi, arena, sim]
 ---
 
-Lark is a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete patterns enforced across the 14-crate workspace and `firmware/blood_fw/`, plus the next alignment frontiers.
+Lark is built as a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete invariants enforced today across the **15-crate** host workspace (~89.1k LOC) and `firmware/blood_fw/` (5.4k LOC), alongside the measured gaps driving Phases **B1–B6** on the [Roadmap](./roadmap.md).
 
-## 1. Capability least-privilege & FFI containment
+## 1. Measured Blood alignment scorecard
+
+| Dimension | Current state (verified) | Next target (Phases B1–B6) |
+| --- | --- | --- |
+| Workspace & firmware crates | **15** host crates (~89.1k LOC) + `firmware/blood_fw/` (5.4k LOC) | Extract zero-cap pure RSS/ICS parsers from `lark_core`; split `lark_wasm/src/state.blood` (3.3k LOC) |
+| `unsafe` / `extern "C"` in host crates | **0** `unsafe` blocks, **0** `extern "C"` declarations | Maintain `0`; narrow `std.os.Libc` in `lark_daemon` to `lark_vk` + `pkg/watch` wrappers |
+| `blood lint` (`"allow": []`, `"lexicon": true`) | **0** findings across all 15 crates + `firmware/blood_fw/` | Maintain `0` on every commit |
+| Bandage static analysis | **0** errors; **145** warnings (34 `unused-export`, 111 `code-duplication` at 2.7%), **167** functions > 25 complexity | **0** `unused-export` (promote to `error`), duplication `< 1.5%`, decompose top hotspots (`on_commit` 491 → `< 25`) |
+| Pure / zero-cap cores (`caps: []`) | **5** crates (`lark_api`, `lark_proto`, `lark_ui`, `lark_wasm`, `firmware/blood_fw`) | Add pure parser crate; strip `.Stdio` from `lark_db`/`lark_llm`/`lark_core`/`lark_http` |
+| Linear resource ownership (`linear struct`) | **21** linear types (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`, etc.) | Extend to `pkg/pool` checkout tickets and structured task join handles |
+| Design-by-contract (`requires` / `ensures`) | **22** `requires`, **7** `ensures` (`lark_dsp`, `lark_onnx`, `blood_fw`) | Cover `lark_proto` framing, `lark_db` pruning bounds, `lark_ui` clipping, `lark_media` ranges |
+| Allocation guards (`@budget`) | **24** `@budget(max_heap_allocs: 0)` checks across 7 crates | Add `max_buffer_copies: 0` and cover `lark_dsp` resampler, `lark_ui` ticks, `lark_wasm` draw |
+| Formal & property verification (`pkg/verify`) | **72** `verify.` call sites (PBT + BFS FSM proofs) across 4 crates | Add `std.sim` deterministic concurrency tests (**0** → multi-terminal barge-in & deploy-resume) |
+| Typed dense arenas (`std.arena.Arena`) | **0** uses | Adopt `@derive(std.arena.Ordinal)` + `Arena<Id, T>` for terminal registry, sessions, hit-boxes |
+| Structured concurrency (`std.tasks.scope`) | **4** call sites (out of 254 `std.tasks` references) | Migrate daemon/edge loops & fan-outs to structured `Scope` trees |
+| Test cohorts & fake effect layers | **163** `provide {}` (`MemFs`: 36, `Client.Stub`: 23, `Env.Test`: 10, `Stdio.Capture`: 8, `Clock.Test`: 7); **0** `@tag("slow")` | Tag heavy/ONNX tests with `@tag("slow")` for fast `BLOOD_TEST_VM=1` inner loops; expand `Clock.Test` into `lark_core`/`lark_edge`/`lark_http` |
+| Embedded Xtensa LX7 (`blood-esp`) | `adonm/blood@61ec1b760` (32-bit word-range lowering): `liblark_fw.a` `.text` `654,314 B` (−5.02%), `lark.bin` `1,497,536 B` (64% free) | Automated ESP32-S3 QEMU `-icount shift=0` cycle benchmarks + full `pkg/abi` struct coverage |
+
+## 2. Capability least-privilege & FFI containment
 
 Every Blood crate declares its exact capabilities in `package.blood`, and transitive capabilities from git/first-party packages must be granted explicitly in `blood/workspace.blood`.
 
-- **Pure / zero-cap cores (`caps: []`):** `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
-- **15 capability-fenced crates:** The former `lark_server` monolith is decomposed into `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon`, isolating `lark_vk` FFI strictly in `lark_daemon`, `korotkoff` + `tls12` in `lark_media`, and `bs_remux` in `lark_http`, while stripping `.Process`/`.Stdio` from `lark_edge`.
-- **Isolated FFI:** only two workspace crates opt into native FFI:
-  - `lark_vk` dynamically loads `libvulkan.so.1` via `dlopen`/`dlsym` and compiles WGSL shaders in pure Blood via `bnaga`, with silent CPU fallback.
-  - `lark_cli` isolates `pkg/tui` / `pkg/terminal` termios FFI completely away from `larkd` (`bandage.toml` forbids `lark_cli` from importing any server crate).
+- **Pure / zero-cap cores (`caps: []`):** `lark_api`, `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
+- **15 capability-fenced crates:** `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon` each carry strict `blood/bandage.toml` boundary rules:
+  - `lark_api` and `lark_ui` enforce `allow = ["std"]`.
+  - `lark_vk` (Vulkan 1.3 via `dlopen("libvulkan.so.1")` + `bnaga`) and `pkg/watch` (`inotify`/`epoll`, zero C files) are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`.
+  - `lark_media` is the sole crate allowed to import `korotkoff` and `tls12`, with no `.Env` and no `.Stdio`.
+  - `lark_edge` has no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `lark_vk`.
+  - `lark_llm` can only touch `lark_db` and external HTTPS.
+- **Zero-FFI native binary:** `ldd blood/bin/larkd` links strictly `libc` and `libm` (no Python, no Node, no FFmpeg, no `libonnxruntime`, no OpenSSL, no `libsqlite3`).
 
-## 2. First-party Blood `0.0.28` package alignment
+## 3. First-party Blood packages & ecosystem adoption
 
-| Area | Current implementation | Status |
+| Concern | Blood implementation | Status |
 | --- | --- | --- |
-| Storage | `pkg/bsqlite` WAL v2 (`lark_db`) | Adopted |
-| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + compiled `RouterBuilder` + `http.openapi` + `Client.Reactor`, `pkg/ratelimit` | Adopted |
+| Storage | `pkg/bsqlite` WAL v2 (`lark_db`, 18 tables) | Adopted |
+| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + compiled `RouterBuilder` + `http.openapi` (119 paths / 130 ops) + `Client.Reactor`, `pkg/ratelimit` | Adopted |
 | Filesystem watching | `pkg/watch` (`inotify`/`epoll` in `lark_daemon/src/fs_watch.blood`, 0 C/libs) | Adopted |
-| Scheduling, config & cache | `pkg/schedule`, `pkg/cache`, `pkg/config`, `pkg/time` | Adopted |
+| Scheduling, config & time | `pkg/schedule`, `pkg/config`, `pkg/time` | Adopted |
 | SemVer & auto-OTA | `pkg/semver` (`Version.parse` + `cmp_precedence` in `lark_daemon`) | Adopted |
-| Compression, XML & audio | `std.compress.gzip`, `pkg/xml`, `pkg/audio`, `pkg/image` | Adopted |
+| Compression, XML, audio & image | `std.compress.gzip`, `pkg/xml`, `pkg/audio`, `pkg/image` (pure-Blood JPEG for `lark puck-render`) | Adopted |
 | Observability | `pkg/log`, `pkg/metrics`, linear `LarkTracer` (`pkg/otel` + `otel.http`) | Adopted |
-| Verification | `pkg/verify` PBT + BFS FSM proofs, `@budget(max_heap_allocs: 0)`, `ensures` contracts | Adopted (expanding) |
+| Verification | `pkg/verify` PBT + BFS FSM proofs, `@budget(max_heap_allocs: 0)`, `requires`/`ensures` | Adopted (expanding in B3–B4) |
 | Docs & API reference | [Bloody](https://bloodydocs.com/) (`docs/bloody.json`) with integrated OpenAPI 3.1 pages | Adopted |
-| Puck JPEG encode | `pkg/image` pure-Blood JPEG encoder in `lark_cli/src/puck_render.blood` | Adopted (zero `ffmpeg`) |
 | Repo hygiene & diff scope | `pkg/git` in `lark_cli` (`repo_check.blood`, `check_ops.blood`) | Adopted (zero `git` CLI) |
-| Firmware C11 ABI headers | `pkg/abi` (`@derive(abi.C)` + `lark abi-gen`) | Adopted |
+| Firmware C11 ABI headers | `pkg/abi` (`@derive(abi.C)` + `lark abi-gen`) | Adopted (expanding in B6) |
+| LAN media proxy & casting | `bloodstream/pkg/bs_proxy` + `bloodstream` (`lark_http` ~310-LOC adapter) | Adopted |
+| Resource pooling | `pkg/pool` (`Pool` / `KeyedPool`, zero-cap linear checkout tickets) | Planned (Phase B3) |
+| Dense typed IDs | `std.arena.Arena<Id, T>` + `@derive(std.arena.Ordinal)` | Planned (Phase B3) |
+| Deterministic simulation | `std.sim` + `std.Tape` deterministic concurrency schedules | Planned (Phase B4) |
 | TLS | `pkg/tls` (1.3) + `tls12` (`lark_media`); track `pkg/tls.awslc` for internet-facing prod | Trusted LAN / Tracking `tls.awslc` |
 
 :::warning[Pre-alpha crypto & TLS notice]
-Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementations. Lark stays inside a trusted LAN boundary (`LARK_TOKEN`) with OpenTunnel handling external HTTPS termination for `/remote`. For direct internet-facing deployments, track `pkg/tls.awslc`.
+Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementations. Lark stays inside a trusted LAN boundary (`LARK_TOKEN`) with OpenTunnel handling external HTTPS termination for `/remote`. For direct internet-facing deployments, track `pkg/tls.awslc` (Phase B5).
 :::
 
-## 3. Linear types, contracts & lint discipline
+## 4. Linear types, contracts & lint discipline
 
-- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 14 workspace crates and `firmware/blood_fw/`.
-- **Bandage architectural enforcement:** `blood/bandage.toml` enforces dead-code, package cycles, `test-only-definition`, duplication (threshold `4.0%`), and crate dependency fences as errors.
-- **Linear resource ownership:** Long-lived handles (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`) are declared `linear struct` so forgotten `release` / `close` calls fail at compile time.
-- **Design-by-contract (`ensures`):** Low-level DSP (`lark_dsp.pcm16_to_f32`) and firmware OTA boundary routines (`ota_check_range_impl`, `lark_fw_ota_next_chunk_len`) carry checked `ensures` postconditions.
+- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 15 workspace crates and `firmware/blood_fw/`.
+- **Bandage architectural enforcement:** `blood/bandage.toml` enforces dead-code, package cycles, `test-only-definition`, duplication (current threshold `4.0%`, target `1.5%` in Phase B1), and crate dependency fences as errors.
+- **Linear resource ownership:** 21 long-lived handles (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`, etc.) are declared `linear struct` so forgotten `release` / `close` calls fail at compile time.
+- **Design-by-contract (`requires` / `ensures`):** Low-level DSP (`lark_dsp.pcm16_to_f32`), ONNX helpers, and firmware OTA/audio boundary routines (`ota_check_range_impl`, `lark_fw_ota_next_chunk_len`, `lark_fw_debug_mic_copy_len`) carry checked `ensures` postconditions.
 
-## 4. Deterministic effect testing & zero-alloc budgets
+## 5. Deterministic testing, profiling & zero-alloc budgets
 
-- **Fake effect layers over live I/O:** tests inject `provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(...), ... }` and `std.r#test.TempDir` over real sockets or disk paths.
-- **Hot-path allocation guards:** real-time audio, wire framing (`lark_proto`), `lark_ui` state encoding, MP3/M4A header parsing (`lark_media`), ONNX pre-processing (`lark_onnx`), and Xtensa firmware OTA/ticker paths (`firmware/blood_fw`) carry `@budget(max_heap_allocs: 0)` checks.
-- **Model checking:** `pkg/verify` BFS state-space exploration verifies capture/playback/barge-in, board UI FSM, optimistic DB versioning, media proxy cache/HLS eviction, audiobook multi-file queues, and OAuth refresh monotonicity.
+- **Fake effect layers over live I/O:** Tests inject `provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture, http.Client.Stub(...), ... }` and `std.r#test.TempDir` over real sockets or disk paths. Phase B4 expands `Clock.Test` into `lark_core`, `lark_edge`, and `lark_http` and introduces `@tag("slow")` cohorts so fast pure suites run under `BLOOD_TEST_VM=1`.
+- **Hot-path allocation guards:** Real-time audio, wire framing (`lark_proto`), `lark_ui` state encoding, MP3/M4A header parsing (`lark_media`), ONNX pre-processing (`lark_onnx`), and Xtensa firmware OTA/display/audio paths (`firmware/blood_fw`) carry 24 `@budget(max_heap_allocs: 0)` checks.
+- **Model checking & profiling:** `pkg/verify` BFS state-space exploration verifies capture/playback/barge-in, board UI FSM, optimistic DB versioning, audiobook multi-file queues, and OAuth refresh monotonicity. Phase B4 adds `blood profile --alloc --heap-live --static --save` baselines and `std.sim` deterministic concurrency tests.
 
-## 5. `blood-web` vs. JavaScript boundary
+## 6. `blood-web` vs. JavaScript boundary
 
-Lark's `/remote` UI renders on the server via `pkg/web` (`View`/`Document`/`IslandHost`) and hydrates in place from `lark_wasm` (`vocat.wasm`) through two tiny runtime bridges (`blood-dom.js` and `blood-canvas2d.js`), with Listen UI state and dispatch living in `lark_wasm` and `assets/remote/remote-hook.js` scoped to browser hardware APIs (WebAudio mic/playback, SSE, and `<audio>` hooks).
+Lark's `/remote` UI renders on the server via `pkg/web` (`View`/`Document`/`IslandHost`) and hydrates in place from `lark_wasm` (`vocat.wasm`) through two tiny runtime bridges (`blood-dom.js` and `blood-canvas2d.js`) over JSON API + SSE (parallel PRG form routes were retired in Phase R3). `assets/remote/remote-hook.js` is currently **920 LOC** after Phases M2–M3 added `<dialog>` audio player, MediaSession, sleep timer, and chunked upload hooks; **Phase B5** moves the pure state/timer/queue logic back into `lark_wasm` to return `remote-hook.js` under 400 LOC of pure browser hardware I/O.
 
-## 6. Event-driven watching & generated API contract (Completed)
+## 7. Event-driven watching, generated OpenAPI & Xtensa `blood-esp`
 
-- **`pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` (confined to `lark_daemon` via `blood/bandage.toml`) watches credential, `/remote` asset, and firmware build directories with zero external libraries—eliminating steady-state `stat()` polling in `AuthStore` and `RemoteAssetCache` and waking background auto-OTA instantaneously.
-- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` registers every `:8765` route explicitly in `http.RouterBuilder` (zero catch-all `/*rest`) and emits `GET /openapi.json`, `larkd --print-openapi`, and `docs/public/openapi.json` from the same canonical table (sync-verified in `http_tests.blood`).
-- **Deterministic CLI/daemon test layers & parser hygiene:** CLI and daemon tests inject `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub`, and `lark_cli/src/main.blood` has zero functions above Bandage's cognitive complexity limit.
+- **`pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` watches credential, `/remote` asset, local audiobook library, and firmware build directories with zero external libraries — eliminating steady-state `stat()` polling and waking auto-OTA and audiobook indexing immediately.
+- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` registers every `:8765` route explicitly in `http.RouterBuilder` (zero catch-all `/*rest`) and emits `GET /openapi.json`, `larkd --print-openapi`, and `docs/public/openapi.json` (119 paths / 130 ops, sync-verified in `http_tests.blood`).
+- **Native Xtensa LX7 (`adonm/blood@61ec1b760`):** `firmware/blood_fw/` + shared `lark_ui` compile via `blood-esp` with 32-bit word-range slot lowering and loop-guard hoisting (`liblark_fw.a` `.text` −5.02% → `654,314 B`, `lark.bin` `1,497,536 B`, 64% free, `0` `.rodata.*.literal`, `0` `.tdata`/`.tbss`, weak hidden `__multi3`).

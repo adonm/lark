@@ -1,13 +1,13 @@
 ---
 title: Wire Protocol v2
-description: Shared 23-message binary TCP wire contract between lark_proto (Blood host) and ESP32-S3 firmware.
+description: Shared 20-message binary TCP wire contract between lark_proto (Blood host) and ESP32-S3 firmware.
 tags: [reference]
 keywords: [protocol, tcp, 8766, wire, envelope, ui_state, vocat]
 ---
 
 Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blood host) and `firmware/main/proto.h` (ESP32-S3 firmware), verified with Blood `pkg/abi` (`lark abi-gen` C11 `_Static_assert` layout headers), `lark_proto` unit/property tests, and firmware C ABI smoke checks.
 
-All traffic flows over one TCP connection on port `:8766` (default). The protocol defines **23** message types (10 terminal → host, 13 host → terminal).
+All traffic flows over one TCP connection on port `:8766` (default). The protocol defines **20** message types (10 terminal → host, 10 host → terminal). Legacy pixel/strip frame opcodes (`0x83`, `0x8E`, `0x8F`) were retired in Phase R1 now that all terminals render locally via `UI_STATE` (`0x90`).
 
 ![Terminal wire protocol v2](/lark/diagrams/wire.svg)
 

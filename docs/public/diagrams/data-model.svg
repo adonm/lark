@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 676" width="920" height="676" role="img" aria-labelledby="data-title data-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 778" width="920" height="778" role="img" aria-labelledby="data-title data-desc">
   <title id="data-title">Lark SQLite WAL v2 data model</title>
-  <desc id="data-desc">Stations anchor hardware terminals in the 12-table household SQLite WAL v2 database (pkg/bsqlite at ~/.local/share/lark/lark.db): stations, terminals, terminal_prefs, sessions, messages, timers, memory, meta, calendar_events, routines, playback_checkpoints (2,000-row finished-first cap), and listening_progress (2,000-row finished-first cap).</desc>
+  <desc id="data-desc">Stations anchor hardware terminals in the 18-table household SQLite WAL v2 database (pkg/bsqlite at ~/.local/share/lark/lark.db): stations, terminals, terminal_prefs, sessions, messages, timers, memory, meta, calendar_events, routines, playback_checkpoints (2,000-row finished-first cap), listening_progress (2,000-row finished-first cap), playback_queue, local_audiobooks, local_audiobook_tracks, local_audiobook_chapters, listening_bookmarks, and podcast_subscriptions.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -61,8 +61,8 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="920" height="676" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
-  <text x="32" y="34" class="eyebrow mono">PERSISTENCE · PKG/BSQLITE WAL V2 · 12 TABLES</text>
+  <rect x="0" y="0" width="920" height="778" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <text x="32" y="34" class="eyebrow mono">PERSISTENCE · PKG/BSQLITE WAL V2 · 18 TABLES</text>
   <text x="32" y="56" class="title">Lark household data model</text>
   <text x="888" y="54" text-anchor="end" class="small mono">~/.local/share/lark/lark.db (0700 / 0600)</text>
 
@@ -162,5 +162,24 @@
   <text x="708" y="585" class="field mono">podcast/book · file_index</text>
   <text x="708" y="601" class="field mono">position · finished · ts</text>
 
-  <text x="32" y="652" class="small">Periodic &amp; shutdown WAL checkpointing runs in <tspan class="mono">larkd</tspan>. History tables prune finished rows oldest-first before in-progress bookmarks (UI shows newest 50; LLM 25).</text>
+  <!-- FIFTH ROW: UP NEXT QUEUE &amp; LOCAL AUDIOBOOK LIBRARY / PODCASTS -->
+  <rect x="32" y="640" width="276" height="88" class="box media"/>
+  <text x="48" y="662" class="label mono">playback_queue</text>
+  <text x="48" y="681" class="pk mono">id PK · position</text>
+  <text x="48" y="697" class="field mono">kind · media_key · title · target_hint</text>
+  <text x="48" y="713" class="tiny">shared Up Next across Browser / VoCat / TV</text>
+
+  <rect x="324" y="640" width="276" height="88" class="box media"/>
+  <text x="340" y="662" class="label mono">local_audiobooks (+2)</text>
+  <text x="340" y="681" class="pk mono">id PK → tracks · chapters FK</text>
+  <text x="340" y="697" class="field mono">local_audiobook_tracks · _chapters</text>
+  <text x="340" y="713" class="tiny">pure-Blood upload &amp; pkg/watch auto-index</text>
+
+  <rect x="616" y="640" width="272" height="88" class="box media"/>
+  <text x="632" y="662" class="label mono">bookmarks &amp; podcasts</text>
+  <text x="632" y="681" class="pk mono">listening_bookmarks (id PK)</text>
+  <text x="632" y="697" class="field mono">podcast_subscriptions (feed_url PK)</text>
+  <text x="632" y="713" class="tiny">timestamped notes &amp; RSS subscriptions</text>
+
+  <text x="32" y="756" class="small">Periodic &amp; shutdown WAL checkpointing runs in <tspan class="mono">larkd</tspan>. History tables prune finished rows oldest-first before in-progress bookmarks (UI shows newest 50; LLM 25).</text>
 </svg>

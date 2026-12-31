@@ -1,97 +1,77 @@
 ---
 title: Roadmap
-description: Completed Blood-native engineering roadmap across 15-crate decomposition, pure-Blood runtime, first-party platform alignment, and KALLSUP Rev K hardware.
+description: Active Blood-native hardening roadmap (Phases B1–B6) and completed milestones across the 15-crate workspace, unified media engine, and Xtensa LX7 firmware.
+keywords: [roadmap, blood, bandage, capabilities, arena, structured-concurrency, sim, xtensa, kallsup]
 ---
 
-All five phases of Lark's Blood-native architectural alignment roadmap are **complete and shipped on Blood `0.0.28`**.
+Lark is built as a showcase real-world Blood application spanning a native Linux daemon (`larkd`), a `wasm32` `blood-web` UI (`/remote`), an operator CLI/TUI (`lark`), and native Xtensa LX7 ESP32-S3 firmware (`firmware/blood_fw/` + shared `lark_ui`).
 
-## Phase 1 — Blood workspace decomposition & zero-advice hygiene ✅
-
-- **15 capability-fenced crates:** Decomposed the former 53k LOC `lark_server` monolith into `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon`, confining `lark_vk` (`allow_ffi: true`) strictly to `lark_daemon`, `korotkoff` + `tls12` to `lark_media`, and `bs_remux` to `lark_http`, all statically enforced in `blood/bandage.toml`.
-- **Zero `blood lint` findings:** Cleared all 107 lint advice items (`needless_clone`, `unused_needs`, `bool_param_flag`, `swappable_str_params`, `unmarked_copy`) with `"allow": []` in `blood/blood-lint.json`.
-- **Zero-alloc `@budget` & `pkg/verify` proofs:** Added `@budget(max_heap_allocs: 0)` tests for `lark_ui` (`encode_ui_state_into` + zero-alloc `put_str16`), `lark_proto` (`REC_PCM` / `TTS_PCM` chunk framing), and `lark_media` (MP3 frame & M4A box headers), plus exhaustive BFS `verify.Model` proofs for media proxy cache/HLS eviction, multi-file audiobook queue transitions, and `AuthStore` OAuth refresh monotonicity.
-
-## Phase 2 — Pure-Blood `/remote` frontend & zero-shell-out runtime ✅
-
-- **Pure-Blood Listen UI in `lark_wasm`:** Migrated podcast/audiobook search, collision alerts, overlay dialog, queue controls, and history actions into `lark_wasm` (`listen.blood` + `draw_listen.blood`), shrinking `assets/remote/remote-hook.js` from 951 LOC to **564 LOC** (minimal hardware/WebAudio/`<audio>`/`pagehide` bridge).
-- **Zero `ffmpeg`, `gzip`, `git`, or `opencode` runtime shell-outs:**
-  - `lark_cli/src/puck_render.blood`: pure-Blood `pkg/image` JPEG encoding and `std.compress.gzip` compression.
-  - `lark_cli/src/{repo_check,check_ops,fw_ops}.blood`: pure-Blood `pkg/git` index, rev-parse, merge-base, tree-diff, and worktree status.
-  - `lark_core/src/dc_rpc.blood`: 100% pure-Blood Delta Chat voice-note decoding across WAV, M4A/M4B, Ogg Opus/Vorbis, MP3, and FLAC via `lark_dsp` and `lark_media`.
-  - `lark_cli/src/deploy_ops.blood`: native `pkg/http` RFC 8628 OAuth 2.0 device-code & `--key` API-key login persisted atomically into `~/.local/share/lark/auth-cache.json`.
-
-## Phase 3 — Blood platform alignment (ABI, observability, TLS, docs) ✅
-
-- **C11 firmware ABI headers (`pkg/abi`):** `lark abi-gen [out.h]` generates C11 wire headers from `@repr(C) @derive(abi.C)` structs with compile-time `_Static_assert` layout verification.
-- **Structured OpenTelemetry tracing (`pkg/otel` + `otel.http`):** `LarkTracer` records parent/child voice-turn span trees (`vad` → `endpoint` → `stt` → `llm.ttft` → `tts.ttfb` → `playback`) and media remux spans, with optional OTLP/HTTP export in `lark_daemon` (`OTEL_EXPORTER_OTLP_ENDPOINT` / `LARK_OTEL_ENDPOINT`).
-- **Automated Bloody Pages & OpenAPI 3.1:** `.github/workflows/docs.yml` validates (`bloody check --strict`) and deploys `docs/` to GitHub Pages alongside [openapi.json](/lark/openapi.json).
-- **TLS isolation:** `tls12` is isolated solely inside `lark_media` behind `MediaFetcher`, keeping `larkd` link-pure (`libc` + `libm`).
-
-## Phase 4 — Firmware Blood expansion, KALLSUP Rev K & household polish ✅
-
-- **Firmware Blood expansion (`firmware/blood_fw/` → 5,420 LOC):** Migrated OTA HTTP header/range/app-desc validation & upload FSM (`ota.blood`), power/battery policy, telemetry formatting, and peripheral FSMs into Xtensa LX7 Blood (`0` `bandage --fail-on warn` findings, `18/18` tests, C11 ABI smoke verified).
-- **Lark KALLSUP Rev K board target (`firmware/boards/kallsup/`):** Parameterized `firmware/CMakeLists.txt` (`LARK_BOARD=vocat|kallsup`) and added the Waveshare `ESP32-S3-Touch-LCD-1.85C` V2 BSP with TCA9554, ST77916 QSPI, CST816S, ES8311/ES7210/NS4150B, Seesaw `0x36` rotary crown (`INPUT_KIND_ROTARY_DELTA = 6`), GPIO43 mute switch, and GPIO44 12-LED `SK6812RGBW` warm halo.
-- **Household polish:** Added RFC 5545 `.ics` calendar import (`POST /remote/api/calendar/import_ics` + auto-detection in bulk paste), cross-device listening handoff (`POST /remote/api/listen/handoff`), and zero-LLM `ListenResume` local voice fast-paths.
-
-## Phase 5 — Event-driven `pkg/watch`, compiled `RouterBuilder` & deterministic tests ✅
-
-- **Event-driven `pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` (confined to `lark_daemon` via `blood/bandage.toml`, zero external libs) replaces steady-state `stat()` mtime polling in `AuthStore` and `RemoteAssetCache` and wakes background auto-OTA immediately on firmware builds.
-- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` drives both `http.RouterBuilder` (zero catch-all `/*rest`) and the live OpenAPI 3.1 schema served at `GET /openapi.json`, emitted by `larkd --print-openapi`, and published directly into Bloody's API reference pages.
-- **Deterministic test layers & CLI parser hygiene:** `lark_cli` and `lark_daemon` tests inject `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub`, and `lark_cli/src/main.blood` carries zero Bandage complexity warnings.
-
-## Media UX, Navigation & Local Audiobook Library Roadmap
-
-### Phase M0 — Critical Bug & Data-Safety Fixes (Complete)
-- **HTTP routes & API contracts:** Register missing `POST /remote/api/media/history/{resume,restart,remove}` routes, propagate `target`/`station_id` and `listen_history` in `remote_listen.blood`, and redact userinfo/query strings in `mask_endpoint_url`.
-- **State & data integrity:** Clear `listening_queues` on `media_play`/`youtube_play`, preserve YouTube Lounge credentials in `upsert_cast_target`, fail loudly on corrupt `media_config` JSON, filter `youtube` targets appropriately in `select_saved_target`, pass `season`/`episode` in Quick Play, and guard empty `work_key` collisions.
-- **Voice & VoCat hotfixes:** Stop `ListenResume` from killing its own stream with `speak_phrase`, wire VoCat `volume`/`volume_delta`/`mute`/`unmute`/`play` controls to `Router.set_volume`.
-- **Browser audio & CSS hotfixes:** Fix light-mode invisible text (`--text` → `--fg`), eliminate book-switch checkpoint clobbering, keep finished books marked finished on close, harden resume seeking (`canplay` + `seekable`), and fix direct-URL history resume via `/remote/api/listen/handoff`.
-
-### Phase M1 — Core Audio Engine, Decoders & Proxy Reliability (Complete)
-- **Pure-Blood M4B/MP3 decoder fixes (`lark_media`):** Fix `M4aDecoder.open_stream` non-faststart `moov` scanning, 256 KB chunk-boundary AAC frames, `ES_Descriptor` flag bitmask, and add pure-Blood MP4/M4B chapter parsing (`chpl` / `chap`); fix `Mp3Stream` >256 KB ID3 tag skipping and Xing/VBRI duration + seeking.
-- **VoCat streaming & handoff (`lark_core`):** Replace 200 ms single-slice pacing with burst catch-up buffer pacing; make `listen_handoff` cleanly stop playback on the prior room/TV; preserve/pause `VocatListenSession` during voice interruptions and auto-resume after non-media answers; wire `on_terminal_disconnected` and `audio_stop` cleanup.
-- **Media proxy & RSS/Atom (`lark_http`, `lark_core`):** Fix RFC 9110 `200 OK` vs `206` handling and non-Range >4 MiB streaming, add authenticated `/remote/api/listen/stream` & `/remote/api/listen/cover` proxy endpoints for browser playback + artwork, fix AB-BA mutex ordering, and upgrade RSS parsing to support Atom `<entry>`, multiple `<enclosure>` tags, ISO 8601 dates, and episode listing (`GET /remote/api/listen/episodes`).
-
-### Phase M2 — Logical Navigation Redesign & Modern Audiobook Player (`/remote`) (Complete)
-- **Logical 5-tab top-level IA:** Reorganize `/remote` around daily task frequency — **Home** (rooms, timers, routines), **Listen** (promoted to first-class tab), **Watch** (Movies/TV + YouTube), **Plan** (Calendar + Notes sub-tabs), and **System** (Media Setup, Activity Log, Daemon & Voice) — with canonical `?tab=home|listen|watch|plan|system` URLs and compact Virtual VoCat dock by default.
-- **Unified Output Selector & One-Tap Handoff:** Single device picker (`This Browser` · specific TVs · specific VoCat rooms) replacing three overlapping pickers, plus 1-tap transfer between browser, VoCat, and TV.
-- **Persistent Cross-Tab Mini-Player & Native `<dialog>` Full Player:** Sticky bottom mini-player across every tab + accessible native `<dialog>` full player sheet (`closedby="any"`, `overscroll-behavior: contain`, ≥44px mobile touch targets) with dual chapter/book scrubber, `-15s`/`+30s` skip + smart pause rewind, speed (`0.75×`–`2.5×`), sleep timer (`15m`/`30m`/`60m`/end of chapter), Chapters/Tracks drawer, Bookmarks, Podcast Episode Browser, Media Session API lockscreen controls, and keyboard shortcuts.
-
-### Phase M3 — Normalized Library DB, Local Audiobook Folder & Web Upload UI (Complete)
-- **Normalized SQLite schema (`lark_db`):** Add dedicated tables for `local_audiobooks`, `local_audiobook_tracks`, `local_audiobook_chapters`, `listening_bookmarks`, and `podcast_subscriptions` alongside indexed `listening_progress` (supporting per-scope/per-station playback state, speed, and never pruning in-progress books).
-- **Local Audiobook Folder & Pure-Blood Scanner (`LARK_AUDIOBOOK_DIR`):** Store unencumbered `.m4b`/`.mp3`/`.m4a` audiobooks in a local household folder (default `~/.local/share/lark/audiobooks`), automatically indexed via `pkg/watch` with pure-Blood chapter/tag/duration/cover extraction and HTTP Range 206 streaming to Browser, VoCat, and TV Cast.
-- **Web Upload UI:** Drag-and-drop and multi-file upload inside the `Listen` tab (`POST /remote/api/listen/upload`) with title/author grouping, progress feedback, and zero external servers to maintain.
-
-### Phase M4 — VoCat / KALLSUP On-Device Now Playing & Complete Voice Parity (Complete)
-- **On-device Now Playing screen (`lark_ui`, `lark_pixel`, `lark_core`):** Add `TerminalMode.Listening` and a dedicated Now Playing screen showing title, chapter, progress ring/bar, and touch Play/Pause/`±15s`/Stop controls.
-- **Physical hardware controls & voice parity:** Map KALLSUP rotary crown (twist = volume + overlay, click = Play/Pause) and VoCat buttons during listening; add zero-LLM voice fast-paths for audiobook/podcast pause/resume/stop, chapter skip, sleep timer, speed, and room handoff; align Virtual VoCat fast-paths and `lark_listen` LLM tools.
+The foundation (**Phases 1–5**), Media UX & Local Library (**Phases M0–M4**), and Architecture Streamlining (**Phases R0–R5**) are **complete**. The active frontier below (**Phases B1–B6**) deepens Lark's alignment with idiomatic Blood `0.0.28+` capabilities, static verification, structured concurrency, typed ownership, deterministic simulation, and embedded Xtensa performance.
 
 ---
 
-## Architecture Streamlining & Unified Media Engine (Phases R0–R5)
+## Active Roadmap: Blood-Native Hardening & Idiomatic Excellence (Phases B1–B6)
 
-High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while adding zero-interruption deploys, universal media queues & handoff, compile-time API contracts, and thinner firmware HALs.
+Grounded in a codebase audit across all **15** workspace crates (~89.1k LOC host Blood, 0 `unsafe`, 0 `blood lint` findings) and `firmware/blood_fw/` (5.4k LOC).
 
-### Phase R0 — Zero-Interruption Deploy & Media Auto-Resume (Complete)
-- **Graceful deploy snapshot (`lark_core/src/deploy_resume.blood`, `lark_http`, `lark_daemon`):** Atomically persists the active LAN media proxy secret, registered proxy tokens, live TV playback state, and active VoCat listening sessions (`runtime-resume.json`, one-shot with TTL) on graceful shutdown.
-- **Seamless restart continuity:** `MediaProxyServer.start` reuses the persisted proxy secret and restores active token entries before accepting traffic so TV Range/HLS/remux streams continue across ~1s restarts without dropping; VoCat listening sessions auto-resume from their saved position as soon as the terminal reconnects.
+### Phase B1 — Zero-Warning Bandage Hygiene, Complexity Decomposition & Modularity
+- **Eliminate Bandage warnings & tighten gates:** Clear all **34 `unused-export`** and **111 `code-duplication`** (2.7%) warnings reported by `bandage audit`; promote `unused-export = "error"` and lower `[duplication] threshold` from `4.0%` → `1.5%` in `blood/bandage.toml`.
+- **Decompose cognitive-complexity hotspots (167 functions > 25):** Break up the largest state machines into pure, unit-testable transition functions:
+  - `lark_core.Router.on_commit` (complexity 491)
+  - `lark_core.parse_podcast_rss` (complexity 303)
+  - `lark_core.Router.tick_vocat_listening` (complexity 201)
+  - `lark_core.Router.remote_vocat_voice` (complexity 149)
+  - `lark_core.scan_book_files` (complexity 90)
+- **Split oversized modules:** Decompose `lark_wasm/src/state.blood` (3,295 LOC) by tab domain (`state_home`, `state_listen`, `state_watch`, `state_plan`, `state_system`), and extract pure zero-cap (`caps: []`) RSS/ICS/audio-metadata parsers out of `lark_core` (24.1k LOC) so parsing logic cannot touch `Fs` or `Net`.
 
-### Phase R1 — Retire Legacy Server-Side RGB565 Renderer (`lark_pixel` & legacy wire frames) (Complete)
-- **Single UI stack (`lark_ui`):** Delete `blood/crates/lark_pixel/` (~8,100 LOC), `lark_edge/src/fonts.blood`, and server-side RGB565/LZ4 strip/ticker/VU rendering branches now that all hardware runs native `lark_ui` over `MSG_UI_STATE` (`v0.32.0+`, deployed `v0.38.0`).
-- **Keep QR encoding minimal:** Move `pack_qr_bits_hex` (`blood-qr`) directly into `lark_edge`, dropping `blood-woff`, `fibrin`, and frame `lz4` dependencies from `larkd`.
-- **Firmware cleanup:** Remove obsolete `MSG_FRAME`/`MSG_TICKER`/`MSG_VU` handlers and strip-decoder C/Blood paths from `firmware/main/` and `firmware/blood_fw/`.
+### Phase B2 — Tighter Capability Least-Privilege, `std.Log` Unification & FFI Minimization
+- **Confine `.Stdio` to binaries:** Audit and remove `.Stdio` from library crates (`lark_db`, `lark_llm`, `lark_core`, `lark_http`) so only `lark_daemon` and `lark_cli` can write directly to stdout/stderr.
+- **Isolate `.Process` behind a service seam:** Wrap `opentunnel` subprocess control in `lark_core/src/remote.blood` behind an injectable `TunnelRunner` service so `lark_core` tests never spawn OS processes, and track upstream `pkg/http` splitting `.Process` out of its core caps so `lark_llm` / `lark_media` / `lark_http` drop `.Process`.
+- **Unify structured logging on `std.Log` + `pkg/log`:** Standardize `std.Log` capability injection across `lark_edge`, `lark_http`, `lark_media`, and `lark_vk` (with deterministic test log capture), replacing ad-hoc error string drops.
+- **Narrow `std.os.Libc` / `std.Unsafe` scope in `lark_daemon`:** Confine `provide { std.Unsafe, std.os.Libc }` in `lark_daemon/src/main.blood` and `runtime.blood` strictly to the tiny `lark_vk` init and `pkg/watch` wrappers rather than threading `std.os.Libc` across daemon startup functions.
 
-### Phase R2 — Unified Playback Session, Queue & Cross-Device Handoff Engine (Complete)
-- **Unified media core (`lark_core`):** Consolidate Movies/TV (`media.blood`, `router_media.blood`), YouTube (`router_youtube.blood`), and Podcasts/Audiobooks (`listening.blood`, `listen_vocat.blood`) onto a shared `PlaybackItem` + `PlaybackQueue` + `PlaybackTarget` (`Browser` | `Vocat` | `Tv`) + unified `PlaybackHistory` facade.
-- **Up Next queues & universal handoff:** Add persistent Up Next queue management and 1-tap / voice cross-device transfer across Browser, VoCat/KALLSUP rooms, and household TVs for all media types.
+### Phase B3 — Idiomatic Blood Ownership, Typed Arenas, Structured Concurrency & Contracts
+- **Typed dense IDs (`std.arena.Arena<Id, T>` + `@derive(std.arena.Ordinal)`):** Adopt typed ordinal IDs (currently 0 uses) for terminal registry slots, active capture/playback handles, `lark_ui` hit-boxes, and `lark_wasm` queue/list indices so bare `u64`/`str` indices can never be mixed across tables.
+- **Structured concurrency (`std.tasks.Scope` & linear join handles):** Migrate daemon background loops (`lark_daemon/src/runtime.blood`), `lark_edge` accept/session workers, and parallel media/search fan-outs onto structured `std.tasks.scope` trees (currently only 4 call sites) for guaranteed cancellation and teardown on graceful deploy restarts.
+- **First-party `pkg/pool` for hot-path buffers:** Adopt Blood's zero-cap linear-safe `pkg/pool` (`Pool` / `KeyedPool`) for reusable 16 kHz PCM frames and ONNX inference scratch tensors to cut allocator churn during concurrent speech turns.
+- **Expand `requires`/`ensures` contracts & `@budget` guards:** Grow checked `ensures` postconditions (currently 7) across `lark_proto` envelope framing, `lark_db` finished-first retention bounds, `lark_ui` dirty-rect clipping, and `lark_media` Range arithmetic; expand `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` wrappers (currently 24) to cover `lark_dsp` resampler/VAD loops, `lark_ui` 60 FPS ticks, and `lark_wasm` hot draw paths.
 
-### Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC Layer (Complete)
-- **Compile-time shared DTOs (`blood/crates/lark_api/`):** Introduce a zero-cap `lark_api` crate shared by `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`, eliminating manual JSON struct mirroring in `lark_wasm/src/types.blood` and `lark_cli/src/client.blood`.
-- **Drop parallel PRG form path & shrink RPC boilerplate:** Remove `lark_http/src/remote_actions.blood` (`POST /remote/action`) and redundant `hidden_fields` form wrappers in `lark_wasm`, and factor repetitive `handle_*_reply` handlers in `lark_wasm/src/state.blood`.
+### Phase B4 — Deterministic Simulation (`std.sim`), `@tag("slow")` Cohorts & Continuous Profiling
+- **`@tag("slow")` cohorts & `BLOOD_TEST_VM=1` inner loop:** Tag ONNX parity, live socket, and heavy integration tests with `@tag("slow")` (currently 0) so fast pure-Blood suites execute in milliseconds under `BLOOD_TEST_VM=1` during `lark check --fast`, while `lark check` runs every cohort.
+- **Eliminate wall-clock test sleeps with fake effect layers:** Extend `std.sys.Clock.Test`, `std.sys.MemFs`, `std.sys.Env.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub` across `lark_core` (timers, calendar recurrence, deploy-resume TTL, routine ticks, weather cache), `lark_edge` (keepalive & endpointing clocks), and `lark_http` (rate-limit windows & SSE heartbeats).
+- **Deterministic concurrency simulation (`std.sim` + `pkg/verify`):** Build `std.sim` deterministic interleaving tests (currently 0) for multi-terminal voice barge-in, concurrent `/remote` SSE + voice-turn handoff, and graceful deploy-resume crash/restart races.
+- **Automated `blood profile` & `blood bench` budgets:** Capture `blood profile --alloc --heap-live --static --save` baselines for `lark_proto`, `lark_dsp`, `lark_ui`, and `lark_onnx`, and run `blood bench --compare` alongside Xtensa binary-size tracking (`liblark_fw.a` `.text` + `lark.bin`).
 
-### Phase R4 — Extract Generic Range/HLS/Remux Proxy Engine into `bloodstream` (Complete)
-- **Upstream `bs_proxy` server/cache engine:** Move generic RFC 9110 Range caching, in-flight block dedup, seek-generation prefetching, HLS manifest rewriting, and MKV/MP4→fMP4 remux serving from `lark_http/src/media_proxy.blood` into `bloodstream/pkg/bs_proxy`.
-- **Thin `lark_http` adapter:** Shrink `lark_http/src/media_proxy.blood` to secret-prefix auth, token eviction sync, and OTel wiring, and share the Range helpers across local audiobooks and podcasts.
+### Phase B5 — Thin `blood-web` JS Bridge & First-Party Blood Package Consolidation
+- **Shrink `assets/remote/remote-hook.js` (920 LOC → < 400 LOC):** Move pure UI state introduced during Phases M2–M3 (sleep-timer countdown state, `<dialog>` open/close state, upload queue/progress state machine, MediaSession metadata formatting, keepalive cadence) into `lark_wasm` (`pkg/web`), leaving `remote-hook.js` strictly for WebAudio, `<audio>`, MediaSession, `EventSource`, and chunked upload I/O.
+- **First-party package consolidation:** Replace hand-rolled RSS/date parsing in `lark_core/src/listening.blood` with clean `pkg/xml` streaming + `pkg/time` RFC 2822/3339 helpers; evaluate Blood's first-party `pkg/flac` alongside `korotkoff`.
+- **Production-grade TLS readiness:** Track Blood's audited TLS backend (`pkg/tls.awslc` / native TLS 1.2 + 1.3) to retire the third-party `tls12` fallback in `lark_media` and enable optional direct HTTPS termination without OpenTunnel.
 
-### Phase R5 — Complete Firmware Display & Media Policy Migration into `firmware/blood_fw` (Complete)
-- **Pure Xtensa Blood policy (`firmware/blood_fw`):** Move remaining display overlay/backlight/dirty-rect policy and media playback/jitter pacing state out of `firmware/main/display.c` and `firmware/main/media.c` into `firmware/blood_fw` with host PBT, `@budget(max_heap_allocs: 0)` checks, and regenerated `pkg/abi` C11 headers.
+### Phase B6 — Embedded Xtensa LX7 (`blood-esp`) Parity, QEMU Benchmarks & Minimal C HAL
+- **ESP32-S3 QEMU cycle benchmarks:** Building on `adonm/blood@61ec1b760` (`liblark_fw.a` `.text` −5.02%, `lark.bin` −29.12 KiB → `1,497,536 B`), add automated ESP32-S3 QEMU `-icount shift=0` cycle benchmarks for `lark_ui` 60 FPS partial renders, `MSG_UI_STATE` decode, and `lark_fw` audio/protocol hot loops.
+- **Migrate remaining C policy into `firmware/blood_fw/`:** Trim the remaining C state logic in `net_client.c` (715 LOC), `ota_server.c` (379 LOC), and `audio.c` (382 LOC) into pure Xtensa Blood, keeping `firmware/main/` strictly to ESP-IDF hardware driver shims.
+- **Full `pkg/abi` coverage & toolchain upgrades:** Expand `@derive(abi.C)` + `lark abi-gen` to cover all C↔Blood firmware structs (not just wire headers), track upstream `anomalyco/blood#3561` and Blood `0.0.29+` upgrades via `blood rewrite`, and complete physical hardware validation of the cordless **Lark KALLSUP Rev K** prototype.
+
+---
+
+## Completed Milestones
+
+### Blood-Native Architecture Foundation (Phases 1–5) — Complete
+- **Phase 1 — Workspace Decomposition & Lint Hygiene:** Split the 53k LOC `lark_server` monolith into capability-fenced crates (`lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`) enforced by `blood/bandage.toml`; cleared all 107 `blood lint` advice findings; added `@budget(max_heap_allocs: 0)` hot-path checks and `pkg/verify` BFS FSM proofs.
+- **Phase 2 — Pure-Blood `/remote` & Zero-Subprocess Runtime:** Migrated `/remote` onto `blood-web` SSR + `lark_wasm` hydration; eliminated `ffmpeg`, `gzip`, `git`, and `opencode` runtime shell-outs via `lark_media` (`korotkoff` + M4A), `pkg/image`, `std.compress.gzip`, `pkg/git`, and native `pkg/http` RFC 8628 OAuth / API-key auth.
+- **Phase 3 — Platform Alignment (ABI, OTel, TLS, Docs):** Added `pkg/abi` C11 firmware header generation (`lark abi-gen`), linear `LarkTracer` (`pkg/otel` + `otel.http`), `pkg/semver` auto-OTA, isolated `tls12` in `lark_media`, and automated the [Bloody](https://bloodydocs.com/) docs site + GitHub Pages workflow.
+- **Phase 4 — Firmware Blood Expansion, KALLSUP Rev K & Household Polish:** Migrated firmware OTA, power, telemetry, and peripheral FSMs into `firmware/blood_fw/`; parameterized `LARK_BOARD=vocat|kallsup` with the Waveshare `1.85C` V2 BSP (rotary crown, mute switch, 12-LED warm halo); added RFC 5545 `.ics` calendar import and cross-device listening handoff.
+- **Phase 5 — Event-Driven `pkg/watch`, Compiled `RouterBuilder` & OpenAPI 3.1:** Added zero-C `inotify`/`epoll` watching in `lark_daemon/src/fs_watch.blood`; replaced catch-all HTTP routing with canonical `lark_http/src/routes.blood` driving `http.RouterBuilder`, live `GET /openapi.json` (119 paths / 130 ops), and synced Bloody API reference pages; adopted `Clock.Test`, `Stdio.Capture`, and `http.Client.Stub` in CLI/daemon tests.
+
+### Media UX, Navigation & Local Audiobook Library (Phases M0–M4) — Complete
+- **Phases M0–M1 — Audio Codecs, Voice Ducking & RFC 9110 Proxy:** Fixed M4B/MP3 VoCat decoders, added voice ducking & barge-in pause/resume, RFC 9110 Range proxy caching, podcast episode listing/subscriptions, and listening bookmarks.
+- **Phases M2–M3 — 5-Tab `/remote` IA & Pure-Blood Local Audiobook Library:** Reorganized `/remote` into 5 tabs (**Home**, **Listen**, **Watch**, **Plan**, **System**) with persistent mini-player, native `<dialog>` player, and chunked drag-and-drop audiobook upload backed by normalized SQLite tables (`local_audiobooks`, tracks, chapters, bookmarks, subscriptions) and `pkg/watch` auto-indexing.
+- **Phase M4 — On-Device Now Playing & Voice Parity:** Added `TerminalMode.Listening` and a dedicated `lark_ui` Now Playing screen on VoCat/KALLSUP with touch controls, rotary crown volume/play-pause mapping, and full zero-LLM voice fast-paths.
+
+### Architecture Streamlining & Unified Media Engine (Phases R0–R5) — Complete
+- **Phase R0 — Zero-Interruption Deploy & Media Auto-Resume:** Persists proxy secret, active token table, live TV playback, and VoCat listening sessions across ~1 s `lark deploy` restarts via one-shot `runtime-resume.json`.
+- **Phase R1 — Single `lark_ui` Stack:** Retired legacy server-side RGB565 rendering (~8,100 LOC deleted) and legacy wire frames (`0x83`/`0x8E`/`0x8F`), leaving 20 wire v2 message types and moving minimal Pair QR bit-packing into `lark_edge`.
+- **Phase R2 — Unified Playback Engine, Up Next Queue & Universal Handoff:** Consolidated Movies/TV, YouTube, podcasts, and audiobooks onto `PlaybackItem`/`PlaybackTarget`/`playback_queue` with 1-tap and voice transfer across Browser, VoCat, and TVs.
+- **Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC:** Created zero-cap `std`-only `lark_api` eliminating 22 mirrored DTO structs across `lark_wasm` and `lark_cli`, retired the parallel PRG form path, and factored 31 reply decoders into generic `decode_reply<T: std.Json>` (−992 net LOC).
+- **Phase R4 — Upstreamed `bloodstream/pkg/bs_proxy` Engine:** Extracted generic Range caching, `WaitFlag` coalescing, seek-gen prefetching, HLS rewriting, and MKV/MP4→fMP4 remuxing into `bloodstream/pkg/bs_proxy`, shrinking `lark_http/src/media_proxy.blood` from 2,960 to ~310 LOC (−4,145 net LOC).
+- **Phase R5 & `blood-esp@61ec1b760` — Firmware Policy Migration & 32-Bit Xtensa Lowering:** Migrated display backlight/dim/overlay/dirty-rect and TTS jitter/pacing policy into `firmware/blood_fw/` (5,361 LOC Blood vs 4,515 LOC C HAL), and rebuilt against `adonm/blood@61ec1b760` (32-bit word-range lowering & loop-guard fixes: `liblark_fw.a` `.text` −5.02%, `lark.bin` `1,497,536 B`, 64% free).

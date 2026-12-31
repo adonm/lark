@@ -18,7 +18,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-pub const SCHEMA_TABLES: [str; 13] = [
+pub const SCHEMA_TABLES: [str; 18] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -31,6 +31,11 @@ pub const SCHEMA_TABLES: [str; 13] = [
     "meta",
     "playback_checkpoints",
     "listening_progress",
+    "local_audiobooks",
+    "local_audiobook_tracks",
+    "local_audiobook_chapters",
+    "listening_bookmarks",
+    "podcast_subscriptions",
     "playback_queue",
 ]
 

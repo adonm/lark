@@ -352,99 +352,112 @@ pub fn check_external_dep_parity(repo_dir: str) -> str needs { std.sys.Fs } fail
     "PASS external-dep parity\n"
 }
 
-/// Verifies docs stay in sync with workspace crates, external `.Git` dep pins, `lark_proto` wire v2 messages, and CLI `--help`.
-pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let ws_text = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/workspace.blood"))?
+priv fn read_doc_file(repo_dir: str, rel: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, rel))?
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/workspace.blood" },
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read $rel" },
     }
-    if !ws_text.contains("toolchain:") {
-        fail CliError.Io { msg: "doc-sync: blood/workspace.blood must pin a toolchain version" }
-    }
-    let arch_text = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "ARCHITECTURE.md"))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read ARCHITECTURE.md" },
-    }
-    let crates = list_workspace_crates(repo_dir)?
-    if crates.is_empty() {
-        fail CliError.Io { msg: "doc-sync: no workspace crates found under blood/crates/" }
-    }
+}
+
+priv fn check_doc_crates_and_retired(
+    crates: [str],
+    arch_text: str,
+    site_arch_text: str,
+) fails { CliError } {
     for name in crates {
         let crate_path = "crates/${name}"
         if !arch_text.contains(crate_path) {
             fail CliError.Io { msg: "doc-sync: crate $crate_path in blood/crates/ is missing from ARCHITECTURE.md" }
         }
-    }
-    let _ = check_external_dep_parity(repo_dir)?
-
-    let proto_text = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/crates/lark_proto/src/lib.blood"))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/crates/lark_proto/src/lib.blood" },
-    }
-    // Verify ROADMAP.md and Bloody site config exist.
-    for required_doc in ["ROADMAP.md", "docs/bloody.json"] {
-        let ok = (try std.sys.Fs.exists(std.path.join(repo_dir, required_doc))).ok() ?? false
-        if !ok {
-            fail CliError.Io { msg: "doc-sync: required documentation file $required_doc is missing" }
+        if !site_arch_text.contains(name) {
+            fail CliError.Io { msg: "doc-sync: crate $name in blood/crates/ is missing from docs/content/architecture.md" }
         }
     }
-
-    // Verify every registered LLM tool in tool_schemas.blood is documented in ARCHITECTURE.md.
-    let tool_schemas = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/crates/lark_llm/src/tool_schemas.blood"))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read tool_schemas.blood" },
+    for retired in ["lark_pixel", "bs_remux", "remote_actions"] {
+        if arch_text.contains(retired) {
+            fail CliError.Io { msg: "doc-sync: retired symbol $retired still referenced in ARCHITECTURE.md" }
+        }
+        if site_arch_text.contains(retired) {
+            fail CliError.Io { msg: "doc-sync: retired symbol $retired still referenced in docs/content/architecture.md" }
+        }
     }
+}
+
+priv fn check_doc_db_tables(
+    db_src: str,
+    arch_text: str,
+    site_arch_text: str,
+) fails { CliError } {
+    let prefix = "CREATE TABLE IF NOT EXISTS "
+    for line in db_src.lines() {
+        let .Ok(pos) = (try line.find(prefix)) else { continue }
+        let start = pos + prefix.len()
+        let end = start
+        while end < line.len() && is_word_char(line.byte(end)) {
+            end += 1u64
+        }
+        if end <= start { continue }
+        let tbl_v: view str = line[start..end]
+        let tbl = tbl_v.to_owned()
+        let quoted = "\"${tbl}\""
+        if !db_src.contains(quoted) {
+            fail CliError.Io { msg: "doc-sync: SQLite table $tbl missing from lark_db.SCHEMA_TABLES" }
+        }
+        if !arch_text.contains(tbl) {
+            fail CliError.Io { msg: "doc-sync: SQLite table $tbl is missing from ARCHITECTURE.md" }
+        }
+        if !site_arch_text.contains(tbl) {
+            fail CliError.Io { msg: "doc-sync: SQLite table $tbl is missing from docs/content/architecture.md" }
+        }
+    }
+}
+
+priv fn check_doc_llm_tools(
+    tool_schemas: str,
+    arch_text: str,
+    site_arch_text: str,
+) fails { CliError } {
     for line in tool_schemas.lines() {
         let trimmed = line.trim()
-        if trimmed.starts_with(r#"name: "lark_"#) {
-            let rest_v: view str = trimmed[7u64..trimmed.len()]
-            let rest = rest_v.to_owned()
-            if (try rest.find("\"")) is .Ok(q) && q > 0u64 {
-                let tool_v: view str = rest[0u64..q]
-                let tool_name = tool_v.to_owned()
-                if !arch_text.contains(tool_name) {
-                    fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from ARCHITECTURE.md" }
-                }
-            }
+        if !trimmed.starts_with(r#"name: "lark_"#) { continue }
+        let rest_v: view str = trimmed[7u64..trimmed.len()]
+        let rest = rest_v.to_owned()
+        let .Ok(q) = (try rest.find("\"")) else { continue }
+        if q == 0u64 { continue }
+        let tool_v: view str = rest[0u64..q]
+        let tool_name = tool_v.to_owned()
+        if !arch_text.contains(tool_name) {
+            fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from ARCHITECTURE.md" }
+        }
+        if !site_arch_text.contains(tool_name) {
+            fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from docs/content/architecture.md" }
         }
     }
+}
 
-    let doc_proto = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "docs/content/reference/protocol.md"))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read docs/content/reference/protocol.md" },
-    }
+priv fn check_doc_wire_messages(proto_text: str, doc_proto: str) fails { CliError } {
     for line in proto_text.lines() {
         let trimmed = line.trim()
-        if trimmed.starts_with("pub const MSG_") {
-            let after: view str = trimmed[10u64..trimmed.len()]
-            let rest = after.to_owned()
-            let end: u64 = 0u64
-            while end < rest.len() && is_word_char(rest.byte(end)) {
-                end += 1u64
-            }
-            let msg_v: view str = rest[0u64..end]
-            let msg_const = msg_v.to_owned()
-            if msg_const.len() > 4u64 {
-                let name_v: view str = msg_const[4u64..msg_const.len()]
-                let name = name_v.to_owned()
-                if !doc_proto.contains(name) {
-                    fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/content/reference/protocol.md" }
-                }
-            }
+        if !trimmed.starts_with("pub const MSG_") { continue }
+        let after: view str = trimmed[10u64..trimmed.len()]
+        let rest = after.to_owned()
+        let end: u64 = 0u64
+        while end < rest.len() && is_word_char(rest.byte(end)) {
+            end += 1u64
+        }
+        let msg_v: view str = rest[0u64..end]
+        let msg_const = msg_v.to_owned()
+        if msg_const.len() <= 4u64 { continue }
+        let name_v: view str = msg_const[4u64..msg_const.len()]
+        let name = name_v.to_owned()
+        if !doc_proto.contains(name) {
+            fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/content/reference/protocol.md" }
         }
     }
+}
 
-    let readme_text = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "README.md"))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read README.md" },
-    }
-    let help = help_text()
+priv fn check_doc_readme_commands(readme_text: str, help: str) fails { CliError } {
     let in_ops = false
     for line in readme_text.lines() {
         if line.starts_with("## Operator commands") {
@@ -454,28 +467,69 @@ pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { Cl
         if in_ops && line.starts_with("## ") {
             break
         }
-        if in_ops && line.starts_with("| `lark ") {
-            let rest_v: view str = line[8u64..line.len()]
-            let rest = rest_v.to_owned()
-            let end: u64 = 0u64
-            while end < rest.len() {
-                let b = rest.byte(end)
-                if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
-                    end += 1u64
-                } else {
-                    break
-                }
-            }
-            let sub_v: view str = rest[0u64..end]
-            let subcmd = sub_v.to_owned()
-            if !subcmd.is_empty() && !help.contains(subcmd) {
-                fail CliError.Io { msg: "doc-sync: README command \"lark $subcmd\" is missing from lark --help" }
+        if !in_ops || !line.starts_with("| `lark ") { continue }
+        let rest_v: view str = line[8u64..line.len()]
+        let rest = rest_v.to_owned()
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+                end += 1u64
+            } else {
+                break
             }
         }
+        let sub_v: view str = rest[0u64..end]
+        let subcmd = sub_v.to_owned()
+        if !subcmd.is_empty() && !help.contains(subcmd) {
+            fail CliError.Io { msg: "doc-sync: README command \"lark $subcmd\" is missing from lark --help" }
+        }
     }
-    "PASS doc-sync (workspace crates, LLM tools, wire messages, Bloody docs, CLI help)\n"
 }
 
+/// Verifies docs stay in sync with workspace crates, SQLite schema, external `.Git` dep pins, `lark_proto` wire v2 messages, and CLI `--help`.
+pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let ws_text = read_doc_file(repo_dir, "blood/workspace.blood")?
+    if !ws_text.contains("toolchain:") {
+        fail CliError.Io { msg: "doc-sync: blood/workspace.blood must pin a toolchain version" }
+    }
+    for required_doc in [
+        "ROADMAP.md",
+        "docs/bloody.json",
+        "docs/content/architecture.md",
+        "docs/content/roadmap.md",
+        "docs/content/blood-alignment.md",
+    ] {
+        let ok = (try std.sys.Fs.exists(std.path.join(repo_dir, required_doc))).ok() ?? false
+        if !ok {
+            fail CliError.Io { msg: "doc-sync: required documentation file $required_doc is missing" }
+        }
+    }
+
+    let crates = list_workspace_crates(repo_dir)?
+    if crates.is_empty() {
+        fail CliError.Io { msg: "doc-sync: no workspace crates found under blood/crates/" }
+    }
+    let arch_text = read_doc_file(repo_dir, "ARCHITECTURE.md")?
+    let site_arch_text = read_doc_file(repo_dir, "docs/content/architecture.md")?
+    check_doc_crates_and_retired(crates, arch_text, site_arch_text)?
+    let _ = check_external_dep_parity(repo_dir)?
+
+    let db_src = read_doc_file(repo_dir, "blood/crates/lark_db/src/lib.blood")?
+    check_doc_db_tables(db_src, arch_text, site_arch_text)?
+
+    let tool_schemas = read_doc_file(repo_dir, "blood/crates/lark_llm/src/tool_schemas.blood")?
+    check_doc_llm_tools(tool_schemas, arch_text, site_arch_text)?
+
+    let proto_text = read_doc_file(repo_dir, "blood/crates/lark_proto/src/lib.blood")?
+    let doc_proto = read_doc_file(repo_dir, "docs/content/reference/protocol.md")?
+    check_doc_wire_messages(proto_text, doc_proto)?
+
+    let readme_text = read_doc_file(repo_dir, "README.md")?
+    check_doc_readme_commands(readme_text, help_text())?
+
+    "PASS doc-sync (workspace crates, SQLite schema, LLM tools, wire messages, Bloody docs, CLI help)\n"
+}
 /// Runs repository checks according to `mode`.
 pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sys.Fs } fails { CliError } {
     match mode {
