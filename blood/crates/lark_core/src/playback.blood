@@ -32,13 +32,6 @@ pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
     }
 }
 
-pub fn PlaybackKind.is_audio(k: PlaybackKind) -> bool {
-    match k {
-        .Podcast | .Audiobook => true,
-        .Movie | .Series | .Youtube => false,
-    }
-}
-
 /// Destination device for unified playback and cross-device handoff.
 @derive(std.Eq, std.Show)
 pub enum PlaybackTarget {
@@ -47,17 +40,8 @@ pub enum PlaybackTarget {
     Tv { target: str, station_id: str, protocol: str },
 }
 
-/// Unstructured target hint decoded from HTTP/voice payloads.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackTargetHint {
-    pub device: str = "",
-    pub target: str = "",
-    pub station_id: str = "",
-    pub protocol: str = "",
-}
-
-/// Parses a [[PlaybackTargetHint]] into a typed [[PlaybackTarget]].
-pub fn parse_playback_target(hint: PlaybackTargetHint) -> PlaybackTarget {
+/// Parses a [[lark_api.PlaybackTargetHint]] into a typed [[PlaybackTarget]].
+pub fn parse_playback_target(hint: lark_api.PlaybackTargetHint) -> PlaybackTarget {
     let dev = std.text.ascii_lower_str(hint.device.trim())
     let proto = std.text.ascii_lower_str(hint.protocol.trim())
     let tgt = std.text.ascii_lower_str(hint.target.trim())
@@ -88,48 +72,6 @@ pub fn parse_playback_target(hint: PlaybackTargetHint) -> PlaybackTarget {
     }
 }
 
-/// Unified media item descriptor used by the Up Next queue and unified play API.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackItem {
-    pub id: str = "",
-    pub position: i64 = 0i64,
-    pub kind: str = "",
-    pub media_key: str = "",
-    pub title: str = "",
-    pub subtitle: str = "",
-    pub source_url: str = "",
-    pub imdb_id: str = "",
-    pub season: u32 = 0u32,
-    pub episode: u32 = 0u32,
-    pub video_id: str = "",
-    pub feed_url: str = "",
-    pub episode_guid: str = "",
-    pub book_id: str = "",
-    pub artwork_url: str = "",
-    pub duration_secs: f64 = 0.0,
-    pub target_hint: str = "",
-    pub added_by: str = "",
-    pub added_at_ms: i64 = 0i64,
-}
-
-/// Unified recent history entry merging video checkpoints and podcast/audiobook progress.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackHistoryItem {
-    pub media_key: str = "",
-    pub kind: str = "",
-    pub title: str = "",
-    pub subtitle: str = "",
-    pub imdb_id: str = "",
-    pub season: u32 = 0u32,
-    pub episode: u32 = 0u32,
-    pub file_index: u64 = 0u64,
-    pub file_count: u64 = 1u64,
-    pub position_secs: f64 = 0.0,
-    pub duration_secs: f64 = 0.0,
-    pub finished: bool = false,
-    pub updated_at_ms: i64 = 0i64,
-}
-
 /// Request payload for universal cross-device handoff across Browser, VoCat rooms, and TVs.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackHandoffReq {
@@ -139,31 +81,6 @@ pub struct PlaybackHandoffReq {
     pub target: str = "",
     pub station_id: str = "",
     pub protocol: str = "",
-}
-
-/// Result of a unified playback launch or Up Next advancement.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackPlayOutcome {
-    pub kind: str = "",
-    pub device: str = "",
-    pub title: str = "",
-    pub target_name: str = "",
-    pub media_key: str = "",
-    pub tv: Option<ActiveMediaPlayback> = .None,
-    pub listen: Option<ListenPlayback> = .None,
-}
-
-/// Result of a universal cross-device handoff.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackHandoffOutcome {
-    pub kind: str = "",
-    pub title: str = "",
-    pub from_device: str = "",
-    pub to_device: str = "",
-    pub target_name: str = "",
-    pub position_secs: f64 = 0.0,
-    pub tv: Option<ActiveMediaPlayback> = .None,
-    pub listen: Option<ListenPlayback> = .None,
 }
 
 /// Policy for clearing any lingering audio/audiobook queue when claiming a cast target.
@@ -197,15 +114,15 @@ priv fn connect_cast_target_clean(
 /// Shared listening target dispatcher consolidating podcast and audiobook VoCat/TV playback.
 priv fn dispatch_listen_queue(
     r: Router,
-    resolved: ListenPlayback,
+    resolved: lark_api.ListenPlayback,
     target: str,
     station_id: str,
     protocol: str,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let queue = listen_playback_to_queue(resolved)
-    let pt = parse_playback_target(PlaybackTargetHint { target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })
+    let pt = parse_playback_target(lark_api.PlaybackTargetHint { target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })
     if pt is .Vocat { station_id: sid, target: tgt } {
         let vt_opt = r.resolve_vocat_target(sid, tgt)
         let .Some(vt) = vt_opt else {
@@ -223,8 +140,8 @@ priv fn dispatch_listen_queue(
     cast_audio_start(r, cfg, cast_target, queue, resolved.position_secs)?
 }
 
-priv fn playback_item_from_row(row: lark_db.PlaybackQueueRow) -> PlaybackItem {
-    PlaybackItem {
+priv fn playback_item_from_row(row: lark_db.PlaybackQueueRow) -> lark_api.PlaybackItem {
+    lark_api.PlaybackItem {
         id: row.id.clone(),
         position: row.position,
         kind: row.kind.clone(),
@@ -247,7 +164,7 @@ priv fn playback_item_from_row(row: lark_db.PlaybackQueueRow) -> PlaybackItem {
     }
 }
 
-priv fn playback_item_to_row(item: PlaybackItem, fallback_id: str, now_ms: i64) -> lark_db.PlaybackQueueRow {
+priv fn playback_item_to_row(item: lark_api.PlaybackItem, fallback_id: str, now_ms: i64) -> lark_db.PlaybackQueueRow {
     let id = if !item.id.trim().is_empty() { item.id.trim() } else { fallback_id }
     let kind_norm = match PlaybackKind.parse(item.kind) {
         .Some(k) => k.as_str(),
@@ -290,7 +207,7 @@ priv fn playback_item_to_row(item: PlaybackItem, fallback_id: str, now_ms: i64) 
 pub fn Router.playback_history(
     r: Router,
     limit: u64 = 40u64,
-) -> Vec<PlaybackHistoryItem> needs { std.sys.Fs } fails { CoreError } {
+) -> Vec<lark_api.PlaybackHistoryItem> needs { std.sys.Fs } fails { CoreError } {
     let cap = if limit == 0u64 { 40u64 } else { limit }
     let (vids, auds) = Shared.with_mutex(r.state) { mut st =>
         let v = match (try st.db.list_playback_checkpoints(cap)) {
@@ -303,14 +220,14 @@ pub fn Router.playback_history(
         }
         (v, a)
     }
-    let out: Vec<PlaybackHistoryItem> = Vec.with_capacity(vids.len() + auds.len())
+    let out: Vec<lark_api.PlaybackHistoryItem> = Vec.with_capacity(vids.len() + auds.len())
     for cp in vids {
         let sub = if cp.season > 0u32 && cp.episode > 0u32 {
             "S${cp.season}E${cp.episode}"
         } else {
             ""
         }
-        out.push(PlaybackHistoryItem {
+        out.push(lark_api.PlaybackHistoryItem {
             media_key: cp.media_key.clone(),
             kind: cp.kind.clone(),
             title: cp.title.clone(),
@@ -327,7 +244,7 @@ pub fn Router.playback_history(
         })
     }
     for lp in auds {
-        out.push(PlaybackHistoryItem {
+        out.push(lark_api.PlaybackHistoryItem {
             media_key: lp.media_key.clone(),
             kind: lp.kind.clone(),
             title: lp.title.clone(),
@@ -353,7 +270,7 @@ pub fn Router.playback_history(
         }
     }
     if out.len() > cap {
-        let trimmed: Vec<PlaybackHistoryItem> = Vec.with_capacity(cap)
+        let trimmed: Vec<lark_api.PlaybackHistoryItem> = Vec.with_capacity(cap)
         for i in 0u64..cap {
             trimmed.push(out[i].clone())
         }
@@ -365,14 +282,14 @@ pub fn Router.playback_history(
 /// Lists the persistent household Up Next queue in playback order.
 pub fn Router.playback_queue_list(
     r: Router,
-) -> Vec<PlaybackItem> needs { std.sys.Fs } fails { CoreError } {
+) -> Vec<lark_api.PlaybackItem> needs { std.sys.Fs } fails { CoreError } {
     let rows = Shared.with_mutex(r.state) { mut st =>
         match (try st.db.list_playback_queue()) {
             .Ok(list) => list,
             .Err(e) => fail CoreError.Internal { msg: "failed to list playback queue: ${e}" },
         }
     }
-    let out: Vec<PlaybackItem> = Vec.with_capacity(rows.len())
+    let out: Vec<lark_api.PlaybackItem> = Vec.with_capacity(rows.len())
     for row in rows {
         out.push(playback_item_from_row(row))
     }
@@ -382,9 +299,9 @@ pub fn Router.playback_queue_list(
 /// Appends or inserts-next an item in the persistent Up Next queue.
 pub fn Router.playback_queue_add(
     r: Router,
-    item: PlaybackItem,
+    item: lark_api.PlaybackItem,
     placement: lark_db.QueueInsert = .Back,
-) -> PlaybackItem needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+) -> lark_api.PlaybackItem needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let title = item.title.trim()
     let has_ref = !title.is_empty()
         || !item.media_key.trim().is_empty()
@@ -459,12 +376,12 @@ pub fn Router.playback_queue_clear(
     n
 }
 
-/// Starts playback of any unified [[PlaybackItem]] on the specified [[PlaybackTarget]].
+/// Starts playback of any unified [[lark_api.PlaybackItem]] on the specified [[PlaybackTarget]].
 pub fn Router.playback_play_item(
     r: Router,
-    item: PlaybackItem,
+    item: lark_api.PlaybackItem,
     target: PlaybackTarget,
-) -> PlaybackPlayOutcome
+) -> lark_api.PlaybackPlayOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let kind = PlaybackKind.parse(item.kind) ?? (
@@ -496,7 +413,7 @@ pub fn Router.playback_play_item(
                 station_id: sid,
                 protocol: proto,
             })?
-            PlaybackPlayOutcome {
+            lark_api.PlaybackPlayOutcome {
                 kind: "youtube",
                 device: "tv",
                 title: pb.title.clone(),
@@ -524,7 +441,7 @@ pub fn Router.playback_play_item(
                 station_id: sid,
                 protocol: proto,
             })?
-            PlaybackPlayOutcome {
+            lark_api.PlaybackPlayOutcome {
                 kind: kind.as_str(),
                 device: "tv",
                 title: pb.title.clone(),
@@ -539,7 +456,7 @@ pub fn Router.playback_play_item(
             match target {
                 .Browser => {
                     let lp = r.listen_browser_podcast(q, "latest")?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "podcast",
                         device: "browser",
                         title: lp.title.clone(),
@@ -556,7 +473,7 @@ pub fn Router.playback_play_item(
                         station_id: sid.clone(),
                         protocol: "vocat",
                     })?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "podcast",
                         device: "vocat",
                         title: pb.title.clone(),
@@ -573,7 +490,7 @@ pub fn Router.playback_play_item(
                         station_id: sid.clone(),
                         protocol: proto.clone(),
                     })?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "podcast",
                         device: "tv",
                         title: pb.title.clone(),
@@ -590,7 +507,7 @@ pub fn Router.playback_play_item(
             match target {
                 .Browser => {
                     let lp = r.listen_browser_audiobook(item.title.trim(), wid)?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "audiobook",
                         device: "browser",
                         title: lp.title.clone(),
@@ -608,7 +525,7 @@ pub fn Router.playback_play_item(
                         station_id: sid.clone(),
                         protocol: "vocat",
                     })?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "audiobook",
                         device: "vocat",
                         title: pb.title.clone(),
@@ -626,7 +543,7 @@ pub fn Router.playback_play_item(
                         station_id: sid.clone(),
                         protocol: proto.clone(),
                     })?
-                    PlaybackPlayOutcome {
+                    lark_api.PlaybackPlayOutcome {
                         kind: "audiobook",
                         device: "tv",
                         title: pb.title.clone(),
@@ -645,7 +562,7 @@ pub fn Router.playback_play_item(
 pub fn Router.playback_play_next(
     r: Router,
     target: PlaybackTarget,
-) -> PlaybackPlayOutcome
+) -> lark_api.PlaybackPlayOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let head_opt = Shared.with_mutex(r.state) { mut st =>
@@ -666,7 +583,7 @@ pub fn Router.playback_play_next(
 priv fn find_active_video_playback(
     r: Router,
     from_target_id: str,
-) -> Option<ActiveMediaPlayback> {
+) -> Option<lark_api.ActiveMediaPlayback> {
     let want = from_target_id.trim()
     let all = r.media_playback_snapshot()
     for pb in all {
@@ -685,9 +602,9 @@ priv fn find_active_video_playback(
 /// Transfers an active TV video/YouTube session cleanly to another TV target at its live position.
 priv fn handoff_video_to_tv(
     r: Router,
-    src_pb: ActiveMediaPlayback,
+    src_pb: lark_api.ActiveMediaPlayback,
     req: PlaybackHandoffReq,
-) -> PlaybackHandoffOutcome
+) -> lark_api.PlaybackHandoffOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     // Refresh live position from the source TV before stopping it.
@@ -740,7 +657,7 @@ priv fn handoff_video_to_tv(
             protocol: req.protocol.clone(),
         })?
     }
-    PlaybackHandoffOutcome {
+    lark_api.PlaybackHandoffOutcome {
         kind: started.kind.clone(),
         title: started.title.clone(),
         from_device: src_pb.target_name.clone(),
@@ -757,7 +674,7 @@ priv fn handoff_video_to_tv(
 pub fn Router.playback_handoff(
     r: Router,
     req: PlaybackHandoffReq,
-) -> PlaybackHandoffOutcome
+) -> lark_api.PlaybackHandoffOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let mk = req.media_key.trim()
@@ -803,7 +720,7 @@ pub fn Router.playback_handoff(
     } else {
         resolved_device.clone()
     }
-    PlaybackHandoffOutcome {
+    lark_api.PlaybackHandoffOutcome {
         kind: lp.kind.clone(),
         title: lp.title.clone(),
         from_device: req.from_target_id.trim(),

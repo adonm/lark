@@ -18,20 +18,7 @@ pub struct YouTubeLoginPollReply {
     pub status: str = "pending",
     pub message: str = "",
     pub interval_secs: u64 = 5u64,
-    pub media: Option<lark_db.MediaConfigPublic> = .None,
-}
-
-/// One YouTube video item returned by `Router.youtube_search` or `Router.youtube_feed`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct YouTubeVideoItem {
-    pub video_id: str = "",
-    pub title: str = "",
-    pub channel: str = "",
-    pub duration_text: str = "",
-    pub view_count_text: str = "",
-    pub published_text: str = "",
-    pub thumbnail_url: str = "",
-    pub is_live: bool = false,
+    pub media: Option<lark_api.MediaConfigPublic> = .None,
 }
 
 /// Search or feed result payload for YouTube API endpoints and LLM tools.
@@ -41,7 +28,7 @@ pub struct YouTubeVideosReply {
     pub query: str = "",
     pub feed: str = "",
     pub signed_in: bool = false,
-    pub videos: Vec<YouTubeVideoItem> = [],
+    pub videos: Vec<lark_api.YouTubeVideoItem> = [],
 }
 
 /// Request payload for `Router.youtube_play`.
@@ -68,10 +55,10 @@ pub struct YouTubePendingLogin {
     pub expires_at_ms: i64 = 0i64,
 }
 
-priv fn yt_videos_to_items(raw: [bs_youtube.YouTubeVideo]) -> Vec<YouTubeVideoItem> {
-    let out: Vec<YouTubeVideoItem> = Vec.with_capacity(raw.len())
+priv fn yt_videos_to_items(raw: [bs_youtube.YouTubeVideo]) -> Vec<lark_api.YouTubeVideoItem> {
+    let out: Vec<lark_api.YouTubeVideoItem> = Vec.with_capacity(raw.len())
     for v in raw {
-        out.push(YouTubeVideoItem {
+        out.push(lark_api.YouTubeVideoItem {
             video_id: v.video_id.clone(),
             title: v.title.clone(),
             channel: v.channel.clone(),
@@ -255,7 +242,7 @@ pub fn Router.youtube_login_poll(
 /// Signs out of YouTube, clearing stored OAuth tokens and any pending login session.
 pub fn Router.youtube_logout(
     r: Router,
-) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { CoreError } {
+) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { CoreError } {
     Shared.with_mutex(r.youtube_login) { mut slot => slot = .None }
     let pub_cfg = Shared.with_mutex(r.state) { mut st =>
         match (try st.db.clear_youtube_auth()) {
@@ -274,7 +261,7 @@ pub fn Router.youtube_pair_tv(
     pairing_code: str,
     name_override: str = "",
     station_id: str = "",
-) -> (lark_db.MediaConfigPublic, str, str) needs { std.sys.Fs, http.Client } fails { CoreError } {
+) -> (lark_api.MediaConfigPublic, str, str) needs { std.sys.Fs, http.Client } fails { CoreError } {
     let screen = match (try bs_youtube.pair_tv_code(pairing_code)) {
         .Ok(s) => s,
         .Err(e) => fail stream_error_to_core(e),
@@ -354,7 +341,7 @@ pub fn Router.youtube_feed(
 pub fn Router.youtube_play(
     r: Router,
     req: YouTubePlayRequest,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let tok = r.fresh_youtube_token()
@@ -449,7 +436,7 @@ pub fn Router.youtube_play(
 
     let (prev_vol, prev_muted) = prev_target_volume_muted(r, target.target_id)
     let now_ms = wall_now_ms()
-    let final_pb = ActiveMediaPlayback {
+    let final_pb = lark_api.ActiveMediaPlayback {
         target_id: target.target_id.clone(),
         target_name: target.device.name.clone(),
         protocol: protocol_slug(target.device.protocol),

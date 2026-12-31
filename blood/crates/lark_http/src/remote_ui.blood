@@ -63,28 +63,6 @@ pub fn render_remote_page(
     web.Document.render(doc)
 }
 
-/// Renders the confirmation page after revoking a remote link (Tier 0, zero JS/WASM).
-pub fn render_revoked_page() -> str {
-    let v = web.View.new<web.NoMsg>()
-    v.main_el { v =>
-        v.class("shell")
-        v.section { v =>
-            v.class("card")
-            v.h1 { v => v.class("card-title"); v.text("Remote Controls Off") }
-            v.p { v =>
-                v.class("meta-line")
-                v.text("This remote link has been revoked. Send /remote in Delta Chat to issue a new link.")
-            }
-        }
-    }
-    let h = web.Head.new("Remote Revoked | Lark Household")
-    h.color_scheme = "light dark"
-    h.strict_csp = true
-    h.view_transitions = false
-    h.stylesheet("${REMOTE_PATH}/page.css")
-    web.Document.render(web.Document.from_view(move h, v))
-}
-
 priv fn next_day_ymd(today: str) -> str {
     match lark_db.parse_ymd(today) {
         .Some((y, m, d)) => {

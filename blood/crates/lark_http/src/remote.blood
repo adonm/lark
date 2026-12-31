@@ -1142,8 +1142,6 @@ pub fn handle_remote(
     let api_prefix = "${REMOTE_PATH}/api/"
     let pwa_prefix = "${REMOTE_PATH}/pwa/"
     let events_path = "${REMOTE_PATH}/events"
-    let action_path = "${REMOTE_PATH}/action"
-
     if path.starts_with(api_prefix) {
         let name_view: view str = path[api_prefix.len()..path.len()]
         let name = name_view.to_owned()
@@ -1152,11 +1150,6 @@ pub fn handle_remote(
         } else {
             handle_remote_api_mutation(router, pair_slot, req, name)?
         }
-        return with_referrer_policy(move resp)
-    }
-
-    if path == action_path {
-        let resp = handle_remote_form_action(router, req)?
         return with_referrer_policy(move resp)
     }
 
@@ -1192,4 +1185,36 @@ pub fn handle_remote(
     }
 
     fail http_error(404u16, "Not found")
+}
+
+/// Returns the shared hardening headers for `/remote` HTML responses.
+pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        HttpHeader { name: "X-Frame-Options", value: "DENY" },
+        HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
+        HttpHeader { name: "Cross-Origin-Opener-Policy", value: "same-origin-allow-popups" },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=(self)" },
+    ]
+    for h in extra {
+        hdrs.push(h.clone())
+    }
+    hdrs
+}
+
+/// Normalizes a `/remote` tab query parameter into one of the five canonical tabs.
+pub fn normalize_remote_tab(tab_raw: str) -> str {
+    let t = std.text.ascii_lower_str(tab_raw.trim())
+    if t == "listen" {
+        "listen"
+    } else if t == "watch" {
+        "watch"
+    } else if t == "plan" {
+        "plan"
+    } else if t == "system" {
+        "system"
+    } else {
+        "home"
+    }
 }

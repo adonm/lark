@@ -170,7 +170,7 @@ priv fn scan_book_files(
     file_paths: [str],
     now_ms: i64,
     prev_opt: Option<lark_db.LocalAudiobook>,
-) -> Option<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_db.LocalAudiobookChapter>)> needs { std.sys.Fs } {
+) -> Option<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_api.LocalAudiobookChapter>)> needs { std.sys.Fs } {
     let audiobook_dir = target.audiobook_dir
     let book_id = target.book_id
     let dir_path = target.dir_path
@@ -205,7 +205,7 @@ priv fn scan_book_files(
     let book_author: str = ""
     let cover_path = folder_cover.clone()
     let tracks: Vec<lark_db.LocalAudiobookTrack> = []
-    let chapters: Vec<lark_db.LocalAudiobookChapter> = []
+    let chapters: Vec<lark_api.LocalAudiobookChapter> = []
     let total_dur: f64 = 0.0
     let chap_idx: i64 = 0i64
 
@@ -232,7 +232,7 @@ priv fn scan_book_files(
                 }
                 for ch in meta.chapters {
                     let ch_dur = if ch.end_secs > ch.start_secs { ch.end_secs - ch.start_secs } else { 0.0 }
-                    chapters.push(lark_db.LocalAudiobookChapter {
+                    chapters.push(lark_api.LocalAudiobookChapter {
                         book_id: book_id.clone(),
                         chapter_index: chap_idx,
                         track_index: idx.to_i64(),
@@ -271,7 +271,7 @@ priv fn scan_book_files(
     // Synthesize 1 chapter per track when no embedded M4B chapters exist and there are multiple tracks.
     if chapters.is_empty() && tracks.len() > 1u64 {
         for i in 0u64..tracks.len() {
-            chapters.push(lark_db.LocalAudiobookChapter {
+            chapters.push(lark_api.LocalAudiobookChapter {
                 book_id: book_id.clone(),
                 chapter_index: i.to_i64(),
                 track_index: i.to_i64(),
@@ -323,7 +323,7 @@ pub fn Router.scan_local_audiobooks(r: Router) -> u64 needs { std.sys.Fs, std.sy
     }
 
     let live_ids: Vec<str> = []
-    let updates: Vec<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_db.LocalAudiobookChapter>)> = []
+    let updates: Vec<(lark_db.LocalAudiobook, Vec<lark_db.LocalAudiobookTrack>, Vec<lark_api.LocalAudiobookChapter>)> = []
 
     for ent in entries {
         if ent.name.starts_with(".") { continue }
@@ -504,7 +504,7 @@ pub fn Router.listen_library_save_chunk(
 }
 
 /// Lists listening bookmarks for `media_key` (or all bookmarks if empty).
-pub fn Router.listen_bookmarks_list(r: Router, media_key: str = "") -> Vec<lark_db.ListeningBookmark> needs { std.sys.Fs } {
+pub fn Router.listen_bookmarks_list(r: Router, media_key: str = "") -> Vec<lark_api.ListeningBookmark> needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         (try st.db.list_listening_bookmarks(media_key.trim())).ok() ?? []
     }
@@ -518,11 +518,11 @@ pub fn Router.listen_bookmark_add(
     note: str,
     file_index: i64,
     position_secs: f64,
-) -> lark_db.ListeningBookmark needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+) -> lark_api.ListeningBookmark needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let mk = media_key.trim()
     if mk.is_empty() { fail CoreError.BadRequest { msg: "media_key is required" } }
     let now_ms = wall_now_ms()
-    let bm = lark_db.ListeningBookmark {
+    let bm = lark_api.ListeningBookmark {
         id: "bm-${now_ms}",
         media_key: mk,
         title: if title.trim().is_empty() { "Bookmark" } else { title.trim() },
@@ -551,7 +551,7 @@ pub fn Router.listen_bookmark_remove(r: Router, id: str) -> bool needs { std.sys
 }
 
 /// Lists all saved podcast subscriptions.
-pub fn Router.listen_subscriptions_list(r: Router) -> Vec<lark_db.PodcastSubscription> needs { std.sys.Fs } {
+pub fn Router.listen_subscriptions_list(r: Router) -> Vec<lark_api.PodcastSubscription> needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         (try st.db.list_podcast_subscriptions()).ok() ?? []
     }
@@ -570,7 +570,7 @@ pub struct SubscribePodcastReq {
 pub fn Router.listen_subscribe(
     r: Router,
     req: SubscribePodcastReq,
-) -> lark_db.PodcastSubscription needs { std.sys.Fs, std.sys.Clock, http.Client } fails { CoreError } {
+) -> lark_api.PodcastSubscription needs { std.sys.Fs, std.sys.Clock, http.Client } fails { CoreError } {
     let raw = req.feed_url.trim()
     if raw.is_empty() { fail CoreError.BadRequest { msg: "Podcast feed URL or name is required" } }
     let eff_url = raw.clone()
@@ -585,7 +585,7 @@ pub fn Router.listen_subscribe(
         if eff_art.is_empty() { eff_art = resolved.feed.artwork_url.clone() }
     }
     let now_ms = wall_now_ms()
-    let sub = lark_db.PodcastSubscription {
+    let sub = lark_api.PodcastSubscription {
         feed_url: eff_url,
         title: if eff_title.is_empty() { "Podcast" } else { eff_title },
         author: eff_author,
@@ -643,15 +643,15 @@ priv fn build_local_audiobook_playback(
     r: Router,
     detail: lark_db.LocalAudiobookDetail,
     restart: bool,
-) -> ListenPlayback needs { std.sys.Fs } {
+) -> lark_api.ListenPlayback needs { std.sys.Fs } {
     let book = detail.book
     let media_key = "audiobook:local:${book.id}"
     let saved_opt: Option<lark_db.ListeningProgress> = Shared.with_mutex(r.state) { mut st =>
         (try st.db.get_listening_progress(media_key)).ok() ?? .None
     }
-    let files: Vec<ListenAudioFile> = Vec.with_capacity(detail.tracks.len())
+    let files: Vec<lark_api.ListenAudioFile> = Vec.with_capacity(detail.tracks.len())
     for t in detail.tracks {
-        files.push(ListenAudioFile {
+        files.push(lark_api.ListenAudioFile {
             title: t.title.clone(),
             url: "file://${t.file_path}",
             duration_secs: t.duration_secs,
@@ -673,7 +673,7 @@ priv fn build_local_audiobook_playback(
     } else {
         book.total_duration_secs
     }
-    ListenPlayback {
+    lark_api.ListenPlayback {
         media_key,
         kind: "audiobook",
         title: book.title.clone(),
@@ -693,7 +693,7 @@ priv fn build_local_audiobook_playback(
     }
 }
 
-priv fn rewrite_playback_for_browser(r: Router, pb: ListenPlayback) -> ListenPlayback needs { std.sys.Fs } {
+priv fn rewrite_playback_for_browser(r: Router, pb: lark_api.ListenPlayback) -> lark_api.ListenPlayback needs { std.sys.Fs } {
     let out = pb.clone()
     if out.work_id.starts_with("local:") {
         let bid = out.work_id[6u64..out.work_id.len()].trim()

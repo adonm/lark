@@ -113,7 +113,6 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(57u32, .Post, "/api/remote/token", .Remote, "Issue a scoped /remote access token"),
         // /remote blood-web SSR, SSE, PWA, assets, and JSON API
         make_spec(60u32, .Get, "/remote", .Remote, "blood-web SSR + WASM hydrated control console (token-gated)"),
-        make_spec(61u32, .Post, "/remote/action", .Remote, "Zero-JS progressive-enhancement PRG form action", false),
         LarkRouteSpec {
             id: 62u32,
             method: .Get,

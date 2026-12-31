@@ -184,16 +184,6 @@ pub struct YouTubeAuthRecord {
     pub updated_at_ms: i64 = 0i64
 }
 
-/// Redacted public projection of YouTube sign-in state safe for `/remote` SSR and SSE.
-@derive(Eq, Show, std.Json)
-pub struct YouTubeAuthPublic {
-    pub signed_in: bool = false
-    pub account_name: str = ""
-    pub account_handle: str = ""
-    pub account_avatar: str = ""
-    pub token_hint: str = ""
-}
-
 /// Persisted playback checkpoint for one video, ordered by `updated_at_ms` for history retention.
 @derive(Eq, Show)
 pub struct PlaybackCheckpoint {
@@ -218,50 +208,6 @@ pub struct MediaConfigRecord {
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
     pub youtube_auth: YouTubeAuthRecord = YouTubeAuthRecord {}
-}
-
-/// Redacted public projection of a debrid source safe for `/remote` SSR and SSE.
-@derive(Eq, Show, std.Json)
-pub struct DebridSourcePublic {
-    pub id: str = ""
-    pub provider: str = ""
-    pub label: str = ""
-    pub has_api_key: bool = false
-    pub key_hint: str = ""
-    pub endpoint_hint: str = ""
-    pub enabled: bool = true
-    pub status: str = "untested"
-    pub status_detail: str = ""
-    pub checked_at_ms: i64 = 0i64
-}
-
-/// Redacted public projection of a cast target safe for `/remote` SSR and SSE.
-@derive(Eq, Show, std.Json)
-pub struct CastTargetPublic {
-    pub id: str = ""
-    pub name: str = ""
-    pub protocol: str = ""
-    pub host: str = ""
-    pub port: u16 = 0u16
-    pub location_url: str = ""
-    pub model: str = ""
-    pub device_id: str = ""
-    pub station_id: str = ""
-    pub enabled: bool = true
-    pub airplay_requires_pin: bool = false
-    pub airplay_paired: bool = false
-    pub youtube_paired: bool = false
-}
-
-/// Redacted public projection of household media & casting settings.
-@derive(Eq, Show, std.Json)
-pub struct MediaConfigPublic {
-    pub sources: Vec<DebridSourcePublic> = []
-    pub cast_targets: Vec<CastTargetPublic> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
-    pub prefer_cached_only: bool = true
-    pub max_quality: str = "2160p"
-    pub youtube: YouTubeAuthPublic = YouTubeAuthPublic {}
 }
 
 /// Input payload for creating or updating a debrid/stream source.
@@ -292,11 +238,11 @@ pub struct CastTargetInput {
 }
 
 /// Projects a full server-side `MediaConfigRecord` into a secret-free public view.
-pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPublic {
-    let sources: Vec<DebridSourcePublic> = Vec.with_capacity(config.sources.len())
+pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> lark_api.MediaConfigPublic {
+    let sources: Vec<lark_api.DebridSourcePublic> = Vec.with_capacity(config.sources.len())
     for src in config.sources {
         let key_trimmed = src.api_key.trim()
-        sources.push(DebridSourcePublic {
+        sources.push(lark_api.DebridSourcePublic {
             id: src.id.clone(),
             provider: src.provider.clone(),
             label: src.label.clone(),
@@ -309,9 +255,9 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPubl
             checked_at_ms: src.checked_at_ms,
         })
     }
-    let targets: Vec<CastTargetPublic> = Vec.with_capacity(config.cast_targets.len())
+    let targets: Vec<lark_api.CastTargetPublic> = Vec.with_capacity(config.cast_targets.len())
     for t in config.cast_targets {
-        targets.push(CastTargetPublic {
+        targets.push(lark_api.CastTargetPublic {
             id: t.id.clone(),
             name: t.name.clone(),
             protocol: t.protocol.clone(),
@@ -334,13 +280,13 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPubl
     } else {
         mask_secret(config.youtube_auth.access_token)
     }
-    MediaConfigPublic {
+    lark_api.MediaConfigPublic {
         sources,
         cast_targets: targets,
         protocol_priority: normalize_protocol_priority(config.protocol_priority.view_of()),
         prefer_cached_only: config.prefer_cached_only,
         max_quality: normalize_max_quality(config.max_quality),
-        youtube: YouTubeAuthPublic {
+        youtube: lark_api.YouTubeAuthPublic {
             signed_in: yt_signed,
             account_name: config.youtube_auth.account_name.clone(),
             account_handle: config.youtube_auth.account_handle.clone(),

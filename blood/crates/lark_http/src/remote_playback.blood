@@ -3,11 +3,11 @@
 /// and universal cross-device handoff across Browser, VoCat/KALLSUP rooms, and household TVs.
 namespace lark_http
 
-priv fn parse_playback_item_body(body: view std.json.Value) -> lark_core.PlaybackItem fails { HttpError } {
+priv fn parse_playback_item_body(body: view std.json.Value) -> lark_api.PlaybackItem fails { HttpError } {
     let season_i = json_optional_i64(body, "season")? ?? 0i64
     let episode_i = json_optional_i64(body, "episode")? ?? 0i64
     let dur_f = json_optional_f64(body, "duration_secs")? ?? 0.0
-    lark_core.PlaybackItem {
+    lark_api.PlaybackItem {
         id: json_optional_text(body, "id", 128u64)? ?? "",
         kind: json_optional_text(body, "kind", 24u64)? ?? "",
         media_key: json_optional_text(body, "media_key", 256u64)? ?? "",
@@ -29,7 +29,7 @@ priv fn parse_playback_item_body(body: view std.json.Value) -> lark_core.Playbac
 }
 
 priv fn parse_target_hint_body(body: view std.json.Value) -> lark_core.PlaybackTarget fails { HttpError } {
-    lark_core.parse_playback_target(lark_core.PlaybackTargetHint {
+    lark_core.parse_playback_target(lark_api.PlaybackTargetHint {
         device: json_optional_text(body, "device", 24u64)? ?? "",
         target: json_optional_text(body, "target", 120u64)? ?? "",
         station_id: json_optional_text(body, "station_id", 64u64)? ?? "",

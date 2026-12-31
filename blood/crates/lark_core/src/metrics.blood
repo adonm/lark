@@ -2,33 +2,6 @@
 /// and Prometheus text export).
 namespace lark_core
 
-/// Summary statistics for a latency histogram (`ms`), serialized in `GET /api/metrics`.
-@derive(Copy, std.Eq, std.Show, std.Json)
-pub struct MetricsHistogramSummary {
-    pub count: u64 = 0u64,
-    pub avg_ms: u64 = 0u64,
-    pub p50_ms: u64 = 0u64,
-    pub p95_ms: u64 = 0u64,
-}
-
-/// Snapshot of live Lark daemon counters, gauges, and latency histograms.
-@derive(std.Eq, std.Show, std.Json)
-pub struct MetricsSummary {
-    pub turns_total: u64 = 0u64,
-    pub fast_path_total: u64 = 0u64,
-    pub preemptive_hits_total: u64 = 0u64,
-    pub timers_fired_total: u64 = 0u64,
-    pub intercom_sent_total: u64 = 0u64,
-    pub terminals_online: i64 = 0i64,
-    pub stt_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub endpoint_wait_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub llm_ttft_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub llm_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub tts_ttfb_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub tts_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-    pub turn_e2e_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
-}
-
 /// Shared lock-free `pkg/metrics` instrument registry owned by `Router`.
 pub linear struct LarkMetrics {
     pub registry: metrics.Registry,
@@ -186,13 +159,13 @@ priv fn histogram_quantile_ms(snap: metrics.HistogramSnapshot, q: f64) -> u64 {
     snap.bounds[snap.bounds.len() - 1u64].round().to_u64()
 }
 
-priv fn summarize_histogram(h: metrics.Histogram) -> MetricsHistogramSummary {
+priv fn summarize_histogram(h: metrics.Histogram) -> lark_api.MetricsHistogramSummary {
     let snap = h.snapshot()
     if snap.count == 0u64 {
-        return MetricsHistogramSummary {}
+        return lark_api.MetricsHistogramSummary {}
     }
     let avg = snap.sum / snap.count.to_f64()
-    MetricsHistogramSummary {
+    lark_api.MetricsHistogramSummary {
         count: snap.count,
         avg_ms: if avg <= 0.0 { 0u64 } else { avg.round().to_u64() },
         p50_ms: histogram_quantile_ms(snap, 0.50),
@@ -200,9 +173,9 @@ priv fn summarize_histogram(h: metrics.Histogram) -> MetricsHistogramSummary {
     }
 }
 
-/// Builds a JSON-serializable `MetricsSummary` snapshot of all live instruments.
-pub fn LarkMetrics.summary(m: LarkMetrics) -> MetricsSummary {
-    MetricsSummary {
+/// Builds a JSON-serializable `lark_api.MetricsSummary` snapshot of all live instruments.
+pub fn LarkMetrics.summary(m: LarkMetrics) -> lark_api.MetricsSummary {
+    lark_api.MetricsSummary {
         turns_total: m.turns_total.get(),
         fast_path_total: m.fast_path_total.get(),
         preemptive_hits_total: m.preemptive_hits_total.get(),

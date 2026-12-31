@@ -179,7 +179,7 @@ pub fn Router.vocat_listen_target(
     found_opt
 }
 
-priv fn vocat_fetch_audio(file: ListenAudioFile) -> Result<Vec<u8>, CoreError> needs { std.sys.Fs, http.Client } {
+priv fn vocat_fetch_audio(file: lark_api.ListenAudioFile) -> Result<Vec<u8>, CoreError> needs { std.sys.Fs, http.Client } {
     let url = file.url.trim()
     if url.is_empty() { return .Err(CoreError.BadRequest { msg: "No audio URL for VoCat playback" }) }
     if lark_media.local_path_from_source(url) is .Some(local_path) {
@@ -354,7 +354,7 @@ priv fn vocat_update_pb(
     now_ms: i64,
     persist: bool,
     notify: bool,
-) -> ActiveMediaPlayback needs { std.sys.Fs, std.sys.Clock } {
+) -> lark_api.ActiveMediaPlayback needs { std.sys.Fs, std.sys.Clock } {
     let target_id = sess.target_id.clone()
     let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(target_id.clone()) }
     let (vol, muted) = match prev_opt {
@@ -363,7 +363,7 @@ priv fn vocat_update_pb(
     }
     let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
     let pos = if state == "stopped" { 0.0 } else { sess.position_secs }
-    let pb = ActiveMediaPlayback {
+    let pb = lark_api.ActiveMediaPlayback {
         target_id: target_id.clone(),
         target_name: sess.target_name.clone(),
         protocol: "vocat",
@@ -519,7 +519,7 @@ pub fn Router.start_vocat_listening(
     target: VocatTargetInfo,
     queue: ListeningQueue,
     start_pos: f64,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, http.Client }
     fails { CoreError } {
     let tid = target.terminal_id.trim()
@@ -782,7 +782,7 @@ pub fn Router.vocat_listen_control(
     target: VocatTargetInfo,
     action: str,
     value: f64,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, http.Client }
     fails { CoreError } {
     let tid = target.terminal_id.clone()

@@ -10,31 +10,6 @@ pub struct DebridTestOutcome {
     pub detail: str,
 }
 
-/// One discovered LAN TV / casting target returned by `POST /remote/api/media/discover`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct DiscoveredCastDevice {
-    pub name: str = "",
-    pub protocol: str = "dlna",
-    pub host: str = "",
-    pub port: u16 = 0u16,
-    pub location_url: str = "",
-    pub model: str = "",
-    pub manufacturer: str = "",
-    pub device_id: str = "",
-    pub airplay_requires_pin: bool = false,
-    pub features_summary: str = "",
-}
-
-/// One matching film or TV series returned by `Router.media_search`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct MediaSearchTitle {
-    pub id: str = "",
-    pub kind: str = "movie",
-    pub name: str = "",
-    pub year: u16 = 0u16,
-    pub poster: str = "",
-}
-
 /// Catalog search result returned by `Router.media_search` and `/remote/api/media/search`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct MediaSearchResult {
@@ -42,7 +17,7 @@ pub struct MediaSearchResult {
     pub parsed_title: str = "",
     pub season: u32 = 0u32,
     pub episode: u32 = 0u32,
-    pub titles: Vec<MediaSearchTitle> = [],
+    pub titles: Vec<lark_api.MediaSearchTitle> = [],
 }
 
 /// Request payload for `Router.media_play` (natural query, explicit IMDb title/episode, or direct URL).
@@ -60,41 +35,6 @@ pub struct MediaPlayRequest {
     pub station_id: str = "",
     pub protocol: str = "",
     pub restart: bool = false,
-}
-
-/// Public playback-history entry exposed to `/remote` snapshots (never includes direct source URLs).
-@derive(std.Eq, std.Show, std.Json)
-pub struct MediaHistoryEntry {
-    pub media_key: str = ""
-    pub title: str = ""
-    pub kind: str = ""
-    pub imdb_id: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
-    pub position_secs: f64 = 0.0
-    pub duration_secs: f64 = 0.0
-    pub updated_at_ms: i64 = 0i64
-}
-
-/// Live or most-recent TV playback snapshot broadcast over `/remote/events` SSE and `lark_state`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct ActiveMediaPlayback {
-    pub target_id: str = "",
-    pub target_name: str = "",
-    pub protocol: str = "",
-    pub title: str = "",
-    pub kind: str = "",
-    pub imdb_id: str = "",
-    pub season: u32 = 0u32,
-    pub episode: u32 = 0u32,
-    pub state: str = "idle",
-    pub position_secs: f64 = 0.0,
-    pub duration_secs: f64 = 0.0,
-    pub volume: i32 = -1i32,
-    pub muted: bool = false,
-    pub source_label: str = "",
-    pub quality_label: str = "",
-    pub updated_at_ms: i64 = 0i64,
 }
 
 /// Active AirPlay 2 HAP PIN pairing session kept alive between `/pair/start` and `/pair/finish`.
@@ -258,8 +198,8 @@ pub fn playback_is_finished(position_secs: f64, duration_secs: f64) -> bool {
     position_secs >= duration_secs - margin
 }
 
-priv fn history_entry_from_checkpoint(cp: lark_db.PlaybackCheckpoint) -> MediaHistoryEntry {
-    MediaHistoryEntry {
+priv fn history_entry_from_checkpoint(cp: lark_db.PlaybackCheckpoint) -> lark_api.MediaHistoryEntry {
+    lark_api.MediaHistoryEntry {
         media_key: cp.media_key.clone(),
         title: cp.title.clone(),
         kind: cp.kind.clone(),
@@ -275,10 +215,10 @@ priv fn history_entry_from_checkpoint(cp: lark_db.PlaybackCheckpoint) -> MediaHi
 priv const MEDIA_HISTORY_DISPLAY_LIMIT: u64 = 50u64
 
 /// Lists recent playback history newest-first for UI/SSE (up to 50 entries; DB retains up to 2000).
-pub fn Router.media_history_snapshot(r: Router) -> Vec<MediaHistoryEntry> needs { std.sys.Fs } {
+pub fn Router.media_history_snapshot(r: Router) -> Vec<lark_api.MediaHistoryEntry> needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         let rows: Vec<lark_db.PlaybackCheckpoint> = ((try st.db.list_playback_checkpoints(MEDIA_HISTORY_DISPLAY_LIMIT)).ok() ?? [])
-        let out: Vec<MediaHistoryEntry> = Vec.with_capacity(rows.len())
+        let out: Vec<lark_api.MediaHistoryEntry> = Vec.with_capacity(rows.len())
         for cp in rows {
             out.push(history_entry_from_checkpoint(cp))
         }
@@ -355,7 +295,7 @@ priv fn is_checkpoint_due(last_ms: i64, now_ms: i64) -> bool {
     now_ms < last_ms || (now_ms - last_ms) >= PLAYBACK_CHECKPOINT_INTERVAL_MS
 }
 
-priv fn estimate_playback_position(pb: ActiveMediaPlayback, now_ms: i64) -> f64 {
+priv fn estimate_playback_position(pb: lark_api.ActiveMediaPlayback, now_ms: i64) -> f64 {
     let base = if std.f64.is_finite(pb.position_secs) && pb.position_secs > 0.0 {
         pb.position_secs
     } else {
@@ -412,7 +352,7 @@ priv fn save_checkpoint_record(
 
 priv fn persist_playback_checkpoint(
     r: Router,
-    pb: ActiveMediaPlayback,
+    pb: lark_api.ActiveMediaPlayback,
     media_key: str,
     source_url: str,
     now_ms: i64,
@@ -438,7 +378,7 @@ priv fn persist_playback_checkpoint(
 
 priv fn save_control_checkpoint(
     r: Router,
-    pb: ActiveMediaPlayback,
+    pb: lark_api.ActiveMediaPlayback,
     target_id: str,
     now_ms: i64,
     position_secs: f64,
@@ -616,7 +556,7 @@ pub fn Router.media_history_play(
     target: str = "",
     station_id: str = "",
     protocol: str = "",
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let key = media_key.trim()
@@ -876,18 +816,18 @@ priv fn protocol_rank(proto: str, prio: [str]) -> u64 {
 pub fn discover_lan_cast_devices(
     timeout_ms: u64 = 1800u64,
     protocol_priority: [str] = ["dlna", "airplay", "cast"],
-) -> Vec<DiscoveredCastDevice> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+) -> Vec<lark_api.DiscoveredCastDevice> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
     let raw_devs = match (try bloodstream.discover_devices(timeout_ms)) {
         .Ok(ds) => ds,
         .Err(_) => [],
     }
-    let out: Vec<DiscoveredCastDevice> = Vec.with_capacity(raw_devs.len())
+    let out: Vec<lark_api.DiscoveredCastDevice> = Vec.with_capacity(raw_devs.len())
     for d in raw_devs {
         let (requires_pin, summary) = match d.airplay_features {
             .Some(f) => (f.pin_required, format_airplay_features_summary(f)),
             .None => (false, ""),
         }
-        out.push(DiscoveredCastDevice {
+        out.push(lark_api.DiscoveredCastDevice {
             name: if d.name.is_empty() { d.host.clone() } else { d.name.clone() },
             protocol: protocol_slug(d.protocol),
             host: d.host.clone(),
@@ -1499,10 +1439,10 @@ priv fn playback_state_to_str(st: bs_core.PlaybackState) -> str {
 }
 
 priv fn apply_bs_status(
-    base: ActiveMediaPlayback,
+    base: lark_api.ActiveMediaPlayback,
     status: bs_core.PlaybackStatus,
     now_ms: i64,
-) -> ActiveMediaPlayback {
+) -> lark_api.ActiveMediaPlayback {
     let next = base.clone()
     let st_label = playback_state_to_str(status.state)
     if st_label != "unknown" || next.state.is_empty() {
@@ -1535,7 +1475,7 @@ priv struct CastActionOutcome {
     muted: Option<bool> = .None,
 }
 
-priv fn is_cached_status_fresh(prev: ActiveMediaPlayback, now_ms: i64) -> bool {
+priv fn is_cached_status_fresh(prev: lark_api.ActiveMediaPlayback, now_ms: i64) -> bool {
     prev.updated_at_ms > 0i64
         && now_ms >= prev.updated_at_ms
         && (now_ms - prev.updated_at_ms) <= CAST_STATUS_FRESH_MS
@@ -1545,7 +1485,7 @@ priv fn run_cast_action(
     mut handle: bloodstream.CastHandle,
     action: str,
     value: f64,
-    prev: ActiveMediaPlayback,
+    prev: lark_api.ActiveMediaPlayback,
     now_ms: i64,
 ) -> CastActionOutcome
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client }

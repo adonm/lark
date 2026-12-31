@@ -1,0 +1,129 @@
+/// Shared media, cast-target, and YouTube DTOs across `lark_db`, `lark_core`, `lark_http`, and `lark_wasm`.
+namespace lark_api
+
+/// Redacted public projection of YouTube TV OAuth state safe for `/remote` SSR and SSE.
+@derive(std.Eq, std.Show, std.Json)
+pub struct YouTubeAuthPublic {
+    pub signed_in: bool = false
+    pub account_name: str = ""
+    pub account_handle: str = ""
+    pub account_avatar: str = ""
+    pub token_hint: str = ""
+}
+
+/// Redacted public projection of a debrid/stream source safe for `/remote` SSR and SSE.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DebridSourcePublic {
+    pub id: str = ""
+    pub provider: str = ""
+    pub label: str = ""
+    pub has_api_key: bool = false
+    pub key_hint: str = ""
+    pub endpoint_hint: str = ""
+    pub enabled: bool = true
+    pub status: str = "untested"
+    pub status_detail: str = ""
+    pub checked_at_ms: i64 = 0i64
+}
+
+/// Redacted public projection of a cast target safe for `/remote` SSR and SSE.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CastTargetPublic {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub enabled: bool = true
+    pub airplay_requires_pin: bool = false
+    pub airplay_paired: bool = false
+    pub youtube_paired: bool = false
+}
+
+/// Redacted public projection of household media & casting settings.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaConfigPublic {
+    pub sources: Vec<DebridSourcePublic> = []
+    pub cast_targets: Vec<CastTargetPublic> = []
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
+    pub prefer_cached_only: bool = true
+    pub max_quality: str = "2160p"
+    pub youtube: YouTubeAuthPublic = YouTubeAuthPublic {}
+}
+
+/// One discovered LAN TV / casting target returned by `POST /remote/api/media/discover`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiscoveredCastDevice {
+    pub name: str = "",
+    pub protocol: str = "dlna",
+    pub host: str = "",
+    pub port: u16 = 0u16,
+    pub location_url: str = "",
+    pub model: str = "",
+    pub manufacturer: str = "",
+    pub device_id: str = "",
+    pub airplay_requires_pin: bool = false,
+    pub features_summary: str = "",
+}
+
+/// One matching film or TV series returned by `Router.media_search`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaSearchTitle {
+    pub id: str = "",
+    pub kind: str = "movie",
+    pub name: str = "",
+    pub year: u16 = 0u16,
+    pub poster: str = "",
+}
+
+/// Public playback-history entry exposed to `/remote` snapshots (never includes direct source URLs).
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaHistoryEntry {
+    pub media_key: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub updated_at_ms: i64 = 0i64
+}
+
+/// Live or most-recent TV playback snapshot broadcast over `/remote/events` SSE and `lark_state`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActiveMediaPlayback {
+    pub target_id: str = "",
+    pub target_name: str = "",
+    pub protocol: str = "",
+    pub title: str = "",
+    pub kind: str = "",
+    pub imdb_id: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub state: str = "idle",
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub volume: i32 = -1i32,
+    pub muted: bool = false,
+    pub source_label: str = "",
+    pub quality_label: str = "",
+    pub updated_at_ms: i64 = 0i64,
+}
+
+/// One YouTube video item returned by `Router.youtube_search` or `Router.youtube_feed`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct YouTubeVideoItem {
+    pub video_id: str = "",
+    pub title: str = "",
+    pub channel: str = "",
+    pub duration_text: str = "",
+    pub view_count_text: str = "",
+    pub published_text: str = "",
+    pub thumbnail_url: str = "",
+    pub is_live: bool = false,
+}

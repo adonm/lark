@@ -2,6 +2,7 @@ Package {
     name: "lark_db"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
+        Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     test_deps: [

@@ -54,8 +54,8 @@ pub struct ListenState {
     pub output_key: str = "browser"
     pub status: str = ""
     pub collision: bool = false
-    pub results: Vec<ListenSearchItemView> = []
-    pub history: Vec<ListenHistoryItemView> = []
+    pub results: Vec<lark_api.ListenSearchItem> = []
+    pub history: Vec<lark_api.ListenHistoryItem> = []
     pub history_error: str = ""
     pub library: Vec<LocalAudiobookView> = []
     pub audiobook_dir: str = ""
@@ -64,14 +64,14 @@ pub struct ListenState {
     pub upload_author: str = ""
     pub upload_status: str = ""
     pub upload_progress: i32 = -1i32
-    pub bookmarks: Vec<ListenBookmarkView> = []
+    pub bookmarks: Vec<lark_api.ListeningBookmark> = []
     pub bookmark_note: str = ""
-    pub subscriptions: Vec<PodcastSubscriptionView> = []
+    pub subscriptions: Vec<lark_api.PodcastSubscription> = []
     pub episodes_feed_url: str = ""
     pub episodes_title: str = ""
     pub episodes_artwork: str = ""
     pub episodes: Vec<ListenEpisodeView> = []
-    pub queue: Option<ListenPlaybackView> = .None
+    pub queue: Option<lark_api.ListenPlayback> = .None
     pub now_title: str = "Nothing playing in browser"
     pub playing: bool = false
     pub rate: f64 = 1.0
@@ -181,7 +181,7 @@ priv fn apply_listen_output_key(mut ls: ListenState, raw: str) {
     }
 }
 
-priv fn listen_track_title(pb: ListenPlaybackView) -> str {
+priv fn listen_track_title(pb: lark_api.ListenPlayback) -> str {
     let base = if pb.title.is_empty() { "Audio" } else { pb.title }
     let n = pb.files.len()
     let idx = if pb.index < n { pb.index } else { 0u64 }
@@ -375,7 +375,7 @@ priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     true
 }
 
-priv fn load_listen_browser_playback(mut s: State, move pb: ListenPlaybackView, mut cmds: web.Cmds<Msg>) {
+priv fn load_listen_browser_playback(mut s: State, move pb: lark_api.ListenPlayback, mut cmds: web.Cmds<Msg>) {
     if pb.files.is_empty() {
         s.listen.status = "No playable audio files were returned."
         return
@@ -574,11 +574,7 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
 }
 
 priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenSearchReplyView> = try {
-        .Some(std.json.decode<ListenSearchReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenSearchReplyView> = decode_reply<ListenSearchReplyView>(reply)
     let .Some(rep) = parsed else {
         s.listen.collision = false
         s.listen.results = []
@@ -609,11 +605,7 @@ priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool 
 }
 
 priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<ListenPlayReplyView> = try {
-        .Some(std.json.decode<ListenPlayReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenPlayReplyView> = decode_reply<ListenPlayReplyView>(reply)
     let .Some(rep) = parsed else {
         s.listen.status = "Listening request failed (HTTP ${reply.status})."
         return true
@@ -666,11 +658,7 @@ priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: 
 }
 
 priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenHistoryReplyView> = try {
-        .Some(std.json.decode<ListenHistoryReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenHistoryReplyView> = decode_reply<ListenHistoryReplyView>(reply)
     let .Some(rep) = parsed else {
         s.listen.history_error = "Listening request failed (HTTP ${reply.status})."
         return true
@@ -689,11 +677,7 @@ priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool
 }
 
 priv fn handle_listen_library_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenLibraryReplyView> = try {
-        .Some(std.json.decode<ListenLibraryReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenLibraryReplyView> = decode_reply<ListenLibraryReplyView>(reply)
     let .Some(rep) = parsed else { return false }
     if reply.status >= 400u32 || !rep.ok {
         s.listen.status = listen_err_msg(ListenErrInfo { status: reply.status, error: rep.error, message: rep.message })
@@ -706,11 +690,7 @@ priv fn handle_listen_library_reply(mut s: State, reply: web.FetchReply) -> bool
 }
 
 priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenEpisodesReplyView> = try {
-        .Some(std.json.decode<ListenEpisodesReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenEpisodesReplyView> = decode_reply<ListenEpisodesReplyView>(reply)
     let .Some(rep) = parsed else {
         s.listen.status = "Failed to load episodes (HTTP ${reply.status})."
         return true
@@ -729,11 +709,7 @@ priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> boo
 }
 
 priv fn handle_listen_bookmarks_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenBookmarksReplyView> = try {
-        .Some(std.json.decode<ListenBookmarksReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenBookmarksReplyView> = decode_reply<ListenBookmarksReplyView>(reply)
     let .Some(rep) = parsed else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
     s.listen.bookmarks = move rep.bookmarks
@@ -741,11 +717,7 @@ priv fn handle_listen_bookmarks_reply(mut s: State, reply: web.FetchReply) -> bo
 }
 
 priv fn handle_listen_subscriptions_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenSubscriptionsReplyView> = try {
-        .Some(std.json.decode<ListenSubscriptionsReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenSubscriptionsReplyView> = decode_reply<ListenSubscriptionsReplyView>(reply)
     let .Some(rep) = parsed else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
     s.listen.subscriptions = move rep.subscriptions
@@ -753,11 +725,7 @@ priv fn handle_listen_subscriptions_reply(mut s: State, reply: web.FetchReply) -
 }
 
 priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenProgressReplyView> = try {
-        .Some(std.json.decode<ListenProgressReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenProgressReplyView> = decode_reply<ListenProgressReplyView>(reply)
     let .Some(rep) = parsed else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
     if rep.listen_history is .Some(lh) {
@@ -769,11 +737,7 @@ priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> boo
 }
 
 priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let parsed: Option<ListenRemoveReplyView> = try {
-        .Some(std.json.decode<ListenRemoveReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ListenRemoveReplyView> = decode_reply<ListenRemoveReplyView>(reply)
     let .Some(rep) = parsed else {
         s.listen.status = "Listening request failed (HTTP ${reply.status})."
         return true

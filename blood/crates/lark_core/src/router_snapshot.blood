@@ -107,9 +107,9 @@ pub struct RemoteSnapshot {
     pub memories: Vec<RemoteMemoryEntry>,
     pub voices: Vec<VoiceOption>,
     pub models: Option<RemoteModelsSnapshot> = .None,
-    pub media: lark_db.MediaConfigPublic = lark_db.MediaConfigPublic {},
-    pub media_playback: Vec<ActiveMediaPlayback> = [],
-    pub media_history: Vec<MediaHistoryEntry> = [],
+    pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {},
+    pub media_playback: Vec<lark_api.ActiveMediaPlayback> = [],
+    pub media_history: Vec<lark_api.MediaHistoryEntry> = [],
 }
 
 /// One conversation history message inside `HistoryPage`.
@@ -188,7 +188,7 @@ pub struct TurnPromptInput {
     pub reply_to: Option<str> = .None,
     pub follow_up: bool = false,
     pub is_private: bool = false,
-    pub active_playback: Vec<ActiveMediaPlayback> = [],
+    pub active_playback: Vec<lark_api.ActiveMediaPlayback> = [],
 }
 
 /// Hardware summary returned by `Router.hardware_info`.
@@ -464,7 +464,7 @@ priv fn timer_summary_str(mut db: lark_db.LarkDb, now_ms: i64) -> str needs { st
     "${timers.len()} active: ${std.text.join(shown, ", ")}${more}"
 }
 
-priv fn playback_summary_str(playback: [ActiveMediaPlayback]) -> Option<str> {
+priv fn playback_summary_str(playback: [lark_api.ActiveMediaPlayback]) -> Option<str> {
     let parts: Vec<str> = []
     for i in 0u64..playback.len() {
         let pb = playback[i]
@@ -515,7 +515,7 @@ pub fn terminal_summary_parts(
     parts
 }
 
-priv const EMPTY_PLAYBACK: [ActiveMediaPlayback; 0] = []
+priv const EMPTY_PLAYBACK: [lark_api.ActiveMediaPlayback; 0] = []
 
 /// Builds the compact single-line `[state: ...]` prompt footer for the household instrument.
 pub fn format_state_footer(
@@ -526,7 +526,7 @@ pub fn format_state_footer(
     now_ms: i64,
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
-    playback: [ActiveMediaPlayback] = EMPTY_PLAYBACK,
+    playback: [lark_api.ActiveMediaPlayback] = EMPTY_PLAYBACK,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let clock = lark_llm.format_clock_parts(now_ms, tz_offset_secs, tz_name)
     let parts: Vec<str> = [

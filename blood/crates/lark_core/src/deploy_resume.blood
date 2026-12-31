@@ -51,7 +51,7 @@ priv struct DeployResumeSnapshot {
     pub saved_at_ms: i64 = 0i64
     pub proxy_secret: str = ""
     pub proxy_entries: Vec<PersistedProxyEntry> = []
-    pub media_playback: Vec<ActiveMediaPlayback> = []
+    pub media_playback: Vec<lark_api.ActiveMediaPlayback> = []
     pub vocat_sessions: Vec<PersistedVocatResume> = []
 }
 
@@ -133,7 +133,7 @@ priv fn restore_proxy_entries(r: Router, entries: [PersistedProxyEntry]) {
     }
 }
 
-priv fn restore_media_playbacks(r: Router, playbacks: [ActiveMediaPlayback]) {
+priv fn restore_media_playbacks(r: Router, playbacks: [lark_api.ActiveMediaPlayback]) {
     if playbacks.is_empty() { return }
     Shared.with_mutex(r.media_playback) { mut m =>
         for pb in playbacks {
@@ -188,8 +188,8 @@ pub fn Router.save_deploy_resume_snapshot(
         (st.secret.clone(), entries)
     }
 
-    let media_playback: Vec<ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
-        let out: Vec<ActiveMediaPlayback> = []
+    let media_playback: Vec<lark_api.ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
+        let out: Vec<lark_api.ActiveMediaPlayback> = []
         m.for_each { _k, pb =>
             if pb.state != "idle" && pb.state != "stopped" && !pb.target_id.is_empty() {
                 out.push(pb.clone())

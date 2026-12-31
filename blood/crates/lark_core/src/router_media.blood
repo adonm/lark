@@ -3,11 +3,11 @@
 namespace lark_core
 
 /// Returns the redacted public media & casting configuration.
-pub fn Router.get_media_config_public(r: Router) -> lark_db.MediaConfigPublic needs { std.sys.Fs } {
+pub fn Router.get_media_config_public(r: Router) -> lark_api.MediaConfigPublic needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         match (try st.db.get_media_config()) {
             .Ok(cfg) => cfg.to_public(),
-            .Err(_) => lark_db.MediaConfigPublic {},
+            .Err(_) => lark_api.MediaConfigPublic {},
         }
     }
 }
@@ -16,7 +16,7 @@ pub fn Router.get_media_config_public(r: Router) -> lark_db.MediaConfigPublic ne
 pub fn Router.upsert_debrid_source(
     r: Router,
     inp: lark_db.DebridSourceInput,
-) -> (lark_db.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
+) -> (lark_api.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
     let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
         st.db.upsert_debrid_source(inp)?
     }
@@ -25,7 +25,7 @@ pub fn Router.upsert_debrid_source(
 }
 
 /// Deletes a debrid/stream source by ID and notifies SSE clients.
-pub fn Router.delete_debrid_source(r: Router, id: str) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.delete_debrid_source(r: Router, id: str) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.delete_debrid_source(id)?
     }
@@ -34,7 +34,7 @@ pub fn Router.delete_debrid_source(r: Router, id: str) -> lark_db.MediaConfigPub
 }
 
 /// Moves a debrid/stream source up (`delta < 0`) or down (`delta > 0`) in priority order.
-pub fn Router.move_debrid_source(r: Router, id: str, delta: i32) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.move_debrid_source(r: Router, id: str, delta: i32) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.move_debrid_source(id, delta)?
     }
@@ -43,7 +43,7 @@ pub fn Router.move_debrid_source(r: Router, id: str, delta: i32) -> lark_db.Medi
 }
 
 /// Enables or pauses a debrid/stream source.
-pub fn Router.toggle_debrid_source(r: Router, id: str, enabled: bool) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.toggle_debrid_source(r: Router, id: str, enabled: bool) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.toggle_debrid_source(id, enabled)?
     }
@@ -56,7 +56,7 @@ pub fn Router.toggle_debrid_source(r: Router, id: str, enabled: bool) -> lark_db
 pub fn Router.test_debrid_source(
     r: Router,
     id: str,
-) -> (DebridTestOutcome, lark_db.MediaConfigPublic) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { lark_db.DbError } {
+) -> (DebridTestOutcome, lark_api.MediaConfigPublic) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { lark_db.DbError } {
     let src_opt: Option<lark_db.DebridSourceRecord> = Shared.with_mutex(r.state) { mut st =>
         let cfg = st.db.get_media_config()?
         let found: Option<lark_db.DebridSourceRecord> = .None
@@ -84,7 +84,7 @@ pub fn Router.test_debrid_source(
 pub fn Router.upsert_cast_target(
     r: Router,
     inp: lark_db.CastTargetInput,
-) -> (lark_db.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
+) -> (lark_api.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
     let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
         st.db.upsert_cast_target(inp)?
     }
@@ -93,7 +93,7 @@ pub fn Router.upsert_cast_target(
 }
 
 /// Deletes a saved cast target by ID and notifies SSE clients.
-pub fn Router.delete_cast_target(r: Router, id: str) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.delete_cast_target(r: Router, id: str) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.delete_cast_target(id)?
     }
@@ -102,7 +102,7 @@ pub fn Router.delete_cast_target(r: Router, id: str) -> lark_db.MediaConfigPubli
 }
 
 /// Moves a saved cast target up (`delta < 0`) or down (`delta > 0`) in priority order.
-pub fn Router.move_cast_target(r: Router, id: str, delta: i32) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.move_cast_target(r: Router, id: str, delta: i32) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.move_cast_target(id, delta)?
     }
@@ -111,7 +111,7 @@ pub fn Router.move_cast_target(r: Router, id: str, delta: i32) -> lark_db.MediaC
 }
 
 /// Enables or pauses a saved cast target.
-pub fn Router.toggle_cast_target(r: Router, id: str, enabled: bool) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+pub fn Router.toggle_cast_target(r: Router, id: str, enabled: bool) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.toggle_cast_target(id, enabled)?
     }
@@ -144,7 +144,7 @@ pub fn Router.save_cast_target_airplay_creds(
     r: Router,
     id: str,
     creds_json: str,
-) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.set_cast_target_airplay_creds(id, creds_json)?
     }
@@ -157,7 +157,7 @@ pub fn Router.move_protocol_priority(
     r: Router,
     protocol: str,
     delta: i32,
-) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.move_protocol_priority(protocol, delta)?
     }
@@ -170,7 +170,7 @@ pub fn Router.patch_media_prefs(
     r: Router,
     prefer_cached_only: Option<bool>,
     max_quality: Option<str>,
-) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
     let cfg = Shared.with_mutex(r.state) { mut st =>
         st.db.patch_media_prefs(prefer_cached_only, max_quality)?
     }
@@ -183,7 +183,7 @@ pub fn Router.patch_media_prefs(
 pub fn Router.discover_cast_devices(
     r: Router,
     timeout_ms: u64 = 1800u64,
-) -> Vec<DiscoveredCastDevice> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+) -> Vec<lark_api.DiscoveredCastDevice> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
     let prio: Vec<str> = Shared.with_mutex(r.state) { mut st =>
         match (try st.db.get_media_config()) {
             .Ok(cfg) => cfg.protocol_priority,
@@ -239,9 +239,9 @@ priv fn prev_target_volume_muted(r: Router, target_id: str) -> (i32, bool) {
 }
 
 /// Returns all tracked TV playback sessions ordered by most-recently-updated first.
-pub fn Router.media_playback_snapshot(r: Router) -> Vec<ActiveMediaPlayback> {
-    let out: Vec<ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
-        let list: Vec<ActiveMediaPlayback> = Vec.with_capacity(m.len())
+pub fn Router.media_playback_snapshot(r: Router) -> Vec<lark_api.ActiveMediaPlayback> {
+    let out: Vec<lark_api.ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
+        let list: Vec<lark_api.ActiveMediaPlayback> = Vec.with_capacity(m.len())
         m.for_each { _k, v => list.push(v.clone()) }
         list
     }
@@ -274,9 +274,9 @@ pub fn Router.media_search(
         .Ok(c) => c,
         .Err(e) => fail stream_error_to_core(e),
     }
-    let titles: Vec<MediaSearchTitle> = Vec.with_capacity(cards.len())
+    let titles: Vec<lark_api.MediaSearchTitle> = Vec.with_capacity(cards.len())
     for card in cards {
-        titles.push(MediaSearchTitle {
+        titles.push(lark_api.MediaSearchTitle {
             id: card.id.id.clone(),
             kind: if card.kind == .Series { "series" } else { "movie" },
             name: card.name.clone(),
@@ -302,7 +302,7 @@ pub fn Router.media_search(
 pub fn Router.media_play(
     r: Router,
     req: MediaPlayRequest,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let restart = req.restart
@@ -373,7 +373,7 @@ pub fn Router.media_play(
 
     let (prev_vol, prev_muted) = prev_target_volume_muted(r, target.target_id)
     let now_ms = wall_now_ms()
-    let final_pb = ActiveMediaPlayback {
+    let final_pb = lark_api.ActiveMediaPlayback {
         target_id: target.target_id.clone(),
         target_name: target.device.name.clone(),
         protocol: protocol_slug(target.device.protocol),
@@ -465,7 +465,7 @@ pub fn Router.media_control(
     station_id: str,
     action: str,
     value: f64 = 0.0,
-) -> ActiveMediaPlayback
+) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let act = std.text.ascii_lower_str(action.trim())
@@ -487,7 +487,7 @@ pub fn Router.media_control(
     let prev = Shared.with_mutex(r.media_playback) { mut m =>
         match m.lookup(target.target_id) {
             .Some(existing) => existing,
-            .None => ActiveMediaPlayback {
+            .None => lark_api.ActiveMediaPlayback {
                 target_id: target.target_id.clone(),
                 target_name: target.device.name.clone(),
                 protocol: protocol_slug(target.device.protocol),

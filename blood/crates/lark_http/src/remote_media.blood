@@ -3,7 +3,7 @@
 /// HAP PIN pairing, cast target & protocol prioritisation, and stream preferences.
 namespace lark_http
 
-priv fn media_json_reply(msg: str, media: lark_db.MediaConfigPublic, extra_id: Option<str> = .None) -> HttpResponse {
+priv fn media_json_reply(msg: str, media: lark_api.MediaConfigPublic, extra_id: Option<str> = .None) -> HttpResponse {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)

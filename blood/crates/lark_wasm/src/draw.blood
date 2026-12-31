@@ -8,12 +8,6 @@ priv const MEMO_NOTES_LIST: u64 = 4u64
 priv const MEMO_HISTORY_LIST: u64 = 5u64
 priv const MEMO_SETTINGS_METRICS: u64 = 6u64
 
-priv fn hidden_fields(mut v: web.View<Msg>, csrf: str, action: str, tab: str) {
-    v.input { v => v.type_attr("hidden"); v.name_attr("csrf_token"); v.attr("value", csrf.clone()) }
-    v.input { v => v.type_attr("hidden"); v.name_attr("action"); v.attr("value", action.clone()) }
-    v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", tab.clone()) }
-}
-
 priv fn online_count(snap: SnapshotView) -> u64 {
     let n: u64 = 0u64
     for s in snap.stations {
@@ -436,10 +430,7 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
                             }
                             v.form { v =>
                                 v.attr("method", "post")
-                                v.attr("action", "/remote/action")
                                 v.on_submit(.TimerCancel(idx.to_u32()))
-                                hidden_fields(mut v, s.token.clone(), "timer_cancel", "home")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("timer_id"); v.attr("value", tm.id.clone()) }
                                 v.button { v =>
                                     v.type_attr("submit")
                                     v.class("btn-danger btn-sm")
@@ -454,10 +445,8 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
             }
             v.form { v =>
                 v.attr("method", "post")
-                v.attr("action", "/remote/action")
                 v.class("row-form")
                 v.on_submit(.TimerAddSubmit)
-                hidden_fields(mut v, s.token.clone(), "timer_add", "home")
                 v.div { v =>
                     v.class("field-group")
                     v.label { v => v.class("field-label"); v.attr("for", "tm-label"); v.text("Label") }
@@ -501,10 +490,8 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
             v.h2 { v => v.class("card-title"); v.text("Intercom") }
             v.form { v =>
                 v.attr("method", "post")
-                v.attr("action", "/remote/action")
                 v.class("row-form")
                 v.on_submit(.IntercomSubmit)
-                hidden_fields(mut v, s.token.clone(), "intercom", "home")
                 v.div { v =>
                     v.class("field-group")
                     v.label { v => v.class("field-label"); v.attr("for", "ic-to"); v.text("Target") }
@@ -653,11 +640,8 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
             let out_id = "vol-out-${sid}"
             v.form { v =>
                 v.attr("method", "post")
-                v.attr("action", "/remote/action")
                 v.class("range-row")
                 v.on_submit(.VolumeCommit(idx))
-                hidden_fields(mut v, s.token.clone(), "volume", "home")
-                v.input { v => v.type_attr("hidden"); v.name_attr("terminal"); v.attr("value", tid.clone()) }
                 v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("Vol") }
                 v.input { v =>
                     v.id(vol_id)
@@ -689,11 +673,8 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
                 v.class("disclosure-body")
                 v.form { v =>
                     v.attr("method", "post")
-                    v.attr("action", "/remote/action")
                     v.class("row-form")
                     v.on_submit(.RenameSubmit(idx))
-                    hidden_fields(mut v, s.token.clone(), "station_save", "home")
-                    v.input { v => v.type_attr("hidden"); v.name_attr("station_id"); v.attr("value", sid.clone()) }
                     v.div { v =>
                         v.class("field-group")
                         v.label { v => v.class("field-label"); v.attr("for", name_id.clone()); v.text("Room Name") }
@@ -768,10 +749,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                             }
                             v.form { v =>
                                 v.attr("method", "post")
-                                v.attr("action", "/remote/action")
                                 v.on_submit(.CalDeleteClick(idx.to_u32()))
-                                hidden_fields(mut v, s.token.clone(), "calendar_delete", "plan")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("event_id"); v.attr("value", occ.event_id.clone()) }
                                 v.button { v =>
                                     v.type_attr("submit")
                                     v.class("btn-danger btn-sm")
@@ -793,11 +771,9 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
         v.h2 { v => v.id("cal-add-heading"); v.class("card-title"); v.text("Add Calendar Event") }
         v.form { v =>
             v.attr("method", "post")
-            v.attr("action", "/remote/action")
             v.class("stack-form")
             v.aria("labelledby", "cal-add-heading")
             v.on_submit(.CalAddSubmit)
-            hidden_fields(mut v, s.token.clone(), "calendar_add", "plan")
             v.div { v =>
                 v.class("row-form")
                 v.div { v =>
@@ -923,10 +899,8 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                 v.form { v =>
                     v.id("cal-paste-form")
                     v.attr("method", "post")
-                    v.attr("action", "/remote/action")
                     v.class("stack-form")
                     v.aria("labelledby", "cal-paste-heading")
-                    hidden_fields(mut v, s.token.clone(), "calendar_bulk_paste", "plan")
                     v.div { v =>
                         v.class("field-group")
                         v.label { v => v.class("field-label"); v.attr("for", "cal-paste-text"); v.text("Calendar Text") }
@@ -958,14 +932,6 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                             v.disabled(s.parse_in_flight)
                             v.on_click(.ParseLlm)
                             v.text(if s.parse_in_flight { "Working..." } else { "Parse with Lark" })
-                        }
-                        if !s.booted {
-                            v.button { v =>
-                                v.id("cal-btn-nojs")
-                                v.type_attr("submit")
-                                v.class("btn-ghost")
-                                v.text("Direct Import")
-                            }
                         }
                     }
                 }
@@ -1107,10 +1073,8 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
         v.h2 { v => v.class("card-title"); v.text("Add Shared Note or List") }
         v.form { v =>
             v.attr("method", "post")
-            v.attr("action", "/remote/action")
             v.class("row-form")
             v.on_submit(.NoteSaveSubmit)
-            hidden_fields(mut v, s.token.clone(), "memory_save", "plan")
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "note-key"); v.text("Name") }
@@ -1219,11 +1183,7 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
                                 }
                                 v.form { v =>
                                     v.attr("method", "post")
-                                    v.attr("action", "/remote/action")
                                     v.on_submit(.NoteDelete(m_idx))
-                                    hidden_fields(mut v, s.token.clone(), "memory_delete", "plan")
-                                    v.input { v => v.type_attr("hidden"); v.name_attr("scope"); v.attr("value", m.scope.clone()) }
-                                    v.input { v => v.type_attr("hidden"); v.name_attr("key"); v.attr("value", m.key.clone()) }
                                     v.button { v =>
                                         v.type_attr("submit")
                                         v.class("btn-danger btn-sm")
@@ -1263,7 +1223,6 @@ priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
             v.attr("action", "/remote")
             v.class("row-form")
             v.on_submit(.LogFilterSubmit)
-            v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", "system") }
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "hist-q"); v.text("Search") }
@@ -1378,10 +1337,8 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
         v.h2 { v => v.class("card-title"); v.text("Weather") }
         v.form { v =>
             v.attr("method", "post")
-            v.attr("action", "/remote/action")
             v.class("row-form")
             v.on_submit(.WeatherSubmit)
-            hidden_fields(mut v, s.token.clone(), "household_save", "system")
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "hh-loc"); v.text("Weather Location") }
@@ -1479,7 +1436,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             }
             v.ul { v =>
                 v.class("item-list")
-                let stages: [(str, HistSummaryView); 6] = [
+                let stages: [(str, lark_api.MetricsHistogramSummary); 6] = [
                     ("STT (Parakeet)", met.stt_ms),
                     ("Endpoint Wait", met.endpoint_wait_ms),
                     ("LLM First Token", met.llm_ttft_ms),
@@ -1515,9 +1472,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
         v.p { v => v.class("meta-line"); v.text("Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.") }
         v.form { v =>
             v.attr("method", "post")
-            v.attr("action", "/remote/action")
             v.on_submit(.RevokeClick)
-            hidden_fields(mut v, s.token.clone(), "revoke", "system")
             v.button { v =>
                 v.type_attr("submit")
                 v.class("btn-danger")

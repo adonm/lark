@@ -201,23 +201,14 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
         let rem_ok = do_http(.Post, "${base}/remote/api/memories", hdr_rem, .Some("{\"scope\":\"shared\",\"key\":\"milk\",\"value\":\"2L\"}"))?
         if rem_ok.status != 200u16 { return .Some("valid remote mutation failed: ${rem_ok.status}") }
 
-        // Valid form action POST /remote/action redirects 303 PRG
-        let form_ok = do_http(
+        // Removed legacy PRG form endpoint /remote/action returns 404
+        let gone_form = do_http(
             .Post,
             "${base}/remote/action",
             [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "same-origin")],
             .Some("csrf_token=${remote_tok}&action=timer_add&tab=home&label=Eggs&minutes=5"),
         )?
-        if form_ok.status != 303u16 { return .Some("POST /remote/action expected 303, got ${form_ok.status}") }
-
-        // Cross-site form POST rejected 403
-        let xsite = do_http(
-            .Post,
-            "${base}/remote/action",
-            [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "cross-site")],
-            .Some("csrf_token=${remote_tok}&action=timer_add&tab=home&label=Bad&minutes=5"),
-        )?
-        if xsite.status != 403u16 { return .Some("cross-site form POST must fail 403") }
+        if gone_form.status != 404u16 { return .Some("removed POST /remote/action expected 404, got ${gone_form.status}") }
 
         .None
     } catch {
@@ -472,7 +463,6 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
             let ok_ready = handle.wait_ready(5_000_000_000u64)
             let base = "http://127.0.0.1:${port}"
             let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
-            let hdr_form = [("Content-Type", "application/x-www-form-urlencoded")]
             let hdr_json = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
             let check_res: Result<Option<str>, HttpError> = try {
                 // 1. Full blood-web SSR page embeds the resumable lark-remote island and runtime scripts.
@@ -500,25 +490,25 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                 let tab_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get, .None)?
                 let tab_html = std.text.from_utf8_lossy(tab_r.body.view_of())
 
-                // 4. Form action POST returns a 303 PRG redirect (Tier 0 forms enhanced by the island).
+                // 4. JSON API timer creation succeeds over /remote/api/timers.
                 let act_r = do_http(
                     .Post,
-                    "${base}/remote/action",
-                    hdr_form,
-                    .Some("csrf_token=${tok}&action=timer_add&tab=home&label=Tea&minutes=4"),
+                    "${base}/remote/api/timers",
+                    hdr_json,
+                    .Some("{\"station_id\":\"kitchen\",\"label\":\"Tea\",\"in_seconds\":240}"),
                 )?
 
-                // 4b. Renaming a station via station_save only updates its name and keeps auto_listen=true;
+                // 4b. Renaming a station via JSON API only updates its name and keeps auto_listen=true;
                 // removed /remote/api/models returns 404.
                 let ren_r = do_http(
                     .Post,
-                    "${base}/remote/action",
-                    hdr_form,
-                    .Some("csrf_token=${tok}&action=station_save&tab=home&station_id=kitchen&name=Chef+Kitchen"),
+                    "${base}/remote/api/station",
+                    hdr_json,
+                    .Some("{\"station_id\":\"kitchen\",\"name\":\"Chef Kitchen\"}"),
                 )?
                 let state_after_ren = do_http(.Get, "${base}/remote/api/state", hdr_get, .None)?
                 let state_after_txt = std.text.from_utf8_lossy(state_after_ren.body.view_of())
-                let ren_ok = ren_r.status == 303u16
+                let ren_ok = ren_r.status == 200u16
                     && state_after_txt.contains("\"name\":\"Chef Kitchen\"")
                     && state_after_txt.contains("\"auto_listen\":true")
                 let models_404 = do_http(
@@ -672,8 +662,8 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                     .Some("tab_html missing active notes panel")
                 } else if tab_html.contains("hx-partial") {
                     .Some("tab_html must not emit HTMX partials")
-                } else if act_r.status != 303u16 {
-                    .Some("act_r status=${act_r.status}, expected 303 PRG")
+                } else if act_r.status != 200u16 {
+                    .Some("act_r status ${act_r.status}")
                 } else if !ren_ok {
                     .Some("station_save rename failed or reset auto_listen")
                 } else if models_404.status != 404u16 {
@@ -828,15 +818,6 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                 let r_pq_clr = do_http(.Post, "${base}/remote/api/playback/queue/clear", hdrs, .Some("{}"))?
                 let pq_clr_txt = std.text.from_utf8_lossy(r_pq_clr.bytes())
 
-                // 5. PRG zero-JS form action on /remote/action
-                let form_body = "csrf_token=${tok}&action=media_prefs_save&tab=watch&max_quality=720p&prefer_cached_only=1"
-                let r_prg = do_http(
-                    .Post,
-                    "${base}/remote/action",
-                    [("Content-Type", "application/x-www-form-urlencoded"), ("Cookie", "lark_remote=${tok}")],
-                    .Some(form_body),
-                )?
-
                 let diag: Option<str> = if r1.status != 200u16 || r2.status != 200u16 {
                     .Some("source create failed: r1=${r1.status} r2=${r2.status}")
                 } else if !(match b1.get_view("test_ok") { .Some(v) => v.as_bool() ?? false, .None => false }) {
@@ -867,8 +848,6 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                     .Some("GET /remote/api/playback/queue failed: ${r_pq_get.status} ${pq_get_txt}")
                 } else if r_pq_clr.status != 200u16 || !pq_clr_txt.contains(r#""cleared":1"#) {
                     .Some("POST /remote/api/playback/queue/clear failed: ${r_pq_clr.status} ${pq_clr_txt}")
-                } else if r_prg.status != 303u16 {
-                    .Some("PRG expected 303, got ${r_prg.status}")
                 } else {
                     .None
                 }

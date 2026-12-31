@@ -120,7 +120,7 @@ pub linear struct Router {
     priv turn_cancels: Shared<Mutex<TurnCancelTable>>,
     priv edge: Shared<Mutex<Option<lark_edge.Edge>>>,
     priv media_sessions: Shared<Mutex<LiveCastSessionTable>>,
-    priv media_playback: Shared<Mutex<Map<str, ActiveMediaPlayback>>>,
+    priv media_playback: Shared<Mutex<Map<str, lark_api.ActiveMediaPlayback>>>,
     priv playback_tracks: Shared<Mutex<Map<str, TrackedPlayback>>>,
     priv listening_queues: Shared<Mutex<Map<str, ListeningQueue>>>,
     priv vocat_listening: Shared<Mutex<Map<str, VocatListenSession>>>,
@@ -284,7 +284,7 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Net } {
 }
 
 /// Returns a JSON-serializable summary of live `pkg/metrics` counters, gauges, and latency histograms.
-pub fn Router.metrics_summary(r: Router) -> MetricsSummary {
+pub fn Router.metrics_summary(r: Router) -> lark_api.MetricsSummary {
     r.metrics.summary()
 }
 
@@ -813,7 +813,7 @@ pub fn Router.snapshot(
 
         let media_pub = match (try st.db.get_media_config()) {
             .Ok(mc) => mc.to_public(),
-            .Err(_) => lark_db.MediaConfigPublic {},
+            .Err(_) => lark_api.MediaConfigPublic {},
         }
 
         let models_opt: Option<RemoteModelsSnapshot> = match (try lark_llm.load_model_config(mut st.db, st.env_models)) {

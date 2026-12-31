@@ -1,0 +1,100 @@
+/// Shared podcast & audiobook listening DTOs across `lark_db`, `lark_core`, `lark_http`, and `lark_wasm`.
+namespace lark_api
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenAudioFile {
+    pub url: str = ""
+    pub title: str = ""
+    pub mime: str = ""
+    pub size_bytes: u64 = 0u64
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenSearchItem {
+    pub media_type: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub year: u16 = 0u16
+    pub cover_url: str = ""
+    pub feed_url: str = ""
+    pub source: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenSearchResult {
+    pub query: str = ""
+    pub items: Vec<ListenSearchItem> = []
+    pub media_types: Vec<str> = []
+    pub collision: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenHistoryItem {
+    pub media_key: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub work_id: str = ""
+    pub release_key: str = ""
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub file_index: i64 = 0i64
+    pub file_count: i64 = 1i64
+    pub finished: bool = false
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LocalAudiobookChapter {
+    pub book_id: str = ""
+    pub chapter_index: i64 = 0i64
+    pub track_index: i64 = 0i64
+    pub title: str = ""
+    pub start_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListeningBookmark {
+    pub id: str = ""
+    pub media_key: str = ""
+    pub title: str = ""
+    pub note: str = ""
+    pub file_index: i64 = 0i64
+    pub position_secs: f64 = 0.0
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PodcastSubscription {
+    pub feed_url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub artwork_url: str = ""
+    pub added_at_ms: i64 = 0i64
+    pub last_checked_ms: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenPlayback {
+    pub media_key: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub work_id: str = ""
+    pub release_key: str = ""
+    pub files: Vec<ListenAudioFile> = []
+    pub index: u64 = 0u64
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub source_label: str = ""
+    pub quality_label: str = ""
+    pub artwork_url: str = ""
+    pub chapters: Vec<LocalAudiobookChapter> = []
+}

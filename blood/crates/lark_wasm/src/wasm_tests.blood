@@ -713,7 +713,7 @@ test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: sse_snap }), mut cmds)
     assert st.pref_quality == "720p"
 
-    st.yt_videos = [YouTubeVideoView { video_id: "vid1", title: "Demo Video" }]
+    st.yt_videos = [lark_api.YouTubeVideoItem { video_id: "vid1", title: "Demo Video" }]
     assert on(mut st, .YtCastVideo(0u32), web.Event.empty(), mut cmds)
     let yreq = st.play_req
     assert yreq != 0u32 && st.play_origin == 1u8
@@ -820,7 +820,7 @@ test "lark_wasm: Listen overlay SSR IDs, open/close, focus, and Escape key handl
     // 6. Re-opening and closing via ListenClose flushes progress when a queue is active.
     let c_reopen = web.Cmds.new<Msg>()
     assert on(mut st, .ListenOpen, web.Event.empty(), mut c_reopen)
-    st.listen.queue = .Some(ListenPlaybackView { media_key: "pod:close", title: "Close Test", files: [ListenAudioFileView { url: "/a.mp3" }], index: 0u64 })
+    st.listen.queue = .Some(lark_api.ListenPlayback { media_key: "pod:close", title: "Close Test", files: [lark_api.ListenAudioFile { url: "/a.mp3" }], index: 0u64 })
     st.listen.current_time_secs = 42.0
     st.listen.duration_secs = 100.0
     let c_close = web.Cmds.new<Msg>()
@@ -911,7 +911,7 @@ test "lark_wasm: Listen browser playback port commands, multi-file queue advance
 
     // 1. Trigger audiobook play from search results.
     st.listen.results = [
-        ListenSearchItemView { media_type: "audiobook", id: "book-42", title: "Foundation", author: "Isaac Asimov" },
+        lark_api.ListenSearchItem { media_type: "audiobook", id: "book-42", title: "Foundation", author: "Isaac Asimov" },
     ]
     let c_play = web.Cmds.new<Msg>()
     assert on(mut st, .ListenResultAudiobookPlay(0u32), web.Event.empty(), mut c_play)

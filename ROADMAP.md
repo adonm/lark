@@ -81,7 +81,7 @@ High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while a
 - **Unified media core (`lark_core`):** Consolidate Movies/TV (`media.blood`, `router_media.blood`), YouTube (`router_youtube.blood`), and Podcasts/Audiobooks (`listening.blood`, `listen_vocat.blood`) onto a shared `PlaybackItem` + `PlaybackQueue` + `PlaybackTarget` (`Browser` | `Vocat` | `Tv`) + unified `PlaybackHistory` facade.
 - **Up Next queues & universal handoff:** Add persistent Up Next queue management and 1-tap / voice cross-device transfer across Browser, VoCat/KALLSUP rooms, and household TVs for all media types.
 
-### Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC Layer
+### Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC Layer (Complete)
 - **Compile-time shared DTOs (`blood/crates/lark_api/`):** Introduce a zero-cap `lark_api` crate shared by `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`, eliminating manual JSON struct mirroring in `lark_wasm/src/types.blood` and `lark_cli/src/client.blood`.
 - **Drop parallel PRG form path & shrink RPC boilerplate:** Remove `lark_http/src/remote_actions.blood` (`POST /remote/action`) and redundant `hidden_fields` form wrappers in `lark_wasm`, and factor repetitive `handle_*_reply` handlers in `lark_wasm/src/state.blood`.
 

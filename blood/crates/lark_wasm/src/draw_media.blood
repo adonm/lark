@@ -339,7 +339,7 @@ priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn media_history_kind_label(entry: MediaHistoryView) -> str {
+priv fn media_history_kind_label(entry: lark_api.MediaHistoryEntry) -> str {
     if entry.kind == "youtube" { return "YouTube" }
     if entry.kind == "series" {
         if entry.season > 0u32 && entry.episode > 0u32 {
@@ -616,7 +616,7 @@ priv fn draw_media_watch_card(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn source_status_badge(src: DebridSourceView) -> (str, str) {
+priv fn source_status_badge(src: lark_api.DebridSourcePublic) -> (str, str) {
     if !src.enabled { return ("muted", "PAUSED") }
     if src.status == "ok" { return ("online", "OK") }
     if src.status == "expired" { return ("warn", "EXPIRED") }
@@ -624,7 +624,7 @@ priv fn source_status_badge(src: DebridSourceView) -> (str, str) {
     ("muted", "UNTESTED")
 }
 
-priv fn is_discovered_saved(s: State, dev: DiscoveredDeviceView) -> bool {
+priv fn is_discovered_saved(s: State, dev: lark_api.DiscoveredCastDevice) -> bool {
     for t in s.snapshot.media.cast_targets {
         if t.protocol == dev.protocol && t.host == dev.host && t.port == dev.port {
             return true
@@ -695,81 +695,48 @@ priv fn draw_media_sources_card(s: State, mut v: web.View<Msg>) {
                         v.div { v =>
                             v.class("item-actions")
                             // Move Up
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_source_move", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", src.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "up") }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost btn-icon")
                                     v.disabled(i == 0u64 || s.media_busy)
                                     v.aria_label("Move ${src.label} higher priority")
                                     v.on_click(.MediaSrcMove(idx_u32, -1i8))
                                     v.text("▲")
-                                }
                             }
                             // Move Down
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_source_move", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", src.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "down") }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost btn-icon")
                                     v.disabled(i + 1u64 >= total || s.media_busy)
                                     v.aria_label("Move ${src.label} lower priority")
                                     v.on_click(.MediaSrcMove(idx_u32, 1i8))
                                     v.text("▼")
-                                }
                             }
                             // Test
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_source_test", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", src.id.clone()) }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost")
                                     v.disabled(s.media_busy)
                                     v.on_click(.MediaSrcTest(idx_u32))
                                     v.text("Test")
-                                }
                             }
                             // Enable / Pause
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_source_toggle", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", src.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("enabled"); v.attr("value", if src.enabled { "0" } else { "1" }) }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost")
                                     v.attr("aria-pressed", if src.enabled { "true" } else { "false" })
                                     v.disabled(s.media_busy)
                                     v.on_click(.MediaSrcToggle(idx_u32))
                                     v.text(if src.enabled { "Pause" } else { "Enable" })
-                                }
                             }
                             // Remove
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_source_delete", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", src.id.clone()) }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-danger")
                                     v.disabled(s.media_busy)
                                     v.aria_label("Remove ${src.label}")
                                     v.on_click(.MediaSrcDelete(idx_u32))
                                     v.text("Remove")
-                                }
                             }
                         }
                     }
@@ -786,11 +753,9 @@ priv fn draw_media_sources_card(s: State, mut v: web.View<Msg>) {
                 v.class("disclosure-body")
                 v.form { v =>
                     v.attr("method", "post")
-                    v.attr("action", "/remote/action")
                     v.attr("aria-labelledby", "media-sources-heading")
                     v.class("stack-form")
                     v.on_submit(.MediaSrcSave(true))
-                    hidden_fields(mut v, s.token.clone(), "media_source_save", "watch")
 
                     v.fieldset { v =>
                         v.class("pill-fieldset")
@@ -1087,18 +1052,8 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                                         v.class("disclosure-body")
                                         v.form { v =>
                                             v.attr("method", "post")
-                                            v.attr("action", "/remote/action")
                                             v.class("row-form")
                                             v.on_submit(.MediaTargetStationSave(idx_u32))
-                                            hidden_fields(mut v, s.token.clone(), "media_target_save", "watch")
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("name"); v.attr("value", t.name.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("protocol"); v.attr("value", t.protocol.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("host"); v.attr("value", t.host.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("port"); v.attr("value", "${t.port}") }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("location_url"); v.attr("value", t.location_url.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("model"); v.attr("value", t.model.clone()) }
-                                            v.input { v => v.type_attr("hidden"); v.name_attr("enabled"); v.attr("value", if t.enabled { "1" } else { "0" }) }
                                             let cur_room = draft_str(s.target_station_drafts.view_of(), t.id, t.station_id)
                                             v.div { v =>
                                                 v.class("field-group")
@@ -1131,36 +1086,22 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                         v.div { v =>
                             v.class("item-actions")
                             // Move Up
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_target_move", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "up") }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost btn-icon")
                                     v.disabled(i == 0u64 || s.media_busy)
                                     v.aria_label("Move ${t.name} higher priority")
                                     v.on_click(.MediaTargetMove(idx_u32, -1i8))
                                     v.text("▲")
-                                }
                             }
                             // Move Down
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_target_move", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "down") }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost btn-icon")
                                     v.disabled(i + 1u64 >= total || s.media_busy)
                                     v.aria_label("Move ${t.name} lower priority")
                                     v.on_click(.MediaTargetMove(idx_u32, 1i8))
                                     v.text("▼")
-                                }
                             }
                             // Pair PIN (for AirPlay targets)
                             if t.protocol == "airplay" {
@@ -1173,35 +1114,22 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                                 }
                             }
                             // Enable / Pause
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_target_toggle", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
-                                v.input { v => v.type_attr("hidden"); v.name_attr("enabled"); v.attr("value", if t.enabled { "0" } else { "1" }) }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-ghost")
                                     v.attr("aria-pressed", if t.enabled { "true" } else { "false" })
                                     v.disabled(s.media_busy)
                                     v.on_click(.MediaTargetToggle(idx_u32))
                                     v.text(if t.enabled { "Pause" } else { "Enable" })
-                                }
                             }
                             // Remove
-                            v.form { v =>
-                                v.attr("method", "post")
-                                v.attr("action", "/remote/action")
-                                hidden_fields(mut v, s.token.clone(), "media_target_delete", "watch")
-                                v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
-                                v.button { v =>
-                                    v.type_attr("submit")
+                            v.button { v =>
+                                    v.type_attr("button")
                                     v.class("btn-danger")
                                     v.disabled(s.media_busy)
                                     v.aria_label("Remove ${t.name}")
                                     v.on_click(.MediaTargetDelete(idx_u32))
                                     v.text("Remove")
-                                }
                             }
                         }
                     }
@@ -1217,11 +1145,9 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                 v.class("disclosure-body")
                 v.form { v =>
                     v.attr("method", "post")
-                    v.attr("action", "/remote/action")
                     v.attr("aria-labelledby", "media-targets-heading")
                     v.class("stack-form")
                     v.on_submit(.MediaManualSave)
-                    hidden_fields(mut v, s.token.clone(), "media_target_save", "watch")
 
                     v.fieldset { v =>
                         v.class("pill-fieldset")
@@ -1376,36 +1302,22 @@ priv fn draw_media_protocols_card(s: State, mut v: web.View<Msg>) {
                     }
                     v.div { v =>
                         v.class("item-actions")
-                        v.form { v =>
-                            v.attr("method", "post")
-                            v.attr("action", "/remote/action")
-                            hidden_fields(mut v, s.token.clone(), "media_protocol_move", "watch")
-                            v.input { v => v.type_attr("hidden"); v.name_attr("protocol"); v.attr("value", p.clone()) }
-                            v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "up") }
-                            v.button { v =>
-                                v.type_attr("submit")
+                        v.button { v =>
+                                v.type_attr("button")
                                 v.class("btn-ghost btn-icon")
                                 v.disabled(i == 0u64 || s.media_busy)
                                 v.aria_label("Move ${media_protocol_label(p)} higher priority")
                                 v.on_click(.MediaProtoMove(idx_u32, -1i8))
                                 v.text("▲")
                             }
-                        }
-                        v.form { v =>
-                            v.attr("method", "post")
-                            v.attr("action", "/remote/action")
-                            hidden_fields(mut v, s.token.clone(), "media_protocol_move", "watch")
-                            v.input { v => v.type_attr("hidden"); v.name_attr("protocol"); v.attr("value", p.clone()) }
-                            v.input { v => v.type_attr("hidden"); v.name_attr("direction"); v.attr("value", "down") }
-                            v.button { v =>
-                                v.type_attr("submit")
+                        v.button { v =>
+                                v.type_attr("button")
                                 v.class("btn-ghost btn-icon")
                                 v.disabled(i + 1u64 >= total || s.media_busy)
                                 v.aria_label("Move ${media_protocol_label(p)} lower priority")
                                 v.on_click(.MediaProtoMove(idx_u32, 1i8))
                                 v.text("▼")
                             }
-                        }
                     }
                 }
             }
@@ -1413,11 +1325,9 @@ priv fn draw_media_protocols_card(s: State, mut v: web.View<Msg>) {
 
         v.form { v =>
             v.attr("method", "post")
-            v.attr("action", "/remote/action")
             v.attr("aria-labelledby", "media-prefs-heading")
             v.class("stack-form")
             v.on_submit(.MediaPrefSave)
-            hidden_fields(mut v, s.token.clone(), "media_prefs_save", "watch")
 
             v.fieldset { v =>
                 v.class("pill-fieldset")

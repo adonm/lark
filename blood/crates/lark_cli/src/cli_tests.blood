@@ -863,9 +863,9 @@ test "tui: Timers & Models tab renders live pkg/metrics latency card" {
         timers_fired_total: 3u64,
         intercom_sent_total: 2u64,
         terminals_online: 5i64,
-        llm_turn_ms: MetricsHistInfo { count: 7u64, avg_ms: 820u64, p50_ms: 750u64, p95_ms: 1400u64 },
-        tts_turn_ms: MetricsHistInfo { count: 7u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 220u64 },
-        turn_e2e_ms: MetricsHistInfo { count: 7u64, avg_ms: 1050u64, p50_ms: 950u64, p95_ms: 1750u64 },
+        llm_turn_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 820u64, p50_ms: 750u64, p95_ms: 1400u64 },
+        tts_turn_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 220u64 },
+        turn_e2e_ms: lark_api.MetricsHistogramSummary { count: 7u64, avg_ms: 1050u64, p50_ms: 950u64, p95_ms: 1750u64 },
     }
     let app = tui.TestApp.new<TuiMsg>(120u16, 40u16)
     let _ = app.draw { mut v => render_tui_view(mut state, mut v) }

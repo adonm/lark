@@ -76,7 +76,7 @@ priv fn draw_listen_output_select(s: State, select_id: str, mut v: web.View<Msg>
     }
 }
 
-priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web.View<Msg>) {
+priv fn draw_listen_result_item(item: lark_api.ListenSearchItem, idx: u32, mut v: web.View<Msg>) {
     let kind_label = if item.source == "local" {
         "MY LIBRARY"
     } else if item.media_type == "podcast" {
@@ -165,7 +165,7 @@ priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web
     }
 }
 
-priv fn draw_listen_history_item(item: ListenHistoryItemView, idx: u32, mut v: web.View<Msg>) {
+priv fn draw_listen_history_item(item: lark_api.ListenHistoryItem, idx: u32, mut v: web.View<Msg>) {
     let pct = listen_pct(item.position_secs, item.duration_secs)
     let pos_text = if item.finished {
         "Finished"

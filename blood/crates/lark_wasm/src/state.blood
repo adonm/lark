@@ -223,7 +223,7 @@ pub struct State {
     pub history_sort: str = "latest"
     pub pair: PairView = PairView {}
     pub auth: Option<AuthView> = .None
-    pub metrics: MetricsView = MetricsView {}
+    pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {}
     pub ui_states: Vec<(str, str)> = []
 
     pub paste_text: str = ""
@@ -271,7 +271,7 @@ pub struct State {
     pub src_endpoint: str = ""
     pub discover_in_flight: bool = false
     pub discover_status: str = ""
-    pub discovered: Vec<DiscoveredDeviceView> = []
+    pub discovered: Vec<lark_api.DiscoveredCastDevice> = []
     pub manual_name: str = ""
     pub manual_proto: str = "dlna"
     pub manual_host: str = ""
@@ -291,12 +291,12 @@ pub struct State {
     pub watch_episode: str = "1"
     pub watch_in_flight: bool = false
     pub watch_status: str = ""
-    pub watch_results: Vec<MediaSearchTitleView> = []
+    pub watch_results: Vec<lark_api.MediaSearchTitle> = []
     pub yt_tab: str = "search"
     pub yt_query: str = ""
     pub yt_busy: bool = false
     pub yt_status: str = ""
-    pub yt_videos: Vec<YouTubeVideoView> = []
+    pub yt_videos: Vec<lark_api.YouTubeVideoItem> = []
     pub yt_login_in_flight: bool = false
     pub yt_user_code: str = ""
     pub yt_verify_url: str = ""
@@ -343,7 +343,7 @@ pub struct State {
     pub revoked: bool = false
     pub target_station_drafts: Vec<(str, str)> = []
     pub listen: ListenState = ListenState {}
-    pub playback_queue: Vec<PlaybackQueueItemView> = []
+    pub playback_queue: Vec<lark_api.PlaybackItem> = []
     pub pb_queue_req: u32 = 0u32
     pub pb_handoff_req: u32 = 0u32
     pub pb_queue_busy: bool = false
@@ -2310,7 +2310,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let i = idx.to_u64()
             if i >= s.listen.bookmarks.len() { return false }
             let bid = s.listen.bookmarks[i].id.clone()
-            let remaining: Vec<ListenBookmarkView> = []
+            let remaining: Vec<lark_api.ListeningBookmark> = []
             for k in 0u64..s.listen.bookmarks.len() {
                 if k != i { remaining.push(s.listen.bookmarks[k].clone()) }
             }
@@ -2388,13 +2388,13 @@ priv fn take_req(mut field: u32, id: u32) -> bool {
     false
 }
 
+priv fn decode_reply<T: std.Json>(reply: web.FetchReply) -> Option<T> {
+    (try std.json.decode<T>(reply.body)).ok()
+}
+
 priv fn handle_parse_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.parse_in_flight = false
-    let parsed: Option<ParseReplyView> = try {
-        .Some(std.json.decode<ParseReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ParseReplyView> = decode_reply<ParseReplyView>(reply)
     let .Some(res) = parsed else {
         s.parse_status = "Parse failed (HTTP ${reply.status})."
         return true
@@ -2438,11 +2438,7 @@ priv fn handle_parse_reply(mut s: State, reply: web.FetchReply) -> bool {
 }
 
 priv fn handle_import_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<ImportReplyView> = try {
-        .Some(std.json.decode<ImportReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ImportReplyView> = decode_reply<ImportReplyView>(reply)
     let .Some(res) = parsed else {
         s.parse_status = "Import failed (HTTP ${reply.status})."
         return true
@@ -2462,11 +2458,7 @@ priv fn handle_import_reply(mut s: State, reply: web.FetchReply, mut cmds: web.C
 
 priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
-    let parsed: Option<CalendarView> = try {
-        .Some(std.json.decode<CalendarView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<CalendarView> = decode_reply<CalendarView>(reply)
     let .Some(cal) = parsed else { return false }
     if cal.tomorrow.is_empty() && !s.calendar.tomorrow.is_empty() {
         // `/remote/api/calendar` includes tomorrow; keep the previous value defensively.
@@ -2482,11 +2474,7 @@ priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_hist_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
-    let parsed: Option<HistoryView> = try {
-        .Some(std.json.decode<HistoryView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<HistoryView> = decode_reply<HistoryView>(reply)
     let .Some(hist) = parsed else { return false }
     s.history = move hist
     s.history_rev += 1u64
@@ -2494,11 +2482,7 @@ priv fn handle_hist_reply(mut s: State, reply: web.FetchReply) -> bool {
 }
 
 priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<TapReplyView> = try {
-        .Some(std.json.decode<TapReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<TapReplyView> = decode_reply<TapReplyView>(reply)
     let .Some(res) = parsed else { return false }
     if reply.status == 200u32 && res.ok && !res.ui_state_b64.is_empty() {
         let target = s.target.clone()
@@ -2512,11 +2496,7 @@ priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds
 }
 
 priv fn handle_voice_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<VoiceReplyView> = try {
-        .Some(std.json.decode<VoiceReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<VoiceReplyView> = decode_reply<VoiceReplyView>(reply)
     let .Some(res) = parsed else {
         s.phase = "idle"
         s.caption = "Voice turn failed."
@@ -2588,11 +2568,7 @@ priv fn media_protocol_label(proto: str) -> str {
 
 priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.media_busy = false
-    let parsed: Option<MediaActionReplyView> = try {
-        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaActionReplyView> = decode_reply<MediaActionReplyView>(reply)
     let .Some(res) = parsed else {
         s.flash_tone = "error"
         s.flash_msg = "Media request failed (HTTP ${reply.status})."
@@ -2648,11 +2624,7 @@ priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_discover_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.discover_in_flight = false
-    let parsed: Option<DiscoverReplyView> = try {
-        .Some(std.json.decode<DiscoverReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<DiscoverReplyView> = decode_reply<DiscoverReplyView>(reply)
     let .Some(res) = parsed else {
         s.discover_status = "Discovery failed (HTTP ${reply.status})."
         s.media_notice = s.discover_status.clone()
@@ -2678,11 +2650,7 @@ priv fn handle_discover_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_pair_start_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.pair_in_flight = false
-    let parsed: Option<AirPlayPairStartReplyView> = try {
-        .Some(std.json.decode<AirPlayPairStartReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<AirPlayPairStartReplyView> = decode_reply<AirPlayPairStartReplyView>(reply)
     let .Some(res) = parsed else {
         s.pair_status = "AirPlay pairing start failed (HTTP ${reply.status})."
         return true
@@ -2700,11 +2668,7 @@ priv fn handle_pair_start_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_pair_finish_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.pair_in_flight = false
-    let parsed: Option<MediaActionReplyView> = try {
-        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaActionReplyView> = decode_reply<MediaActionReplyView>(reply)
     let .Some(res) = parsed else {
         s.pair_status = "AirPlay PIN verification failed (HTTP ${reply.status})."
         return true
@@ -2730,11 +2694,7 @@ priv fn handle_pair_finish_reply(mut s: State, reply: web.FetchReply) -> bool {
 }
 priv fn handle_media_search_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.watch_in_flight = false
-    let parsed: Option<MediaSearchReplyView> = try {
-        .Some(std.json.decode<MediaSearchReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaSearchReplyView> = decode_reply<MediaSearchReplyView>(reply)
     let .Some(res) = parsed else {
         s.watch_status = "Search failed (HTTP ${reply.status})."
         s.media_notice = s.watch_status.clone()
@@ -2762,11 +2722,7 @@ priv fn handle_media_search_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_yt_login_start_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.yt_login_in_flight = false
-    let parsed: Option<YouTubeLoginStartReplyView> = try {
-        .Some(std.json.decode<YouTubeLoginStartReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<YouTubeLoginStartReplyView> = decode_reply<YouTubeLoginStartReplyView>(reply)
     let .Some(res) = parsed else {
         s.yt_login_status = "YouTube sign-in failed (HTTP ${reply.status})."
         s.media_notice = s.yt_login_status.clone()
@@ -2791,11 +2747,7 @@ priv fn handle_yt_login_start_reply(mut s: State, reply: web.FetchReply, mut cmd
 
 priv fn handle_yt_login_poll_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.yt_login_in_flight = false
-    let parsed: Option<YouTubeLoginPollReplyView> = try {
-        .Some(std.json.decode<YouTubeLoginPollReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<YouTubeLoginPollReplyView> = decode_reply<YouTubeLoginPollReplyView>(reply)
     let .Some(res) = parsed else {
         return false
     }
@@ -2840,11 +2792,7 @@ priv fn handle_yt_login_poll_reply(mut s: State, reply: web.FetchReply, mut cmds
 
 priv fn handle_yt_videos_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.yt_busy = false
-    let parsed: Option<YouTubeVideosReplyView> = try {
-        .Some(std.json.decode<YouTubeVideosReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<YouTubeVideosReplyView> = decode_reply<YouTubeVideosReplyView>(reply)
     let .Some(res) = parsed else {
         s.yt_status = "YouTube request failed (HTTP ${reply.status})."
         s.media_notice = s.yt_status.clone()
@@ -2870,11 +2818,7 @@ priv fn handle_yt_videos_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_yt_pair_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.yt_pair_in_flight = false
-    let parsed: Option<MediaActionReplyView> = try {
-        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaActionReplyView> = decode_reply<MediaActionReplyView>(reply)
     let .Some(res) = parsed else {
         s.yt_pair_status = "TV code linking failed (HTTP ${reply.status})."
         s.media_notice = s.yt_pair_status.clone()
@@ -2908,11 +2852,7 @@ priv fn handle_media_play_reply(mut s: State, reply: web.FetchReply) -> bool {
     } else {
         s.watch_in_flight = false
     }
-    let parsed: Option<MediaPlayReplyView> = try {
-        .Some(std.json.decode<MediaPlayReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaPlayReplyView> = decode_reply<MediaPlayReplyView>(reply)
     let .Some(res) = parsed else {
         let msg = "TV request failed (HTTP ${reply.status})."
         if from_yt { s.yt_status = msg.clone() } else { s.watch_status = msg.clone() }
@@ -2947,11 +2887,7 @@ priv fn handle_media_play_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_media_ctrl_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.ctrl_busy = false
-    let parsed: Option<MediaPlayReplyView> = try {
-        .Some(std.json.decode<MediaPlayReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<MediaPlayReplyView> = decode_reply<MediaPlayReplyView>(reply)
     let .Some(res) = parsed else {
         let msg = "TV control failed (HTTP ${reply.status})."
         s.flash_tone = "error"
@@ -2983,11 +2919,7 @@ priv fn handle_media_ctrl_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_ui_action_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.ui_busy = false
-    let parsed: Option<ActionStateReplyView> = try {
-        .Some(std.json.decode<ActionStateReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ActionStateReplyView> = decode_reply<ActionStateReplyView>(reply)
     let .Some(res) = parsed else {
         s.flash_tone = "error"
         s.flash_msg = "Request failed (HTTP ${reply.status})."
@@ -3013,11 +2945,7 @@ priv fn handle_ui_action_reply(mut s: State, reply: web.FetchReply, mut cmds: we
 
 priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.ui_busy = false
-    let parsed: Option<ActionStateReplyView> = try {
-        .Some(std.json.decode<ActionStateReplyView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<ActionStateReplyView> = decode_reply<ActionStateReplyView>(reply)
     let .Some(res) = parsed else {
         s.flash_tone = "error"
         s.flash_msg = "Calendar request failed (HTTP ${reply.status})."
@@ -3036,11 +2964,7 @@ priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: w
 
 priv fn handle_hist_more_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
-    let parsed: Option<HistoryView> = try {
-        .Some(std.json.decode<HistoryView>(reply.body)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    let parsed: Option<HistoryView> = decode_reply<HistoryView>(reply)
     let .Some(page) = parsed else { return false }
     for item in page.items {
         s.history.items.push(item.clone())

@@ -1,0 +1,38 @@
+/// Serialization contract tests for shared zero-cap `lark_api` DTOs.
+namespace lark_api
+
+test "lark_api: shared DTOs round-trip JSON cleanly" {
+    let m = MetricsSummary {
+        turns_total: 12u64,
+        fast_path_total: 5u64,
+        stt_ms: MetricsHistogramSummary { count: 12u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 260u64 },
+    }
+    assert std.json.decode<MetricsSummary>(std.json.encode(m))? == m
+
+    let cfg = MediaConfigPublic {
+        sources: [DebridSourcePublic { id: "s1", provider: "torbox", label: "TB", has_api_key: true, key_hint: "••••1234" }],
+        cast_targets: [CastTargetPublic { id: "tv1", name: "Living Room", protocol: "dlna", host: "192.168.1.50", port: 8080u16 }],
+        youtube: YouTubeAuthPublic { signed_in: true, account_name: "Home" },
+    }
+    assert std.json.decode<MediaConfigPublic>(std.json.encode(cfg))? == cfg
+
+    let lp = ListenPlayback {
+        media_key: "audiobook:local:dune",
+        kind: "audiobook",
+        title: "Dune",
+        author: "Frank Herbert",
+        files: [ListenAudioFile { url: "/remote/api/listen/stream?book=dune&track=0", title: "Part 1", mime: "audio/mp4" }],
+        chapters: [LocalAudiobookChapter { book_id: "dune", chapter_index: 0i64, title: "Chapter 1", duration_secs: 600.0 }],
+    }
+    assert std.json.decode<ListenPlayback>(std.json.encode(lp))? == lp
+
+    let out = PlaybackPlayOutcome {
+        kind: "audiobook",
+        device: "browser",
+        title: "Dune",
+        target_name: "Browser",
+        media_key: "audiobook:local:dune",
+        listen: .Some(lp),
+    }
+    assert std.json.decode<PlaybackPlayOutcome>(std.json.encode(out))? == out
+}

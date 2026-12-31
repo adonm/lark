@@ -491,7 +491,7 @@ priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
     }
 }
 
-priv fn has_active_tv_playback(playback: [ActiveMediaPlayback]) -> bool {
+priv fn has_active_tv_playback(playback: [lark_api.ActiveMediaPlayback]) -> bool {
     for i in 0u64..playback.len() {
         let st = std.text.lower(playback[i].state.trim())
         if !st.is_empty() && st != "idle" && st != "stopped" {

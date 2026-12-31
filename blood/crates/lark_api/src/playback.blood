@@ -1,0 +1,81 @@
+/// Shared unified playback, Up Next queue, and cross-device handoff DTOs.
+namespace lark_api
+
+/// Unstructured target hint decoded from HTTP/voice payloads.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackTargetHint {
+    pub device: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+    pub protocol: str = "",
+}
+
+/// Unified playable item spanning movies, series, YouTube, podcasts, and audiobooks.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackItem {
+    pub id: str = "",
+    pub position: i64 = 0i64,
+    pub kind: str = "",
+    pub media_key: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub source_url: str = "",
+    pub imdb_id: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub video_id: str = "",
+    pub feed_url: str = "",
+    pub episode_guid: str = "",
+    pub book_id: str = "",
+    pub artwork_url: str = "",
+    pub duration_secs: f64 = 0.0,
+    pub target_hint: str = "",
+    pub added_by: str = "",
+    pub added_at_ms: i64 = 0i64,
+}
+
+/// Unified recent-playback history item merging video checkpoints and audio listening progress.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHistoryItem {
+    pub media_key: str = "",
+    pub kind: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub imdb_id: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub feed_url: str = "",
+    pub episode_guid: str = "",
+    pub work_id: str = "",
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub file_index: u64 = 0u64,
+    pub file_count: u64 = 1u64,
+    pub finished: bool = false,
+    pub updated_at_ms: i64 = 0i64,
+}
+
+/// Unified result returned when starting playback on browser, VoCat, or TV.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackPlayOutcome {
+    pub kind: str = "",
+    pub device: str = "",
+    pub title: str = "",
+    pub target_name: str = "",
+    pub media_key: str = "",
+    pub tv: Option<ActiveMediaPlayback> = .None,
+    pub listen: Option<ListenPlayback> = .None,
+}
+
+/// Unified result returned when handing off active playback across devices.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHandoffOutcome {
+    pub kind: str = "",
+    pub title: str = "",
+    pub from_device: str = "",
+    pub to_device: str = "",
+    pub target_name: str = "",
+    pub position_secs: f64 = 0.0,
+    pub tv: Option<ActiveMediaPlayback> = .None,
+    pub listen: Option<ListenPlayback> = .None,
+}

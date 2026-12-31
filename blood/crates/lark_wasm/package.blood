@@ -4,6 +4,7 @@ Package {
     entry: "lark_wasm.root"
     caps: []
     deps: [
+        Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
         Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "49f7dca595840836a4edbdd2894113de9f5e3cd0", path: "pkg/web" }, caps: [] }
     ]

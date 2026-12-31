@@ -1039,8 +1039,8 @@ test "lark_db: normalized local_audiobooks, tracks, chapters, bookmarks, and pod
             size_bytes: 512_000_000i64,
         },
     ]
-    let chapters: Vec<LocalAudiobookChapter> = [
-        LocalAudiobookChapter {
+    let chapters: Vec<lark_api.LocalAudiobookChapter> = [
+        lark_api.LocalAudiobookChapter {
             book_id: "local-dune",
             chapter_index: 0i64,
             track_index: 0i64,
@@ -1048,7 +1048,7 @@ test "lark_db: normalized local_audiobooks, tracks, chapters, bookmarks, and pod
             start_secs: 0.0,
             duration_secs: 3600.0,
         },
-        LocalAudiobookChapter {
+        lark_api.LocalAudiobookChapter {
             book_id: "local-dune",
             chapter_index: 1i64,
             track_index: 0i64,
@@ -1069,7 +1069,7 @@ test "lark_db: normalized local_audiobooks, tracks, chapters, bookmarks, and pod
     assert detail.chapters[1].title == "Chapter 2"
 
     // Bookmarks
-    db.upsert_listening_bookmark(ListeningBookmark {
+    db.upsert_listening_bookmark(lark_api.ListeningBookmark {
         id: "bm-1",
         media_key: "audiobook:local:local-dune",
         title: "Litany Against Fear",
@@ -1085,7 +1085,7 @@ test "lark_db: normalized local_audiobooks, tracks, chapters, bookmarks, and pod
     assert db.list_listening_bookmarks("audiobook:local:local-dune")?.is_empty()
 
     // Podcast subscriptions
-    db.upsert_podcast_subscription(PodcastSubscription {
+    db.upsert_podcast_subscription(lark_api.PodcastSubscription {
         feed_url: "https://feeds.example.test/show.xml",
         title: "Example Cast",
         author: "Host",

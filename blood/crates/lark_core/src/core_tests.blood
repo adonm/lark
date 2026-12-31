@@ -2088,7 +2088,7 @@ test "prompt: format_turn_prompt includes Station header, [private], timer IDs, 
             chime: "celebrate",
             fire_at: "2026-11-28T11:39:00Z",
         })?
-        let pb = ActiveMediaPlayback {
+        let pb = lark_api.ActiveMediaPlayback {
             target_id: "tv-1",
             target_name: "Living Room",
             protocol: "dlna",
@@ -3127,7 +3127,7 @@ test "lark_core: deploy resume snapshot preserves proxy tokens, secret, TV playb
             st.target_tokens.insert("tv-living", ["m1"])
         }
         Shared.with_mutex(r1.media_playback) { mut m =>
-            m.insert("tv-living", ActiveMediaPlayback {
+            m.insert("tv-living", lark_api.ActiveMediaPlayback {
                 target_id: "tv-living",
                 target_name: "Living Room TV",
                 protocol: "airplay",
@@ -3178,12 +3178,11 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert PlaybackKind.parse("yt") == .Some(.Youtube)
         assert PlaybackKind.parse("podcast") == .Some(.Podcast)
         assert PlaybackKind.parse("book") == .Some(.Audiobook)
-        assert PlaybackKind.Audiobook.is_audio() && !PlaybackKind.Movie.is_audio()
 
-        assert parse_playback_target(PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
-        assert parse_playback_target(PlaybackTargetHint { target: "vocat:kitchen", station_id: "kitchen" })
+        assert parse_playback_target(lark_api.PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
+        assert parse_playback_target(lark_api.PlaybackTargetHint { target: "vocat:kitchen", station_id: "kitchen" })
             == PlaybackTarget.Vocat { station_id: "kitchen", target: "vocat:kitchen" }
-        assert parse_playback_target(PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" })
+        assert parse_playback_target(lark_api.PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" })
             == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
 
         assert match_fast_path("play next in queue") == .Some(.PlaybackQueueNext)
@@ -3221,13 +3220,13 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert hist[1].media_key == "imdb:tt0133093" && hist[1].kind == "movie"
 
         // Persistent Up Next queue add (Back + Next), move, remove, clear
-        let a = router.playback_queue_add(PlaybackItem {
+        let a = router.playback_queue_add(lark_api.PlaybackItem {
             id: "u1",
             kind: "movie",
             title: "Arrival",
             imdb_id: "tt2543164",
         }, .Back)?
-        let b = router.playback_queue_add(PlaybackItem {
+        let b = router.playback_queue_add(lark_api.PlaybackItem {
             id: "u2",
             kind: "audiobook",
             title: "Project Hail Mary",

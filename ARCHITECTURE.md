@@ -10,6 +10,7 @@ The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across 
 
 | Path | Role |
 | --- | --- |
+| `blood/crates/lark_api/` | Zero-cap, zero-dependency shared API/DTO crate (`MetricsSummary`, `MediaConfigPublic`, `ActiveMediaPlayback`, `ListenPlayback`, `PlaybackItem`, `PlaybackPlayOutcome`, `PlaybackHandoffOutcome`) shared across `lark_db`, `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`. |
 | `blood/crates/lark_proto/` | Zero-cap, zero-dependency wire protocol v2 codec (`0x4C` envelope, 20 message types including `MSG_UI_STATE`). |
 | `blood/crates/lark_dsp/` | `pkg/audio`-backed WAV & polyphase resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
 | `blood/crates/lark_ui/` | Zero-cap `std`-only shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for host hit-testing, native Xtensa LX7 on-device rendering, and WebAssembly virtual dials. |
@@ -35,6 +36,7 @@ Blood enforces effects and capabilities at compile time, and `blood/bandage.toml
 
 | Crate | Declared `caps` | FFI | Enforced boundary (`bandage.toml`) |
 | --- | --- | --- | --- |
+| `lark_api` | `[]` | None | `allow = ["std"]` (shared across host, CLI, and WASM) |
 | `lark_proto` | `[]` | None | Pure zero-dep codec |
 | `lark_ui` | `[]` | None | `allow = ["std"]` (shared with Xtensa ESP32-S3 & WASM) |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` (WASM host imports) | Freestanding `wasm32-unknown-unknown` |

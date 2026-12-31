@@ -30,41 +30,10 @@ pub struct LocalAudiobookTrack {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct LocalAudiobookChapter {
-    pub book_id: str = ""
-    pub chapter_index: i64 = 0i64
-    pub track_index: i64 = 0i64
-    pub title: str = ""
-    pub start_secs: f64 = 0.0
-    pub duration_secs: f64 = 0.0
-}
-
-@derive(Eq, Show, std.Json)
 pub struct LocalAudiobookDetail {
     pub book: LocalAudiobook = LocalAudiobook {}
     pub tracks: Vec<LocalAudiobookTrack> = []
-    pub chapters: Vec<LocalAudiobookChapter> = []
-}
-
-@derive(Eq, Show, std.Json)
-pub struct ListeningBookmark {
-    pub id: str = ""
-    pub media_key: str = ""
-    pub title: str = ""
-    pub note: str = ""
-    pub file_index: i64 = 0i64
-    pub position_secs: f64 = 0.0
-    pub created_at_ms: i64 = 0i64
-}
-
-@derive(Eq, Show, std.Json)
-pub struct PodcastSubscription {
-    pub feed_url: str = ""
-    pub title: str = ""
-    pub author: str = ""
-    pub artwork_url: str = ""
-    pub added_at_ms: i64 = 0i64
-    pub last_checked_ms: i64 = 0i64
+    pub chapters: Vec<lark_api.LocalAudiobookChapter> = []
 }
 
 priv fn local_audiobook_from_row(row: bsqlite.OutRow) -> LocalAudiobook {
@@ -97,8 +66,8 @@ priv fn local_track_from_row(row: bsqlite.OutRow) -> LocalAudiobookTrack {
     }
 }
 
-priv fn local_chapter_from_row(row: bsqlite.OutRow) -> LocalAudiobookChapter {
-    LocalAudiobookChapter {
+priv fn local_chapter_from_row(row: bsqlite.OutRow) -> lark_api.LocalAudiobookChapter {
+    lark_api.LocalAudiobookChapter {
         book_id: col_str(row, 0u64),
         chapter_index: col_i64(row, 1u64),
         track_index: col_i64(row, 2u64),
@@ -108,8 +77,8 @@ priv fn local_chapter_from_row(row: bsqlite.OutRow) -> LocalAudiobookChapter {
     }
 }
 
-priv fn bookmark_from_row(row: bsqlite.OutRow) -> ListeningBookmark {
-    ListeningBookmark {
+priv fn bookmark_from_row(row: bsqlite.OutRow) -> lark_api.ListeningBookmark {
+    lark_api.ListeningBookmark {
         id: col_str(row, 0u64),
         media_key: col_str(row, 1u64),
         title: col_str(row, 2u64),
@@ -120,8 +89,8 @@ priv fn bookmark_from_row(row: bsqlite.OutRow) -> ListeningBookmark {
     }
 }
 
-priv fn subscription_from_row(row: bsqlite.OutRow) -> PodcastSubscription {
-    PodcastSubscription {
+priv fn subscription_from_row(row: bsqlite.OutRow) -> lark_api.PodcastSubscription {
+    lark_api.PodcastSubscription {
         feed_url: col_str(row, 0u64),
         title: col_str(row, 1u64),
         author: col_str(row, 2u64),
@@ -136,7 +105,7 @@ pub fn LarkDb.upsert_local_audiobook(
     mut ldb: LarkDb,
     book: LocalAudiobook,
     tracks: [LocalAudiobookTrack],
-    chapters: [LocalAudiobookChapter],
+    chapters: [lark_api.LocalAudiobookChapter],
 ) needs { std.sys.Fs } fails { DbError } {
     let bid = book.id.trim()
     if bid.is_empty() { return }
@@ -238,7 +207,7 @@ pub fn LarkDb.get_local_audiobook(
         "SELECT book_id, chapter_index, track_index, title, start_secs, duration_secs FROM local_audiobook_chapters WHERE book_id = ? ORDER BY chapter_index ASC",
         params.view_of(),
     )?
-    let chapters: Vec<LocalAudiobookChapter> = Vec.with_capacity(c_rows.rows.len())
+    let chapters: Vec<lark_api.LocalAudiobookChapter> = Vec.with_capacity(c_rows.rows.len())
     for r in c_rows.rows { chapters.push(local_chapter_from_row(r)) }
     .Some(LocalAudiobookDetail { book, tracks, chapters })
 }
@@ -280,7 +249,7 @@ pub fn LarkDb.prune_missing_local_audiobooks(
 /// Inserts or updates a bookmark for any podcast or audiobook (`media_key`).
 pub fn LarkDb.upsert_listening_bookmark(
     mut ldb: LarkDb,
-    bm: ListeningBookmark,
+    bm: lark_api.ListeningBookmark,
 ) needs { std.sys.Fs } fails { DbError } {
     let bid = bm.id.trim()
     let mk = bm.media_key.trim()
@@ -305,7 +274,7 @@ pub fn LarkDb.upsert_listening_bookmark(
 pub fn LarkDb.list_listening_bookmarks(
     mut ldb: LarkDb,
     media_key: str = "",
-) -> Vec<ListeningBookmark> needs { std.sys.Fs } fails { DbError } {
+) -> Vec<lark_api.ListeningBookmark> needs { std.sys.Fs } fails { DbError } {
     let mk = media_key.trim()
     let rows = if mk.is_empty() {
         db_query(
@@ -320,7 +289,7 @@ pub fn LarkDb.list_listening_bookmarks(
             params.view_of(),
         )?
     }
-    let out: Vec<ListeningBookmark> = Vec.with_capacity(rows.rows.len())
+    let out: Vec<lark_api.ListeningBookmark> = Vec.with_capacity(rows.rows.len())
     for row in rows.rows { out.push(bookmark_from_row(row)) }
     out
 }
@@ -340,7 +309,7 @@ pub fn LarkDb.delete_listening_bookmark(
 /// Subscribes to or updates a podcast RSS/Atom feed.
 pub fn LarkDb.upsert_podcast_subscription(
     mut ldb: LarkDb,
-    sub: PodcastSubscription,
+    sub: lark_api.PodcastSubscription,
 ) needs { std.sys.Fs } fails { DbError } {
     let url = sub.feed_url.trim()
     if url.is_empty() { return }
@@ -362,12 +331,12 @@ pub fn LarkDb.upsert_podcast_subscription(
 /// Lists all saved podcast subscriptions newest-first.
 pub fn LarkDb.list_podcast_subscriptions(
     mut ldb: LarkDb,
-) -> Vec<PodcastSubscription> needs { std.sys.Fs } fails { DbError } {
+) -> Vec<lark_api.PodcastSubscription> needs { std.sys.Fs } fails { DbError } {
     let rows = db_query(
         mut ldb,
         "SELECT feed_url, title, author, artwork_url, added_at_ms, last_checked_ms FROM podcast_subscriptions ORDER BY added_at_ms DESC, title ASC",
     )?
-    let out: Vec<PodcastSubscription> = Vec.with_capacity(rows.rows.len())
+    let out: Vec<lark_api.PodcastSubscription> = Vec.with_capacity(rows.rows.len())
     for row in rows.rows { out.push(subscription_from_row(row)) }
     out
 }

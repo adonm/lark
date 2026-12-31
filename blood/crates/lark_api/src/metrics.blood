@@ -1,0 +1,29 @@
+/// Shared telemetry DTOs exchanged between `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`.
+namespace lark_api
+
+/// Summary statistics for a latency histogram (`ms`), serialized in `GET /api/metrics`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct MetricsHistogramSummary {
+    pub count: u64 = 0u64,
+    pub avg_ms: u64 = 0u64,
+    pub p50_ms: u64 = 0u64,
+    pub p95_ms: u64 = 0u64,
+}
+
+/// Snapshot of live Lark daemon counters, gauges, and latency histograms.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MetricsSummary {
+    pub turns_total: u64 = 0u64,
+    pub fast_path_total: u64 = 0u64,
+    pub preemptive_hits_total: u64 = 0u64,
+    pub timers_fired_total: u64 = 0u64,
+    pub intercom_sent_total: u64 = 0u64,
+    pub terminals_online: i64 = 0i64,
+    pub stt_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub endpoint_wait_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub llm_ttft_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub llm_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub tts_ttfb_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub tts_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub turn_e2e_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+}
