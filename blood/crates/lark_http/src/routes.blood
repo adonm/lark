@@ -259,7 +259,7 @@ pub fn generate_openapi_json() -> str {
     w.key("info")
     w.begin_object()
     w.field_str("title", "Lark HTTP API")
-    w.field_str("version", "0.41.0")
+    w.field_str("version", "0.42.0")
     w.field_str(
         "description",
         "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table.",

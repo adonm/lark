@@ -40,12 +40,12 @@ Every crate declares least-privilege `caps` in `package.blood`, with static boun
 | `lark_ui` | `[]` | None | `allow = ["std"]`; shared across host, Xtensa LX7, `wasm32` |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` | Freestanding `wasm32-unknown-unknown` island (`lark_api`, `lark_ui`, `web`) |
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns `bsqlite` storage (shared only with `lark_llm` read-only auth) |
-| `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | Denies `lark_db`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`, `lark_vk`; sole `qr` consumer |
-| `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Denies `lark_edge`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`, `lark_vk`, `lark_onnx` |
+| `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | Denies `lark_db`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`; owns `blood-voice`/`blood-stt` speech & `qr` |
+| `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Wraps `blood-llm` (`llm`, `llm_auth`, `web_lookup`, `calc`); denies `lark_edge`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon` |
 | `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` + `tls12`; denies all higher crates |
-| `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Owns `Router`, `pkg/metrics`, `pkg/otel`, `deltachat`, `bloodstream`, `bs_proxy` state; no FFI / `lark_vk` |
+| `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Owns `Router`, `pkg/metrics`, `pkg/otel`, `deltachat`, `bloodstream`, `bs_proxy`, `blood-net/open_meteo`; no FFI / `onnx_vk` |
 | `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Owns `BoundServer`, `RouterBuilder`, `ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE |
-| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (`std.Unsafe` confined to `lark_vk`, `std.os.Libc` confined to `FsWatchService.Live`, sole `pkg/log` sink) |
+| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `onnx_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (zero `std.Unsafe`; `std.os.Libc` confined to `FsWatchService.Live`, `blood-net/mdns`, sole `pkg/log` sink) |
 | `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`, `terminal`, `git` | Host operator binary (`pkg/abi`, `pkg/git`, `pkg/xml`, `pkg/image`) |
 
 ## One voice turn, end to end
@@ -127,7 +127,7 @@ Sibling directories under `~/.local/share/lark/`:
   4. **Plan** — **Calendar** (upcoming schedule, recurrence, bulk-paste / `.ics` import) and **Notes** (shared household memory).
   5. **System** — **Daemon & Voice** (weather, pairing QR, provider auth, latency waterfall, revoke) and **Activity Log**.
 - **Single household Delta Chat bot.** One pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`) serves every room. Pairing uses the QR code from `lark pair` or `/remote` **System**; unverified senders are ignored.
-- **Text-only off-device traffic.** Voice notes decode 100% locally in pure Blood (WAV via `lark_dsp`, M4A/M4B via `lark_media.M4aDecoder`, Ogg Opus/Vorbis/MP3/FLAC via `lark_media.AudioTrack` / `korotkoff`), transcribe locally with **`blood-stt`**, and discard; Lark never sends audio attachments.
+- **Text-only off-device traffic.** Voice notes decode 100% locally in pure Blood (WAV via `blood-voice/audio_dsp`, M4A/M4B via `lark_media.M4aDecoder`, Ogg Opus/Vorbis/MP3/FLAC via `lark_media.AudioTrack` / `korotkoff`), transcribe locally with **`blood-stt`**, and discard; Lark never sends audio attachments.
 - **Scoped `/remote` links.** Sending `/remote` rotates a SHA-256-hashed per-contact token behind an ephemeral OpenTunnel HTTPS subdomain with strict CSP and CSRF headers; `/remote off` or **Revoke** stops the tunnel and invalidates every token.
 
 ## Embedded ESP32-S3 firmware (`blood-esp` + ESP-IDF 5.5)

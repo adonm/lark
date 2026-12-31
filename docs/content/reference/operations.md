@@ -59,7 +59,7 @@ lark ota verify <device-ip> esp-vocat <before_slot> <new_version>
 - **Deterministic evals & microbenchmarks:**
   ```sh
   ./blood/bin/lark eval
-  cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_onnx/
+  cd blood && unset CC && blood bench crates/lark_proto/
   ```
 
 ## 4. LLM auth health & zero-downtime hot-reload

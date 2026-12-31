@@ -10,7 +10,7 @@ One native **Blood** daemon (`larkd`, managed by `lark.service`) owns every room
 
 :::cards
 ::card[Architecture](./architecture.md)
-16 capability-fenced Blood crates (0 `unsafe`), shared `lark_ui` across host/WASM/Xtensa LX7, 18-table SQLite WAL v2 store, `pkg/otel` tracing, and 11 LLM tools.
+13 capability-fenced Blood crates (0 `unsafe`), shared `lark_ui` across host/WASM/Xtensa LX7, 18-table SQLite WAL v2 store, `pkg/otel` tracing, and 11 LLM tools.
 ::card[Roadmap](./roadmap.md)
 Active Blood-native hardening roadmap (Phases B1–B6: zero-warning Bandage, arenas, structured concurrency, `std.sim`, QEMU Xtensa benchmarks) plus completed Phases 1–5, M0–M4, and R0–R5.
 ::card[Blood Alignment](./blood-alignment.md)

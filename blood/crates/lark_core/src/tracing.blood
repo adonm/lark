@@ -38,7 +38,7 @@ pub fn LarkTracer.new(service_name: str = "larkd", seed: u64 = 0x4c41524bu64) ->
     let res = otel.Resource.with_service_name(service_name)
     let tr = otel.Tracer.seeded(
         otel.TracerConfig {
-            scope: otel.Scope.new("lark.core", "0.41.0"),
+            scope: otel.Scope.new("lark.core", "0.42.0"),
             sampler: otel.Sampler.always_on(),
         },
         seed,

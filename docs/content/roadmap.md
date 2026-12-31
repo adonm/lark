@@ -1,6 +1,6 @@
 ---
 title: Roadmap
-description: Completed Blood-native hardening roadmap (Phases B1–B6) and milestones across the 16-crate workspace, media engine, and Xtensa LX7 firmware.
+description: Completed Blood-native hardening roadmap (Phases B1–B6) and milestones across the 13-crate workspace, media engine, and Xtensa LX7 firmware.
 keywords: [roadmap, blood, bandage, capabilities, arena, structured-concurrency, sim, xtensa, kallsup]
 ---
 

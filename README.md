@@ -14,9 +14,9 @@ media and streams podcasts & audiobooks, and talks to round 360 × 360
   v3.2, Cohere Transcribe 2.0 Nano Q4 (`blood-stt`), and Gradium Phonon 31M EN
   (streaming TTS with 32-tap Blackman-sinc resampling) all run inside `larkd`
   via pure-Blood `blood-onnx` (~915 MB steady RAM, ~43 ms TTS time-to-first-audio),
-  with optional Vulkan 1.3 GPU acceleration (`lark_vk` + `bnaga`).
+  with optional Vulkan 1.3 GPU acceleration (`blood-onnx/pkg/onnx_vk` + `bnaga`).
 - **One native Blood binary.** `ldd larkd` links only `libc` and `libm`
-  (optional runtime `dlopen("libvulkan.so.1")` in `lark_vk`) and runs the TCP
+  (optional runtime `dlopen("libvulkan.so.1")` in `blood-onnx/pkg/onnx_vk`) and runs the TCP
   terminal server, shared `lark_ui` state engine, 18-table SQLite WAL v2 store,
   direct TLS LLM streaming, unified playback queue & cross-device handoff,
   `bloodstream` casting & `bs_proxy` HLS proxy, pure-Blood podcast/audiobook
@@ -126,7 +126,7 @@ link.
 ./blood/bin/lark hooks install
 ```
 
-Runs `bandage`, the full **16-crate** Blood check/lint/test/build suite (zero lint advice),
+Runs `bandage`, the full **13-crate** Blood check/lint/test/build suite (zero lint advice),
 firmware tests + C ABI smoke, repo hygiene & doc-sync, SVG diagram validation,
 in-repo Bloody docs validation (`bloody check --strict` when installed), and
 `arbitre` workflow lint when installed. See
@@ -153,7 +153,7 @@ in-repo Bloody docs validation (`bloody check --strict` when installed), and
 ### From Delta Chat & `/remote`
 
 All off-device traffic stays text-only: incoming voice notes are decoded
-100% locally in pure Blood (`lark_dsp` + `lark_media`/`korotkoff`), transcribed
+100% locally in pure Blood (`blood-voice/audio_dsp` + `lark_media`/`korotkoff`), transcribed
 locally with **`blood-stt`**, and discarded. Lark never sends audio attachments.
 
 | Command | Effect |
@@ -230,7 +230,7 @@ bloody check --strict # validate links, images, components, and config
 bloody build          # write static site + search + llms.txt to docs/out/
 ```
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 16-crate workspace (0 `unsafe`), capability fences, voice pipeline, unified media/listening, 20-message wire v2, 18-table data model, and invariants.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 13-crate workspace (0 `unsafe`), capability fences, voice pipeline, unified media/listening, 20-message wire v2, 18-table data model, and invariants.
 - [ROADMAP.md](ROADMAP.md) — active Blood-native hardening roadmap (Phases B1–B6) and completed milestones (Phases 1–5, M0–M4, R0–R5).
 - [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — measured Blood `0.0.28` alignment scorecard, package map, FFI fences, lint discipline, and next-frontier targets.
 - [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — unified playback/queue/handoff, `bloodstream`/`bs_proxy` HLS remuxing, local audiobook library, and deploy auto-resume.

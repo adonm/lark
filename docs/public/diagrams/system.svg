@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 624" width="920" height="624" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">ESP-VoCat v1.2 and KALLSUP Rev K room stations running firmware v0.38.0 with shared Xtensa LX7 lark_ui connect over a single TCP port 8766 (wire protocol v2, 20 message types) to the unified native Blood daemon larkd (lark.service, 16 capability-fenced Blood crates, zero unsafe). Inside larkd, lark_onnx runs Silero VAD v6.3, Smart Turn v3.2, Cohere Transcribe 2.0 Nano Q4 STT (via blood-stt), and Gradium Phonon 31M EN TTS in-process via blood-onnx with optional Vulkan 1.3 GPU compute via lark_vk (confined to lark_daemon); lark_edge, lark_llm, lark_media, lark_core, lark_http, lark_wasm, lark_api, lark_parse, and lark_db own the TCP edge, shared lark_ui hit-testing, HTTP port 8765 with pure-Blood blood-web 5-tab SSR/WASM /remote UI and bloodstream/bs_proxy LAN HLS proxy, 18-table SQLite WAL v2, unified playback queue and cross-device handoff, local audiobook library, pkg/otel tracing, ICS calendar import, routines, Open-Meteo weather, direct TLS LLM streaming with 11 tools, and a pure-Blood Delta Chat bot.</desc>
+  <desc id="system-desc">ESP-VoCat v1.2 and KALLSUP Rev K room stations running firmware v0.38.0 with shared Xtensa LX7 lark_ui connect over a single TCP port 8766 (wire protocol v2, 20 message types) to the unified native Blood daemon larkd (lark.service, 13 capability-fenced Blood crates, zero unsafe). Inside larkd, blood-voice and blood-stt run Silero VAD v6.3, Smart Turn v3.2, Cohere Transcribe 2.0 Nano Q4 STT, and Gradium Phonon 31M EN TTS in-process via blood-onnx with optional Vulkan 1.3 GPU compute via blood-onnx/onnx_vk (confined to lark_daemon); lark_edge, lark_llm, lark_media, lark_core, lark_http, lark_wasm, lark_api, lark_parse, and lark_db own the TCP edge, shared lark_ui hit-testing, HTTP port 8765 with pure-Blood blood-web 5-tab SSR/WASM /remote UI and bloodstream/bs_proxy LAN HLS proxy, 18-table SQLite WAL v2, unified playback queue and cross-device handoff, local audiobook library, pkg/otel tracing, ICS calendar import, routines, Open-Meteo weather, direct TLS LLM streaming with 11 tools, and a pure-Blood Delta Chat bot.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -71,7 +71,7 @@
 
   <text x="32" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE</text>
   <text x="32" y="57" class="title">One native Blood host, thin round room stations</text>
-  <text x="888" y="55" text-anchor="end" class="small mono">16 Blood crates · 0 unsafe · optional Vulkan 1.3</text>
+  <text x="888" y="55" text-anchor="end" class="small mono">13 Blood crates · 0 unsafe · optional Vulkan 1.3</text>
 
   <!-- TOP TIER: ROOM STATIONS -->
   <text x="32" y="88" class="sec mono">ROOM STATIONS · ESP-IDF 5.5 + XTENSA LX7 BLOOD (v0.38.0)</text>
@@ -95,7 +95,7 @@
 
   <!-- IN-PROCESS SPEECH BAND -->
   <rect x="48" y="262" width="824" height="88" class="box speech"/>
-  <text x="64" y="282" class="sec mono">IN-PROCESS LOCAL SPEECH &amp; EDGE · lark_onnx · lark_vk (bnaga) · lark_dsp · lark_ui · lark_proto</text>
+  <text x="64" y="282" class="sec mono">IN-PROCESS LOCAL SPEECH &amp; EDGE · lark_edge · blood-voice · blood-stt · onnx_vk · lark_ui · lark_proto</text>
 
   <rect x="64" y="292" width="152" height="46" class="chip"/>
   <text x="140" y="312" text-anchor="middle" class="body">TCP :8766 Edge</text>
