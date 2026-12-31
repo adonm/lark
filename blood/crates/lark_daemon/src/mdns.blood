@@ -13,18 +13,12 @@ pub fn lark_mdns_config(
     mdns.MdnsConfig {
         host_fqdn: "lark.local",
         ipv4: ip,
-        services: [
-            mdns.MdnsService {
-                service_type: "_lark._tcp.local",
-                instance_name: "lark",
-                port: edge_port,
-                txt: [
-                    "proto=2",
-                    "edge=${edge_port}",
-                    "http=${http_port}",
-                ],
-            },
-        ],
+        services: [mdns.MdnsService {
+            service_type: "_lark._tcp.local",
+            instance_name: "lark",
+            port: edge_port,
+            txt: ["proto=2", "edge=${edge_port}", "http=${http_port}"],
+        }],
         ttl,
     }
 }
@@ -36,10 +30,8 @@ priv fn run_mdns_announcer(
     http_port: u16,
     move flags: Shared<DaemonFlags>,
 ) needs { std.sys.Net, std.tasks.Tasks } {
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    if edge_port == 0u16 || http_port == 0u16 {
-        return
-    }
+    defer release_daemon_flags_shared(move flags)
+    if edge_port == 0u16 || http_port == 0u16 { return }
     let cfg = lark_mdns_config(std.sys.Ipv4Addr { addr: 0u32 }, edge_port, http_port)
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
@@ -49,11 +41,7 @@ priv fn run_mdns_announcer(
             defer std.tasks.CancelSource.close(move c)
             mdns.run_advertiser(cfg, c, mdns.DEFAULT_ANNOUNCE_INTERVAL_MS)
         }
-        while !flags_stopping(flags) {
-            if wait_stop_slice(flags, MDNS_POLL_SLICE_NS) {
-                break
-            }
-        }
+        while !wait_stop_slice(flags, MDNS_POLL_SLICE_NS) {}
         cancel.cancel()
         std.tasks.Task.join_ok(move t_adv)
     }

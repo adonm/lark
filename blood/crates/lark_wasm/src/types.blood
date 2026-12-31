@@ -3,61 +3,34 @@ namespace lark_wasm
 
 @derive(Eq, Show, std.Json)
 pub struct WeatherView {
-    pub location: str = ""
-    pub temp_c: i32 = 0
-    pub code: i32 = 0
-    pub summary: str = ""
-    pub updated_ms: i64 = 0
+    pub location: str = "", pub temp_c: i32 = 0, pub code: i32 = 0, pub summary: str = "", pub updated_ms: i64 = 0,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct HouseholdView {
-    pub voice: str = ""
-    pub weather_location: str = ""
-    pub weather_lat: str = ""
-    pub weather_lon: str = ""
-    pub dc_account_id: i64 = 0
-    pub dc_address: str = ""
-    pub weather: Option<WeatherView> = .None
+    pub voice: str = "", pub weather_location: str = "", pub weather_lat: str = "", pub weather_lon: str = "",
+    pub dc_account_id: i64 = 0, pub dc_address: str = "", pub weather: Option<WeatherView> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct StationView {
-    pub id: str = ""
-    pub name: str = ""
-    pub owner_name: str = ""
-    pub voice: str = ""
-    pub effective_voice: str = ""
-    pub auto_listen: bool = true
-    pub online: bool = false
-    pub live_state: str = "offline"
-    pub terminal_id: Option<str> = .None
-    pub volume: Option<i64> = .None
-    pub battery_pct: Option<i64> = .None
-    pub charging: Option<bool> = .None
+    pub id: str = "", pub name: str = "", pub owner_name: str = "",
+    pub voice: str = "", pub effective_voice: str = "",
+    pub auto_listen: bool = true, pub online: bool = false, pub live_state: str = "offline",
+    pub terminal_id: Option<str> = .None, pub volume: Option<i64> = .None,
+    pub battery_pct: Option<i64> = .None, pub charging: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct TimerView {
-    pub id: str = ""
-    pub station_id: str = ""
-    pub label: str = ""
-    pub say: str = ""
-    pub chime: str = ""
-    pub fire_at: str = ""
-    pub fire_at_local: str = ""
-    pub remaining_s: i64 = 0
-    pub r#recur: Option<str> = .None
+    pub id: str = "", pub station_id: str = "", pub label: str = "", pub say: str = "", pub chime: str = "",
+    pub fire_at: str = "", pub fire_at_local: str = "", pub remaining_s: i64 = 0, pub r#recur: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct MemoryView {
-    pub scope: str = ""
-    pub key: str = ""
-    pub value: std.json.Value = std.json.Value.Null
-    pub version: i64 = 0
-    pub updated_at: i64 = 0
-    pub updated_by: Option<str> = .None
+    pub scope: str = "", pub key: str = "", pub value: std.json.Value = std.json.Value.Null,
+    pub version: i64 = 0, pub updated_at: i64 = 0, pub updated_by: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -73,407 +46,239 @@ pub struct SnapshotView {
 
 @derive(Eq, Show, std.Json)
 pub struct CalendarOccView {
-    pub event_id: str = ""
-    pub title: str = ""
-    pub date: str = ""
-    pub weekday: str = ""
-    pub start_time: str = ""
-    pub end_time: str = ""
-    pub who: str = ""
-    pub location: str = ""
-    pub notes: str = ""
-    pub r#recur: str = ""
+    pub r#recur: str = "", pub event_id: str = "", pub date: str = "", pub title: str = "",
+    pub weekday: str = "", pub start_time: str = "", pub end_time: str = "",
+    pub location: str = "", pub who: str = "", pub notes: str = "",
 }
 
 @derive(Eq, Show, std.Json)
 pub struct CalendarView {
-    pub today: str = ""
-    pub tomorrow: str = ""
-    pub upcoming: Vec<CalendarOccView> = []
+    pub today: str = "", pub tomorrow: str = "", pub upcoming: Vec<CalendarOccView> = [],
 }
 
 @derive(Eq, Show, std.Json)
 pub struct HistoryItemView {
-    pub id: str = ""
-    pub role: str = ""
-    pub speaker: str = ""
-    pub station_id: str = ""
-    pub channel: str = ""
-    pub text: str = ""
-    pub ts_ms: i64 = 0
+    pub id: str = "", pub role: str = "", pub speaker: str = "", pub station_id: str = "",
+    pub channel: str = "", pub text: str = "", pub ts_ms: i64 = 0,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct HistoryView {
-    pub items: Vec<HistoryItemView> = []
-    pub has_more: bool = false
-    pub next_cursor: Option<str> = .None
+    pub items: Vec<HistoryItemView> = [], pub has_more: bool = false, pub next_cursor: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct PairView {
-    pub qr: str = ""
-    pub address: str = ""
-}
+pub struct PairView { pub qr: str = "", pub address: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct AuthProviderView {
-    pub provider: str = ""
-    pub state: str = ""
-    pub kind: str = ""
-    pub ttl_minutes: Option<i64> = .None
-    pub can_refresh: bool = false
+    pub provider: str = "", pub state: str = "", pub kind: str = "",
+    pub ttl_minutes: Option<i64> = .None, pub can_refresh: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct AuthView {
-    pub ok: bool = false
-    pub providers: Vec<AuthProviderView> = []
-}
+pub struct AuthView { pub ok: bool = false, pub providers: Vec<AuthProviderView> = [] }
 
 @derive(Eq, Show, std.Json)
-pub struct AssetUrls {
-    pub hook: str = ""
-    pub sse: str = ""
-    pub worklet: str = ""
-}
+pub struct AssetUrls { pub hook: str = "", pub sse: str = "", pub worklet: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct UiStateEntry {
-    pub id: str = ""
-    pub b64: str = ""
-}
+pub struct UiStateEntry { pub id: str = "", pub b64: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct InitStateView {
-    pub token: str = ""
-    pub active_tab: str = "home"
-    pub flash_tone: str = ""
-    pub flash_msg: str = ""
-    pub member_name: str = ""
-    pub assets: AssetUrls = AssetUrls {}
-    pub snapshot: SnapshotView = SnapshotView {}
-    pub calendar: CalendarView = CalendarView {}
-    pub history: HistoryView = HistoryView {}
-    pub history_q: str = ""
-    pub history_channel: str = "all"
-    pub history_sort: str = "latest"
-    pub pair: PairView = PairView {}
-    pub auth: Option<AuthView> = .None
-    pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {}
-    pub ui_states: Vec<UiStateEntry> = []
+    pub token: str = "", pub active_tab: str = "home", pub flash_tone: str = "", pub flash_msg: str = "",
+    pub member_name: str = "", pub assets: AssetUrls = AssetUrls {},
+    pub snapshot: SnapshotView = SnapshotView {}, pub calendar: CalendarView = CalendarView {},
+    pub history: HistoryView = HistoryView {}, pub history_q: str = "",
+    pub history_channel: str = "all", pub history_sort: str = "latest",
+    pub pair: PairView = PairView {}, pub auth: Option<AuthView> = .None,
+    pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {}, pub ui_states: Vec<UiStateEntry> = [],
 }
 
 @derive(Eq, Show, std.Json)
-pub struct TapReplyView {
-    pub ok: bool = false
-    pub message: str = ""
-    pub ui_state_b64: str = ""
-    pub error: str = ""
-}
+pub struct TapReplyView { pub ok: bool = false, pub message: str = "", pub ui_state_b64: str = "", pub error: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct VoiceReplyView {
-    pub ok: bool = false
-    pub transcript: str = ""
-    pub reply: str = ""
-    pub audio_wav_b64: str = ""
-    pub audio_chunks_b64: Vec<str> = []
-    pub ui_state_b64: str = ""
-    pub error: str = ""
+    pub ok: bool = false, pub transcript: str = "", pub reply: str = "",
+    pub audio_wav_b64: str = "", pub audio_chunks_b64: Vec<str> = [],
+    pub ui_state_b64: str = "", pub error: str = "",
 }
 
 @derive(Eq, Show, std.Json)
-pub struct TapRequestView {
-    pub station: str = ""
-    pub action: str = ""
-    pub arg: str = ""
-}
+pub struct TapRequestView { pub station: str = "", pub action: str = "", pub arg: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct VoiceRequestView {
-    pub station: str = ""
-    pub pcm16_b64: str = ""
-}
+pub struct VoiceRequestView { pub station: str = "", pub pcm16_b64: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct MediaActionReplyView {
-    pub ok: bool = false
-    pub message: str = ""
-    pub error: str = ""
-    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None
+    pub ok: bool = false, pub message: str = "", pub error: str = "",
+    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct MediaSearchPayload {
-    pub query: str = ""
-    pub limit: i64 = 12i64
-}
+pub struct MediaSearchPayload { pub query: str = "", pub limit: i64 = 12i64 }
 
 @derive(Eq, Show, std.Json)
 pub struct MediaSearchReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub query: str = ""
-    pub parsed_title: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
-    pub titles: Vec<lark_api.MediaSearchTitle> = []
+    pub ok: bool = false, pub error: str = "", pub query: str = "", pub parsed_title: str = "",
+    pub season: u32 = 0u32, pub episode: u32 = 0u32, pub titles: Vec<lark_api.MediaSearchTitle> = [],
 }
 
 @derive(Eq, Show, std.Json)
 pub struct MediaPlayPayload {
-    pub query: str = ""
-    pub imdb_id: str = ""
-    pub kind: str = ""
-    pub title: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
-    pub target: str = ""
+    pub query: str = "", pub imdb_id: str = "", pub kind: str = "", pub title: str = "",
+    pub season: u32 = 0u32, pub episode: u32 = 0u32, pub target: str = "",
 }
 
 @derive(Eq, Show, std.Json)
-pub struct MediaControlPayload {
-    pub target: str = ""
-    pub action: str = ""
-    pub value: f64 = 0.0
-}
+pub struct MediaControlPayload { pub target: str = "", pub action: str = "", pub value: f64 = 0.0 }
 
 @derive(Eq, Show, std.Json)
 pub struct MediaPlayReplyView {
-    pub ok: bool = false
-    pub message: str = ""
-    pub error: str = ""
-    pub playback: Option<lark_api.ActiveMediaPlayback> = .None
-    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = []
-    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None
+    pub ok: bool = false, pub message: str = "", pub error: str = "",
+    pub playback: Option<lark_api.ActiveMediaPlayback> = .None,
+    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = [],
+    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct MediaHistoryActionPayload {
-    pub media_key: str = ""
-    pub target: str = ""
-}
+pub struct MediaHistoryActionPayload { pub media_key: str = "", pub target: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct ActionStateReplyView {
-    pub ok: bool = false
-    pub message: str = ""
-    pub error: str = ""
-    pub state: Option<SnapshotView> = .None
+    pub ok: bool = false, pub message: str = "", pub error: str = "", pub state: Option<SnapshotView> = .None,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct IntercomPayload {
-    pub to: str = "all"
-    pub text: str = ""
-}
+pub struct IntercomPayload { pub to: str = "all", pub text: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct VolumePayload {
-    pub terminal: str = ""
-    pub volume: i64 = 50i64
-}
+pub struct VolumePayload { pub terminal: str = "", pub volume: i64 = 50i64 }
 
 @derive(Eq, Show, std.Json)
-pub struct RenameStationPayload {
-    pub station_id: str = ""
-    pub name: str = ""
-}
+pub struct RenameStationPayload { pub station_id: str = "", pub name: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct TimerCreatePayload {
-    pub label: str = ""
-    pub in_seconds: f64 = 300.0
-}
+pub struct TimerCreatePayload { pub label: str = "", pub in_seconds: f64 = 300.0 }
 
 @derive(Eq, Show, std.Json)
 pub struct CalAddPayload {
-    pub title: str = ""
-    pub start_date: str = ""
-    pub start_time: str = ""
-    pub r#recur: str = ""
-    pub who: str = ""
-    pub location: str = ""
+    pub title: str = "", pub start_date: str = "", pub start_time: str = "",
+    pub r#recur: str = "", pub who: str = "", pub location: str = "",
 }
 
 @derive(Eq, Show, std.Json)
-pub struct NoteActionPayload {
-    pub op: str = "set"
-    pub scope: str = "shared"
-    pub key: str = ""
-    pub value: str = ""
-}
+pub struct NoteActionPayload { pub op: str = "set", pub scope: str = "shared", pub key: str = "", pub value: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct WeatherUpdatePayload {
-    pub weather_location: str = ""
-}
+pub struct WeatherUpdatePayload { pub weather_location: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenEpisodeView {
-    pub guid: str = ""
-    pub title: str = ""
-    pub url: str = ""
-    pub mime: str = ""
-    pub published_epoch: i64 = 0i64
-    pub duration_secs: f64 = 0.0
+    pub guid: str = "", pub title: str = "", pub url: str = "", pub mime: str = "",
+    pub published_epoch: i64 = 0i64, pub duration_secs: f64 = 0.0,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct ListenSearchPayload {
-    pub query: str = ""
-}
+pub struct ListenSearchPayload { pub query: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenPlayPodcastPayload {
-    pub query: str = ""
-    pub mode: str = "latest"
-    pub device: str = "browser"
-    pub target: str = ""
+    pub query: str = "", pub mode: str = "latest", pub device: str = "browser", pub target: str = "",
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenProgressPayload {
-    pub media_key: str = ""
-    pub file_index: i64 = 0i64
-    pub position_secs: f64 = 0.0
-    pub duration_secs: f64 = 0.0
-    pub finished: bool = false
+    pub media_key: str = "", pub file_index: i64 = 0i64,
+    pub position_secs: f64 = 0.0, pub duration_secs: f64 = 0.0, pub finished: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct ListenHandoffPayload {
-    pub media_key: str = ""
-    pub device: str = "browser"
-    pub target: str = ""
-}
+pub struct ListenHandoffPayload { pub media_key: str = "", pub device: str = "browser", pub target: str = "" }
 
 @derive(Eq, Show, std.Json)
-pub struct ListenHistoryRemovePayload {
-    pub media_key: str = ""
-}
+pub struct ListenHistoryRemovePayload { pub media_key: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenHistoryReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub history: Vec<lark_api.ListenHistoryItem> = []
+    pub ok: bool = false, pub error: str = "", pub message: str = "", pub history: Vec<lark_api.ListenHistoryItem> = [],
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenSearchReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub result: lark_api.ListenSearchResult = lark_api.ListenSearchResult {}
+    pub ok: bool = false, pub error: str = "", pub message: str = "",
+    pub result: lark_api.ListenSearchResult = lark_api.ListenSearchResult {},
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenPlayReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub browser: bool = false
-    pub playback: Option<lark_api.ListenPlayback> = .None
-    pub tv: Option<lark_api.ActiveMediaPlayback> = .None
-    pub playbacks: Option<Vec<lark_api.ActiveMediaPlayback>> = .None
-    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None
-    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None
+    pub ok: bool = false, pub error: str = "", pub message: str = "", pub browser: bool = false,
+    pub playback: Option<lark_api.ListenPlayback> = .None,
+    pub tv: Option<lark_api.ActiveMediaPlayback> = .None,
+    pub playbacks: Option<Vec<lark_api.ActiveMediaPlayback>> = .None,
+    pub history: Option<Vec<lark_api.MediaHistoryEntry>> = .None,
+    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenProgressReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub saved: bool = false
-    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None
+    pub ok: bool = false, pub error: str = "", pub message: str = "", pub saved: bool = false,
+    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenRemoveReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub removed: bool = false
-    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None
+    pub ok: bool = false, pub error: str = "", pub message: str = "", pub removed: bool = false,
+    pub listen_history: Option<Vec<lark_api.ListenHistoryItem>> = .None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ListenEpisodesReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub feed_url: str = ""
-    pub title: str = ""
-    pub author: str = ""
-    pub artwork_url: str = ""
-    pub episodes: Vec<ListenEpisodeView> = []
+    pub ok: bool = false, pub error: str = "", pub message: str = "",
+    pub feed_url: str = "", pub title: str = "", pub author: str = "", pub artwork_url: str = "",
+    pub episodes: Vec<ListenEpisodeView> = [],
 }
 
 @derive(Eq, Show, std.Json)
 pub struct PlaybackQueueReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub queue: Vec<lark_api.PlaybackItem> = []
-    pub outcome: Option<lark_api.PlaybackPlayOutcome> = .None
-    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = []
+    pub ok: bool = false, pub error: str = "", pub message: str = "",
+    pub queue: Vec<lark_api.PlaybackItem> = [],
+    pub outcome: Option<lark_api.PlaybackPlayOutcome> = .None,
+    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = [],
 }
 
 @derive(Eq, Show, std.Json)
 pub struct PlaybackQueueAddPayload {
-    pub kind: str = ""
-    pub media_key: str = ""
-    pub title: str = ""
-    pub subtitle: str = ""
-    pub imdb_id: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
-    pub duration_secs: f64 = 0.0
-    pub play_next: bool = false
+    pub kind: str = "", pub media_key: str = "", pub title: str = "", pub subtitle: str = "",
+    pub imdb_id: str = "", pub season: u32 = 0u32, pub episode: u32 = 0u32,
+    pub duration_secs: f64 = 0.0, pub play_next: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
-pub struct PlaybackQueueIdPayload {
-    pub id: str = ""
-}
+pub struct PlaybackQueueIdPayload { pub id: str = "" }
 
 /// Typed dense ordinal identifying one slot in the household Up Next playback queue.
 @derive(Copy, Eq, Hash, Ord, Show, std.arena.Ordinal)
-pub struct QueueIndex {
-    pub raw: u32
-}
+pub struct QueueIndex { pub raw: u32 }
 
 @derive(Eq, Show, std.Json)
-pub struct PlaybackQueueMovePayload {
-    pub id: str = ""
-    pub delta: i64 = 0i64
-}
+pub struct PlaybackQueueMovePayload { pub id: str = "", pub delta: i64 = 0i64 }
 
 @derive(Eq, Show, std.Json)
-pub struct PlaybackQueueNextPayload {
-    pub device: str = ""
-    pub target: str = ""
-    pub station_id: str = ""
-}
+pub struct PlaybackQueueNextPayload { pub device: str = "", pub target: str = "", pub station_id: str = "" }
 
 @derive(Eq, Show, std.Json)
 pub struct PlaybackHandoffPayload {
-    pub from_target_id: str = ""
-    pub media_key: str = ""
-    pub device: str = ""
-    pub target: str = ""
-    pub station_id: str = ""
+    pub from_target_id: str = "", pub media_key: str = "", pub device: str = "",
+    pub target: str = "", pub station_id: str = "",
 }
 
 @derive(Eq, Show, std.Json)
 pub struct PlaybackHandoffReplyView {
-    pub ok: bool = false
-    pub error: str = ""
-    pub message: str = ""
-    pub outcome: Option<lark_api.PlaybackHandoffOutcome> = .None
-    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = []
+    pub ok: bool = false, pub error: str = "", pub message: str = "",
+    pub outcome: Option<lark_api.PlaybackHandoffOutcome> = .None,
+    pub playbacks: Vec<lark_api.ActiveMediaPlayback> = [],
 }

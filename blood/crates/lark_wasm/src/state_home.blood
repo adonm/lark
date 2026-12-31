@@ -1,74 +1,40 @@
 /// Home tab reducers, VoCat dial/voice controls, intercom, timers, and station replies.
 namespace lark_wasm
 
-pub fn ui_state_for(s: State, target: str) -> str {
-    for (id, b64) in s.ui_states {
-        if id == target { return b64.clone() }
-    }
-    ""
-}
+pub fn ui_state_for(s: State, target: str) -> str { draft_str(s.ui_states.view_of(), target, "") }
 
-pub fn set_ui_state(mut s: State, target: str, b64: str) {
-    let found = for i in 0..s.ui_states.len() {
-        if s.ui_states[i].0 == target {
-            s.ui_states[i] = (target.clone(), b64.clone())
-            break true
-        }
-    } else {
-        false
-    }
-    if !found {
-        s.ui_states.push((target.clone(), b64.clone()))
-    }
-}
+pub fn set_ui_state(mut s: State, target: str, b64: str) { set_draft_str(mut s.ui_states, target, b64) }
 
 pub fn volume_draft(s: State, terminal_id: str, fallback: i64) -> i64 {
-    for (tid, val) in s.volume_drafts {
-        if tid == terminal_id {
-            return val
-        }
-    }
+    for (tid, val) in s.volume_drafts { if tid == terminal_id { return val } }
     fallback
 }
 
 pub fn set_volume_draft(mut s: State, terminal_id: str, value: i64) {
     for i in 0..s.volume_drafts.len() {
-        let (tid, _old) = s.volume_drafts[i].clone()
-        if tid == terminal_id {
-            s.volume_drafts[i] = (terminal_id.clone(), value)
-            return
-        }
+        if s.volume_drafts[i].0 == terminal_id { s.volume_drafts[i] = (terminal_id.clone(), value); return }
     }
     s.volume_drafts.push((terminal_id.clone(), value))
 }
 
 priv fn apply_current_ui(mut s: State) {
     let b64 = ui_state_for(s, s.target)
-    if !b64.is_empty() {
-        vocat_apply_state_b64(mut s.vocat, b64)
-    }
+    if !b64.is_empty() { vocat_apply_state_b64(mut s.vocat, b64) }
 }
 
 priv fn request_wall_clock(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if !s.clock_pending {
-        s.clock_pending = true
-        cmds.clock(REQ_WALL_CLOCK)
-    }
+    if !s.clock_pending { s.clock_pending = true; cmds.clock(REQ_WALL_CLOCK) }
 }
 
 priv fn redraw_vocat(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool) -> u32 {
     let flags = vocat_tick_cmd(mut s, mut cmds, force_full, 0.0)
     vocat_schedule(mut s, mut cmds, flags)
-    if s.vocat.clock_anchor_ms <= 0i64 {
-        request_wall_clock(mut s, mut cmds)
-    }
+    if s.vocat.clock_anchor_ms <= 0i64 { request_wall_clock(mut s, mut cmds) }
     flags
 }
 
 priv fn schedule_timer_ui(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.timer_tick_pending || s.page_hidden || s.active_tab != "home" || s.snapshot.timers.is_empty() {
-        return
-    }
+    if s.timer_tick_pending || s.page_hidden || s.active_tab != "home" || s.snapshot.timers.is_empty() { return }
     s.timer_tick_pending = true
     cmds.timeout(REQ_TIMER_UI, 1_000u32)
 }
@@ -82,8 +48,15 @@ priv fn start_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
 }
 
 priv fn finish_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.phase != "recording" { return }
-    cmds.port("remote-hook", "mic-stop")
+    if s.phase == "recording" { cmds.port("remote-hook", "mic-stop") }
+}
+
+priv fn set_voice_idle(mut s: State, caption: str, mut cmds: web.Cmds<Msg>) -> bool {
+    s.phase = "idle"
+    s.caption = caption.clone()
+    vocat_set_local_status(mut s.vocat, 0u8, "")
+    let _ = redraw_vocat(mut s, mut cmds, true)
+    true
 }
 
 priv fn cancel_voice(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -91,29 +64,17 @@ priv fn cancel_voice(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.phase = "idle"
     s.caption = "Ready."
     let b64 = ui_state_for(s, s.target)
-    if !b64.is_empty() {
-        vocat_apply_state_b64(mut s.vocat, b64)
-    } else {
-        vocat_set_local_status(mut s.vocat, 0u8, "")
-    }
+    if !b64.is_empty() { vocat_apply_state_b64(mut s.vocat, b64) }
+    else { vocat_set_local_status(mut s.vocat, 0u8, "") }
     let _ = redraw_vocat(mut s, mut cmds, true)
 }
 
 priv fn send_tap(mut s: State, mut cmds: web.Cmds<Msg>, action: str, arg: str) {
-    let payload = std.json.encode(TapRequestView {
-        station: s.target.clone(),
-        action: action.clone(),
-        arg: arg.clone(),
-    })
-    let _ = start_fetch(mut s, mut cmds, .Tap, "POST", "/remote/api/vocat/tap", payload)
+    post_json(mut s, mut cmds, .Tap, "/remote/api/vocat/tap", TapRequestView { station: s.target.clone(), action: action.clone(), arg: arg.clone() })
 }
 
 priv fn send_voice(mut s: State, mut cmds: web.Cmds<Msg>, pcm_b64: str) {
-    let payload = std.json.encode(VoiceRequestView {
-        station: s.target.clone(),
-        pcm16_b64: pcm_b64.clone(),
-    })
-    let _ = start_fetch(mut s, mut cmds, .Voice, "POST", "/remote/api/vocat/voice", payload)
+    post_json(mut s, mut cmds, .Voice, "/remote/api/vocat/voice", VoiceRequestView { station: s.target.clone(), pcm16_b64: pcm_b64.clone() })
 }
 
 priv fn scale_coord(coord: f64, extent: f64) -> i32 {
@@ -122,74 +83,47 @@ priv fn scale_coord(coord: f64, extent: f64) -> i32 {
     if scaled > 360.0 { 360i32 } else { scaled.round().to_i32() }
 }
 
-priv fn on_home(
-    mut s: State,
-    msg: Msg,
-    ev: web.Event,
-    mut cmds: web.Cmds<Msg>,
-    mut handled: bool,
-) -> bool {
+priv fn on_vocat_pointer_up(mut s: State, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    let p = web.PointerEvent.parse(ev.value)
+    let hit = vocat_hit_at(s.vocat, scale_coord(p.x, p.width), scale_coord(p.y, p.height))
+    s.vocat.pressed_idx = -1i32
+    let _ = redraw_vocat(mut s, mut cmds, false)
+    let .Some((action, arg)) = hit else { return false }
+    if s.phase == "recording" {
+        if action == "rec-send" { finish_mic(mut s, mut cmds) }
+        else if action == "rec-cancel" { cancel_voice(mut s, mut cmds); return true }
+        return false
+    }
+    if action == "listen" && s.target == "virtual" { start_mic(mut s, mut cmds); return true }
+    send_tap(mut s, mut cmds, action, arg)
+    false
+}
+
+priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
     handled = true
     match msg {
         .PointerDown => {
             let p = web.PointerEvent.parse(ev.value)
-            let px = scale_coord(p.x, p.width)
-            let py = scale_coord(p.y, p.height)
-            s.vocat.pressed_idx = vocat_hit_index(s.vocat, px, py)
+            s.vocat.pressed_idx = vocat_hit_index(s.vocat, scale_coord(p.x, p.width), scale_coord(p.y, p.height))
             let _ = redraw_vocat(mut s, mut cmds, false)
             false
         }
-        .PointerUp => {
-            let p = web.PointerEvent.parse(ev.value)
-            let px = scale_coord(p.x, p.width)
-            let py = scale_coord(p.y, p.height)
-            let hit = vocat_hit_at(s.vocat, px, py)
-            s.vocat.pressed_idx = -1i32
-            let _ = redraw_vocat(mut s, mut cmds, false)
-            let .Some((action, arg)) = hit else { return false }
-            if s.phase == "recording" {
-                if action == "rec-send" {
-                    finish_mic(mut s, mut cmds)
-                } else if action == "rec-cancel" {
-                    cancel_voice(mut s, mut cmds)
-                    return true
-                }
-                return false
-            }
-            if action == "listen" && s.target == "virtual" {
-                start_mic(mut s, mut cmds)
-                return true
-            }
-            send_tap(mut s, mut cmds, action, arg)
-            false
-        }
-        .PointerCancel => {
-            s.vocat.pressed_idx = -1i32
-            let _ = redraw_vocat(mut s, mut cmds, false)
-            false
-        }
+        .PointerUp => on_vocat_pointer_up(mut s, ev, mut cmds),
+        .PointerCancel => { s.vocat.pressed_idx = -1i32; let _ = redraw_vocat(mut s, mut cmds, false); false }
         .CanvasKeyDown => {
             let k = web.KeyEvent.parse(ev.value)
-            if k.key == "Enter" || k.key == " " {
-                cmds.prevent_default()
-                if s.phase == "recording" {
-                    finish_mic(mut s, mut cmds)
-                } else if s.phase == "idle" {
-                    start_mic(mut s, mut cmds)
-                } else if s.phase == "speaking" {
-                    cancel_voice(mut s, mut cmds)
-                }
-                return true
-            }
-            false
+            if k.key != "Enter" && k.key != " " { return false }
+            cmds.prevent_default()
+            if s.phase == "recording" { finish_mic(mut s, mut cmds) }
+            else if s.phase == "idle" { start_mic(mut s, mut cmds) }
+            else if s.phase == "speaking" { cancel_voice(mut s, mut cmds) }
+            true
         }
         .TargetPick => {
             let picked = ev.value.trim()
-            let next = if picked.is_empty() { "virtual" } else { picked.clone() }
+            let next = if picked.is_empty() { "virtual" } else { picked }
             if next == s.target { return false }
-            if s.phase != "idle" {
-                cancel_voice(mut s, mut cmds)
-            }
+            if s.phase != "idle" { cancel_voice(mut s, mut cmds) }
             s.target = move next
             apply_current_ui(mut s)
             let _ = redraw_vocat(mut s, mut cmds, true)
@@ -197,34 +131,17 @@ priv fn on_home(
         }
         .Talk => {
             if s.phase == "thinking" { return false }
-            if s.phase == "recording" {
-                finish_mic(mut s, mut cmds)
-                return false
-            }
-            if s.phase == "speaking" {
-                cancel_voice(mut s, mut cmds)
-                return true
-            }
+            if s.phase == "recording" { finish_mic(mut s, mut cmds); return false }
+            if s.phase == "speaking" { cancel_voice(mut s, mut cmds); return true }
             start_mic(mut s, mut cmds)
             true
         }
-        .Stop => {
-            if s.phase == "idle" { return false }
-            cancel_voice(mut s, mut cmds)
-            true
-        }
+        .Stop => { if s.phase == "idle" { return false }; cancel_voice(mut s, mut cmds); true }
         .VolumeInput(idx) => {
             let i = idx.to_u64()
             if i >= s.snapshot.stations.len() { return false }
-            let st = s.snapshot.stations[i]
-            let .Some(tid) = st.terminal_id else { return false }
-            let parsed: Option<i64> = try {
-                .Some(std.num.parse_i64(ev.value.trim())?)
-            } catch {
-                std.Malformed { .. } => .None,
-                std.Overflow { .. } => .None,
-            }
-            let .Some(vol) = parsed else { return false }
+            let .Some(tid) = s.snapshot.stations[i].terminal_id else { return false }
+            let .Some(vol) = (try std.num.parse_i64(ev.value.trim())).ok() else { return false }
             set_volume_draft(mut s, tid, vol)
             true
         }
@@ -234,19 +151,14 @@ priv fn on_home(
             if i >= s.snapshot.stations.len() { return false }
             let st = s.snapshot.stations[i].clone()
             let .Some(tid) = st.terminal_id else { return false }
-            let cur_vol = st.volume ?? 50i64
-            let vol = volume_draft(s, tid, cur_vol)
             s.ui_busy = true
-            let payload = std.json.encode(VolumePayload { terminal: tid.clone(), volume: vol })
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/volume", payload)
+            let vol = volume_draft(s, tid, st.volume ?? 50i64)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/volume", VolumePayload { terminal: tid, volume: vol })
             true
         }
         .RenameInput(idx) => {
             let i = idx.to_u64()
-            if i < s.snapshot.stations.len() {
-                let sid = s.snapshot.stations[i].id.clone()
-                set_draft_str(mut s.rename_drafts, sid, ev.value)
-            }
+            if i < s.snapshot.stations.len() { set_draft_str(mut s.rename_drafts, s.snapshot.stations[i].id.clone(), ev.value) }
             false
         }
         .RenameSubmit(idx) => {
@@ -255,165 +167,88 @@ priv fn on_home(
             if i >= s.snapshot.stations.len() { return false }
             let st = s.snapshot.stations[i].clone()
             let next_name = draft_str(s.rename_drafts.view_of(), st.id, st.name).trim()
-            if next_name.is_empty() {
-                s.flash_tone = "error"
-                s.flash_msg = "Room name is required."
-                return true
-            }
+            if next_name.is_empty() { return set_flash(mut s, "error", "Room name is required.") }
             s.ui_busy = true
-            let payload = std.json.encode(RenameStationPayload { station_id: st.id, name: next_name })
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/station", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/station", RenameStationPayload { station_id: st.id, name: next_name })
             true
         }
-        .IntercomTo => {
-            s.intercom_to = ev.value.clone()
-            false
-        }
-        .IntercomText => {
-            s.intercom_text = ev.value.clone()
-            false
-        }
+        .IntercomTo => { s.intercom_to = ev.value.clone(); false }
+        .IntercomText => { s.intercom_text = ev.value.clone(); false }
         .IntercomSubmit => {
             cmds.prevent_default()
             let text = s.intercom_text.trim()
-            if text.is_empty() {
-                s.flash_tone = "error"
-                s.flash_msg = "Enter a message to announce."
-                return true
-            }
+            if text.is_empty() { return set_flash(mut s, "error", "Enter a message to announce.") }
             s.ui_busy = true
             let to = if s.intercom_to.trim().is_empty() { "all" } else { s.intercom_to.trim() }
-            let payload = std.json.encode(IntercomPayload { to, text })
             s.intercom_text = ""
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/intercom", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/intercom", IntercomPayload { to, text })
             true
         }
-        .TimerLabelInput => {
-            s.timer_label = ev.value.clone()
-            false
-        }
-        .TimerMinsInput => {
-            s.timer_mins = ev.value.clone()
-            false
-        }
+        .TimerLabelInput => { s.timer_label = ev.value.clone(); false }
+        .TimerMinsInput => { s.timer_mins = ev.value.clone(); false }
         .TimerAddSubmit => {
             cmds.prevent_default()
-            let mins = (try std.num.parse_u64(s.timer_mins.trim())).ok() ?? 10u64
-            if mins == 0u64 || mins > 1440u64 {
-                s.flash_tone = "error"
-                s.flash_msg = "Enter a duration between 1 and 1440 minutes."
-                return true
-            }
+            let mins = parse_u64_or(s.timer_mins, 10u64)
+            if mins == 0u64 || mins > 1440u64 { return set_flash(mut s, "error", "Enter a duration between 1 and 1440 minutes.") }
             s.ui_busy = true
-            let payload = std.json.encode(TimerCreatePayload {
-                label: s.timer_label.trim(),
-                in_seconds: (mins * 60u64).to_f64(),
-            })
+            let label = s.timer_label.trim()
             s.timer_label = ""
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/timers", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", TimerCreatePayload { label, in_seconds: (mins * 60u64).to_f64() })
             true
         }
         .QuickTimer(mins) => {
             cmds.prevent_default()
             let m = if mins == 0u32 { 5u32 } else { mins }
             s.ui_busy = true
-            let payload = std.json.encode(TimerCreatePayload {
-                label: "${m}m timer",
-                in_seconds: (m.to_u64() * 60u64).to_f64(),
-            })
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/timers", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", TimerCreatePayload { label: "${m}m timer", in_seconds: (m.to_u64() * 60u64).to_f64() })
             true
         }
         .TimerCancel(idx) => {
             cmds.prevent_default()
             let i = idx.to_u64()
             if i >= s.snapshot.timers.len() { return false }
-            let tid = s.snapshot.timers[i].id.clone()
             s.ui_busy = true
-            let url = "/remote/api/timers/${web.percent_encode(tid)}"
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "DELETE", url, "{}")
+            del_json(mut s, mut cmds, .UiAction, "/remote/api/timers/${web.percent_encode(s.snapshot.timers[i].id)}")
             true
         }
-        _ => {
-            handled = false
-            false
-        }
+        _ => { handled = false; false }
     }
 }
 
 priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<TapReplyView> = decode_reply<TapReplyView>(reply)
-    let .Some(res) = parsed else { return false }
+    let .Some(res) = decode_reply<TapReplyView>(reply) else { return false }
     if reply.status == 200u32 && res.ok && !res.ui_state_b64.is_empty() {
-        let target = s.target.clone()
-        set_ui_state(mut s, target, res.ui_state_b64)
-        if s.phase == "idle" {
-            apply_current_ui(mut s)
-            let _ = redraw_vocat(mut s, mut cmds, true)
-        }
+        set_ui_state(mut s, s.target.clone(), res.ui_state_b64)
+        if s.phase == "idle" { apply_current_ui(mut s); let _ = redraw_vocat(mut s, mut cmds, true) }
     }
     false
 }
 
 priv fn handle_voice_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<VoiceReplyView> = decode_reply<VoiceReplyView>(reply)
-    let .Some(res) = parsed else {
-        s.phase = "idle"
-        s.caption = "Voice turn failed."
-        vocat_set_local_status(mut s.vocat, 0u8, "")
-        let _ = redraw_vocat(mut s, mut cmds, true)
-        return true
-    }
+    let .Some(res) = decode_reply<VoiceReplyView>(reply) else { return set_voice_idle(mut s, "Voice turn failed.", mut cmds) }
     if reply.status != 200u32 || !res.ok {
-        s.phase = "idle"
-        s.caption = if !res.error.is_empty() { res.error.clone() } else { "Voice turn failed." }
-        vocat_set_local_status(mut s.vocat, 0u8, "")
-        let _ = redraw_vocat(mut s, mut cmds, true)
-        return true
+        return set_voice_idle(mut s, if !res.error.is_empty() { res.error } else { "Voice turn failed." }, mut cmds)
     }
-    let summary = if !res.transcript.is_empty() {
-        "\"${res.transcript}\" -> ${res.reply}"
-    } else if !res.reply.is_empty() {
-        res.reply.clone()
-    } else {
-        "Done."
-    }
+    let summary = if !res.transcript.is_empty() { "\"${res.transcript}\" -> ${res.reply}" }
+        else if !res.reply.is_empty() { res.reply.clone() }
+        else { "Done." }
     if !res.ui_state_b64.is_empty() {
-        let target = s.target.clone()
-        set_ui_state(mut s, target, res.ui_state_b64)
-        let b64 = ui_state_for(s, s.target)
-        vocat_apply_state_b64(mut s.vocat, b64)
+        set_ui_state(mut s, s.target.clone(), res.ui_state_b64)
+        apply_current_ui(mut s)
     }
-    let chunks: Vec<str> = if !res.audio_chunks_b64.is_empty() {
-        res.audio_chunks_b64.clone()
-    } else if !res.audio_wav_b64.is_empty() {
-        [res.audio_wav_b64.clone()]
-    } else {
-        []
-    }
-    if chunks.is_empty() {
-        s.phase = "idle"
-        s.caption = summary
-        vocat_set_local_status(mut s.vocat, 0u8, "")
-        let _ = redraw_vocat(mut s, mut cmds, true)
-        return true
-    }
+    let chunks: Vec<str> = if !res.audio_chunks_b64.is_empty() { res.audio_chunks_b64 }
+        else if !res.audio_wav_b64.is_empty() { [res.audio_wav_b64] }
+        else { [] }
+    if chunks.is_empty() { return set_voice_idle(mut s, summary, mut cmds) }
     s.phase = "speaking"
     s.caption = summary.clone()
     vocat_set_local_status(mut s.vocat, 3u8, summary)
     let _ = redraw_vocat(mut s, mut cmds, true)
-    let payload = "speak\n${std.text.join(chunks, "\n")}"
-    cmds.port("remote-hook", payload)
+    cmds.port("remote-hook", "speak\n${std.text.join(chunks, "\n")}")
     true
 }
 
-
-priv fn notify_home_fetch_ok(
-    mut s: State,
-    id: u32,
-    reply: web.FetchReply,
-    mut cmds: web.Cmds<Msg>,
-) -> Option<bool> {
+priv fn notify_home_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     if take_req(mut s.tap_req, id) { return .Some(handle_tap_reply(mut s, reply, mut cmds)) }
     if take_req(mut s.voice_req, id) { return .Some(handle_voice_reply(mut s, reply, mut cmds)) }
     .None

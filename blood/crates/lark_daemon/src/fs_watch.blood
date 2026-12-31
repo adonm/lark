@@ -1,8 +1,5 @@
 /// Event-driven Linux `inotify`/`epoll` filesystem watcher (`pkg/watch`) for `larkd`.
-/// Replaces `stat()` mtime polling across:
-/// - `AuthStore` credential files (`opencode.db`, `auth.json`, `auth-cache.json`)
-/// - `/remote` static assets (`vocat.wasm`, `blood-dom.js`, `blood-canvas2d.js`, CSS/JS)
-/// - Background auto-OTA firmware images (`<data_dir>/firmware/`, `<repo_dir>/firmware/build/`)
+/// Replaces `stat()` mtime polling across `AuthStore` credentials and `/remote` static assets.
 namespace lark_daemon
 
 priv const WATCH_CAT_AUTH: u8 = 1u8
@@ -18,12 +15,8 @@ priv struct WatchedRoot {
 priv fn add_watch_dir(mut targets: Vec<(str, u8)>, dir: str, cat: u8) needs { std.sys.Fs } {
     let trimmed = dir.trim()
     if trimmed.is_empty() { return }
-    let is_dir = match (try std.sys.Fs.stat(trimmed)) {
-        .Ok(st) => st.kind == .Dir,
-        .Err(_) => false,
-    }
-    if !is_dir { return }
-    let resolved = (try std.sys.Fs.resolve(trimmed)).ok() ?? trimmed
+    if !((try std.sys.Fs.stat(trimmed)) is .Ok(st) && st.kind == .Dir) { return }
+    let resolved = resolve_abs_dir(trimmed)
     for i in 0u64..targets.len() {
         if targets[i].0 == resolved {
             targets[i].1 = targets[i].1 | cat
@@ -35,109 +28,66 @@ priv fn add_watch_dir(mut targets: Vec<(str, u8)>, dir: str, cat: u8) needs { st
 
 priv fn collect_watch_targets(cfg: RuntimeConfig, router: lark_core.Router) -> Vec<(str, u8)> needs { std.sys.Fs } {
     let targets: Vec<(str, u8)> = []
-    for d in router.auth_watch_dirs() {
-        add_watch_dir(mut targets, d, WATCH_CAT_AUTH)
-    }
-    for d in lark_http.remote_asset_watch_dirs(cfg.data_dir) {
-        add_watch_dir(mut targets, d, WATCH_CAT_REMOTE)
-    }
+    for d in router.auth_watch_dirs() { add_watch_dir(mut targets, d, WATCH_CAT_AUTH) }
+    for d in lark_http.remote_asset_watch_dirs(cfg.data_dir) { add_watch_dir(mut targets, d, WATCH_CAT_REMOTE) }
     targets
 }
 
 priv fn classify_watch_event_cats(roots: [WatchedRoot], path: str) -> u8 {
     let cats: u8 = 0u8
     for r in roots {
-        if path == r.dir || path.starts_with("${r.dir}/") {
-            cats = cats | r.cats
-        }
+        if path == r.dir || path.starts_with("${r.dir}/") { cats = cats | r.cats }
     }
     cats
 }
 
 priv fn classify_watch_overflow_cats(roots: [WatchedRoot], root_id: u32) -> u8 {
     for r in roots {
-        if r.root_id == root_id {
-            return r.cats
-        }
+        if r.root_id == root_id { return r.cats }
     }
     WATCH_CAT_AUTH | WATCH_CAT_REMOTE
 }
 
-priv fn release_http_handle_slot(move slot: Shared<Mutex<Option<lark_http.HttpHandle>>>) needs { std.sys.Fs, std.sys.Net } {
-    Shared.release_mutex_with(move slot) { move opt =>
-        if move opt is .Some(h) {
-            lark_http.HttpHandle.release(move h)
-        }
-    }
+priv fn set_watch_active_cats(
+    router: lark_core.Router,
+    http_handle: lark_http.HttpHandle,
+    active_cats: u8,
+    active: bool,
+) {
+    if (active_cats & WATCH_CAT_AUTH) != 0u8 { router.set_auth_watch_active(active) }
+    if (active_cats & WATCH_CAT_REMOTE) != 0u8 { http_handle.set_remote_asset_watch(active) }
 }
 
-/// Internal service confining `std.os.Libc` (`pkg/watch` `inotify`/`epoll`) to a single tiny wrapper
+/// Internal service confining `std.os.Libc` (`pkg/watch` `inotify`/`epoll`) to a single wrapper
 /// so daemon startup and runtime loops never thread `std.os.Libc`.
 shareable service FsWatchService default FsWatchService.Disabled {
-    fn run_loop(
-        config: RuntimeConfig,
-        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
-        move flags: Shared<DaemonFlags>,
-    );
+    fn run_loop(config: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>);
 }
 
 layer FsWatchService.Disabled: FsWatchService needs { std.sys.Fs, std.sys.Net } {
-    fn run_loop(
-        _cfg: RuntimeConfig,
-        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
-        move flags: Shared<DaemonFlags>,
-    ) {
-        release_router_slot(move router_slot)
-        release_http_handle_slot(move http_slot)
-        Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    fn run_loop(_cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) {
+        release_handle_box(move ctx)
     }
 }
 
 layer FsWatchService.Live: FsWatchService needs { std.os.Libc, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
-    fn run_loop(
-        cfg: RuntimeConfig,
-        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
-        move flags: Shared<DaemonFlags>,
-    ) {
-        run_fs_watch_loop_libc(cfg, move router_slot, move http_slot, move flags)
+    fn run_loop(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) {
+        run_fs_watch_loop_libc(cfg, move ctx)
     }
 }
 
 /// Runs the daemon's single `pkg/watch` (`inotify`/`epoll`) event loop until shutdown.
 priv fn run_fs_watch_loop_libc(
     cfg: RuntimeConfig,
-    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-    move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
-    move flags: Shared<DaemonFlags>,
+    move ctx: Shared<Mutex<Option<DaemonHandle>>>,
 ) needs { std.Log, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net } {
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let http_opt = Shared.with_mutex(http_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_router_slot(move router_slot)
-    release_http_handle_slot(move http_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    let .Some(h) = clone_handle_box(move ctx) else { return }
+    defer DaemonHandle.release(move h)
 
-    let .Some(router) = move router_opt else {
-        if move http_opt is .Some(h) { lark_http.HttpHandle.release(move h) }
-        return
-    }
-    defer lark_core.Router.release(move router)
-
-    let .Some(http_handle) = move http_opt else {
-        return
-    }
-    defer lark_http.HttpHandle.release(move http_handle)
-
-    let targets = collect_watch_targets(cfg, router)
+    let targets = collect_watch_targets(cfg, h.router)
     if targets.is_empty() { return }
 
-    let w_cfg = watch.Config {
-        ignore: ["*.tmp", ".git"],
-        coalesce_ms: 50u64,
-        gitignore: false,
-    }
+    let w_cfg = watch.Config { ignore: ["*.tmp", ".git"], coalesce_ms: 50u64, gitignore: false }
     let watcher = match (try watch.Watch.open(move w_cfg)) {
         .Ok(w) => move w,
         .Err(std.sys.IoError { kind, .. }) => {
@@ -157,50 +107,28 @@ priv fn run_fs_watch_loop_libc(
     }
     if roots.is_empty() { return }
 
-    if (active_cats & WATCH_CAT_AUTH) != 0u8 {
-        router.set_auth_watch_active(true)
-    }
-    if (active_cats & WATCH_CAT_REMOTE) != 0u8 {
-        http_handle.set_remote_asset_watch(true)
-    }
-    defer {
-        if (active_cats & WATCH_CAT_AUTH) != 0u8 {
-            router.set_auth_watch_active(false)
-        }
-        if (active_cats & WATCH_CAT_REMOTE) != 0u8 {
-            http_handle.set_remote_asset_watch(false)
-        }
-    }
-
+    set_watch_active_cats(h.router, h.http_handle, active_cats, true)
+    defer set_watch_active_cats(h.router, h.http_handle, active_cats, false)
     log_daemon("fs-watch: watching ${roots.len()} dir(s) via pkg/watch (inotify/epoll)")
 
     let batch: Vec<watch.Event> = []
     let over: Vec<watch.Overflow> = []
-    while !flags_stopping(flags) {
-        let n = match (try watcher.next_batch(mut batch, FS_WATCH_BATCH_MS)) {
-            .Ok(cnt) => cnt,
-            .Err(_) => 0u64,
-        }
+    while !flags_stopping(h.flags) {
+        let n = (try watcher.next_batch(mut batch, FS_WATCH_BATCH_MS)).ok() ?? 0u64
         let n_over = watcher.take_overflow(mut over)
         if n == 0u64 && n_over == 0u64 { continue }
 
         let hit_cats: u8 = 0u8
-        for ev in batch {
-            hit_cats = hit_cats | classify_watch_event_cats(roots.view_of(), ev.path)
-        }
-        for ov in over {
-            hit_cats = hit_cats | classify_watch_overflow_cats(roots.view_of(), ov.root_id)
-        }
+        for ev in batch { hit_cats = hit_cats | classify_watch_event_cats(roots.view_of(), ev.path) }
+        for ov in over { hit_cats = hit_cats | classify_watch_overflow_cats(roots.view_of(), ov.root_id) }
         batch.clear()
         over.clear()
 
-        if (hit_cats & WATCH_CAT_AUTH) != 0u8 {
-            if router.notify_auth_disk_changed() {
-                log_daemon("fs-watch: reloaded LLM credentials from disk")
-            }
+        if (hit_cats & WATCH_CAT_AUTH) != 0u8 && h.router.notify_auth_disk_changed() {
+            log_daemon("fs-watch: reloaded LLM credentials from disk")
         }
         if (hit_cats & WATCH_CAT_REMOTE) != 0u8 {
-            http_handle.invalidate_remote_assets()
+            h.http_handle.invalidate_remote_assets()
         }
     }
 }

@@ -7,67 +7,37 @@ priv const BRAUN_PWA_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" 
 // ---- Token auth & single centralized CSRF mutation guard --------------------
 
 priv fn extract_remote_token(req: HttpRequest, header_only: bool) -> str {
-    if req.header("x-lark-remote-token") is .Some(h) && !h.is_empty() {
-        return h
-    }
-    if header_only {
-        return ""
-    }
-    if req.query_param("token") is .Some(q) && !q.is_empty() {
-        return q
-    }
+    if req.header("x-lark-remote-token") is .Some(h) && !h.is_empty() { return h }
+    if header_only { return "" }
+    if req.query_param("token") is .Some(q) && !q.is_empty() { return q }
     req.cookie(REMOTE_COOKIE) ?? ""
 }
 
-priv fn authorize_remote_read(
-    router: lark_core.Router,
-    req: HttpRequest,
-) -> (str, lark_core.RemoteTokenScope) fails { HttpError } {
+priv fn authorize_remote_read(router: lark_core.Router, req: HttpRequest) -> (str, lark_core.RemoteTokenScope) fails { HttpError } {
     let raw = extract_remote_token(req, false)
-    let .Some(scope) = router.remote_verify_token(raw) else {
-        fail http_error(401u16, "Unauthorized")
-    }
+    let .Some(scope) = router.remote_verify_token(raw) else { fail http_error(401u16, "Unauthorized") }
     (raw, scope)
 }
 
-/// Single centralized CSRF guard for ALL non-GET/HEAD `/remote/api/*` endpoints:
-/// 1. Authenticates ONLY via `X-Lark-Remote-Token` header (cookie-only and query-only ALWAYS fail `401`).
-/// 2. On `POST`/`PATCH`/`PUT`, requires `Content-Type` starting with `application/json` (or `*+json`);
-///    any missing or non-JSON `Content-Type` fails `415`.
-/// 3. On `DELETE`, if a `Content-Type` header is sent, it must also be JSON (`415`).
-pub fn enforce_remote_mutation(
-    router: lark_core.Router,
-    req: HttpRequest,
-) -> lark_core.RemoteTokenScope fails { HttpError } {
-    let raw = extract_remote_token(req, true)
-    let .Some(scope) = router.remote_verify_token(raw) else {
+/// Single centralized CSRF guard for ALL non-GET/HEAD `/remote/api/*` endpoints.
+pub fn enforce_remote_mutation(router: lark_core.Router, req: HttpRequest) -> lark_core.RemoteTokenScope fails { HttpError } {
+    let .Some(scope) = router.remote_verify_token(extract_remote_token(req, true)) else {
         fail http_error(401u16, "Unauthorized")
     }
     let needs_json_ct = req.method == "POST" || req.method == "PATCH" || req.method == "PUT"
     match req.header("content-type") {
-        .Some(ct) => {
-            if !is_json_content_type(ct) {
-                fail http_error(415u16, "Unsupported media type; expected application/json")
-            }
-        }
-        .None => {
-            if needs_json_ct {
-                fail http_error(415u16, "Unsupported media type; expected application/json")
-            }
-        }
+        .Some(ct) if !is_json_content_type(ct) => fail http_error(415u16, "Unsupported media type; expected application/json"),
+        .None if needs_json_ct => fail http_error(415u16, "Unsupported media type; expected application/json"),
+        _ => (),
     }
     scope
 }
 
 priv fn remote_cookie_header(req: HttpRequest, encoded_val: str, max_age: Option<u64> = .None) -> str {
     let parts: Vec<str> = ["${REMOTE_COOKIE}=${encoded_val}", "Path=${REMOTE_PATH}"]
-    if max_age is .Some(ma) {
-        parts.push("Max-Age=${ma}")
-    }
+    if max_age is .Some(ma) { parts.push("Max-Age=${ma}") }
     parts.push("HttpOnly")
-    if req.is_secure() {
-        parts.push("Secure")
-    }
+    if req.is_secure() { parts.push("Secure") }
     parts.push("SameSite=Lax")
     std.text.join(parts, "; ")
 }
@@ -82,18 +52,11 @@ priv fn with_referrer_policy(move resp: HttpResponse) -> HttpResponse {
     }
 }
 
-priv fn ok_state_response(
-    router: lark_core.Router,
-    message: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router)
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("message", message)
-    lark_core.write_raw_json_field(mut w, "state", snap.to_json())
-    w.end_object()
-    HttpResponse.json(200u16, w.finish())
+@derive(std.Json)
+priv struct OkStateResp { ok: bool = true, message: str, @std.Json(raw) state: str }
+
+priv fn ok_state_response(router: lark_core.Router, message: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    json_ok(OkStateResp { message: message.clone(), state: build_remote_snapshot(router).to_json() })
 }
 
 // ---- Disk-backed, content-hashed & gzip-cached immutable remote assets ------
@@ -142,44 +105,54 @@ pub fn accepts_gzip(req: HttpRequest) -> bool {
 }
 
 priv fn remote_asset_candidates(data_dir: str, filename: str) -> Vec<str> {
-    let candidates: Vec<str> = []
+    let out: Vec<str> = []
     if !data_dir.is_empty() {
-        candidates.push(std.path.join(std.path.join(data_dir, "remote"), filename))
-        if filename == "vocat.wasm" {
-            candidates.push(std.path.join(std.path.join(data_dir, "bin"), filename))
-        }
+        out.push(std.path.join(std.path.join(data_dir, "remote"), filename))
+        if filename == "vocat.wasm" { out.push(std.path.join(std.path.join(data_dir, "bin"), filename)) }
     }
-    candidates.push(std.path.join("assets/remote", filename))
-    candidates.push(std.path.join("../assets/remote", filename))
+    out.push(std.path.join("assets/remote", filename))
+    out.push(std.path.join("../assets/remote", filename))
     if filename == "vocat.wasm" {
-        candidates.push("blood/bin/vocat.wasm")
-        candidates.push("bin/vocat.wasm")
+        out.push("blood/bin/vocat.wasm")
+        out.push("bin/vocat.wasm")
     }
-    candidates
+    out
 }
 
 priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
     for p in remote_asset_candidates(data_dir, filename) {
-        if (try std.sys.Fs.read(p)) is .Ok(raw) && !raw.is_empty() {
-            return .Some((p.clone(), move raw))
-        }
+        if (try std.sys.Fs.read(p)) is .Ok(raw) && !raw.is_empty() { return .Some((p.clone(), move raw)) }
     }
     .None
 }
 
 priv fn find_remote_disk_asset_stat(data_dir: str, filename: str) -> Option<(str, u64, i64)> needs { std.sys.Fs } {
     for p in remote_asset_candidates(data_dir, filename) {
-        if (try std.sys.Fs.stat(p)) is .Ok(st) {
-            if st.kind == .File && st.len > 0u64 {
-                return .Some((p.clone(), st.len, st.modified.ns))
-            }
+        if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
+            return .Some((p.clone(), st.len, st.modified.ns))
         }
     }
     .None
 }
 
-priv fn asset_cache_key(data_dir: str, filename: str) -> str {
-    "${data_dir}\n${filename}"
+priv fn asset_cache_key(data_dir: str, filename: str) -> str { "${data_dir}\n${filename}" }
+
+priv fn store_remote_asset(
+    cache: view Shared<Mutex<RemoteAssetCache>>,
+    key: str,
+    path: str,
+    len: u64,
+    mtime_ns: i64,
+    watch_gen: u64,
+    move raw: Vec<u8>,
+) -> str {
+    let dig = std.hash.blake3(raw.view_of())
+    let tag = std.enc.hex_str(dig[0u64..6u64])
+    let gzip = std.compress.gzip.compress_level(raw.view_of(), 6u8)
+    Shared.with_mutex(cache) { mut c =>
+        c.entries.insert(key.clone(), CachedRemoteAsset { path: path.clone(), len, mtime_ns, watch_gen, raw: move raw, gzip: move gzip, tag: tag.clone() })
+    }
+    tag
 }
 
 priv fn ensure_cached_remote_asset(
@@ -188,22 +161,13 @@ priv fn ensure_cached_remote_asset(
     filename: str,
 ) -> Option<str> needs { std.sys.Fs } {
     let key = asset_cache_key(data_dir, filename)
-    // When pkg/watch owns invalidation, return warm entries in zero stat() syscalls.
     let (fast_hit, cur_gen): (Option<str>, u64) = Shared.with_mutex(cache) { c =>
         let gen = c.watch_gen
         if c.watch_active {
-            if c.entries.get_view(key) is .Some(e) && e.watch_gen == gen {
-                (.Some(e.tag.clone()), gen)
-            } else {
-                (.None, gen)
-            }
-        } else {
-            (.None, gen)
-        }
+            if c.entries.get_view(key) is .Some(e) && e.watch_gen == gen { (.Some(e.tag.clone()), gen) } else { (.None, gen) }
+        } else { (.None, gen) }
     }
-    if fast_hit is .Some(tag) {
-        return .Some(tag)
-    }
+    if fast_hit is .Some(tag) { return .Some(tag) }
     if find_remote_disk_asset_stat(data_dir, filename) is .Some((path, len, mtime_ns)) {
         let hit: Option<str> = Shared.with_mutex(cache) { mut c =>
             if c.entries.get_view(key) is .Some(e) && e.path == path && e.len == len && e.mtime_ns == mtime_ns {
@@ -214,58 +178,21 @@ priv fn ensure_cached_remote_asset(
                         c.entries.insert(key.clone(), move old)
                     }
                 }
-                Option.Some(tag)
-            } else {
-                Option.None
-            }
+                .Some(tag)
+            } else { .None }
         }
-        if hit is .Some(tag) {
-            return .Some(tag)
-        }
+        if hit is .Some(tag) { return .Some(tag) }
         if (try std.sys.Fs.read(path)) is .Ok(raw) && !raw.is_empty() {
-            let dig = std.hash.blake3(raw.view_of())
-            let tag = std.enc.hex_str(dig[0u64..6u64])
-            let gzip = std.compress.gzip.compress_level(raw.view_of(), 6u8)
-            Shared.with_mutex(cache) { mut c =>
-                c.entries.insert(key, CachedRemoteAsset {
-                    path,
-                    len,
-                    mtime_ns,
-                    watch_gen: cur_gen,
-                    raw: move raw,
-                    gzip: move gzip,
-                    tag: tag.clone(),
-                })
-            }
-            return .Some(tag)
+            return .Some(store_remote_asset(cache, key, path, len, mtime_ns, cur_gen, move raw))
         }
     }
-    // Fallback for symlinks or virtual filesystems where stat does not report regular file metadata.
     let .Some((path, raw)) = read_remote_disk_asset(data_dir, filename) else { return .None }
     let raw_len = raw.len()
-    let dig = std.hash.blake3(raw.view_of())
-    let tag = std.enc.hex_str(dig[0u64..6u64])
-    let gzip = std.compress.gzip.compress_level(raw.view_of(), 6u8)
-    Shared.with_mutex(cache) { mut c =>
-        c.entries.insert(key, CachedRemoteAsset {
-            path,
-            len: raw_len,
-            mtime_ns: 0i64,
-            watch_gen: cur_gen,
-            raw: move raw,
-            gzip: move gzip,
-            tag: tag.clone(),
-        })
-    }
-    .Some(tag)
+    .Some(store_remote_asset(cache, key, path, raw_len, 0i64, cur_gen, move raw))
 }
 
 /// Returns `/remote/<filename>?v=<blake3_12>` using the shared in-memory asset cache.
-pub fn remote_asset_url_cached(
-    cache: view Shared<Mutex<RemoteAssetCache>>,
-    data_dir: str,
-    filename: str,
-) -> str needs { std.sys.Fs } {
+pub fn remote_asset_url_cached(cache: view Shared<Mutex<RemoteAssetCache>>, data_dir: str, filename: str) -> str needs { std.sys.Fs } {
     match ensure_cached_remote_asset(cache, data_dir, filename) {
         .Some(tag) if !tag.is_empty() => "${REMOTE_PATH}/${filename}?v=${tag}",
         _ => "${REMOTE_PATH}/${filename}",
@@ -273,12 +200,22 @@ pub fn remote_asset_url_cached(
 }
 
 priv fn remote_asset_content_type(filename: str) -> Option<str> {
-    if filename == "page.css" { return .Some("text/css; charset=utf-8") }
-    if filename == "blood-dom.js" || filename == "blood-canvas2d.js" || filename == "remote-hook.js" || filename == "voice-worklet.js" {
-        return .Some("text/javascript; charset=utf-8")
+    match filename {
+        "page.css" => .Some("text/css; charset=utf-8"),
+        "blood-dom.js" | "blood-canvas2d.js" | "remote-hook.js" | "voice-worklet.js" => .Some("text/javascript; charset=utf-8"),
+        "vocat.wasm" => .Some("application/wasm"),
+        _ => .None,
     }
-    if filename == "vocat.wasm" { return .Some("application/wasm") }
-    .None
+}
+
+priv fn remote_asset_headers(etag: str, cache_ctrl: str) -> Vec<HttpHeader> {
+    [
+        HttpHeader { name: "ETag", value: etag.clone() },
+        HttpHeader { name: "Cache-Control", value: cache_ctrl.clone() },
+        HttpHeader { name: "Vary", value: "Accept-Encoding" },
+        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ]
 }
 
 priv fn serve_embedded_asset(
@@ -287,13 +224,9 @@ priv fn serve_embedded_asset(
     req: HttpRequest,
     rel: str,
 ) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    if req.method != "GET" && req.method != "HEAD" {
-        fail http_error(404u16, "Not found")
-    }
+    if req.method != "GET" && req.method != "HEAD" { fail http_error(404u16, "Not found") }
     let decoded = percent_decode(rel)?
-    let .Some(ct) = remote_asset_content_type(decoded) else {
-        fail http_error(404u16, "Not found")
-    }
+    let .Some(ct) = remote_asset_content_type(decoded) else { fail http_error(404u16, "Not found") }
     let .Some(tag) = ensure_cached_remote_asset(cache, config.data_dir, decoded) else {
         fail http_error(404u16, "Remote asset not installed")
     }
@@ -312,89 +245,89 @@ priv fn serve_embedded_asset(
     let key = asset_cache_key(config.data_dir, decoded)
     let payload: Option<(Vec<u8>, bool)> = Shared.with_mutex(cache) { mut c =>
         match c.entries.get_view(key) {
-            .Some(e) => {
-                if want_gz && !e.gzip.is_empty() && e.gzip.len() < e.raw.len() {
-                    .Some((e.gzip.clone(), true))
-                } else {
-                    .Some((e.raw.clone(), false))
-                }
-            }
+            .Some(e) => if want_gz && !e.gzip.is_empty() && e.gzip.len() < e.raw.len() { .Some((e.gzip.clone(), true)) } else { .Some((e.raw.clone(), false)) },
             .None => .None,
         }
     }
-    let .Some((body, is_gz)) = move payload else {
-        fail http_error(404u16, "Remote asset not installed")
-    }
+    let .Some((body, is_gz)) = move payload else { fail http_error(404u16, "Remote asset not installed") }
     let hdrs = remote_asset_headers(etag, cache_ctrl)
-    if is_gz {
-        hdrs.push(HttpHeader { name: "Content-Encoding", value: "gzip" })
-    }
+    if is_gz { hdrs.push(HttpHeader { name: "Content-Encoding", value: "gzip" }) }
     HttpResponse.bytes(200u16, ct, move body, move hdrs)
 }
 
-priv fn remote_asset_headers(etag: str, cache_ctrl: str) -> Vec<HttpHeader> {
-    [
-        HttpHeader { name: "ETag", value: etag.clone() },
-        HttpHeader { name: "Cache-Control", value: cache_ctrl.clone() },
-        HttpHeader { name: "Vary", value: "Accept-Encoding" },
-        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-    ]
+@derive(std.Json)
+priv struct PwaIcon { src: str, sizes: str, r#type: str, purpose: str }
+
+@derive(std.Json)
+priv struct PwaManifest {
+    name: str,
+    short_name: str,
+    start_url: str,
+    scope: str,
+    display: str,
+    background_color: str,
+    theme_color: str,
+    icons: Vec<PwaIcon>,
 }
 
-priv fn serve_pwa(
-    req: HttpRequest,
-    path: str,
-    raw_token: str,
-) -> HttpResponse fails { HttpError } {
-    if req.method != "GET" && req.method != "HEAD" {
-        fail http_error(404u16, "Not found")
-    }
+priv fn serve_pwa(req: HttpRequest, path: str, raw_token: str) -> HttpResponse fails { HttpError } {
+    if req.method != "GET" && req.method != "HEAD" { fail http_error(404u16, "Not found") }
     if path == "${REMOTE_PATH}/pwa/manifest.webmanifest" || path == "${REMOTE_PATH}/pwa/manifest.json" {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("name", "Lark Household")
-        w.field_str("short_name", "Lark")
-        w.field_str("start_url", "${REMOTE_PATH}?token=${percent_encode(raw_token)}")
-        w.field_str("scope", REMOTE_PATH)
-        w.field_str("display", "standalone")
-        w.field_str("background_color", "#0E0F12")
-        w.field_str("theme_color", "#FF5A1F")
-        w.key("icons")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("src", "${REMOTE_PATH}/pwa/icon.svg")
-        w.field_str("sizes", "any")
-        w.field_str("type", "image/svg+xml")
-        w.field_str("purpose", "any")
-        w.end_object()
-        w.end_array()
-        w.end_object()
-        return HttpResponse.bytes(
-            200u16,
-            "application/manifest+json",
-            std.bytes.of_str(w.finish()),
-            [
-                HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-            ],
-        )
+        let manifest = std.json.encode(PwaManifest {
+            name: "Lark Household",
+            short_name: "Lark",
+            start_url: "${REMOTE_PATH}?token=${percent_encode(raw_token)}",
+            scope: REMOTE_PATH,
+            display: "standalone",
+            background_color: "#0E0F12",
+            theme_color: "#FF5A1F",
+            icons: [PwaIcon { src: "${REMOTE_PATH}/pwa/icon.svg", sizes: "any", r#type: "image/svg+xml", purpose: "any" }],
+        })
+        return HttpResponse.bytes(200u16, "application/manifest+json", std.bytes.of_str(manifest), [
+            HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
+            HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        ])
     }
     if path == "${REMOTE_PATH}/pwa/icon.svg" {
-        return HttpResponse.bytes(
-            200u16,
-            "image/svg+xml",
-            std.bytes.of_str(BRAUN_PWA_ICON_SVG),
-            [
-                HttpHeader { name: "Cache-Control", value: "public, max-age=86400" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-            ],
-        )
+        return HttpResponse.bytes(200u16, "image/svg+xml", std.bytes.of_str(BRAUN_PWA_ICON_SVG), [
+            HttpHeader { name: "Cache-Control", value: "public, max-age=86400" },
+            HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        ])
     }
     fail http_error(404u16, "Not found")
 }
 
 // ---- /remote/api/* GET routes -----------------------------------------------
+
+@derive(std.Json)
+priv struct RemotePairResp { qr: str, address: str, contacts: Vec<lark_core.DcContact> }
+
+priv fn handle_remote_history_get(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let channel = match req.query_param("channel") ?? "all" {
+        "all" => lark_db.RemoteHistoryChannel.All,
+        "in_person" => lark_db.RemoteHistoryChannel.InPerson,
+        "deltachat" => lark_db.RemoteHistoryChannel.DeltaChat,
+        _ => fail http_error(400u16, "Unknown history filter"),
+    }
+    let station_opt: Option<str> = match req.query_param("station") {
+        .Some(s) if !s.trim().is_empty() => .Some(std.text.ascii_lower_str(s.trim())),
+        _ => .None,
+    }
+    let limit_i64 = parse_clamped_i64(req.query_param("limit"), 20i64, 1i64, 50i64)
+    let q_raw = req.query_param("q") ?? ""
+    let q = if q_raw.len() > 100u64 {
+        let s: view str = q_raw[0u64..q_raw.floor_char_boundary(100u64)]
+        s.to_owned()
+    } else { q_raw }
+    let cursor_raw = req.query_param("cursor") ?? ""
+    let cursor_opt: Option<str> = if cursor_raw.is_empty() {
+        .None
+    } else {
+        if lark_core.decode_history_cursor(cursor_raw).is_none() { fail http_error(400u16, "Invalid history cursor") }
+        .Some(cursor_raw)
+    }
+    HttpResponse.json(200u16, router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt).to_json())
+}
 
 priv fn handle_remote_api_get(
     router: lark_core.Router,
@@ -402,185 +335,173 @@ priv fn handle_remote_api_get(
     name: str,
 ) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
-    if req.method != "GET" {
-        fail http_error(404u16, "Not found")
-    }
-
-    if name == "state" {
-        let snap = build_remote_snapshot(router)
-        return HttpResponse.json(200u16, snap.to_json())
-    }
-
-    if name == "pair" {
-        let qr = match (try router.dc_pairing_qr()) {
-            .Ok(q) => q,
-            .Err(e) => fail http_error(503u16, e.msg),
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    match name {
+        "state" => HttpResponse.json(200u16, build_remote_snapshot(router).to_json()),
+        "pair" => {
+            let qr = router.dc_pairing_qr() catch { e => fail http_error(503u16, e.msg) }
+            let contacts = (try router.dc_list_contacts()).ok() ?? []
+            json_ok(RemotePairResp { qr, address: router.snapshot().household.dc_address, contacts })
         }
-        let contacts = (try router.dc_list_contacts()).ok() ?? []
-        let snap = router.snapshot()
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("qr", qr)
-        w.field_str("address", snap.household.dc_address)
-        w.field("contacts", contacts)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        "history" => handle_remote_history_get(router, scope, req)?,
+        "vocat/state" => HttpResponse.json(200u16, build_vocat_ui_states_json(router)),
+        "calendar" => HttpResponse.json(200u16, build_remote_calendar_json(router)),
+        "media" => handle_remote_media_get(router),
+        "media/status" => handle_remote_media_status_get(router),
+        "media/history" => handle_remote_media_history_get(router),
+        "listen/history" => handle_remote_listen_history_get(router),
+        "listen/episodes" => handle_remote_listen_episodes_get(router, req)?,
+        "listen/stream" => handle_remote_listen_stream_get(req)?,
+        "listen/cover" => handle_remote_listen_cover_get(req)?,
+        "playback/history" => handle_remote_playback_history_get(router, req)?,
+        "playback/queue" => handle_remote_playback_queue_get(router)?,
+        _ => fail http_error(404u16, "Not found"),
     }
-
-    if name == "history" {
-        let channel_raw = req.query_param("channel") ?? "all"
-        let channel = if channel_raw == "all" {
-            lark_db.RemoteHistoryChannel.All
-        } else if channel_raw == "in_person" {
-            lark_db.RemoteHistoryChannel.InPerson
-        } else if channel_raw == "deltachat" {
-            lark_db.RemoteHistoryChannel.DeltaChat
-        } else {
-            fail http_error(400u16, "Unknown history filter")
-        }
-        let station_opt: Option<str> = match req.query_param("station") {
-            .Some(s) if !s.trim().is_empty() => .Some(std.text.ascii_lower_str(s.trim())),
-            _ => .None,
-        }
-        let limit_i64: i64 = match req.query_param("limit") {
-            .Some(raw) => {
-                let parsed: Option<i64> = try {
-                    .Some(std.num.parse_i64(raw.trim())?)
-                } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow { .. } => .None,
-                }
-                match parsed {
-                    .Some(v) if v >= 1i64 && v <= 50i64 => v,
-                    .Some(v) if v > 50i64 => 50i64,
-                    .Some(_) => 1i64,
-                    .None => 20i64,
-                }
-            }
-            .None => 20i64,
-        }
-        let q_raw = req.query_param("q") ?? ""
-        let q = if q_raw.len() > 100u64 {
-            let cut = q_raw.floor_char_boundary(100u64)
-            let s: view str = q_raw[0u64..cut]
-            s.to_owned()
-        } else {
-            q_raw
-        }
-        let cursor_raw = req.query_param("cursor") ?? ""
-        let cursor_opt: Option<str> = if cursor_raw.is_empty() {
-            .None
-        } else {
-            if lark_core.decode_history_cursor(cursor_raw).is_none() {
-                fail http_error(400u16, "Invalid history cursor")
-            }
-            .Some(cursor_raw)
-        }
-        let page = router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt)
-        return HttpResponse.json(200u16, page.to_json())
-    }
-
-    if name == "vocat/state" {
-        return HttpResponse.json(200u16, build_vocat_ui_states_json(router))
-    }
-
-    if name == "calendar" {
-        return HttpResponse.json(200u16, build_remote_calendar_json(router))
-    }
-
-    if name == "media" {
-        return handle_remote_media_get(router)
-    }
-
-    if name == "media/status" {
-        return handle_remote_media_status_get(router)
-    }
-
-    if name == "media/history" {
-        return handle_remote_media_history_get(router)
-    }
-
-    if name == "listen/history" {
-        return handle_remote_listen_history_get(router)
-    }
-
-    if name == "listen/episodes" {
-        return handle_remote_listen_episodes_get(router, req)?
-    }
-
-    if name == "listen/stream" {
-        return handle_remote_listen_stream_get(req)?
-    }
-
-    if name == "listen/cover" {
-        return handle_remote_listen_cover_get(req)?
-    }
-
-    if name == "playback/history" {
-        return handle_remote_playback_history_get(router, req)?
-    }
-
-    if name == "playback/queue" {
-        return handle_remote_playback_queue_get(router)?
-    }
-
-    fail http_error(404u16, "Not found")
 }
 
 // ---- /remote/api/* mutating routes (strictly post-CSRF guard) ---------------
 
-priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) -> lark_db.CalendarEvent fails { HttpError } {
-    let title = json_required_text(obj, "title", 120u64, "Event title is required")?
-    let start_date = json_required_text(obj, "start_date", 16u64, "Event date (YYYY-MM-DD) is required")?
-    if date.parse_ymd(start_date).is_none() {
-        fail http_error(400u16, "Invalid start_date (expected YYYY-MM-DD)")
+@derive(std.Json) priv struct RemoteSayReq { station_id: str = "", text: str = "" }
+@derive(std.Json) priv struct RemoteStationReq { station_id: str = "", name: str = "" }
+@derive(std.Json) priv struct RemoteVolumeReq { terminal: str = "", volume: Option<i64> = .None }
+@derive(std.Json) priv struct CalendarIcsReq { ics: str = "" }
+@derive(std.Json) priv struct CalendarBulkReq { events: Option<Vec<CalendarEventReq>> = .None }
+@derive(std.Json) priv struct VocatTapReq { station: str = "virtual", action: str = "", arg: str = "" }
+@derive(std.Json) priv struct VocatVoiceReq { station: str = "virtual", pcm16_b64: str = "" }
+@derive(std.Json) priv struct CalEventResp { ok: bool = true, message: str, event: lark_db.CalendarEvent }
+@derive(std.Json) priv struct CalIcsResp { ok: bool = true, imported: u64, events: Vec<lark_db.CalendarEvent> }
+@derive(std.Json) priv struct CalImportResp { ok: bool = true, saved: u64, message: str }
+@derive(std.Json) priv struct VocatTapResp { ok: bool = true, message: str, ui_state_b64: str }
+@derive(std.Json) priv struct VocatVoiceResp { ok: bool = true, transcript: str, reply: str, audio_wav_b64: str, audio_chunks_b64: Vec<str>, ui_state_b64: str }
+
+@derive(std.Json)
+priv struct CalendarEventReq {
+    id: str = "", title: str = "", start_date: str = "", start_time: str = "", end_time: str = "",
+    r#recur: str = "", recur_days: str = "", until_date: str = "", who: str = "", location: str = "", notes: str = "",
+}
+
+priv fn parse_opt_hhmm(raw: str, key: str) -> str fails { HttpError } {
+    let t = bound_str(raw, 16u64, key)?.trim()
+    if t.is_empty() { return "" }
+    match date.normalize_hhmm(t) {
+        .Some(v) => v,
+        .None => fail http_error(400u16, "Invalid ${key} (expected HH:MM)"),
     }
-    let raw_time = (json_optional_text(obj, "start_time", 16u64)? ?? "").trim()
-    let start_time = if raw_time.is_empty() {
-        ""
-    } else {
-        match date.normalize_hhmm(raw_time) {
-            .Some(t) => t,
-            .None => fail http_error(400u16, "Invalid start_time (expected HH:MM)"),
-        }
+}
+
+priv fn parse_calendar_event_req(b: CalendarEventReq, default_source: str) -> lark_db.CalendarEvent fails { HttpError } {
+    let title = req_str(b.title, 120u64, "Event title is required")?
+    let start_date = req_str(b.start_date, 16u64, "Event date (YYYY-MM-DD) is required")?
+    if date.parse_ymd(start_date).is_none() { fail http_error(400u16, "Invalid start_date (expected YYYY-MM-DD)") }
+    let rec_raw = std.text.lower(bound_str(b.r#recur, 16u64, "recur")?.trim())
+    let r#recur = match rec_raw {
+        "" | "none" => "",
+        "daily" | "weekly" | "weekdays" | "weekends" | "monthly" | "yearly" => rec_raw,
+        _ => fail http_error(400u16, "Unsupported recurrence value"),
     }
-    let raw_end = (json_optional_text(obj, "end_time", 16u64)? ?? "").trim()
-    let end_time = if raw_end.is_empty() {
-        ""
-    } else {
-        match date.normalize_hhmm(raw_end) {
-            .Some(t) => t,
-            .None => fail http_error(400u16, "Invalid end_time (expected HH:MM)"),
-        }
-    }
-    let rec_raw = std.text.lower((json_optional_text(obj, "recur", 16u64)? ?? "").trim())
-    let r#recur = if rec_raw.is_empty() || rec_raw == "none" {
-        ""
-    } else if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
-        rec_raw
-    } else {
-        fail http_error(400u16, "Unsupported recurrence value")
-    }
-    let until_raw = (json_optional_text(obj, "until_date", 16u64)? ?? "").trim()
+    let until_raw = bound_str(b.until_date, 16u64, "until_date")?.trim()
     if !until_raw.is_empty() && date.parse_ymd(until_raw).is_none() {
         fail http_error(400u16, "Invalid until_date (expected YYYY-MM-DD)")
     }
     lark_db.CalendarEvent {
-        id: (json_optional_text(obj, "id", 64u64)? ?? "").trim(),
+        id: bound_str(b.id, 64u64, "id")?.trim(),
         title,
         start_date,
-        start_time,
-        end_time,
+        start_time: parse_opt_hhmm(b.start_time, "start_time")?,
+        end_time: parse_opt_hhmm(b.end_time, "end_time")?,
         r#recur,
-        recur_days: (json_optional_text(obj, "recur_days", 48u64)? ?? "").trim(),
+        recur_days: bound_str(b.recur_days, 48u64, "recur_days")?.trim(),
         until_date: until_raw,
-        who: (json_optional_text(obj, "who", 64u64)? ?? "").trim(),
-        location: (json_optional_text(obj, "location", 80u64)? ?? "").trim(),
-        notes: (json_optional_text(obj, "notes", 240u64)? ?? "").trim(),
+        who: bound_str(b.who, 64u64, "who")?.trim(),
+        location: bound_str(b.location, 80u64, "location")?.trim(),
+        notes: bound_str(b.notes, 240u64, "notes")?.trim(),
         source: default_source.clone(),
     }
 }
 
+priv fn handle_remote_calendar_mutation(router: lark_core.Router, req: HttpRequest, name: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if name == "calendar" && req.method == "POST" {
+        let ev = parse_calendar_event_req(decode_json_body<CalendarEventReq>(req, true)?, "remote")?
+        let saved = router.upsert_calendar_event(ev) catch { e => fail map_db_error(e) }
+        return json_ok(CalEventResp { message: "Event saved.", event: saved })
+    }
+    if name == "calendar/import_ics" && req.method == "POST" {
+        let b = decode_json_body<CalendarIcsReq>(req, true)?
+        let raw_ics = req_str(b.ics, 262_144u64, "ICS calendar text is required")?
+        let (count, imported) = match (try router.import_calendar_ics(raw_ics)) {
+            .Ok(res) => res,
+            .Err(e) => fail http_error(500u16, "ICS import failed: ${std.text.show(e)}"),
+        }
+        return json_ok(CalIcsResp { imported: count, events: imported })
+    }
+    if name == "calendar/import" && req.method == "POST" {
+        let b = decode_json_body<CalendarBulkReq>(req, true)?
+        let .Some(raw_evs) = b.events else { fail http_error(400u16, "events array is required") }
+        if raw_evs.is_empty() || raw_evs.len() > 64u64 { fail http_error(400u16, "events must contain 1..64 items") }
+        let to_save: Vec<lark_db.CalendarEvent> = [parse_calendar_event_req(ev, "import")? for ev in raw_evs]
+        let saved_cnt: u64 = 0u64
+        for ev in to_save {
+            let _ = router.upsert_calendar_event(ev) catch { e => fail map_db_error(e) }
+            saved_cnt += 1u64
+        }
+        return json_ok(CalImportResp { saved: saved_cnt, message: "Saved ${saved_cnt} ${if saved_cnt == 1u64 { "event" } else { "events" }}." })
+    }
+    if name.starts_with("calendar/") && req.method == "DELETE" {
+        let id_raw: view str = name[9u64..name.len()]
+        let id = decode_path_id(id_raw.to_owned(), "Invalid calendar event ID")?
+        router.delete_calendar_event(id) catch { e => fail map_db_error(e) }
+        return ok_msg("Event deleted.")
+    }
+    fail http_error(404u16, "Not found")
+}
+
+priv fn handle_remote_vocat_mutation(
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    req: HttpRequest,
+    name: str,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    fails { HttpError } {
+    if name == "vocat/tap" && req.method == "POST" {
+        let b = decode_json_body<VocatTapReq>(req, true)?
+        let (ui_st, note) = router.remote_vocat_tap(
+            bound_str(b.station, 64u64, "station")?.trim(),
+            req_str(b.action, 64u64, "action is required")?,
+            bound_str(b.arg, 256u64, "arg")?.trim(),
+        )
+        return json_ok(VocatTapResp { message: note, ui_state_b64: encode_ui_b64(ui_st) })
+    }
+    if name == "vocat/voice" && req.method == "POST" {
+        let b = decode_json_body<VocatVoiceReq>(req, true, VOICE_JSON_BODY_LIMIT)?
+        let pcm_b64 = req_str(b.pcm16_b64, VOICE_JSON_BODY_LIMIT, "pcm16_b64 is required")?
+        let pcm16 = std.enc.base64_decode_vec(std.bytes.of_str(pcm_b64).view_of(), std.enc.Base64.Standard) catch {
+            _ => fail http_error(400u16, "Invalid base64 PCM audio"),
+        }
+        if pcm16.len() < 320u64 || pcm16.len() > VOICE_BODY_LIMIT { fail http_error(400u16, "Audio length out of range") }
+        let speaker = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
+        let target = bound_str(b.station, 64u64, "station")?.trim()
+        let voice_res = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
+            router.remote_vocat_voice(target, speaker, pcm16.view_of()) catch { e => fail map_core_error(e) }
+        }
+        let wav_b64 = if voice_res.pcm_chunks.is_empty() && !voice_res.pcm16.is_empty() {
+            let wav = lark_core.pcm16_to_wav(voice_res.pcm16.view_of(), 16_000u32)
+            std.enc.base64_str(wav.view_of(), std.enc.Base64.Standard)
+        } else { "" }
+        let chunks: Vec<str> = [
+            std.enc.base64_str(lark_core.pcm16_to_wav(c.view_of(), 16_000u32).view_of(), std.enc.Base64.Standard)
+            for c in voice_res.pcm_chunks
+        ]
+        return json_ok(VocatVoiceResp {
+            transcript: voice_res.transcript,
+            reply: voice_res.reply,
+            audio_wav_b64: wav_b64,
+            audio_chunks_b64: move chunks,
+            ui_state_b64: encode_ui_b64(voice_res.ui_state),
+        })
+    }
+    fail http_error(404u16, "Not found")
+}
 
 priv fn handle_remote_api_mutation(
     router: lark_core.Router,
@@ -593,351 +514,114 @@ priv fn handle_remote_api_mutation(
     let method = req.method
 
     if name.starts_with("media/") {
-        let sub_v: view str = name[6u64..name.len()]
-        return handle_remote_media_mutation(router, req, sub_v.to_owned())?
+        let s: view str = name[6u64..name.len()]
+        return handle_remote_media_mutation(router, req, s.to_owned())?
     }
-
     if name.starts_with("listen/") {
-        let sub_v: view str = name[7u64..name.len()]
-        return handle_remote_listen_mutation(router, req, sub_v.to_owned())?
+        let s: view str = name[7u64..name.len()]
+        return handle_remote_listen_mutation(router, req, s.to_owned())?
     }
-
     if name.starts_with("playback/") {
-        let sub_v: view str = name[9u64..name.len()]
-        return handle_remote_playback_mutation(router, req, sub_v.to_owned())?
+        let s: view str = name[9u64..name.len()]
+        return handle_remote_playback_mutation(router, req, s.to_owned())?
     }
+    if name == "calendar" || name.starts_with("calendar/") { return handle_remote_calendar_mutation(router, req, name)? }
+    if name.starts_with("vocat/") { return handle_remote_vocat_mutation(router, scope, req, name)? }
 
-    // --- POST /remote/api/say ---
-    if name == "say" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let station_id = validate_station_id(json_required_text(body, "station_id", 64u64, "station_id is required")?)?
-        let message = json_required_text(body, "text", 500u64, "Enter something to say")?
-        let delivered = router.say_now(station_id, message)
-        if !delivered {
-            fail http_error(409u16, "Station is offline")
-        }
-        return ok_state_response(router, "Spoken.")
-    }
-
-    // --- POST /remote/api/broadcast ---
-    if name == "broadcast" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let message = json_required_text(body, "text", 500u64, "Enter something to broadcast")?
-        let res = router.broadcast(message)
-        if res.count == 0u64 {
-            fail http_error(409u16, "No devices are online")
-        }
-        let plural = if res.count == 1u64 { "room" } else { "rooms" }
-        return ok_state_response(router, "Announced to ${res.count} ${plural}.")
-    }
-
-    // --- POST /remote/api/intercom ---
-    if name == "intercom" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let message = json_required_text(body, "text", 500u64, "Enter a message to send")?
-        let to_raw = (json_optional_text(body, "to", 128u64)? ?? "all").trim()
-        let to = if to_raw.is_empty() { "all" } else { to_raw }
-        let contact_lbl = scope.contact_name.trim()
-        let from_label = if contact_lbl.is_empty() { "Remote" } else { contact_lbl }
-        let res = router.deliver_intercom(lark_core.IntercomRequest {
-            from_label,
-            from_station_id: .None,
-            target: to.clone(),
-            message,
-        })
-        if !res.matched {
-            fail http_error(404u16, "Target station not found")
-        }
-        if res.count == 0u64 {
-            let err_msg = if std.text.ascii_lower_str(to) == "all" {
-                "No devices are online"
-            } else {
-                "${res.target_label} is offline"
-            }
-            fail http_error(409u16, err_msg)
-        }
-        let msg = if std.text.ascii_lower_str(to) == "all" {
-            let plural = if res.count == 1u64 { "room" } else { "rooms" }
-            "Announced to ${res.count} ${plural}."
-        } else {
-            "Sent to ${res.target_label}."
-        }
-        return ok_state_response(router, msg)
-    }
-
-    // --- POST /remote/api/station ---
-    if name == "station" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let sid = validate_station_id(json_required_text(body, "station_id", 64u64, "station_id is required")?)?
-        let name_val = json_required_text(body, "name", 80u64, "Room name is required")?
-        let saved = match (try router.patch_station(sid, lark_db.StationPatch {
-            name: .Some(name_val),
-        })) {
-            .Ok(s) => s,
-            .Err(e) => fail map_db_error(e),
-        }
-        if saved.is_none() {
-            fail http_error(404u16, "Station not found")
-        }
-        return ok_state_response(router, "Room renamed.")
-    }
-
-    // --- POST /remote/api/household ---
-    if name == "household" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let loc = json_optional_text(body, "weather_location", 120u64)?
-        let lat = json_optional_text(body, "weather_lat", 32u64)?
-        let lon = json_optional_text(body, "weather_lon", 32u64)?
-        update_household_weather(router, loc, lat, lon)?
-        return ok_state_response(router, "Weather updated.")
-    }
-
-    // --- POST /remote/api/volume ---
-    if name == "volume" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let terminal = json_required_text(body, "terminal", 128u64, "Terminal is required")?
-        let vol = json_i64(body, "volume")?
-        router.set_volume(terminal, vol)
-        return ok_state_response(router, "Volume updated.")
-    }
-
-    // --- POST /remote/api/timers ---
-    if name == "timers" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let sid = match json_optional_text(body, "station_id", 64u64)? {
-            .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?,
-            _ => lark_db.HOUSEHOLD_SCOPE,
-        }
-        let edit = lark_core.TimerEdit {
-            in_seconds: json_optional_f64(body, "in_seconds")?,
-            at: json_optional_text(body, "at", 64u64)?,
-            label: json_optional_text(body, "label", 60u64)?,
-            say: json_optional_text(body, "say", 600u64)?,
-            chime: json_optional_text(body, "chime", 32u64)?,
-            r#recur: json_optional_text(body, "recur", 16u64)?,
-        }
-        let created = match (try router.timer_set(lark_core.SetTimerInput { station_id: sid, edit })) {
-            .Ok(ts) => ts,
-            .Err(e) => fail map_timer_error(e),
-        }
-        let snap = build_remote_snapshot(router)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", "Timer set.")
-        w.key("timer")
-        write_timer_state_json(mut w, created)
-        lark_core.write_raw_json_field(mut w, "state", snap.to_json())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- DELETE /remote/api/timers/:id ---
     if name.starts_with("timers/") && method == "DELETE" {
         let id_raw: view str = name[7u64..name.len()]
-        let id = percent_decode(id_raw.to_owned())?
-        if id.is_empty() || id.contains("/") {
-            fail http_error(400u16, "Invalid timer ID")
-        }
-        let _ = match (try router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(id), false)) {
-            .Ok(ids) => ids,
-            .Err(e) => fail map_timer_error(e),
-        }
+        let id = decode_path_id(id_raw.to_owned(), "Invalid timer ID")?
+        let _ = router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(id), false) catch { e => fail map_timer_error(e) }
         return ok_state_response(router, "Timer cancelled.")
     }
-
-    // --- POST /remote/api/memories ---
-    if name == "memories" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let cn = scope.contact_name.trim()
-        let updated_by = if cn.is_empty() { scope.contact.clone() } else { cn }
-        return execute_memory_post(router, body, updated_by, true)?
-    }
-
-    // --- DELETE /remote/api/memories/:scope/:key ---
     if name.starts_with("memories/") && method == "DELETE" {
-        let rest_view: view str = name[9u64..name.len()]
-        delete_memory_by_path_tail(router, rest_view.to_owned())?
+        let rest_v: view str = name[9u64..name.len()]
+        delete_memory_by_path_tail(router, rest_v.to_owned())?
         return ok_state_response(router, "Note deleted.")
     }
+    if method != "POST" { fail http_error(404u16, "Not found") }
 
-    // --- POST /remote/api/calendar ---
-    if name == "calendar" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let ev = parse_calendar_event_obj(body, "remote")?
-        let saved = match (try router.upsert_calendar_event(ev)) {
-            .Ok(s) => s,
-            .Err(e) => fail map_db_error(e),
+    match name {
+        "say" => {
+            let b = decode_json_body<RemoteSayReq>(req, true)?
+            let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
+            if !router.say_now(sid, req_str(b.text, 500u64, "Enter something to say")?) { fail http_error(409u16, "Station is offline") }
+            ok_state_response(router, "Spoken.")
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", "Event saved.")
-        w.field("event", saved)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/calendar/import_ics ---
-    if name == "calendar/import_ics" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let raw_ics = json_required_text(body, "ics", 262_144u64, "ICS calendar text is required")?
-        let (count, imported) = match (try router.import_calendar_ics(raw_ics)) {
-            .Ok(res) => res,
-            .Err(e) => fail http_error(500u16, "ICS import failed: ${std.text.show(e)}"),
+        "broadcast" => {
+            let b = decode_json_body<TextReq>(req, true)?
+            let res = router.broadcast(req_str(b.text, 500u64, "Enter something to broadcast")?)
+            if res.count == 0u64 { fail http_error(409u16, "No devices are online") }
+            ok_state_response(router, "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}.")
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_u64("imported", count)
-        w.field("events", imported)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/calendar/import ---
-    if name == "calendar/import" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let .Some(ev_arr) = body.get_view("events") else {
-            fail http_error(400u16, "events array is required")
+        "intercom" => {
+            let b = decode_json_body<IntercomBody>(req, true)?
+            let from_lbl = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
+            let (to, res) = run_intercom(router, req_str(b.text, 500u64, "Enter a message to send")?, b.to, from_lbl)?
+            let msg = if std.text.ascii_lower_str(to) == "all" {
+                "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}."
+            } else { "Sent to ${res.target_label}." }
+            ok_state_response(router, msg)
         }
-        if !ev_arr.is_array() || ev_arr.len() == 0u64 || ev_arr.len() > 64u64 {
-            fail http_error(400u16, "events must contain 1..64 items")
+        "station" => {
+            let b = decode_json_body<RemoteStationReq>(req, true)?
+            let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
+            let st_name = req_str(b.name, 80u64, "Room name is required")?
+            let saved = router.patch_station(sid, lark_db.StationPatch { name: .Some(st_name) }) catch { e => fail map_db_error(e) }
+            if saved.is_none() { fail http_error(404u16, "Station not found") }
+            ok_state_response(router, "Room renamed.")
         }
-        let to_save: Vec<lark_db.CalendarEvent> = []
-        for i in 0u64..ev_arr.len() {
-            if ev_arr.at_view(i) is .Some(ev_v) {
-                if !ev_v.is_object() {
-                    fail http_error(400u16, "Each event must be a JSON object")
-                }
-                to_save.push(parse_calendar_event_obj(ev_v, "import")?)
-            }
+        "household" => {
+            let b = decode_json_body<HouseholdPatchReq>(req, true)?
+            update_household_weather(
+                router,
+                opt_str(b.weather_location, 120u64, "weather_location")?,
+                opt_str(b.weather_lat, 32u64, "weather_lat")?,
+                opt_str(b.weather_lon, 32u64, "weather_lon")?,
+            )?
+            ok_state_response(router, "Weather updated.")
         }
-        let saved_cnt: u64 = 0u64
-        for ev in to_save {
-            match (try router.upsert_calendar_event(ev)) {
-                .Ok(_) => saved_cnt += 1u64,
-                .Err(e) => fail map_db_error(e),
-            }
+        "volume" => {
+            let b = decode_json_body<RemoteVolumeReq>(req, true)?
+            let terminal = req_str(b.terminal, 128u64, "Terminal is required")?
+            let .Some(vol) = b.volume else { fail http_error(400u16, "volume must be an integer") }
+            router.set_volume(terminal, vol)
+            ok_state_response(router, "Volume updated.")
         }
-        let plural = if saved_cnt == 1u64 { "event" } else { "events" }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_u64("saved", saved_cnt)
-        w.field_str("message", "Saved ${saved_cnt} ${plural}.")
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- DELETE /remote/api/calendar/:id ---
-    if name.starts_with("calendar/") && method == "DELETE" {
-        let id_raw: view str = name[9u64..name.len()]
-        let id = percent_decode(id_raw.to_owned())?
-        if id.is_empty() || id.contains("/") {
-            fail http_error(400u16, "Invalid calendar event ID")
+        "timers" => {
+            let created = create_timer(router, decode_json_body<TimerEditReq>(req, true)?)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", "Timer set.")
+            w.key("timer")
+            write_timer_state_json(mut w, created)
+            lark_core.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json())
+            w.end_object()
+            HttpResponse.json(200u16, w.finish())
         }
-        match (try router.delete_calendar_event(id)) {
-            .Ok(_) => (),
-            .Err(e) => fail map_db_error(e),
+        "memories" => {
+            let b = decode_json_body<MemoryPostReq>(req, true)?
+            let cn = scope.contact_name.trim()
+            execute_memory_post(router, b, move (if cn.is_empty() { scope.contact.clone() } else { cn }), true)?
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", "Event deleted.")
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/vocat/tap ---
-    if name == "vocat/tap" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let target = (json_optional_text(body, "station", 64u64)? ?? "virtual").trim()
-        let action = json_required_text(body, "action", 64u64, "action is required")?
-        let arg = (json_optional_text(body, "arg", 256u64)? ?? "").trim()
-        let (ui_st, note) = router.remote_vocat_tap(target, action, arg)
-        let raw = lark_ui.encode_ui_state(ui_st)
-        let ui_b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", note)
-        w.field_str("ui_state_b64", ui_b64)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/vocat/voice ---
-    if name == "vocat/voice" && method == "POST" {
-        let body = parse_json_object_with_limit(req, true, VOICE_JSON_BODY_LIMIT)?
-        let target = (json_optional_text(body, "station", 64u64)? ?? "virtual").trim()
-        let pcm_b64 = json_required_text(body, "pcm16_b64", VOICE_JSON_BODY_LIMIT, "pcm16_b64 is required")?
-        let pcm16 = match (try std.enc.base64_decode_vec(std.bytes.of_str(pcm_b64).view_of(), std.enc.Base64.Standard)) {
-            .Ok(v) => move v,
-            .Err(_) => fail http_error(400u16, "Invalid base64 PCM audio"),
-        }
-        if pcm16.len() < 320u64 || pcm16.len() > VOICE_BODY_LIMIT {
-            fail http_error(400u16, "Audio length out of range")
-        }
-        let speaker = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
-        let voice_res = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
-            match (try router.remote_vocat_voice(target, speaker, pcm16.view_of())) {
-                .Ok(v) => move v,
-                .Err(e) => fail map_core_error(e),
-            }
-        }
-        // Only encode full concatenated WAV when no sentence chunks exist; avoids 2x base64 payload bloat.
-        let wav_b64 = if voice_res.pcm_chunks.is_empty() && !voice_res.pcm16.is_empty() {
-            let wav = lark_core.pcm16_to_wav(voice_res.pcm16.view_of(), 16_000u32)
-            std.enc.base64_str(wav.view_of(), std.enc.Base64.Standard)
-        } else {
-            ""
-        }
-        let ui_raw = lark_ui.encode_ui_state(voice_res.ui_state)
-        let ui_b64 = std.enc.base64_str(ui_raw.view_of(), std.enc.Base64.Standard)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("transcript", voice_res.transcript)
-        w.field_str("reply", voice_res.reply)
-        w.field_str("audio_wav_b64", wav_b64)
-        w.key("audio_chunks_b64")
-        w.begin_array()
-        for c in voice_res.pcm_chunks {
-            let cwav = lark_core.pcm16_to_wav(c.view_of(), 16_000u32)
-            w.str(std.enc.base64_str(cwav.view_of(), std.enc.Base64.Standard))
-        }
-        w.end_array()
-        w.field_str("ui_state_b64", ui_b64)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/revoke ---
-    if name == "revoke" && method == "POST" {
-        let _ = parse_json_object(req, true)?
-        let _ = match (try router.remote_revoke(scope.contact)) {
-            .Ok(n) => n,
-            .Err(e) => fail map_remote_error(e),
-        }
-        return HttpResponse.json_with_headers(
-            200u16,
-            "{\"ok\":true,\"message\":\"Remote controls off.\"}",
-            [
+        "revoke" => {
+            let _ = decode_json_body<EmptyReq>(req, true)?
+            let _ = router.remote_revoke(scope.contact) catch { e => fail map_remote_error(e) }
+            HttpResponse.json_with_headers(200u16, "{\"ok\":true,\"message\":\"Remote controls off.\"}", [
                 HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },
                 HttpHeader { name: "Clear-Site-Data", value: "\"cookies\", \"storage\", \"cache\"" },
-            ],
-        )
+            ])
+        }
+        _ => fail http_error(404u16, "Not found"),
     }
-
-    fail http_error(404u16, "Not found")
 }
 
 // ---- Main /remote entry point -----------------------------------------------
 
-/// Dispatches `/remote` and `/remote/*` routes (pure-Blood Braun/TE SSR UI, form actions, SSE, PWA, and JSON API).
+/// Dispatches `/remote` and `/remote/*` routes (SSR UI, SSE, PWA, static assets, and JSON API).
 pub fn handle_remote(
-    _config: HttpConfig,
+    config: HttpConfig,
     router: lark_core.Router,
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
@@ -945,52 +629,31 @@ pub fn handle_remote(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let path = req.path
-    let method = req.method
     let api_prefix = "${REMOTE_PATH}/api/"
     let pwa_prefix = "${REMOTE_PATH}/pwa/"
     let events_path = "${REMOTE_PATH}/events"
     if path.starts_with(api_prefix) {
-        let name_view: view str = path[api_prefix.len()..path.len()]
-        let name = name_view.to_owned()
-        let resp = if method == "GET" || method == "HEAD" {
-            handle_remote_api_get(router, req, name)?
+        let name_v: view str = path[api_prefix.len()..path.len()]
+        let resp = if req.method == "GET" || req.method == "HEAD" {
+            handle_remote_api_get(router, req, name_v.to_owned())?
         } else {
-            handle_remote_api_mutation(router, req, name)?
+            handle_remote_api_mutation(router, req, name_v.to_owned())?
         }
         return with_referrer_policy(move resp)
     }
-
     let remote_slash = "${REMOTE_PATH}/"
     if path.starts_with(remote_slash) && path != events_path && !path.starts_with(pwa_prefix) {
-        let rel_view: view str = path[remote_slash.len()..path.len()]
-        let resp = serve_embedded_asset(asset_cache, _config, req, rel_view.to_owned())?
-        return with_referrer_policy(move resp)
+        let rel_v: view str = path[remote_slash.len()..path.len()]
+        return with_referrer_policy(serve_embedded_asset(asset_cache, config, req, rel_v.to_owned())?)
     }
-
     let (raw_token, scope) = authorize_remote_read(router, req)?
-
-    if path == REMOTE_PATH && method == "GET" {
-        let html = render_remote_page(asset_cache, router, scope, req, raw_token, _config.data_dir)
-        let hdrs = remote_html_headers([
-            HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
-        ])
-        return HttpResponse.bytes(
-            200u16,
-            "text/html; charset=utf-8",
-            std.bytes.of_str(html),
-            move hdrs,
-        )
+    if path == REMOTE_PATH && req.method == "GET" {
+        let html = render_remote_page(asset_cache, router, scope, req, raw_token, config.data_dir)
+        let hdrs = remote_html_headers([HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) }])
+        return HttpResponse.bytes(200u16, "text/html; charset=utf-8", std.bytes.of_str(html), move hdrs)
     }
-
-    if path == events_path && method == "GET" {
-        return HttpResponse.sse(scope.scope_id, raw_token)
-    }
-
-    if path.starts_with(pwa_prefix) {
-        let resp = serve_pwa(req, path, raw_token)?
-        return with_referrer_policy(move resp)
-    }
-
+    if path == events_path && req.method == "GET" { return HttpResponse.sse(scope.scope_id, raw_token) }
+    if path.starts_with(pwa_prefix) { return with_referrer_policy(serve_pwa(req, path, raw_token)?) }
     fail http_error(404u16, "Not found")
 }
 
@@ -1004,24 +667,17 @@ pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
         HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
         HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=(self)" },
     ]
-    for h in extra {
-        hdrs.push(h.clone())
-    }
+    for h in extra { hdrs.push(h.clone()) }
     hdrs
 }
 
 /// Normalizes a `/remote` tab query parameter into one of the five canonical tabs.
 pub fn normalize_remote_tab(tab_raw: str) -> str {
-    let t = std.text.ascii_lower_str(tab_raw.trim())
-    if t == "listen" {
-        "listen"
-    } else if t == "watch" {
-        "watch"
-    } else if t == "plan" {
-        "plan"
-    } else if t == "system" {
-        "system"
-    } else {
-        "home"
+    match std.text.ascii_lower_str(tab_raw.trim()) {
+        "listen" => "listen",
+        "watch" => "watch",
+        "plan" => "plan",
+        "system" => "system",
+        _ => "home",
     }
 }

@@ -1,43 +1,50 @@
 /// Listen tab reducers, podcast search/episode/history actions, and playback queue dispatch.
 namespace lark_wasm
 
-priv fn on_listen(
-    mut s: State,
-    msg: Msg,
-    ev: web.Event,
-    mut cmds: web.Cmds<Msg>,
-    mut handled: bool,
-) -> bool {
+priv fn listen_result_query(item: lark_api.ListenSearchItem) -> str {
+    if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
+}
+
+priv fn play_listen_result(mut s: State, idx: u32, mode: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let i = idx.to_u64()
+    if i >= s.listen.results.len() { return false }
+    start_listen_play_podcast(mut s, mut cmds, listen_result_query(s.listen.results[i]), mode)
+    true
+}
+
+priv fn play_listen_episode(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    let i = idx.to_u64()
+    if i >= s.listen.episodes.len() { return false }
+    let ep = s.listen.episodes[i]
+    if ep.url.is_empty() { return false }
+    if s.listen.device == "tv" {
+        let q = if !s.listen.episodes_feed_url.is_empty() { s.listen.episodes_feed_url.clone() } else { ep.url.clone() }
+        start_listen_play_podcast(mut s, mut cmds, q, "latest")
+        return true
+    }
+    let feed = s.listen.episodes_feed_url.clone()
+    let guid = if !ep.guid.is_empty() { ep.guid.clone() } else { ep.url.clone() }
+    let mk = if !feed.is_empty() { "podcast:${feed}|${guid}" } else { "podcast:${ep.url}" }
+    let pb = lark_api.ListenPlayback {
+        media_key: mk, kind: "podcast",
+        title: if ep.title.is_empty() { s.listen.episodes_title.clone() } else { ep.title.clone() },
+        author: s.listen.episodes_title.clone(), feed_url: feed, episode_guid: guid,
+        files: [lark_api.ListenAudioFile { url: ep.url.clone(), title: ep.title.clone(), mime: ep.mime.clone(), duration_secs: ep.duration_secs }],
+        index: 0u64, position_secs: 0.0, duration_secs: ep.duration_secs,
+        source_label: "Podcast RSS", artwork_url: s.listen.episodes_artwork.clone(),
+    }
+    load_listen_browser_playback(mut s, move pb, mut cmds)
+    true
+}
+
+priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
     handled = true
     match msg {
-        .ListenQueryInput => {
-            s.listen.query = ev.value.clone()
-            false
-        }
-        .ListenDeviceChange => {
-            apply_listen_output_key(mut s.listen, ev.value)
-            true
-        }
-        .ListenSearchSubmit => {
-            cmds.prevent_default()
-            submit_listen_search(mut s, mut cmds)
-        }
-        .ListenResultPodcastLatest(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.results.len() { return false }
-            let item = s.listen.results[i]
-            let q = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
-            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
-            true
-        }
-        .ListenResultPodcastResume(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.results.len() { return false }
-            let item = s.listen.results[i]
-            let q = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
-            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
-            true
-        }
+        .ListenQueryInput => { s.listen.query = ev.value.clone(); false }
+        .ListenDeviceChange => { apply_listen_output_key(mut s.listen, ev.value); true }
+        .ListenSearchSubmit => { cmds.prevent_default(); submit_listen_search(mut s, mut cmds) }
+        .ListenResultPodcastLatest(idx) => play_listen_result(mut s, idx, "latest", mut cmds),
+        .ListenResultPodcastResume(idx) => play_listen_result(mut s, idx, "resume", mut cmds),
         .ListenQueuePrev => listen_step_queue(mut s, -1i64, mut cmds),
         .ListenQueueNext => listen_step_queue(mut s, 1i64, mut cmds),
         .ListenHistoryResume(idx) => {
@@ -45,14 +52,10 @@ priv fn on_listen(
             if i >= s.listen.history.len() { return false }
             let entry = s.listen.history[i]
             if !entry.media_key.is_empty() && !entry.finished {
-                start_listen_handoff(mut s, mut cmds, ListenHandoffPayload {
-                    media_key: entry.media_key.clone(),
-                    device: s.listen.device.clone(),
-                    target: s.listen.target.clone(),
-                })
+                start_listen_handoff(mut s, mut cmds, entry.media_key.clone())
             } else {
                 let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
-                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
+                start_listen_play_podcast(mut s, mut cmds, q, "resume")
             }
             true
         }
@@ -61,15 +64,15 @@ priv fn on_listen(
             if i >= s.listen.history.len() { return false }
             let entry = s.listen.history[i]
             let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
-            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
+            start_listen_play_podcast(mut s, mut cmds, q, "latest")
             true
         }
         .ListenHistoryRemove(idx) => {
             let i = idx.to_u64()
             if i >= s.listen.history.len() { return false }
-            let mk = s.listen.history[i].media_key.clone()
-            let payload = std.json.encode(ListenHistoryRemovePayload { media_key: mk })
-            let _ = start_fetch(mut s, mut cmds, .ListenRemove, "POST", "/remote/api/listen/history/remove", payload)
+            post_json(mut s, mut cmds, .ListenRemove, "/remote/api/listen/history/remove", ListenHistoryRemovePayload {
+                media_key: s.listen.history[i].media_key.clone(),
+            })
             true
         }
         .ListenHandoffNow => {
@@ -77,33 +80,14 @@ priv fn on_listen(
                 .Some(q) => q.media_key.clone(),
                 .None => if !s.listen.history.is_empty() { s.listen.history[0u64].media_key.clone() } else { "" },
             }
-            if mk.is_empty() {
-                s.listen.status = "Start a podcast first to transfer."
-                return true
-            }
-            if s.listen.queue.is_some() && !s.listen.finished {
-                send_listen_progress(mut s, mut cmds, .InProgress)
-            }
-            start_listen_handoff(mut s, mut cmds, ListenHandoffPayload {
-                media_key: mk,
-                device: s.listen.device.clone(),
-                target: s.listen.target.clone(),
-            })
+            if mk.is_empty() { s.listen.status = "Start a podcast first to transfer."; return true }
+            if s.listen.queue.is_some() && !s.listen.finished { send_listen_progress(mut s, mut cmds, .InProgress) }
+            start_listen_handoff(mut s, mut cmds, mk)
             true
         }
-        .ListenPlayToggle => {
-            cmds.port("remote-hook", "listen-toggle")
-            s.listen.playing = !s.listen.playing
-            true
-        }
-        .ListenSkipBack => {
-            cmds.port("remote-hook", "listen-skip\n-15")
-            true
-        }
-        .ListenSkipFwd => {
-            cmds.port("remote-hook", "listen-skip\n30")
-            true
-        }
+        .ListenPlayToggle => { cmds.port("remote-hook", "listen-toggle"); s.listen.playing = !s.listen.playing; true }
+        .ListenSkipBack => { cmds.port("remote-hook", "listen-skip\n-15"); true }
+        .ListenSkipFwd => { cmds.port("remote-hook", "listen-skip\n30"); true }
         .ListenSeekInput => {
             let sec = listen_parse_f64_or_zero(ev.value)
             s.listen.current_time_secs = sec
@@ -121,80 +105,30 @@ priv fn on_listen(
             s.listen.sleep_mins = next_m
             s.listen.sleep_remaining_secs = if next_m > 0u32 && next_m < 999u32 { next_m.to_i64() * 60i64 } else { 0i64 }
             cmds.port("remote-hook", "listen-vol\n1")
-            if next_m > 0u32 && next_m < 999u32 {
-                cmds.timeout(REQ_SLEEP_TICK, 1000u32)
-            }
+            if next_m > 0u32 && next_m < 999u32 { cmds.timeout(REQ_SLEEP_TICK, 1000u32) }
             true
         }
         .ListenBrowseEpisodesResult(idx) => {
             let i = idx.to_u64()
             if i >= s.listen.results.len() { return false }
             let item = s.listen.results[i]
-            let q = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
             s.listen.status = "Loading episodes for ${item.title}…"
-            let _ = start_fetch(mut s, mut cmds, .ListenEpisodes, "GET", "/remote/api/listen/episodes?q=${listen_url_encode(q)}&limit=30", "")
+            get_json(mut s, mut cmds, .ListenEpisodes, "/remote/api/listen/episodes?q=${web.percent_encode(listen_result_query(item))}&limit=30")
             true
         }
-        .ListenPlayEpisode(idx) => {
-            let i = idx.to_u64()
-            if i >= s.listen.episodes.len() { return false }
-            let ep = s.listen.episodes[i]
-            if ep.url.is_empty() { return false }
-            if s.listen.device == "tv" {
-                let q = if !s.listen.episodes_feed_url.is_empty() { s.listen.episodes_feed_url.clone() } else { ep.url.clone() }
-                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
-            } else {
-                let feed = s.listen.episodes_feed_url.clone()
-                let guid = if !ep.guid.is_empty() { ep.guid.clone() } else { ep.url.clone() }
-                let mk = if !feed.is_empty() { "podcast:${feed}|${guid}" } else { "podcast:${ep.url}" }
-                let pb = lark_api.ListenPlayback {
-                    media_key: mk,
-                    kind: "podcast",
-                    title: if ep.title.is_empty() { s.listen.episodes_title.clone() } else { ep.title.clone() },
-                    author: s.listen.episodes_title.clone(),
-                    feed_url: feed,
-                    episode_guid: guid,
-                    files: [lark_api.ListenAudioFile {
-                        url: ep.url.clone(),
-                        title: ep.title.clone(),
-                        mime: ep.mime.clone(),
-                        duration_secs: ep.duration_secs,
-                    }],
-                    index: 0u64,
-                    position_secs: 0.0,
-                    duration_secs: ep.duration_secs,
-                    source_label: "Podcast RSS",
-                    artwork_url: s.listen.episodes_artwork.clone(),
-                }
-                load_listen_browser_playback(mut s, move pb, mut cmds)
-            }
-            true
-        }
-        .ListenCloseEpisodes => {
-            s.listen.episodes = []
-            s.listen.episodes_title = ""
-            s.listen.episodes_feed_url = ""
-            true
-        }
+        .ListenPlayEpisode(idx) => play_listen_episode(mut s, idx, mut cmds),
+        .ListenCloseEpisodes => { s.listen.episodes = []; s.listen.episodes_title = ""; s.listen.episodes_feed_url = ""; true }
         .PlaybackQueuePlayNext => {
             cmds.prevent_default()
             if s.playback_queue.is_empty() { return false }
             s.pb_queue_busy = true
             s.pb_queue_status = "Starting next item in queue…"
             let payload = if s.active_tab == "listen" {
-                std.json.encode(PlaybackQueueNextPayload {
-                    device: s.listen.device.clone(),
-                    target: s.listen.target.clone(),
-                    station_id: "",
-                })
+                PlaybackQueueNextPayload { device: s.listen.device.clone(), target: s.listen.target.clone() }
             } else {
-                std.json.encode(PlaybackQueueNextPayload {
-                    device: "tv",
-                    target: s.watch_target.clone(),
-                    station_id: "",
-                })
+                PlaybackQueueNextPayload { device: "tv", target: s.watch_target.clone() }
             }
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/next", payload)
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/next", payload)
             true
         }
         .PlaybackQueueClear => {
@@ -209,8 +143,7 @@ priv fn on_listen(
             let .Some(item) = s.playback_queue.get_view(idx) else { return false }
             let id = item.id.clone()
             s.pb_queue_busy = true
-            let payload = std.json.encode(PlaybackQueueIdPayload { id })
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/remove", payload)
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/remove", PlaybackQueueIdPayload { id })
             true
         }
         .PlaybackQueueMove(idx, delta) => {
@@ -218,43 +151,27 @@ priv fn on_listen(
             let .Some(item) = s.playback_queue.get_view(idx) else { return false }
             let id = item.id.clone()
             s.pb_queue_busy = true
-            let payload = std.json.encode(PlaybackQueueMovePayload { id, delta: delta.to_i64() })
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/move", payload)
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/move", PlaybackQueueMovePayload { id, delta: delta.to_i64() })
             true
         }
         .PlaybackQueueAddWatchHistory(idx) => {
             cmds.prevent_default()
             let i = idx.to_u64()
             if i >= s.snapshot.media_history.len() { return false }
-            let entry = s.snapshot.media_history[i]
+            let e = s.snapshot.media_history[i]
             s.pb_queue_busy = true
-            s.pb_queue_status = "Queued '${entry.title}'."
-            let payload = std.json.encode(PlaybackQueueAddPayload {
-                kind: entry.kind.clone(),
-                media_key: entry.media_key.clone(),
-                title: entry.title.clone(),
-                imdb_id: entry.imdb_id.clone(),
-                season: entry.season,
-                episode: entry.episode,
-                duration_secs: entry.duration_secs,
-                play_next: false,
+            s.pb_queue_status = "Queued '${e.title}'."
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/add", PlaybackQueueAddPayload {
+                kind: e.kind.clone(), media_key: e.media_key.clone(), title: e.title.clone(),
+                imdb_id: e.imdb_id.clone(), season: e.season, episode: e.episode, duration_secs: e.duration_secs,
             })
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/add", payload)
             true
         }
-        _ => {
-            handled = false
-            false
-        }
+        _ => { handled = false; false }
     }
 }
 
-priv fn notify_listen_fetch_ok(
-    mut s: State,
-    id: u32,
-    reply: web.FetchReply,
-    mut cmds: web.Cmds<Msg>,
-) -> Option<bool> {
+priv fn notify_listen_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     if take_req(mut s.listen.search_req, id) { return .Some(handle_listen_search_reply(mut s, reply)) }
     if take_req(mut s.listen.play_req, id) { return .Some(handle_listen_play_reply(mut s, reply, mut cmds)) }
     if take_req(mut s.listen.hist_req, id) { return .Some(handle_listen_history_reply(mut s, reply)) }
@@ -267,15 +184,7 @@ priv fn notify_listen_fetch_ok(
 }
 
 priv fn notify_listen_fetch_err(mut s: State, id: u32, why: str) -> bool {
-    if take_req(mut s.pb_queue_req, id) {
-        s.pb_queue_busy = false
-        s.pb_queue_status = "Up Next network error: ${why}"
-        return true
-    }
-    if take_req(mut s.pb_handoff_req, id) {
-        s.pb_queue_busy = false
-        s.pb_queue_status = "Handoff network error: ${why}"
-        return true
-    }
+    if take_req(mut s.pb_queue_req, id) { s.pb_queue_busy = false; s.pb_queue_status = "Up Next network error: ${why}"; return true }
+    if take_req(mut s.pb_handoff_req, id) { s.pb_queue_busy = false; s.pb_queue_status = "Handoff network error: ${why}"; return true }
     handle_listen_fetch_err(mut s, id, why)
 }

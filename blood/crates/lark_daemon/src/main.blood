@@ -6,13 +6,17 @@ priv const DNS_CACHE_TTL_NS: u64 = 60_000_000_000u64
 
 priv fn signal_label(sig: std.sys.Signal) -> str {
     match sig {
-        .Int => "SIGINT",
-        .Term => "SIGTERM",
-        .Hup => "SIGHUP",
-        .Quit => "SIGQUIT",
-        .Usr1 => "SIGUSR1",
-        .Usr2 => "SIGUSR2",
+        .Int => "SIGINT", .Term => "SIGTERM", .Hup => "SIGHUP",
+        .Quit => "SIGQUIT", .Usr1 => "SIGUSR1", .Usr2 => "SIGUSR2",
     }
+}
+
+priv fn write_stdout_and_exit(text: str, label: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("${text}\n")) is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("larkd: write ${label} failed: ${kind.message()}")
+        return 1u8
+    }
+    0u8
 }
 
 priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>)
@@ -24,6 +28,13 @@ priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>)
     }
 }
 
+priv fn env_any_eq(names: [str], expected: str) -> bool needs { std.sys.Env } {
+    for name in names {
+        if (std.sys.Env.var(name) ?? "") == expected { return true }
+    }
+    false
+}
+
 priv fn run_cli_daemon(
     flags: CliFlags,
     move sig_watcher: Option<std.sys.SignalWatcher>,
@@ -31,77 +42,80 @@ priv fn run_cli_daemon(
     needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     defer close_signal_watcher_opt(move sig_watcher)
 
-    let cfg_res = if flags.data_dir.is_some() {
-        try load_runtime_config_with_flags(flags)
-    } else {
-        try {
-            let base = load_runtime_config()?
-            apply_cli_flags(base, flags)
-        }
-    }
+    let cfg_res = if flags.data_dir.is_some() { try load_runtime_config_with_flags(flags) }
+        else { try { apply_cli_flags(load_runtime_config()?, flags) } }
     let cfg = match cfg_res {
         .Ok(c) => c,
-        .Err(ConfigError { msg }) => {
-            std.sys.Stdio.eprintln("larkd: config error: ${msg}")
-            return 1u8
-        }
+        .Err(ConfigError { msg }) => { std.sys.Stdio.eprintln("larkd: config error: ${msg}"); return 1u8 }
     }
-
     let daemon = match (try start_daemon(cfg)) {
         .Ok(d) => move d,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("larkd: startup failed: ${e.message()}")
-            return 1u8
-        }
+        .Err(e) => { std.sys.Stdio.eprintln("larkd: startup failed: ${e.message()}"); return 1u8 }
     }
 
     let http_port = daemon.http_port()
     let edge_port = daemon.edge_port()
     let handle = daemon.handle()
     defer DaemonHandle.release(move handle)
-
     let router = handle.router()
     let station_count = ((try router.list_stations()).ok() ?? []).len()
     lark_core.Router.release(move router)
-
     let slot = daemon.into_slot()
     defer release_daemon_slot(move slot)
 
-    std.Log.info(
-        "larkd: listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${station_count} station(s))",
-    )
+    log_daemon("listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${station_count} station(s))")
 
     scope {
         let t_daemon = fork { run_daemon_slot(slot.share()) }
         let _ = handle.wait_ready(5_000_000_000u64)
-
-        loop {
-            if handle.is_done() {
-                break
-            }
+        while !handle.is_done() {
             if sig_watcher is .Some(w) {
-                match (try std.sys.Signals.wait(w, .Some(SIGNAL_WAIT_SLICE_NS))) {
-                    .Ok(.Some(sig)) => {
-                        std.Log.info("larkd: ${signal_label(sig)}, shutting down")
-                        handle.shutdown()
-                        break
-                    }
-                    .Ok(.None) => continue
-                    .Err(_) => continue
-                }
-            } else {
-                if handle.wait_timeout(SIGNAL_WAIT_SLICE_NS) {
+                if (try std.sys.Signals.wait(w, .Some(SIGNAL_WAIT_SLICE_NS))) is .Ok(.Some(sig)) {
+                    log_daemon("${signal_label(sig)}, shutting down")
+                    handle.shutdown()
                     break
                 }
+            } else if handle.wait_timeout(SIGNAL_WAIT_SLICE_NS) {
+                break
             }
         }
-
         handle.shutdown()
         std.tasks.Task.join_ok(move t_daemon)
     }
 
-    std.Log.info("larkd: shutdown complete")
+    log_daemon("shutdown complete")
     0u8
+}
+
+priv fn run_with_reactor(
+    flags: CliFlags,
+    mut sig_slot: Option<std.sys.SignalWatcher>,
+    reactor_cfg: http.ClientReactorConfig,
+) -> u8
+    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    provide { tls.Unaudited, http.Client.Reactor(reactor_cfg), lark_media.MediaFetcher.Live } {
+        let sw = std.mem.replace(mut sig_slot, .None)
+        run_cli_daemon(flags, move sw)
+    }
+}
+
+priv fn run_daemon_with_http_reactor(
+    flags: CliFlags,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+    reactor_cfg: http.ClientReactorConfig,
+) -> u8
+    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
+    let exit_code = try {
+        provide { http.HostLookup.Cached(DNS_CACHE_TTL_NS) } { run_with_reactor(flags, mut sig_slot, reactor_cfg) }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log_daemon_warn("DNS cache init failed (${kind.message()}); using uncached DNS")
+            run_with_reactor(flags, mut sig_slot, reactor_cfg)
+        }
+    }
+    close_signal_watcher_opt(move sig_slot)
+    exit_code
 }
 
 /// Binary entry point (`lark_daemon.main`).
@@ -116,87 +130,52 @@ pub fn main() -> u8 {
                 return 2u8
             }
         }
-
-        if flags.show_help {
-            if (try std.sys.Stdio.write_out("${usage_text()}\n")) is .Err(std.sys.IoError { kind, .. }) {
-                std.sys.Stdio.eprintln("larkd: write help failed: ${kind.message()}")
-                return 1u8
-            }
-            return 0u8
-        }
-
-        if flags.show_version {
-            if (try std.sys.Stdio.write_out("${version_text()}\n")) is .Err(std.sys.IoError { kind, .. }) {
-                std.sys.Stdio.eprintln("larkd: write version failed: ${kind.message()}")
-                return 1u8
-            }
-            return 0u8
-        }
-
-        if flags.print_openapi {
-            if (try std.sys.Stdio.write_out("${lark_http.generate_openapi_json()}\n")) is .Err(std.sys.IoError { kind, .. }) {
-                std.sys.Stdio.eprintln("larkd: write openapi failed: ${kind.message()}")
-                return 1u8
-            }
-            return 0u8
-        }
+        if flags.show_help { return write_stdout_and_exit(usage_text(), "help") }
+        if flags.show_version { return write_stdout_and_exit(version_text(), "version") }
+        if flags.print_openapi { return write_stdout_and_exit(lark_http.generate_openapi_json(), "openapi") }
 
         // Open signal watcher BEFORE PoolTasks spawns worker threads so every Linux
         // worker thread inherits the blocked SIGINT/SIGTERM mask for signalfd delivery.
         let sig_watcher: Option<std.sys.SignalWatcher> =
             (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
-
-        // Single daemon-wide leader-follower HTTP/TLS connection pool shared across
-        // LLM streaming turns, auth refreshes, web lookups, weather, media proxy prefetching,
-        // and loopback speech probes.
         let reactor_cfg = http.ClientReactorConfig.default()
-            .with_allow_http(true)
-            .with_allow_private_ips(true)
-            .with_idle_pool_timeout_ms(90_000u64)
-            .with_max_idle_per_host(12u64)
-            .with_max_idle_total(48u64)
-        provide {
-            std.Log.Null,
-        } {
+            .with_allow_http(true).with_allow_private_ips(true)
+            .with_idle_pool_timeout_ms(90_000u64).with_max_idle_per_host(12u64).with_max_idle_total(48u64)
+
+        provide { std.Log.Null } {
             provide {
                 log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }),
-                std.sys.Env.Snapshot,
-                std.tasks.Tasks = std.tasks.PoolTasks,
-                http.DnsLookup,
+                std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
             } {
                 // Confine `std.os.Libc` strictly to `FsWatchService.Live` (`onnx_vk` uses C11 trampolines; zero `std.Unsafe`).
                 provide { std.os.Libc } {
                     provide { FsWatchService.Live, lark_core.TunnelRunner.Live } {
-                        let vk_disabled = (std.sys.Env.var("LARK_ONNX_VULKAN") ?? "") == "0"
-                            || (std.sys.Env.var("ONNX_VULKAN") ?? "") == "0"
-                        let vk_igpu = (std.sys.Env.var("LARK_VULKAN_IGPU") ?? "") == "1"
-                            || (std.sys.Env.var("ONNX_VULKAN_IGPU") ?? "") == "1"
-                        let vk_opts = onnx_vk.VkOptions { enabled: !vk_disabled, allow_igpu: vk_igpu }
-                        let vk_opt: Option<onnx_vk.VulkanAccel> = provide { onnx_vk.VkDriver } {
-                            onnx_vk.VulkanAccel.try_open_with(vk_opts)
+                        let vk_opts = onnx_vk.VkOptions {
+                            enabled: !env_any_eq(["LARK_ONNX_VULKAN", "ONNX_VULKAN"], "0"),
+                            allow_igpu: env_any_eq(["LARK_VULKAN_IGPU", "ONNX_VULKAN_IGPU"], "1"),
                         }
-                        match move vk_opt {
-                            .Some(vk) => {
-                                provide { onnx_vk.VkDriver } {
-                                    defer onnx_vk.VulkanAccel.close(move vk)
-                                    if vk.self_probe() {
-                                        std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()}, self-probe OK)")
-                                        provide { onnx_vk.VkGpuAccel(vk.share()) } {
-                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
-                                        }
-                                    } else {
-                                        std.Log.warn("larkd: Vulkan self-probe failed on ${vk.device_name()}; falling back to CPU")
-                                        provide { onnx.NoGpuAccel } {
-                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
-                                        }
-                                    }
+                        let vk_ready: Option<onnx_vk.VulkanAccel> = provide { onnx_vk.VkDriver } {
+                            match onnx_vk.VulkanAccel.try_open_with(vk_opts) {
+                                .Some(vk) => if vk.self_probe() {
+                                    log_daemon("Vulkan compute enabled (${vk.device_name()}, self-probe OK)")
+                                    .Some(move vk)
+                                } else {
+                                    log_daemon_warn("Vulkan self-probe failed on ${vk.device_name()}; falling back to CPU")
+                                    onnx_vk.VulkanAccel.close(move vk)
+                                    .None
                                 }
+                                .None => { log_daemon("Vulkan compute unavailable, using CPU"); .None }
                             }
-                            .None => {
-                                std.Log.info("larkd: Vulkan compute unavailable, using CPU")
-                                provide { onnx.NoGpuAccel } {
+                        }
+                        match move vk_ready {
+                            .Some(vk) => provide { onnx_vk.VkDriver } {
+                                defer onnx_vk.VulkanAccel.close(move vk)
+                                provide { onnx_vk.VkGpuAccel(vk.share()) } {
                                     run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
                                 }
+                            }
+                            .None => provide { onnx.NoGpuAccel } {
+                                run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
                             }
                         }
                     }
@@ -204,41 +183,4 @@ pub fn main() -> u8 {
             }
         }
     }
-}
-
-priv fn run_daemon_with_http_reactor(
-    flags: CliFlags,
-    move sig_watcher: Option<std.sys.SignalWatcher>,
-    reactor_cfg: http.ClientReactorConfig,
-) -> u8
-    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
-    let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
-    let exit_code = try {
-        provide {
-            http.HostLookup.Cached(DNS_CACHE_TTL_NS),
-        } {
-            provide {
-                tls.Unaudited,
-                http.Client.Reactor(reactor_cfg),
-                lark_media.MediaFetcher.Live,
-            } {
-                let sw = std.mem.replace(mut sig_slot, .None)
-                run_cli_daemon(flags, move sw)
-            }
-        }
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            std.Log.warn("larkd: DNS cache init failed (${kind.message()}); using uncached DNS")
-            provide {
-                tls.Unaudited,
-                http.Client.Reactor(reactor_cfg),
-                lark_media.MediaFetcher.Live,
-            } {
-                let sw = std.mem.replace(mut sig_slot, .None)
-                run_cli_daemon(flags, move sw)
-            }
-        }
-    }
-    close_signal_watcher_opt(move sig_slot)
-    exit_code
 }

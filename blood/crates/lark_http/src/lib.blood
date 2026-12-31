@@ -1,7 +1,7 @@
 /// Top-level Lark HTTP dispatcher uniting `/health`, `/api/*`, `/ota/*`, and `/remote*`.
 namespace lark_http
 
-/// Dispatches one parsed `HttpRequest` through the admin, OTA, health, and remote routers,
+/// Dispatches one parsed `HttpRequest` through admin, OTA, health, and remote routers,
 /// converting any `HttpError` into a standard JSON `{ "error": "..." }` response.
 pub fn dispatch_request(
     config: HttpConfig,
@@ -12,10 +12,8 @@ pub fn dispatch_request(
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     let method = req.method.clone()
     let path = req.path.clone()
-    let res = try dispatch_inner(config, router, asset_cache, req)
-    match move res {
-        .Ok(resp) => resp,
-        .Err(err) => {
+    dispatch_inner(config, router, asset_cache, req) catch {
+        err => {
             if err.status >= 500u16 {
                 std.Log.warn("lark_http: ${method} ${path} -> ${err.status}: ${err.message}")
             }
@@ -33,26 +31,13 @@ priv fn dispatch_inner(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let path = req.path
-
     if path == REMOTE_PATH || path.starts_with("${REMOTE_PATH}/") {
         return handle_remote(config, router, asset_cache, req)?
     }
-
-    if path.starts_with("/api/") {
-        return handle_admin(config, router, req)?
-    }
-
-    if path.starts_with("/ota/") {
-        return handle_ota(config, req)?
-    }
-
-    if path == "/health" && (req.method == "GET" || req.method == "HEAD") {
-        return handle_health(config, router)
-    }
-
-    if path == "/openapi.json" && (req.method == "GET" || req.method == "HEAD") {
-        return HttpResponse.json(200u16, generate_openapi_json())
-    }
-
+    if path.starts_with("/api/") { return handle_admin(config, router, req)? }
+    if path.starts_with("/ota/") { return handle_ota(config, req)? }
+    let is_get = req.method == "GET" || req.method == "HEAD"
+    if path == "/health" && is_get { return handle_health(config, router) }
+    if path == "/openapi.json" && is_get { return HttpResponse.json(200u16, generate_openapi_json()) }
     fail http_error(404u16, "Not found")
 }

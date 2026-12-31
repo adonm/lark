@@ -1,59 +1,27 @@
 /// Canonical HTTP route table for Lark's `:8765` server.
-/// Drives both `pkg/http`'s compiled radix `RouterBuilder` (zero catch-all routes)
-/// and the generated OpenAPI 3.1 document (`GET /openapi.json` and `docs/public/openapi.json`).
+/// Drives both `pkg/http`'s compiled radix `RouterBuilder` and OpenAPI 3.1 generation.
 namespace lark_http
 
 /// OpenAPI tag group for a Lark HTTP route.
 @derive(Copy, Eq, Show)
-pub enum RouteTag {
-    System,
-    Household,
-    Remote,
-    Media,
-    Listening,
-}
+pub enum RouteTag { System, Household, Remote, Media, Listening }
 
 priv fn route_tag_name(t: RouteTag) -> str {
-    match t {
-        .System => "System",
-        .Household => "Household",
-        .Remote => "Remote",
-        .Media => "Media",
-        .Listening => "Listening",
-    }
+    match t { .System => "System", .Household => "Household", .Remote => "Remote", .Media => "Media", .Listening => "Listening" }
 }
 
 /// One route registered on Lark's `:8765` HTTP server.
 @derive(Eq, Show)
 pub struct LarkRouteSpec {
-    pub id: u32,
-    pub method: http.Method,
-    pub path: str,
-    pub tag: RouteTag,
-    pub summary: str,
-    pub status: u16,
-    pub kind: http.RouteKind,
-    pub documented: bool,
+    pub id: u32, pub method: http.Method, pub path: str, pub tag: RouteTag,
+    pub summary: str, pub status: u16, pub kind: http.RouteKind, pub documented: bool,
 }
 
 priv fn make_spec(
-    id: u32,
-    method: http.Method,
-    path: str,
-    tag: RouteTag,
-    summary: str,
-    documented: bool = true,
+    id: u32, method: http.Method, path: str, tag: RouteTag, summary: str,
+    documented: bool = true, kind: http.RouteKind = .Reply,
 ) -> LarkRouteSpec {
-    LarkRouteSpec {
-        id,
-        method,
-        path: path.clone(),
-        tag,
-        summary: summary.clone(),
-        status: 200u16,
-        kind: .Reply,
-        documented,
-    }
+    LarkRouteSpec { id, method, path: path.clone(), tag, summary: summary.clone(), status: 200u16, kind, documented }
 }
 
 /// Returns the complete ordered route specification table for Lark's `:8765` HTTP server.
@@ -111,16 +79,7 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(57u32, .Post, "/api/remote/token", .Remote, "Issue a scoped /remote access token"),
         // /remote blood-web SSR, SSE, PWA, assets, and JSON API
         make_spec(60u32, .Get, "/remote", .Remote, "blood-web SSR + WASM hydrated control console (token-gated)"),
-        LarkRouteSpec {
-            id: 62u32,
-            method: .Get,
-            path: "/remote/events",
-            tag: .Remote,
-            summary: "Server-Sent Events stream of household state and VoCat UI_STATE",
-            status: 200u16,
-            kind: .Sse,
-            documented: true,
-        },
+        make_spec(62u32, .Get, "/remote/events", .Remote, "Server-Sent Events stream of household state and VoCat UI_STATE", true, .Sse),
         make_spec(63u32, .Get, "/remote/pwa/manifest.webmanifest", .Remote, "Remote PWA web manifest", false),
         make_spec(64u32, .Get, "/remote/pwa/manifest.json", .Remote, "Remote PWA web manifest alias", false),
         make_spec(65u32, .Get, "/remote/pwa/icon.svg", .Remote, "Remote PWA Braun SVG icon", false),
@@ -183,99 +142,57 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
 /// Registers every Lark `:8765` HTTP route into `pkg/http`'s compiled radix `RouterBuilder`.
 pub fn register_lark_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for spec in lark_http_route_specs() {
-        if spec.kind == .Sse {
-            b.add_stream(spec.method, spec.path, spec.id)?
-        } else {
-            b.add(spec.method, spec.path, spec.id)?
-        }
+        if spec.kind == .Sse { b.add_stream(spec.method, spec.path, spec.id)? }
+        else { b.add(spec.method, spec.path, spec.id)? }
     }
 }
 
-priv fn write_openapi_tag(mut w: std.json.Writer, tag: RouteTag, desc: str) {
-    w.begin_object()
-    w.field_str("name", route_tag_name(tag))
-    w.field_str("description", desc)
-    w.end_object()
-}
+@derive(std.Json) priv struct OpenApiInfo { title: str, version: str, description: str }
+@derive(std.Json) priv struct OpenApiServer { url: str, description: str }
+@derive(std.Json) priv struct OpenApiTag { name: str, description: str }
+@derive(std.Json) priv struct OpenApiResp { description: str }
+@derive(std.Json) priv struct OpenApiOp { tags: Vec<str>, summary: str, responses: Map<str, OpenApiResp> }
+@derive(std.Json) priv struct OpenApiDoc { openapi: str, info: OpenApiInfo, servers: Vec<OpenApiServer>, tags: Vec<OpenApiTag>, @std.Json(raw) paths: str }
 
 priv fn openapi_response_desc(spec: LarkRouteSpec) -> str {
-    if spec.kind == .Sse {
-        "text/event-stream"
-    } else if spec.path == "/remote" {
-        "text/html SSR page"
-    } else if spec.path == "/api/metrics" {
-        "text/plain Prometheus metrics"
-    } else {
-        "JSON response"
-    }
+    if spec.kind == .Sse { "text/event-stream" }
+    else if spec.path == "/remote" { "text/html SSR page" }
+    else if spec.path == "/api/metrics" { "text/plain Prometheus metrics" }
+    else { "JSON response" }
 }
 
-/// Emits the complete OpenAPI 3.1 JSON document directly from `lark_http_route_specs()`,
-/// structured with Bloody-compatible tags, concise summaries, and server metadata.
+/// Emits the complete OpenAPI 3.1 JSON document directly from `lark_http_route_specs()`.
 pub fn generate_openapi_json() -> str {
     let specs = lark_http_route_specs()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("openapi", "3.1.0")
-    w.key("info")
-    w.begin_object()
-    w.field_str("title", "Lark HTTP API")
-    w.field_str("version", "0.42.0")
-    w.field_str(
-        "description",
-        "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table.",
-    )
-    w.end_object()
-    w.key("servers")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("url", "http://127.0.0.1:8765")
-    w.field_str("description", "Local household daemon")
-    w.end_object()
-    w.end_array()
-    w.key("tags")
-    w.begin_array()
-    write_openapi_tag(mut w, .System, "Daemon health, OpenAPI schema, Prometheus metrics, auth state, and live model switching.")
-    write_openapi_tag(mut w, .Household, "Stations, hardware terminals, intercom, timers, and shared household notes.")
-    write_openapi_tag(mut w, .Remote, "Token-gated blood-web SSR console, SSE stream, virtual VoCat, and ICS calendar import.")
-    write_openapi_tag(mut w, .Media, "Watch catalog search, TV casting, playback transport control, and Up Next queue.")
-    write_openapi_tag(mut w, .Listening, "Unified podcast and audiobook search, playback, handoff, and listening history.")
-    w.end_array()
-    w.key("paths")
-    w.begin_object()
+    let pw = std.json.Writer.new()
+    pw.begin_object()
     for i in 0u64..specs.len() {
         let s_i = specs[i]
         if !s_i.documented { continue }
-        let seen = for k in 0u64..i {
-            if specs[k].documented && specs[k].path == s_i.path {
-                break true
-            }
-        } else {
-            false
-        }
+        let seen = for k in 0u64..i { if specs[k].documented && specs[k].path == s_i.path { break true } } else { false }
         if seen { continue }
-        w.key(s_i.path)
-        w.begin_object()
+        pw.key(s_i.path); pw.begin_object()
         for j in i..specs.len() {
             let sp = specs[j]
             if !sp.documented || sp.path != s_i.path { continue }
-            w.key(std.text.ascii_lower_str(http.method_name(sp.method)))
-            w.begin_object()
-            let tag_list: Vec<str> = [route_tag_name(sp.tag)]
-            w.field("tags", tag_list)
-            w.field_str("summary", sp.summary)
-            w.key("responses")
-            w.begin_object()
-            w.key("${sp.status}")
-            w.begin_object()
-            w.field_str("description", openapi_response_desc(sp))
-            w.end_object()
-            w.end_object()
-            w.end_object()
+            let resps: Map<str, OpenApiResp> = Map.new()
+            resps.insert("${sp.status}", OpenApiResp { description: openapi_response_desc(sp) })
+            pw.field(std.text.ascii_lower_str(http.method_name(sp.method)), OpenApiOp { tags: [route_tag_name(sp.tag)], summary: sp.summary.clone(), responses: move resps })
         }
-        w.end_object()
+        pw.end_object()
     }
-    w.end_object()
-    w.end_object()
-    w.finish()
+    pw.end_object()
+    std.json.encode(OpenApiDoc {
+        openapi: "3.1.0",
+        info: OpenApiInfo { title: "Lark HTTP API", version: "0.42.0", description: "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table." },
+        servers: [OpenApiServer { url: "http://127.0.0.1:8765", description: "Local household daemon" }],
+        tags: [
+            OpenApiTag { name: route_tag_name(.System), description: "Daemon health, OpenAPI schema, Prometheus metrics, auth state, and live model switching." },
+            OpenApiTag { name: route_tag_name(.Household), description: "Stations, hardware terminals, intercom, timers, and shared household notes." },
+            OpenApiTag { name: route_tag_name(.Remote), description: "Token-gated blood-web SSR console, SSE stream, virtual VoCat, and ICS calendar import." },
+            OpenApiTag { name: route_tag_name(.Media), description: "Watch catalog search, TV casting, playback transport control, and Up Next queue." },
+            OpenApiTag { name: route_tag_name(.Listening), description: "Unified podcast and audiobook search, playback, handoff, and listening history." },
+        ],
+        paths: pw.finish(),
+    })
 }

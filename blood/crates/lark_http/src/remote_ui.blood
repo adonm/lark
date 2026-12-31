@@ -2,28 +2,14 @@
 /// one resumable WASM island (`lark_wasm`), and the JSON init state embedded in the island.
 namespace lark_http
 
-/// Validates the remote cookie request and renders the full `/remote` document.
+/// Renders the full `/remote` blood-web SSR document with hydrated `lark_wasm` island.
 pub fn render_remote_page(
-    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
-    raw_token: str,
-    data_dir: str = "",
+    asset_cache: view Shared<Mutex<RemoteAssetCache>>, router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope, req: HttpRequest, raw_token: str, data_dir: str = "",
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "home")
-    let page_title = if active_tab == "listen" {
-        "Listen | Lark Household"
-    } else if active_tab == "watch" {
-        "Watch | Lark Household"
-    } else if active_tab == "plan" {
-        "Plan | Lark Household"
-    } else if active_tab == "system" {
-        "System | Lark Household"
-    } else {
-        "Home | Lark Household"
+    let label = match normalize_remote_tab(req.query_param("tab") ?? "home") {
+        "listen" => "Listen", "watch" => "Watch", "plan" => "Plan", "system" => "System", _ => "Home",
     }
-
     let wasm_url = remote_asset_url_cached(asset_cache, data_dir, "vocat.wasm")
     let css_url = remote_asset_url_cached(asset_cache, data_dir, "page.css")
     let canvas2d_url = remote_asset_url_cached(asset_cache, data_dir, "blood-canvas2d.js")
@@ -34,17 +20,10 @@ pub fn render_remote_page(
 
     let v = web.View.new<web.NoMsg>()
     v.island_of<web.NoMsg, lark_wasm.State, lark_wasm.Msg>(
-        web.IslandSpec {
-            name: "lark-remote",
-            src: wasm_url,
-            trigger: .Load,
-            state: init_state,
-        },
-        lark_wasm.init_state,
-        lark_wasm.draw,
+        web.IslandSpec { name: "lark-remote", src: wasm_url, trigger: .Load, state: init_state },
+        lark_wasm.init_state, lark_wasm.draw,
     )
-
-    let h = web.Head.new(page_title)
+    let h = web.Head.new("${label} | Lark Household")
     h.description = "Lark household voice & screen instrument remote control."
     h.color_scheme = "light dark"
     h.theme_color = "#0E0F12"
@@ -65,147 +44,75 @@ pub fn render_remote_page(
 
 priv fn next_day_ymd(today: str) -> str {
     match date.parse_ymd(today) {
-        .Some((y, m, d)) => {
-            let (ty, tm, td) = date.days_to_ymd(date.ymd_to_days(y, m, d) + 1i64)
-            date.format_ymd(ty, tm, td)
-        }
+        .Some((y, m, d)) => { let (ty, tm, td) = date.days_to_ymd(date.ymd_to_days(y, m, d) + 1i64); date.format_ymd(ty, tm, td) }
         .None => "",
     }
 }
 
-/// Serializes the household calendar (`today`, `tomorrow`, `upcoming`, and optionally raw `events`) for `/remote`.
-pub fn build_remote_calendar_json(
-    router: lark_core.Router,
-    include_events: bool = true,
-) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let (today, upcoming): (str, Vec<lark_db.CalendarOccurrence>) = match (try router.upcoming_calendar_occurrences(30i64)) {
-        .Ok(pair) => pair,
-        .Err(_) => (router.today_ymd(), Vec.new()),
-    }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("today", today.clone())
-    w.field_str("tomorrow", next_day_ymd(today))
-    w.field("upcoming", upcoming)
-    if include_events {
-        let events: Vec<lark_db.CalendarEvent> = match (try router.list_calendar_events()) {
-            .Ok(v) => v,
-            .Err(_) => [],
-        }
-        w.field("events", events)
-    }
-    w.end_object()
-    w.finish()
+@derive(std.Json)
+priv struct RemoteCalendarResp {
+    today: str, tomorrow: str, upcoming: Vec<lark_db.CalendarOccurrence>,
+    @std.Json(omit_empty) events: Option<Vec<lark_db.CalendarEvent>> = .None,
+}
+
+/// Serializes the household calendar (`today`, `tomorrow`, `upcoming`, and optionally raw `events`).
+pub fn build_remote_calendar_json(router: lark_core.Router, include_events: bool = true) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (today, upcoming) = (try router.upcoming_calendar_occurrences(30i64)).ok() ?? (router.today_ymd(), [])
+    let events: Option<Vec<lark_db.CalendarEvent>> = if include_events { .Some((try router.list_calendar_events()).ok() ?? []) } else { .None }
+    std.json.encode(RemoteCalendarResp { today: today.clone(), tomorrow: next_day_ymd(today), upcoming, events })
+}
+
+@derive(std.Json) priv struct RemoteInitAssets { hook: str, sse: str, worklet: str }
+@derive(std.Json) priv struct RemoteInitPair { qr: str, address: str }
+@derive(std.Json) priv struct RemoteInitUiState { id: str, b64: str }
+@derive(std.Json) priv struct VocatUiStatesResp { stations: Map<str, str> }
+
+@derive(std.Json)
+priv struct RemoteInitState {
+    token: str, active_tab: str, flash_tone: str, flash_msg: str, member_name: str,
+    assets: RemoteInitAssets,
+    @std.Json(raw) snapshot: str, @std.Json(raw) calendar: str, @std.Json(raw) history: str,
+    history_q: str, history_channel: str, history_sort: str,
+    pair: RemoteInitPair,
+    @std.Json(omit_empty) auth: Option<llm_auth.AuthHealthSummary> = .None,
+    metrics: lark_api.MetricsSummary,
+    ui_states: Vec<RemoteInitUiState>,
 }
 
 /// Builds the JSON state passed to the `lark_wasm` island via `data-bw-state`.
 pub fn build_remote_init_state(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
-    raw_token: str,
-    hook_url: str,
-    worklet_url: str,
+    router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
+    raw_token: str, hook_url: str, worklet_url: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "home")
-    let flash_tone = (req.query_param("flash") ?? "").trim()
-    let flash_msg = (req.query_param("msg") ?? "").trim()
-
     let init_ver = router.subscribe_version()
     let snap = build_remote_snapshot(router)
-    let snap_json = snap.to_json()
-
-    // System Activity Log query controls (`GET /remote?tab=system&q=...&channel=...&sort=...`).
     let q = (req.query_param("q") ?? "").trim()
-    let ch_raw = (req.query_param("channel") ?? "all").trim()
-    let channel_name = if ch_raw == "in_person" {
-        "in_person"
-    } else if ch_raw == "deltachat" {
-        "deltachat"
-    } else {
-        "all"
+    let (channel_name, channel) = match (req.query_param("channel") ?? "all").trim() {
+        "in_person" => ("in_person", lark_db.RemoteHistoryChannel.InPerson),
+        "deltachat" => ("deltachat", lark_db.RemoteHistoryChannel.DeltaChat),
+        _ => ("all", lark_db.RemoteHistoryChannel.All),
     }
-    let channel = if channel_name == "in_person" {
-        lark_db.RemoteHistoryChannel.InPerson
-    } else if channel_name == "deltachat" {
-        lark_db.RemoteHistoryChannel.DeltaChat
-    } else {
-        lark_db.RemoteHistoryChannel.All
-    }
-    let sort_name = if (req.query_param("sort") ?? "latest").trim() == "oldest" {
-        "oldest"
-    } else {
-        "latest"
-    }
-    let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
-    let history_json = page.to_json()
-
-    let calendar_json = build_remote_calendar_json(router, false)
-    let qr = match (try router.dc_pairing_qr()) {
-        .Ok(q) => q,
-        .Err(_) => "",
-    }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("token", raw_token)
-    w.field_str("active_tab", active_tab)
-    w.field_str("flash_tone", flash_tone)
-    w.field_str("flash_msg", flash_msg)
-    w.field_str("member_name", scope.contact_name)
-
-    w.key("assets")
-    w.begin_object()
-    w.field_str("hook", hook_url)
-    w.field_str("sse", "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&since=${init_ver}")
-    w.field_str("worklet", worklet_url)
-    w.end_object()
-
-    lark_core.write_raw_json_field(mut w, "snapshot", snap_json)
-    lark_core.write_raw_json_field(mut w, "calendar", calendar_json)
-    lark_core.write_raw_json_field(mut w, "history", history_json)
-    w.field_str("history_q", q)
-    w.field_str("history_channel", channel_name)
-    w.field_str("history_sort", sort_name)
-
-    w.key("pair")
-    w.begin_object()
-    w.field_str("qr", qr)
-    w.field_str("address", snap.household.dc_address)
-    w.end_object()
-
-    if router.auth_health() is .Some(ah) {
-        w.field("auth", ah)
-    }
-    w.field("metrics", router.metrics_summary())
-
-    w.key("ui_states")
-    w.begin_array()
-    for (sid, ui) in router.station_ui_states() {
-        let raw = lark_ui.encode_ui_state(ui)
-        let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
-        w.begin_object()
-        w.field_str("id", sid)
-        w.field_str("b64", b64)
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
+    let sort_name = if (req.query_param("sort") ?? "latest").trim() == "oldest" { "oldest" } else { "latest" }
+    let ui_states: Vec<RemoteInitUiState> = [RemoteInitUiState { id: sid.clone(), b64: encode_ui_b64(ui) } for (sid, ui) in router.station_ui_states()]
+    std.json.encode(RemoteInitState {
+        token: raw_token.clone(),
+        active_tab: normalize_remote_tab(req.query_param("tab") ?? "home"),
+        flash_tone: (req.query_param("flash") ?? "").trim(),
+        flash_msg: (req.query_param("msg") ?? "").trim(),
+        member_name: scope.contact_name.clone(),
+        assets: RemoteInitAssets { hook: hook_url.clone(), sse: "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&since=${init_ver}", worklet: worklet_url.clone() },
+        snapshot: snap.to_json(),
+        calendar: build_remote_calendar_json(router, false),
+        history: router.history(.None, channel, scope.contact, q, 30i64, .None).to_json(),
+        history_q: q, history_channel: channel_name, history_sort: sort_name,
+        pair: RemoteInitPair { qr: (try router.dc_pairing_qr()).ok() ?? "", address: snap.household.dc_address },
+        auth: router.auth_health(), metrics: router.metrics_summary(), ui_states,
+    })
 }
 
 /// Encodes live `MSG_UI_STATE` payloads for `"virtual"` and every room station as base64 JSON.
 pub fn build_vocat_ui_states_json(router: lark_core.Router) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let items = router.station_ui_states()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("stations")
-    w.begin_object()
-    for (sid, ui) in items {
-        let raw = lark_ui.encode_ui_state(ui)
-        let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
-        w.field_str(sid, b64)
-    }
-    w.end_object()
-    w.end_object()
-    w.finish()
+    let stations: Map<str, str> = Map.new()
+    for (sid, ui) in router.station_ui_states() { stations.insert(sid.clone(), encode_ui_b64(ui)) }
+    std.json.encode(VocatUiStatesResp { stations })
 }

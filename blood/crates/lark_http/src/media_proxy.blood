@@ -1,11 +1,4 @@
 /// Thin Lark adapter over `bloodstream/pkg/bs_proxy`'s generic Range/HLS/Remux caching engine.
-///
-/// Owns only Lark-specific concerns:
-/// - Dedicated LAN-only `http.BoundServer` listener (default `:8767`, separate from `:8765`);
-/// - Per-process 128-bit secret URL prefix registration + `Router.media_proxy_lookup`;
-/// - `Router.drain_media_proxy_evictions` synchronization into `bs_proxy.MediaProxyCache`;
-/// - Bridging `bs_proxy.ProxyFetcher` to `lark_media.MediaFetcher` (transparent TLS 1.2 fallback);
-/// - Recording `Router.record_media_remux_trace` OTel spans on live HLS remux sessions.
 namespace lark_http
 
 priv layer LarkProxyFetcher: bs_proxy.ProxyFetcher needs { lark_media.MediaFetcher } {
@@ -16,28 +9,15 @@ priv layer LarkProxyFetcher: bs_proxy.ProxyFetcher needs { lark_media.MediaFetch
 
 /// Synchronizes token evictions recorded by `router` (on `stop` or new playback) into `cache`.
 pub fn sync_proxy_evictions(cache: bs_proxy.MediaProxyCache, router: lark_core.Router) {
-    let seen = cache.evict_gen()
-    let (next_gen, evicted) = router.drain_media_proxy_evictions(seen)
+    let (next_gen, evicted) = router.drain_media_proxy_evictions(cache.evict_gen())
     cache.apply_evictions(next_gen, evicted)
 }
 
 /// Shareable control handle for `MediaProxyServer`.
-pub linear struct MediaProxyHandle {
-    priv inner: http.ServerHandle,
-}
-
-pub fn MediaProxyHandle.share(h: MediaProxyHandle) -> MediaProxyHandle {
-    MediaProxyHandle { inner: h.inner.share() }
-}
-
-pub fn MediaProxyHandle.bound_port(h: MediaProxyHandle) -> u16 {
-    h.inner.port()
-}
-
-pub fn MediaProxyHandle.shutdown(h: MediaProxyHandle) {
-    h.inner.shutdown()
-}
-
+pub linear struct MediaProxyHandle { priv inner: http.ServerHandle }
+pub fn MediaProxyHandle.share(h: MediaProxyHandle) -> MediaProxyHandle { MediaProxyHandle { inner: h.inner.share() } }
+pub fn MediaProxyHandle.bound_port(h: MediaProxyHandle) -> u16 { h.inner.port() }
+pub fn MediaProxyHandle.shutdown(h: MediaProxyHandle) { h.inner.shutdown() }
 pub fn MediaProxyHandle.release(move h: MediaProxyHandle) {
     let MediaProxyHandle { inner } = move h
     inner.release()
@@ -51,91 +31,42 @@ pub linear struct MediaProxyServer {
 }
 
 priv fn generate_proxy_secret() -> str needs { std.sys.Random } {
-    match (try std.sys.Random.bytes(16u64)) {
-        .Ok(raw) => std.enc.hex_str(raw.view_of()),
-        .Err(_) => "larkproxy0000000000000000",
-    }
+    match (try std.sys.Random.bytes(16u64)) { .Ok(raw) => std.enc.hex_str(raw.view_of()), .Err(_) => "larkproxy0000000000000000" }
 }
 
 priv fn bind_proxy_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
-    let primary_addr = parse_bind_addr(host, port)?
-    let listen_opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
-    let listener = match (try std.sys.Net.listen(primary_addr, listen_opts)) {
-        .Ok(fd) => fd,
-        .Err(err) => {
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
+    let listener = std.sys.Net.listen(parse_bind_addr(host, port)?, opts) catch {
+        err => {
             if port == 0u16 { fail err }
-            let fallback_addr = parse_bind_addr(host, 0u16)?
-            std.sys.Net.listen(fallback_addr, listen_opts)?
+            std.sys.Net.listen(parse_bind_addr(host, 0u16)?, opts)?
         }
     }
-    let bound_port = match (try std.sys.Net.local_port(listener)) {
-        .Ok(p) => p,
-        .Err(e) => {
-            std.sys.Net.close_quiet(move listener)
-            fail e
-        }
-    }
+    errdefer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
     (move listener, bound_port)
 }
 
 /// Binds the dedicated LAN media proxy listener and registers its port + secret on `router`.
-/// When `secret_override` is provided (restored from a graceful restart snapshot), it is reused
-/// so active TV streams continue serving without interruption.
 pub fn MediaProxyServer.start(
-    host: str,
-    port: u16,
-    move router: lark_core.Router,
-    secret_override: Option<str> = .None,
+    host: str, port: u16, move router: lark_core.Router, secret_override: Option<str> = .None,
 ) -> MediaProxyServer needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    let (listener, bound_port) = match (try bind_proxy_listener(host, port)) {
-        .Ok(pair) => (move pair.0, pair.1),
-        .Err(e) => {
-            lark_core.Router.release(move router)
-            fail e
-        }
-    }
-    let secret = match secret_override {
-        .Some(s) if !s.trim().is_empty() => s.trim(),
-        _ => generate_proxy_secret(),
-    }
+    errdefer lark_core.Router.release(move router)
+    let (listener, bound_port) = bind_proxy_listener(host, port)?
+    let secret = match secret_override { .Some(s) if !s.trim().is_empty() => s.trim(), _ => generate_proxy_secret() }
     router.configure_media_proxy(bound_port, secret)
-
     let srv_cfg = http.ServerConfig {
         port: bound_port,
-        config: http.Config {
-            max_body: 4_096u64,
-            idle_ms: bs_proxy.MEDIA_PROXY_IDLE_MS,
-            write_ms: bs_proxy.MEDIA_PROXY_WRITE_MS,
-            linger_ms: 250u64,
-        },
-        max_conns: 32u64,
-        tick_ms: .Some(bs_proxy.MEDIA_PROXY_TICK_MS),
-        drain_ms: bs_proxy.MEDIA_PROXY_DRAIN_MS,
+        config: http.Config { max_body: 4_096u64, idle_ms: bs_proxy.MEDIA_PROXY_IDLE_MS, write_ms: bs_proxy.MEDIA_PROXY_WRITE_MS, linger_ms: 250u64 },
+        max_conns: 32u64, tick_ms: .Some(bs_proxy.MEDIA_PROXY_TICK_MS), drain_ms: bs_proxy.MEDIA_PROXY_DRAIN_MS,
     }
-    let (bound, handle) = http.BoundServer.from_listener(
-        move listener,
-        http.BoundAddr.Tcp { addr: 0u32, port: bound_port },
-        move srv_cfg,
-    )
-    MediaProxyServer {
-        bound: move bound,
-        handle: move handle,
-        router: move router,
-    }
+    let (bound, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: 0u32, port: bound_port }, move srv_cfg)
+    MediaProxyServer { bound: move bound, handle: move handle, router: move router }
 }
 
-pub fn MediaProxyServer.bound_port(srv: MediaProxyServer) -> u16 {
-    srv.handle.port()
-}
-
-pub fn MediaProxyServer.handle(srv: MediaProxyServer) -> MediaProxyHandle {
-    MediaProxyHandle { inner: srv.handle.share() }
-}
-
-pub fn MediaProxyServer.into_slot(move srv: MediaProxyServer) -> Shared<Mutex<Option<MediaProxyServer>>> {
-    Shared.new_mutex(.Some(move srv))
-}
-
+pub fn MediaProxyServer.bound_port(srv: MediaProxyServer) -> u16 { srv.handle.port() }
+pub fn MediaProxyServer.handle(srv: MediaProxyServer) -> MediaProxyHandle { MediaProxyHandle { inner: srv.handle.share() } }
+pub fn MediaProxyServer.into_slot(move srv: MediaProxyServer) -> Shared<Mutex<Option<MediaProxyServer>>> { Shared.new_mutex(.Some(move srv)) }
 pub fn MediaProxyServer.close(move srv: MediaProxyServer) needs { std.sys.Net, std.sys.Fs } {
     let MediaProxyServer { bound, handle, router } = move srv
     handle.shutdown()
@@ -143,29 +74,17 @@ pub fn MediaProxyServer.close(move srv: MediaProxyServer) needs { std.sys.Net, s
     handle.release()
     lark_core.Router.release(move router)
 }
-
 pub fn release_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>>>) needs { std.sys.Net, std.sys.Fs } {
-    Shared.release_mutex_with(move slot) { move opt =>
-        if move opt is .Some(srv) {
-            MediaProxyServer.close(move srv)
-        }
-    }
+    Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(srv) { MediaProxyServer.close(move srv) } }
 }
-
 pub fn serve_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>>>)
     needs { lark_media.MediaFetcher, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     defer release_media_proxy_slot(move slot)
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
-    if move taken is .Some(srv) {
-        srv.serve()
-    }
+    if move taken is .Some(srv) { srv.serve() }
 }
 
-priv linear struct MediaProxyShared {
-    router: lark_core.Router,
-    cache: bs_proxy.MediaProxyCache,
-    prefetch: bs_proxy.PrefetchQueue,
-}
+priv linear struct MediaProxyShared { router: lark_core.Router, cache: bs_proxy.MediaProxyCache, prefetch: bs_proxy.PrefetchQueue }
 
 priv fn release_media_proxy_shared(move shared_box: Shared<Mutex<MediaProxyShared>>) needs { std.sys.Net, std.sys.Fs } {
     Shared.release_mutex_with(move shared_box) { move s =>
@@ -176,15 +95,13 @@ priv fn release_media_proxy_shared(move shared_box: Shared<Mutex<MediaProxyShare
     }
 }
 
-priv fn run_server_prefetch_worker(
-    move shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+priv fn run_server_prefetch_worker(move shared_box: Shared<Mutex<MediaProxyShared>>) needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Net, std.sys.Fs } {
     defer release_media_proxy_shared(move shared_box)
-    let (cache, queue) = Shared.with_mutex(shared_box) { mut s =>
-        (s.cache.share(), s.prefetch.share())
+    let (cache, queue) = Shared.with_mutex(shared_box) { mut s => (s.cache.share(), s.prefetch.share()) }
+    defer {
+        bs_proxy.MediaProxyCache.release(move cache)
+        bs_proxy.PrefetchQueue.release(move queue)
     }
-    defer bs_proxy.MediaProxyCache.release(move cache)
-    defer bs_proxy.PrefetchQueue.release(move queue)
     loop {
         let .Some(job) = queue.recv() else { break }
         let r = Shared.with_mutex(shared_box) { mut s => s.router.share() }
@@ -194,68 +111,36 @@ priv fn run_server_prefetch_worker(
     }
 }
 
-// ---- Request Entry Points ----
-
 /// Request handler backed by a shared `bs_proxy.MediaProxyCache` and optional `bs_proxy.PrefetchQueue`.
 pub fn handle_media_proxy_cached(
-    router: lark_core.Router,
-    cache: bs_proxy.MediaProxyCache,
-    prefetch: Option<bs_proxy.PrefetchQueue>,
-    req: http.Request,
-    now_ns: u64,
+    router: lark_core.Router, cache: bs_proxy.MediaProxyCache, prefetch: Option<bs_proxy.PrefetchQueue>,
+    req: http.Request, now_ns: u64,
 ) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
     sync_proxy_evictions(cache, router)
     let method = req.method()
-    if method == .Options {
-        return bs_proxy.cors_preflight_response()
-    }
-    if method != .Get && method != .Head {
-        return http.Response.wrong_method("GET, HEAD, OPTIONS")
-    }
-    let path_str = std.text.from_utf8_slice(req.path()) catch {
-        std.Malformed => return http.Response.status(400u16)
-    }
-    let .Some((secret, route)) = bs_proxy.parse_secret_proxy_path(path_str) else {
-        return http.Response.text(404u16, "not found")
-    }
-    let token = match route {
-        .Media { token, .. } => token,
-        .Subtitle { token, .. } => token,
-        .HlsSub { token, .. } => token,
-        .Remux { token, .. } => token,
-    }
-    let .Some(entry) = router.media_proxy_lookup(secret, token) else {
-        return http.Response.text(404u16, "unknown proxy token")
-    }
+    if method == .Options { return bs_proxy.cors_preflight_response() }
+    if method != .Get && method != .Head { return http.Response.wrong_method("GET, HEAD, OPTIONS") }
+    let path_str = std.text.from_utf8_slice(req.path()) catch { std.Malformed => return http.Response.status(400u16) }
+    let .Some((secret, route)) = bs_proxy.parse_secret_proxy_path(path_str) else { return http.Response.text(404u16, "not found") }
+    let token = match route { .Media { token, .. } | .Subtitle { token, .. } | .HlsSub { token, .. } | .Remux { token, .. } => token }
+    let .Some(entry) = router.media_proxy_lookup(secret, token) else { return http.Response.text(404u16, "unknown proxy token") }
     let is_remux = route is .Remux { .. }
-    let is_remux_session_entry = match route {
-        .Remux { resource, .. } => resource == "master.m3u8" || resource == "media.m3u8",
-        _ => false,
-    }
+    let is_remux_entry = match route { .Remux { resource, .. } => resource == "master.m3u8" || resource == "media.m3u8", _ => false }
     let resp = provide { LarkProxyFetcher } {
         bs_proxy.handle_media_proxy_entry(cache, prefetch, secret, route, entry, method, req.header("Range"), now_ns)
     }
-    if is_remux && (is_remux_session_entry || resp.status >= 400u16) {
-        let segs = cache.remux_segment_count(token)
+    if is_remux && (is_remux_entry || resp.status >= 400u16) {
         let container = if !entry.content_type.is_empty() { entry.content_type } else { "hls-fmp4" }
         router.record_media_remux_trace(
-            token,
-            container,
-            lark_core.MediaRemuxTrace {
-                start_unix_ns: now_ns,
-                segments: segs,
-                duration_ms: 0.0,
-                ok: resp.status < 400u16,
-            },
+            token, container,
+            lark_core.MediaRemuxTrace { start_unix_ns: now_ns, segments: cache.remux_segment_count(token), duration_ms: 0.0, ok: resp.status < 400u16 },
         )
     }
     resp
 }
 
 pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
-    if req.method() == .Options {
-        return bs_proxy.cors_preflight_response()
-    }
+    if req.method() == .Options { return bs_proxy.cors_preflight_response() }
     let cache = bs_proxy.MediaProxyCache.new()
     defer bs_proxy.MediaProxyCache.release(move cache)
     let no_prefetch: Option<bs_proxy.PrefetchQueue> = .None
@@ -263,39 +148,33 @@ pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Reque
     handle_media_proxy_cached(router, cache, no_prefetch, req, 0u64)
 }
 
-// ---- Dedicated HTTP Server + Worker Pool + Background Prefetchers ----
-
 priv fn dispatch_shared_proxy_request(
-    shared_box: Shared<Mutex<MediaProxyShared>>,
-    req: http.Request,
+    shared_box: Shared<Mutex<MediaProxyShared>>, req: http.Request,
 ) -> http.Outcome needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let (r, c, pq_opt) = Shared.with_mutex(shared_box) { mut s =>
         (s.router.share(), s.cache.share(), Option<bs_proxy.PrefetchQueue>.Some(s.prefetch.share()))
     }
-    defer lark_core.Router.release(move r)
-    defer bs_proxy.MediaProxyCache.release(move c)
-    defer bs_proxy.release_prefetch_opt(move pq_opt)
+    defer {
+        lark_core.Router.release(move r)
+        bs_proxy.MediaProxyCache.release(move c)
+        bs_proxy.release_prefetch_opt(move pq_opt)
+    }
     http.Outcome.Reply(handle_media_proxy_cached(r, c, pq_opt, req, std.sys.Clock.now()))
 }
 
-priv layer MediaProxyWorker(
-    shared_box: Shared<Mutex<MediaProxyShared>>,
-): http.WorkerHandler needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_shared_proxy_request(shared_box, req)
-    }
+priv layer MediaProxyWorker(shared_box: Shared<Mutex<MediaProxyShared>>): http.WorkerHandler
+    needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { dispatch_shared_proxy_request(shared_box, req) }
 }
 
-priv layer MediaProxyExchange(
-    shared_box: Shared<Mutex<MediaProxyShared>>,
-): http.Exchange needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+priv layer MediaProxyExchange(shared_box: Shared<Mutex<MediaProxyShared>>): http.Exchange
+    needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plan = http.BodyPlan.Worker { max_bytes: .Some(0u64) }
         b.add_with_plan(http.Method.Get, "/s/*rest", 1u32, plan)?
         b.add_with_plan(http.Method.Head, "/s/*rest", 2u32, plan)?
         b.add(http.Method.Options, "/s/*rest", 3u32)?
     }
-
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.method() == .Options {
             let r = Shared.with_mutex(shared_box) { mut s => s.router.share() }
@@ -307,38 +186,24 @@ priv layer MediaProxyExchange(
 }
 
 priv layer MediaProxyTicker(ctrl: http.ServerHandle): http.Ticker {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        if ctrl.is_stopping() { http.TickAction.Stop } else { http.TickAction.Continue }
-    }
+    fn on_tick(_now_ms: u64) -> http.TickAction { if ctrl.is_stopping() { http.TickAction.Stop } else { http.TickAction.Continue } }
 }
 
-priv fn run_media_proxy_pool(
-    move pool: http.WorkerPool,
-    move shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
-    defer http.WorkerPool.release(move pool)
-    defer release_media_proxy_shared(move shared_box)
-    provide { MediaProxyWorker(shared_box), http.SseHub.None } {
-        pool.run()
+priv fn run_media_proxy_pool(move pool: http.WorkerPool, move shared_box: Shared<Mutex<MediaProxyShared>>)
+    needs { lark_media.MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    defer {
+        http.WorkerPool.release(move pool)
+        release_media_proxy_shared(move shared_box)
     }
+    provide { MediaProxyWorker(shared_box), http.SseHub.None } { pool.run() }
 }
 
-priv fn run_bound_proxy_loop(
-    move bound: http.BoundServer,
-    handle: http.ServerHandle,
-    shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { lark_media.MediaFetcher, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    provide {
-        MediaProxyExchange(shared_box),
-        MediaProxyTicker(handle),
-        http.PipeLane.None,
-    } {
-        run_bound_server_or_shutdown(move bound, handle)
-    }
+priv fn run_bound_proxy_loop(move bound: http.BoundServer, handle: http.ServerHandle, shared_box: Shared<Mutex<MediaProxyShared>>)
+    needs { lark_media.MediaFetcher, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    provide { MediaProxyExchange(shared_box), MediaProxyTicker(handle), http.PipeLane.None } { run_bound_server_or_shutdown(move bound, handle) }
 }
 
-/// Runs the dedicated LAN media proxy reactor, concurrent offload worker pool, and background
-/// read-ahead prefetch workers until `shutdown()`.
+/// Runs the dedicated LAN media proxy reactor, worker pool, and background prefetchers until `shutdown()`.
 pub fn MediaProxyServer.serve(move srv: MediaProxyServer)
     needs { lark_media.MediaFetcher, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let MediaProxyServer { bound, handle, router } = move srv
@@ -346,43 +211,27 @@ pub fn MediaProxyServer.serve(move srv: MediaProxyServer)
         handle.release()
         lark_core.Router.release(move router)
     }
-    let cache = bs_proxy.MediaProxyCache.new()
-    let prefetch = bs_proxy.PrefetchQueue.new(bs_proxy.MEDIA_PROXY_PREFETCH_QUEUE_CAP)
     let shared_box: Shared<Mutex<MediaProxyShared>> = Shared.new_mutex(MediaProxyShared {
-        router: router.share(),
-        cache: move cache,
-        prefetch: move prefetch,
+        router: router.share(), cache: bs_proxy.MediaProxyCache.new(),
+        prefetch: bs_proxy.PrefetchQueue.new(bs_proxy.MEDIA_PROXY_PREFETCH_QUEUE_CAP),
     })
     defer release_media_proxy_shared(move shared_box)
 
     let carriers = std.tasks.Tasks.carrier_limit()
-    let pool_workers = std.num.min(bs_proxy.MEDIA_PROXY_MAX_WORKERS, http.WorkerPool.max_workers())
-    let prefetch_workers = if carriers <= 2u64 {
-        1u64
-    } else {
-        std.num.min(bs_proxy.MEDIA_PROXY_PREFETCH_WORKERS, carriers - 1u64)
-    }
+    let prefetch_workers = if carriers <= 2u64 { 1u64 } else { std.num.min(bs_proxy.MEDIA_PROXY_PREFETCH_WORKERS, carriers - 1u64) }
     let pool_cfg = http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: bs_proxy.MEDIA_PROXY_MAX_IN_FLIGHT },
-        workers: pool_workers,
+        workers: std.num.min(bs_proxy.MEDIA_PROXY_MAX_WORKERS, http.WorkerPool.max_workers()),
         max_response_bytes: bs_proxy.MEDIA_PROXY_MAX_RESPONSE_BYTES,
     }
     match (try http.WorkerPool.new(pool_cfg)) {
         .Ok(pool) => {
             defer http.WorkerPool.release(move pool)
             scope {
-                let t_pool = fork {
-                    run_media_proxy_pool(pool.share(), shared_box.share())
-                }
+                let t_pool = fork { run_media_proxy_pool(pool.share(), shared_box.share()) }
                 let t_prefetch: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-                for _w in 0u64..prefetch_workers {
-                    t_prefetch.push_linear(fork {
-                        run_server_prefetch_worker(shared_box.share())
-                    })
-                }
-                provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
-                    run_bound_proxy_loop(move bound, handle, shared_box)
-                }
+                for _w in 0u64..prefetch_workers { t_prefetch.push_linear(fork { run_server_prefetch_worker(shared_box.share()) }) }
+                provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } { run_bound_proxy_loop(move bound, handle, shared_box) }
                 Shared.with_mutex(shared_box) { mut s => s.prefetch.close() }
                 pool.close()
                 std.tasks.Task.join_ok(move t_pool)
@@ -391,12 +240,8 @@ pub fn MediaProxyServer.serve(move srv: MediaProxyServer)
         }
         .Err(_) => {
             scope {
-                let t_prefetch = fork {
-                    run_server_prefetch_worker(shared_box.share())
-                }
-                provide { http.SseHub.None, http.WorkerLane.None } {
-                    run_bound_proxy_loop(move bound, handle, shared_box)
-                }
+                let t_prefetch = fork { run_server_prefetch_worker(shared_box.share()) }
+                provide { http.SseHub.None, http.WorkerLane.None } { run_bound_proxy_loop(move bound, handle, shared_box) }
                 Shared.with_mutex(shared_box) { mut s => s.prefetch.close() }
                 std.tasks.Task.join_ok(move t_prefetch)
             }

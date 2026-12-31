@@ -1,17 +1,13 @@
 /// Lark-specific media proxy adapter tests: secret prefix validation, Router eviction sync,
 /// and CORS preflight delegation into `bloodstream/pkg/bs_proxy`.
-/// Generic Range/cache/HLS/remux/PBT/BFS engine tests live in `bloodstream/pkg/bs_proxy`.
 namespace lark_http
 
 priv fn make_raw_http_req(raw: str) -> Option<http.Request> {
     let rx = std.bytes.Bytes.new()
     rx.push_str(raw)
     let scan: u64 = 0u64
-    let wire = match http.next_request(rx.view_of(), mut scan, rx.len()) {
-        .Whole { req } => req,
-        _ => return .None,
-    }
-    .Some(http.Request.from_wire(wire, move rx))
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { return .None }
+    .Some(http.Request.from_wire(req, move rx))
 }
 
 test "media_proxy: Router secret validation, CORS preflight, and eviction sync hook" {
@@ -19,7 +15,6 @@ test "media_proxy: Router secret validation, CORS preflight, and eviction sync h
         let db = lark_db.LarkDb.open("/mem/media_proxy_adapter.db")?
         let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
         defer lark_core.Router.release(move router)
-
         let secret = "abcdef0123456789abcdef0123456789"
         router.configure_media_proxy(8767u16, secret)
 
@@ -28,27 +23,17 @@ test "media_proxy: Router secret validation, CORS preflight, and eviction sync h
         let no_pf: Option<bs_proxy.PrefetchQueue> = .None
         defer bs_proxy.release_prefetch_opt(move no_pf)
 
-        let .Some(req_opt) = make_raw_http_req("OPTIONS /s/${secret}/bloodstream/media/m1/movie.mp4 HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
-            assert false
-            return
-        }
-        assert handle_media_proxy_cached(router, cache, no_pf, req_opt, 100u64).status == 204u16
+        let .Some(r1) = make_raw_http_req("OPTIONS /s/${secret}/bloodstream/media/m1/movie.mp4 HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else { assert false; return }
+        assert handle_media_proxy_cached(router, cache, no_pf, r1, 100u64).status == 204u16
 
-        let .Some(req_bad_secret) = make_raw_http_req("GET /s/wrong/bloodstream/media/m1/movie.mp4 HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
-            assert false
-            return
-        }
-        assert handle_media_proxy_cached(router, cache, no_pf, req_bad_secret, 100u64).status == 404u16
+        let .Some(r2) = make_raw_http_req("GET /s/wrong/bloodstream/media/m1/movie.mp4 HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else { assert false; return }
+        assert handle_media_proxy_cached(router, cache, no_pf, r2, 100u64).status == 404u16
 
-        let .Some(req_bad_hls) = make_raw_http_req("GET /s/${secret}/bloodstream/hls/missing/h1/seg.ts HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
-            assert false
-            return
-        }
-        assert handle_media_proxy_cached(router, cache, no_pf, req_bad_hls, 100u64).status == 404u16
+        let .Some(r3) = make_raw_http_req("GET /s/${secret}/bloodstream/hls/missing/h1/seg.ts HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else { assert false; return }
+        assert handle_media_proxy_cached(router, cache, no_pf, r3, 100u64).status == 404u16
 
         let (gen0, ev0) = router.drain_media_proxy_evictions(0u64)
-        assert gen0 == 0u64
-        assert ev0.is_empty()
+        assert gen0 == 0u64 && ev0.is_empty()
         sync_proxy_evictions(cache, router)
         assert cache.evict_gen() == 0u64
     }

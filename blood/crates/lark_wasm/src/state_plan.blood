@@ -2,17 +2,23 @@
 namespace lark_wasm
 
 priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.cal_req != 0u32 { return }
-    let _ = start_fetch(mut s, mut cmds, .CalRefresh, "GET", "/remote/api/calendar", "")
+    if s.cal_req == 0u32 { get_json(mut s, mut cmds, .CalRefresh, "/remote/api/calendar") }
 }
 
-priv fn on_plan(
-    mut s: State,
-    msg: Msg,
-    ev: web.Event,
-    mut cmds: web.Cmds<Msg>,
-    mut handled: bool,
-) -> bool {
+priv fn note_scope(m: MemoryView) -> str { if m.scope.is_empty() { "shared" } else { m.scope.clone() } }
+
+priv fn encode_note_set(key: str, val_trim: str) -> str {
+    if (val_trim.starts_with("[") || val_trim.starts_with("{")) && (try std.json.Value.parse(val_trim)) is .Ok(parsed) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("op", "set"); w.field_str("scope", "shared"); w.field_str("key", key); w.field("value", parsed)
+        w.end_object()
+        return w.finish()
+    }
+    std.json.encode(NoteActionPayload { op: "set", scope: "shared", key: key.clone(), value: val_trim.clone() })
+}
+
+priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
     handled = true
     match msg {
         .PlanSubTab(idx) => {
@@ -22,53 +28,24 @@ priv fn on_plan(
             if next == "calendar" { refresh_calendar(mut s, mut cmds) }
             true
         }
-        .CalTitleInput => {
-            s.cal_title = ev.value.clone()
-            false
-        }
-        .CalDateInput => {
-            s.cal_date = ev.value.clone()
-            false
-        }
-        .CalTimeInput => {
-            s.cal_time = ev.value.clone()
-            false
-        }
-        .CalRecurInput => {
-            s.cal_recur = ev.value.clone()
-            false
-        }
-        .CalWhoInput => {
-            s.cal_who = ev.value.clone()
-            false
-        }
-        .CalLocInput => {
-            s.cal_loc = ev.value.clone()
-            false
-        }
+        .CalTitleInput => { s.cal_title = ev.value.clone(); false }
+        .CalDateInput => { s.cal_date = ev.value.clone(); false }
+        .CalTimeInput => { s.cal_time = ev.value.clone(); false }
+        .CalRecurInput => { s.cal_recur = ev.value.clone(); false }
+        .CalWhoInput => { s.cal_who = ev.value.clone(); false }
+        .CalLocInput => { s.cal_loc = ev.value.clone(); false }
         .CalAddSubmit => {
             cmds.prevent_default()
             let title = s.cal_title.trim()
             let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
-            if title.is_empty() || date.is_empty() {
-                s.flash_tone = "error"
-                s.flash_msg = "Event title and date are required."
-                return true
-            }
+            if title.is_empty() || date.is_empty() { return set_flash(mut s, "error", "Event title and date are required.") }
             s.ui_busy = true
-            let payload = std.json.encode(CalAddPayload {
-                title,
-                start_date: date,
-                start_time: s.cal_time.trim(),
-                r#recur: s.cal_recur.trim(),
-                who: s.cal_who.trim(),
-                location: s.cal_loc.trim(),
-            })
-            s.cal_title = ""
-            s.cal_time = ""
-            s.cal_who = ""
-            s.cal_loc = ""
-            let _ = start_fetch(mut s, mut cmds, .CalMutate, "POST", "/remote/api/calendar", payload)
+            let payload = CalAddPayload {
+                title, start_date: date, start_time: s.cal_time.trim(),
+                r#recur: s.cal_recur.trim(), who: s.cal_who.trim(), location: s.cal_loc.trim(),
+            }
+            s.cal_title = ""; s.cal_time = ""; s.cal_who = ""; s.cal_loc = ""
+            post_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar", payload)
             true
         }
         .CalDeleteClick(idx) => {
@@ -76,55 +53,25 @@ priv fn on_plan(
             let i = idx.to_u64()
             if i >= s.calendar.upcoming.len() { return false }
             let ev_item = s.calendar.upcoming[i]
-            let is_rec = !ev_item.r#recur.is_empty()
-            if is_rec && s.confirm_del_cal_id != ev_item.event_id {
+            if !ev_item.r#recur.is_empty() && s.confirm_del_cal_id != ev_item.event_id {
                 s.confirm_del_cal_id = ev_item.event_id.clone()
                 s.calendar_rev += 1u64
                 return true
             }
             s.confirm_del_cal_id = ""
             s.ui_busy = true
-            let url = "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}"
-            let _ = start_fetch(mut s, mut cmds, .CalMutate, "DELETE", url, "{}")
+            del_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}")
             true
         }
-        .NoteKeyInput => {
-            s.note_key = ev.value.clone()
-            false
-        }
-        .NoteValInput => {
-            s.note_val = ev.value.clone()
-            false
-        }
+        .NoteKeyInput => { s.note_key = ev.value.clone(); false }
+        .NoteValInput => { s.note_val = ev.value.clone(); false }
         .NoteSaveSubmit => {
             cmds.prevent_default()
             let key = s.note_key.trim()
-            if key.is_empty() {
-                s.flash_tone = "error"
-                s.flash_msg = "Enter a name for the note or list."
-                return true
-            }
+            if key.is_empty() { return set_flash(mut s, "error", "Enter a name for the note or list.") }
             s.ui_busy = true
-            let val_trim = s.note_val.trim()
-            let payload = if val_trim.starts_with("[") || val_trim.starts_with("{") {
-                match (try std.json.Value.parse(val_trim)) {
-                    .Ok(parsed_val) => {
-                        let w = std.json.Writer.new()
-                        w.begin_object()
-                        w.field_str("op", "set")
-                        w.field_str("scope", "shared")
-                        w.field_str("key", key)
-                        w.field("value", parsed_val)
-                        w.end_object()
-                        w.finish()
-                    }
-                    .Err(_) => std.json.encode(NoteActionPayload { op: "set", scope: "shared", key, value: val_trim }),
-                }
-            } else {
-                std.json.encode(NoteActionPayload { op: "set", scope: "shared", key, value: val_trim })
-            }
-            s.note_key = ""
-            s.note_val = ""
+            let payload = encode_note_set(key, s.note_val.trim())
+            s.note_key = ""; s.note_val = ""
             let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
             true
         }
@@ -141,18 +88,13 @@ priv fn on_plan(
             let i = idx.to_u64()
             if i >= s.snapshot.memories.len() { return false }
             let m = s.snapshot.memories[i]
-            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
             s.ui_busy = true
-            let url = "/remote/api/memories/${web.percent_encode(sc)}/${web.percent_encode(m.key)}"
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "DELETE", url, "{}")
+            del_json(mut s, mut cmds, .UiAction, "/remote/api/memories/${web.percent_encode(note_scope(m))}/${web.percent_encode(m.key)}")
             true
         }
         .NoteAppendInput(idx) => {
             let i = idx.to_u64()
-            if i < s.snapshot.memories.len() {
-                let k = s.snapshot.memories[i].key.clone()
-                set_draft_str(mut s.note_append_drafts, k, ev.value)
-            }
+            if i < s.snapshot.memories.len() { set_draft_str(mut s.note_append_drafts, s.snapshot.memories[i].key.clone(), ev.value) }
             false
         }
         .NoteAppendSubmit(idx) => {
@@ -162,89 +104,58 @@ priv fn on_plan(
             let m = s.snapshot.memories[i].clone()
             let item = draft_str(s.note_append_drafts.view_of(), m.key, "").trim()
             if item.is_empty() { return false }
-            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
             set_draft_str(mut s.note_append_drafts, m.key.clone(), "")
             s.ui_busy = true
-            let payload = std.json.encode(NoteActionPayload { op: "append", scope: sc, key: m.key, value: item })
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", NoteActionPayload { op: "append", scope: note_scope(m), key: m.key, value: item })
             true
         }
         .NoteRemoveItem(m_idx, item_idx) => {
             cmds.prevent_default()
             let mi = m_idx.to_u64()
-            let ii = item_idx.to_u64()
             if mi >= s.snapshot.memories.len() { return false }
             let m = s.snapshot.memories[mi].clone()
             if !m.value.is_array() { return false }
-            let .Some(elem) = m.value.at_view(ii) else { return false }
-            let item_txt = elem.as_str() ?? elem.encode()
-            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
+            let .Some(elem) = m.value.at_view(item_idx.to_u64()) else { return false }
             s.ui_busy = true
-            let payload = std.json.encode(NoteActionPayload { op: "remove", scope: sc, key: m.key, value: item_txt })
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", NoteActionPayload {
+                op: "remove", scope: note_scope(m), key: m.key, value: elem.as_str() ?? elem.encode(),
+            })
             true
         }
-        _ => {
-            handled = false
-            false
-        }
+        _ => { handled = false; false }
     }
 }
 
 priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
-    let parsed: Option<CalendarView> = decode_reply<CalendarView>(reply)
-    let .Some(cal) = parsed else { return false }
-    if cal.tomorrow.is_empty() && !s.calendar.tomorrow.is_empty() {
-        // `/remote/api/calendar` includes tomorrow; keep the previous value defensively.
-        let keep = s.calendar.tomorrow.clone()
-        s.calendar = move cal
-        s.calendar.tomorrow = keep
-    } else {
-        s.calendar = move cal
-    }
+    let .Some(cal) = decode_reply<CalendarView>(reply) else { return false }
+    let keep = s.calendar.tomorrow.clone()
+    let keep_tom = cal.tomorrow.is_empty() && !keep.is_empty()
+    s.calendar = move cal
+    if keep_tom { s.calendar.tomorrow = keep }
     s.calendar_rev += 1u64
     true
 }
 
-
 priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.ui_busy = false
-    let parsed: Option<ActionStateReplyView> = decode_reply<ActionStateReplyView>(reply)
-    let .Some(res) = parsed else {
-        s.flash_tone = "error"
-        s.flash_msg = "Calendar request failed (HTTP ${reply.status})."
-        return true
+    let .Some(res) = decode_reply<ActionStateReplyView>(reply) else {
+        return set_flash(mut s, "error", "Calendar request failed (HTTP ${reply.status}).")
     }
     if reply.status != 200u32 || !res.ok {
-        s.flash_tone = "error"
-        s.flash_msg = if !res.error.is_empty() { res.error } else { "Calendar update failed." }
-        return true
+        return set_flash(mut s, "error", if !res.error.is_empty() { res.error } else { "Calendar update failed." })
     }
-    s.flash_tone = "ok"
-    s.flash_msg = if !res.message.is_empty() { res.message } else { "Calendar updated." }
     refresh_calendar(mut s, mut cmds)
-    true
+    set_flash(mut s, "ok", if !res.message.is_empty() { res.message } else { "Calendar updated." })
 }
 
-
-priv fn notify_plan_fetch_ok(
-    mut s: State,
-    id: u32,
-    reply: web.FetchReply,
-    mut cmds: web.Cmds<Msg>,
-) -> Option<bool> {
+priv fn notify_plan_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     if take_req(mut s.cal_req, id) { return .Some(handle_cal_reply(mut s, reply)) }
     if take_req(mut s.cal_mut_req, id) { return .Some(handle_cal_mutate_reply(mut s, reply, mut cmds)) }
     .None
 }
 
 priv fn notify_plan_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
-    if take_req(mut s.cal_mut_req, id) {
-        s.ui_busy = false
-        s.flash_tone = "error"
-        s.flash_msg = "Network error: ${why}"
-        return .Some(true)
-    }
+    if take_req(mut s.cal_mut_req, id) { s.ui_busy = false; return .Some(set_flash(mut s, "error", "Network error: ${why}")) }
     .None
 }

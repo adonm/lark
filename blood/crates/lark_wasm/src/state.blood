@@ -3,324 +3,180 @@ namespace lark_wasm
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
-    Tab(u8)
-    PointerDown
-    PointerUp
-    PointerCancel
-    TargetPick
-    Talk
-    Stop
-    VolumeInput(u32)
-    MediaWatchQuery
-    MediaWatchTarget
-    MediaWatchSeason
-    MediaWatchEpisode
-    MediaSearchSubmit
-    MediaQuickPlay
-    MediaCastTitle(u32)
-    MediaHistoryResume(u32)
-    MediaHistoryRestart(u32)
-    MediaHistoryRemove(u32)
-    MediaCtrlAction(u32, u8)
-    MediaHandoffTv(u32)
-    PlaybackQueuePlayNext
-    PlaybackQueueClear
-    PlaybackQueueRemove(QueueIndex)
-    PlaybackQueueMove(QueueIndex, i8)
-    PlaybackQueueAddWatchHistory(u32)
-    MediaCtrlVol(u32)
-    ToggleDock
-    DismissFlash
-    CanvasKeyDown
-    IntercomTo
-    IntercomText
-    IntercomSubmit
-    VolumeCommit(u32)
-    RenameInput(u32)
-    RenameSubmit(u32)
-    TimerLabelInput
-    TimerMinsInput
-    TimerAddSubmit
-    QuickTimer(u32)
-    TimerCancel(u32)
-    CalTitleInput
-    CalDateInput
-    CalTimeInput
-    CalRecurInput
-    CalWhoInput
-    CalLocInput
-    CalAddSubmit
-    CalDeleteClick(u32)
-    NoteKeyInput
-    NoteValInput
-    NoteSaveSubmit
-    NoteEdit(u32)
-    NoteDelete(u32)
-    NoteAppendInput(u32)
-    NoteAppendSubmit(u32)
-    NoteRemoveItem(u32, u32)
-    LogQueryInput
-    LogChannelInput
-    LogSortInput
-    LogFilterSubmit
-    LogLoadMore
-    WeatherInput
-    WeatherSubmit
-    RevokeClick
-    MediaCtrlVolInput(u32)
-    ListenQueryInput
-    ListenDeviceChange
-    ListenSearchSubmit
-    ListenResultPodcastLatest(u32)
-    ListenResultPodcastResume(u32)
-    ListenQueuePrev
-    ListenQueueNext
-    ListenHistoryResume(u32)
-    ListenHistoryRestart(u32)
-    ListenHistoryRemove(u32)
-    PlanSubTab(u8)
-    SysSubTab(u8)
-    ListenHandoffNow
-    ListenPlayToggle
-    ListenSkipBack
-    ListenSkipFwd
-    ListenSeekInput
-    ListenSpeedCycle
-    ListenSleepCycle
-    ListenBrowseEpisodesResult(u32)
-    ListenPlayEpisode(u32)
-    ListenCloseEpisodes
+    Tab(u8), PointerDown, PointerUp, PointerCancel, TargetPick, Talk, Stop, VolumeInput(u32),
+    MediaWatchQuery, MediaWatchTarget, MediaWatchSeason, MediaWatchEpisode,
+    MediaSearchSubmit, MediaQuickPlay, MediaCastTitle(u32),
+    MediaHistoryResume(u32), MediaHistoryRestart(u32), MediaHistoryRemove(u32),
+    MediaCtrlAction(u32, u8), MediaHandoffTv(u32), MediaCtrlVol(u32), MediaCtrlVolInput(u32),
+    PlaybackQueuePlayNext, PlaybackQueueClear, PlaybackQueueRemove(QueueIndex),
+    PlaybackQueueMove(QueueIndex, i8), PlaybackQueueAddWatchHistory(u32),
+    ToggleDock, DismissFlash, CanvasKeyDown,
+    IntercomTo, IntercomText, IntercomSubmit, VolumeCommit(u32), RenameInput(u32), RenameSubmit(u32),
+    TimerLabelInput, TimerMinsInput, TimerAddSubmit, QuickTimer(u32), TimerCancel(u32),
+    CalTitleInput, CalDateInput, CalTimeInput, CalRecurInput, CalWhoInput, CalLocInput,
+    CalAddSubmit, CalDeleteClick(u32),
+    NoteKeyInput, NoteValInput, NoteSaveSubmit, NoteEdit(u32), NoteDelete(u32),
+    NoteAppendInput(u32), NoteAppendSubmit(u32), NoteRemoveItem(u32, u32),
+    LogQueryInput, LogChannelInput, LogSortInput, LogFilterSubmit, LogLoadMore,
+    WeatherInput, WeatherSubmit, RevokeClick,
+    ListenQueryInput, ListenDeviceChange, ListenSearchSubmit,
+    ListenResultPodcastLatest(u32), ListenResultPodcastResume(u32),
+    ListenQueuePrev, ListenQueueNext, ListenHistoryResume(u32), ListenHistoryRestart(u32), ListenHistoryRemove(u32),
+    PlanSubTab(u8), SysSubTab(u8),
+    ListenHandoffNow, ListenPlayToggle, ListenSkipBack, ListenSkipFwd, ListenSeekInput,
+    ListenSpeedCycle, ListenSleepCycle, ListenBrowseEpisodesResult(u32), ListenPlayEpisode(u32), ListenCloseEpisodes,
 }
 
 @derive(Copy, Eq, Show)
 pub enum ReqKind {
-    CalRefresh
-    HistRefresh
-    HistMore
-    Tap
-    Voice
-    MediaAction
-    MediaSearch
-    MediaPlay
-    MediaCtrl
-    UiAction
-    CalMutate
-    Revoke
-    ListenSearch
-    ListenPlay
-    ListenHistory
-    ListenProgress
-    ListenRemove
-    ListenEpisodes
-    PlaybackQueue
-    PlaybackHandoff
+    CalRefresh, HistRefresh, HistMore, Tap, Voice,
+    MediaAction, MediaSearch, MediaPlay, MediaCtrl,
+    UiAction, CalMutate, Revoke,
+    ListenSearch, ListenPlay, ListenHistory, ListenProgress, ListenRemove, ListenEpisodes,
+    PlaybackQueue, PlaybackHandoff,
 }
-
 
 pub struct State {
     // Core navigation, flash banner, and shared snapshot/revs
-    pub token: str = ""
-    pub active_tab: str = "home"
-    pub plan_sub: str = "calendar"
-    pub sys_sub: str = "settings"
-    pub member_name: str = ""
-    pub assets: AssetUrls = AssetUrls {}
-    pub snapshot: SnapshotView = SnapshotView {}
-    pub snapshot_rev: u64 = 1u64
-    pub calendar_rev: u64 = 1u64
-    pub history_rev: u64 = 1u64
-    pub metrics_rev: u64 = 1u64
-    pub dock_rev: u64 = 1u64
-    pub flash_tone: str = ""
-    pub flash_msg: str = ""
-    pub booted: bool = false
-    pub dock_compact: bool = true
-    pub page_hidden: bool = false
-    pub ui_busy: bool = false
-    pub next_req: u32 = 10u32
+    pub token: str = "", pub active_tab: str = "home", pub plan_sub: str = "calendar", pub sys_sub: str = "settings",
+    pub member_name: str = "", pub assets: AssetUrls = AssetUrls {}, pub snapshot: SnapshotView = SnapshotView {},
+    pub snapshot_rev: u64 = 1u64, pub calendar_rev: u64 = 1u64, pub history_rev: u64 = 1u64,
+    pub metrics_rev: u64 = 1u64, pub dock_rev: u64 = 1u64,
+    pub flash_tone: str = "", pub flash_msg: str = "",
+    pub booted: bool = false, pub dock_compact: bool = true, pub page_hidden: bool = false,
+    pub ui_busy: bool = false, pub next_req: u32 = 10u32,
 
     // Home / VoCat / intercom / timers / stations
-    pub vocat: VocatState = VocatState {}
-    pub ui_states: Vec<(str, str)> = []
-    pub target: str = "virtual"
-    pub phase: str = "idle"
-    pub caption: str = "Tap the round dial or Talk to speak through local STT and Phonon TTS."
-    pub vocat_visible: bool = true
-    pub raf_pending: bool = false
-    pub clock_pending: bool = false
-    pub timeout_ms_pending: u64 = 0u64
-    pub timer_tick_pending: bool = false
-    pub timer_elapsed_s: i64 = 0i64
-    pub volume_drafts: Vec<(str, i64)> = []
-    pub rename_drafts: Vec<(str, str)> = []
-    pub intercom_to: str = "all"
-    pub intercom_text: str = ""
-    pub timer_label: str = ""
-    pub timer_mins: str = "10"
-    pub tap_req: u32 = 0u32
-    pub voice_req: u32 = 0u32
+    pub vocat: VocatState = VocatState {}, pub ui_states: Vec<(str, str)> = [],
+    pub target: str = "virtual", pub phase: str = "idle",
+    pub caption: str = "Tap the round dial or Talk to speak through local STT and Phonon TTS.",
+    pub vocat_visible: bool = true, pub raf_pending: bool = false, pub clock_pending: bool = false,
+    pub timeout_ms_pending: u64 = 0u64, pub timer_tick_pending: bool = false, pub timer_elapsed_s: i64 = 0i64,
+    pub volume_drafts: Vec<(str, i64)> = [], pub rename_drafts: Vec<(str, str)> = [],
+    pub intercom_to: str = "all", pub intercom_text: str = "",
+    pub timer_label: str = "", pub timer_mins: str = "10",
+    pub tap_req: u32 = 0u32, pub voice_req: u32 = 0u32,
 
     // Listen & Up Next queue
-    pub listen: ListenState = ListenState {}
-    pub playback_queue: std.arena.Arena<QueueIndex, lark_api.PlaybackItem> = std.arena.Arena.new()
-    pub pb_queue_req: u32 = 0u32
-    pub pb_handoff_req: u32 = 0u32
-    pub pb_queue_busy: bool = false
-    pub pb_queue_status: str = ""
+    pub listen: ListenState = ListenState {},
+    pub playback_queue: std.arena.Arena<QueueIndex, lark_api.PlaybackItem> = std.arena.Arena.new(),
+    pub pb_queue_req: u32 = 0u32, pub pb_handoff_req: u32 = 0u32,
+    pub pb_queue_busy: bool = false, pub pb_queue_status: str = "",
 
     // Watch / Media / Casting
-    pub media_notice: str = ""
-    pub media_busy: bool = false
-    pub ctrl_busy: bool = false
-    pub watch_query: str = ""
-    pub watch_target: str = ""
-    pub watch_season: str = "1"
-    pub watch_episode: str = "1"
-    pub watch_in_flight: bool = false
-    pub watch_status: str = ""
-    pub watch_results: Vec<lark_api.MediaSearchTitle> = []
-    pub media_req: u32 = 0u32
-    pub search_req: u32 = 0u32
-    pub play_req: u32 = 0u32
-    pub ctrl_req: u32 = 0u32
+    pub media_notice: str = "", pub media_busy: bool = false, pub ctrl_busy: bool = false,
+    pub watch_query: str = "", pub watch_target: str = "", pub watch_season: str = "1", pub watch_episode: str = "1",
+    pub watch_in_flight: bool = false, pub watch_status: str = "",
+    pub watch_results: Vec<lark_api.MediaSearchTitle> = [],
+    pub media_req: u32 = 0u32, pub search_req: u32 = 0u32, pub play_req: u32 = 0u32, pub ctrl_req: u32 = 0u32,
 
     // Plan / Calendar / Notes
-    pub calendar: CalendarView = CalendarView {}
-    pub cal_title: str = ""
-    pub cal_date: str = ""
-    pub cal_time: str = ""
-    pub cal_recur: str = ""
-    pub cal_who: str = ""
-    pub cal_loc: str = ""
-    pub confirm_del_cal_id: str = ""
-    pub note_key: str = ""
-    pub note_val: str = ""
-    pub note_append_drafts: Vec<(str, str)> = []
-    pub cal_req: u32 = 0u32
-    pub cal_mut_req: u32 = 0u32
+    pub calendar: CalendarView = CalendarView {},
+    pub cal_title: str = "", pub cal_date: str = "", pub cal_time: str = "",
+    pub cal_recur: str = "", pub cal_who: str = "", pub cal_loc: str = "",
+    pub confirm_del_cal_id: str = "", pub note_key: str = "", pub note_val: str = "",
+    pub note_append_drafts: Vec<(str, str)> = [], pub cal_req: u32 = 0u32, pub cal_mut_req: u32 = 0u32,
 
     // System / Settings / Pairing / Auth / Metrics / Activity log
-    pub weather_draft: str = ""
-    pub confirm_revoke: bool = false
-    pub revoked: bool = false
-    pub pair: PairView = PairView {}
-    pub auth: Option<AuthView> = .None
-    pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {}
-    pub history: HistoryView = HistoryView {}
-    pub history_q: str = ""
-    pub history_channel: str = "all"
-    pub history_sort: str = "latest"
-    pub hist_req: u32 = 0u32
-    pub hist_more_req: u32 = 0u32
-    pub ui_action_req: u32 = 0u32
-    pub revoke_req: u32 = 0u32
+    pub weather_draft: str = "", pub confirm_revoke: bool = false, pub revoked: bool = false,
+    pub pair: PairView = PairView {}, pub auth: Option<AuthView> = .None,
+    pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {},
+    pub history: HistoryView = HistoryView {},
+    pub history_q: str = "", pub history_channel: str = "all", pub history_sort: str = "latest",
+    pub hist_req: u32 = 0u32, pub hist_more_req: u32 = 0u32, pub ui_action_req: u32 = 0u32, pub revoke_req: u32 = 0u32,
 }
 
 pub fn tab_name(idx: u8) -> str {
-    if idx == 1u8 { "listen" }
-    else if idx == 2u8 { "watch" }
-    else if idx == 3u8 { "plan" }
-    else if idx == 4u8 { "system" }
-    else { "home" }
+    match idx { 1u8 => "listen", 2u8 => "watch", 3u8 => "plan", 4u8 => "system", _ => "home" }
 }
 
 pub fn tab_index(name: str) -> u8 {
-    let t = std.text.ascii_lower_str(name.trim())
-    if t == "listen" { 1u8 }
-    else if t == "watch" { 2u8 }
-    else if t == "plan" { 3u8 }
-    else if t == "system" { 4u8 }
-    else { 0u8 }
+    match std.text.ascii_lower_str(name.trim()) {
+        "listen" => 1u8, "watch" => 2u8, "plan" => 3u8, "system" => 4u8, _ => 0u8,
+    }
 }
 
 pub fn init_state(raw: str) -> State {
-    let parsed: Option<InitStateView> = try {
-        .Some(std.json.decode<InitStateView>(raw)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    let .Some(init) = parsed else {
-        return State {}
-    }
-    let s = State {
-        token: init.token.clone(),
-        active_tab: tab_name(tab_index(init.active_tab)),
-        plan_sub: "calendar",
-        sys_sub: "settings",
-        flash_tone: init.flash_tone.clone(),
-        flash_msg: init.flash_msg.clone(),
-        member_name: init.member_name.clone(),
-        assets: init.assets.clone(),
-        snapshot: init.snapshot.clone(),
-        calendar: init.calendar.clone(),
-        history: init.history.clone(),
-        history_q: init.history_q.clone(),
-        history_channel: init.history_channel.clone(),
-        history_sort: init.history_sort.clone(),
-        pair: init.pair.clone(),
-        auth: init.auth.clone(),
-        metrics: init.metrics.clone(),
-        ui_states: [],
-        cal_date: init.calendar.today.clone(),
+    let .Some(init) = (try std.json.decode<InitStateView>(raw)).ok() else { return State {} }
+    let ui_states = [(e.id.clone(), e.b64.clone()) for e in init.ui_states]
+    State {
+        token: init.token.clone(), active_tab: tab_name(tab_index(init.active_tab)),
+        flash_tone: init.flash_tone.clone(), flash_msg: init.flash_msg.clone(),
+        member_name: init.member_name.clone(), assets: init.assets.clone(),
+        snapshot: init.snapshot.clone(), calendar: init.calendar.clone(),
+        history: init.history.clone(), history_q: init.history_q.clone(),
+        history_channel: init.history_channel.clone(), history_sort: init.history_sort.clone(),
+        pair: init.pair.clone(), auth: init.auth.clone(), metrics: init.metrics.clone(),
+        ui_states, cal_date: init.calendar.today.clone(),
         weather_draft: init.snapshot.household.weather_location.clone(),
     }
-    for e in init.ui_states {
-        s.ui_states.push((e.id.clone(), e.b64.clone()))
-    }
-    s
 }
 
 pub fn tab_page_title(tab: str) -> str {
-    if tab == "listen" { "Listen | Lark Household" }
-    else if tab == "watch" { "Watch | Lark Household" }
-    else if tab == "plan" { "Plan | Lark Household" }
-    else if tab == "system" { "System | Lark Household" }
-    else { "Home | Lark Household" }
+    match tab {
+        "listen" => "Listen | Lark Household",
+        "watch" => "Watch | Lark Household",
+        "plan" => "Plan | Lark Household",
+        "system" => "System | Lark Household",
+        _ => "Home | Lark Household",
+    }
 }
 
 priv fn parse_tab_from_url(url: str) -> str {
-    let q = match (try std.text.split_once(url, "?")) {
-        .Ok(p) => p.after,
-        .Err(_) => return "home",
-    }
-    for part in q.split("&") {
-        if (try std.text.split_once(part, "=")) is .Ok(kv) {
-            if kv.before == "tab" {
-                return tab_name(tab_index(kv.after.trim()))
-            }
+    let .Ok(p) = (try std.text.split_once(url, "?")) else { return "home" }
+    for part in p.after.split("&") {
+        if (try std.text.split_once(part, "=")) is .Ok(kv) && kv.before == "tab" {
+            return tab_name(tab_index(kv.after.trim()))
         }
     }
     "home"
 }
 
 pub fn draft_str(list: [(str, str)], key: str, fallback: str) -> str {
-    for (k, v) in list {
-        if k == key { return v.clone() }
-    }
+    for (k, v) in list { if k == key { return v.clone() } }
     fallback.clone()
 }
 
 priv fn set_draft_str(mut list: Vec<(str, str)>, key: str, val: str) {
     for i in 0u64..list.len() {
-        if list[i].0 == key {
-            list[i] = (key.clone(), val.clone())
-            return
-        }
+        if list[i].0 == key { list[i] = (key.clone(), val.clone()); return }
     }
     list.push((key.clone(), val.clone()))
 }
 
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    (try std.num.parse_u64(raw.trim())).ok() ?? fallback
+}
+
+priv fn set_flash(mut s: State, tone: str, msg: str) -> bool {
+    s.flash_tone = tone.clone()
+    s.flash_msg = msg.clone()
+    true
+}
+
+priv fn apply_snapshot(mut s: State, move snap: SnapshotView, mut cmds: web.Cmds<Msg>, sync_weather: bool) {
+    s.volume_drafts = []
+    s.timer_elapsed_s = 0i64
+    if sync_weather { s.weather_draft = snap.household.weather_location.clone() }
+    s.snapshot = move snap
+    s.snapshot_rev += 1u64
+    schedule_timer_ui(mut s, mut cmds)
+}
+
+priv fn refresh_active_tab(mut s: State, mut cmds: web.Cmds<Msg>, include_plan: bool) {
+    match s.active_tab {
+        "home" => schedule_timer_ui(mut s, mut cmds),
+        "listen" => { refresh_listen_workspace(mut s, mut cmds); refresh_playback_queue(mut s, mut cmds) }
+        "watch" => refresh_playback_queue(mut s, mut cmds),
+        "plan" => if include_plan { refresh_calendar(mut s, mut cmds) },
+        "system" => if s.sys_sub == "log" { refresh_history(mut s, mut cmds) },
+        _ => (),
+    }
+}
 
 priv fn on_tab_activated(mut s: State, mut cmds: web.Cmds<Msg>, next: str) {
     cmds.set_title(tab_page_title(next))
-    if s.active_tab == "home" { schedule_timer_ui(mut s, mut cmds) }
-    if s.active_tab == "listen" {
-        refresh_listen_workspace(mut s, mut cmds)
-        refresh_playback_queue(mut s, mut cmds)
-    }
-    if s.active_tab == "watch" { refresh_playback_queue(mut s, mut cmds) }
-    if s.active_tab == "plan" { refresh_calendar(mut s, mut cmds) }
-    if s.active_tab == "system" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
+    refresh_active_tab(mut s, mut cmds, true)
 }
 
 /// One-time browser island init: boot the VoCat framebuffer, observe visibility, and sync preferences.
@@ -336,24 +192,10 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     vocat_schedule(mut s, mut cmds, flags)
     request_wall_clock(mut s, mut cmds)
     schedule_timer_ui(mut s, mut cmds)
-    if s.active_tab == "listen" {
-        refresh_listen_workspace(mut s, mut cmds)
-        refresh_playback_queue(mut s, mut cmds)
-    } else if s.active_tab == "watch" {
-        refresh_playback_queue(mut s, mut cmds)
-    } else if s.active_tab == "system" && s.sys_sub == "log" {
-        refresh_history(mut s, mut cmds)
-    }
+    refresh_active_tab(mut s, mut cmds, false)
 }
 
-priv fn start_fetch(
-    mut s: State,
-    mut cmds: web.Cmds<Msg>,
-    kind: ReqKind,
-    method: str,
-    url: str,
-    body: str,
-) -> u32 {
+priv fn start_fetch(mut s: State, mut cmds: web.Cmds<Msg>, kind: ReqKind, method: str, url: str, body: str) -> u32 {
     let id = s.next_req
     s.next_req += 1u32
     let req = web.FetchReq.new(method, url)
@@ -386,12 +228,20 @@ priv fn start_fetch(
     id
 }
 
+priv fn post_json<T: std.Json>(mut s: State, mut cmds: web.Cmds<Msg>, kind: ReqKind, url: str, payload: T) {
+    let _ = start_fetch(mut s, mut cmds, kind, "POST", url, std.json.encode(payload))
+}
+
+priv fn get_json(mut s: State, mut cmds: web.Cmds<Msg>, kind: ReqKind, url: str) {
+    let _ = start_fetch(mut s, mut cmds, kind, "GET", url, "")
+}
+
+priv fn del_json(mut s: State, mut cmds: web.Cmds<Msg>, kind: ReqKind, url: str) {
+    let _ = start_fetch(mut s, mut cmds, kind, "DELETE", url, "{}")
+}
 
 priv fn take_req(mut field: u32, id: u32) -> bool {
-    if field != 0u32 && field == id {
-        field = 0u32
-        return true
-    }
+    if field != 0u32 && field == id { field = 0u32; return true }
     false
 }
 
@@ -418,31 +268,39 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.dock_compact = !s.dock_compact
             s.dock_rev += 1u64
             cmds.storage_set("lark_dock_compact", if s.dock_compact { "1" } else { "0" })
-            if !s.dock_compact {
-                let _ = redraw_vocat(mut s, mut cmds, true)
-            }
+            if !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
             true
         }
-        .DismissFlash => {
-            s.flash_msg = ""
-            s.flash_tone = ""
-            true
-        }
+        .DismissFlash => set_flash(mut s, "", ""),
         _ => {
             let handled = false
-            let d1 = on_home(mut s, msg, ev, mut cmds, mut handled)
-            if handled { return d1 }
-            let d2 = on_listen(mut s, msg, ev, mut cmds, mut handled)
-            if handled { return d2 }
-            let d3 = on_watch(mut s, msg, ev, mut cmds, mut handled)
-            if handled { return d3 }
-            let d4 = on_plan(mut s, msg, ev, mut cmds, mut handled)
-            if handled { return d4 }
-            let d5 = on_system(mut s, msg, ev, mut cmds, mut handled)
-            if handled { return d5 }
+            let d1 = on_home(mut s, msg, ev, mut cmds, mut handled); if handled { return d1 }
+            let d2 = on_listen(mut s, msg, ev, mut cmds, mut handled); if handled { return d2 }
+            let d3 = on_watch(mut s, msg, ev, mut cmds, mut handled); if handled { return d3 }
+            let d4 = on_plan(mut s, msg, ev, mut cmds, mut handled); if handled { return d4 }
+            let d5 = on_system(mut s, msg, ev, mut cmds, mut handled); if handled { return d5 }
             false
         }
     }
+}
+
+priv fn notify_timeout(mut s: State, req: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    if req == REQ_CLOCK {
+        s.timeout_ms_pending = 0u64
+        request_wall_clock(mut s, mut cmds)
+        return false
+    }
+    if req == REQ_TIMER_UI {
+        s.timer_tick_pending = false
+        if !s.snapshot.timers.is_empty() && s.active_tab == "home" && !s.page_hidden {
+            s.timer_elapsed_s += 1i64
+            schedule_timer_ui(mut s, mut cmds)
+            return true
+        }
+        return false
+    }
+    if req == REQ_SLEEP_TICK { return listen_sleep_tick(mut s, mut cmds) }
+    false
 }
 
 /// Reducer for typed blood-web host events (`bw_notify`).
@@ -456,26 +314,7 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             false
         }
-        .Timeout(req) => {
-            if req == REQ_CLOCK {
-                s.timeout_ms_pending = 0u64
-                request_wall_clock(mut s, mut cmds)
-                return false
-            }
-            if req == REQ_TIMER_UI {
-                s.timer_tick_pending = false
-                if !s.snapshot.timers.is_empty() && s.active_tab == "home" && !s.page_hidden {
-                    s.timer_elapsed_s += 1i64
-                    schedule_timer_ui(mut s, mut cmds)
-                    return true
-                }
-                return false
-            }
-            if req == REQ_SLEEP_TICK {
-                return listen_sleep_tick(mut s, mut cmds)
-            }
-            false
-        }
+        .Timeout(req) => notify_timeout(mut s, req, mut cmds),
         .Clock(req, clk) => {
             if req == REQ_WALL_CLOCK {
                 s.clock_pending = false
@@ -489,18 +328,14 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if req == REQ_VOCAT_VIS {
                 let was = s.vocat_visible
                 s.vocat_visible = vis.visible
-                if vis.visible && !was && !s.page_hidden && !s.dock_compact {
-                    let _ = redraw_vocat(mut s, mut cmds, true)
-                }
+                if vis.visible && !was && !s.page_hidden && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
             }
             false
         }
         .Visibility(visible) => {
             s.page_hidden = !visible
             if visible {
-                if s.vocat_visible && !s.dock_compact {
-                    let _ = redraw_vocat(mut s, mut cmds, true)
-                }
+                if s.vocat_visible && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
                 schedule_timer_ui(mut s, mut cmds)
             }
             false
@@ -514,29 +349,24 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
         }
         .Storage(req, val) => {
             if req == REQ_DOCK_STORE {
-                let compact = if val.trim().is_empty() { true } else { val.trim() != "0" }
-                if compact != s.dock_compact {
-                    s.dock_compact = compact
-                    s.dock_rev += 1u64
-                    return true
-                }
+                let compact = val.trim().is_empty() || val.trim() != "0"
+                if compact != s.dock_compact { s.dock_compact = compact; s.dock_rev += 1u64; return true }
             }
             false
         }
         .Port(pe) => handle_hook_port(mut s, pe, mut cmds),
         .FetchOk(id, reply) => {
-            if notify_home_fetch_ok(mut s, id, reply, mut cmds) is .Some(dirty) { return dirty }
-            if notify_listen_fetch_ok(mut s, id, reply, mut cmds) is .Some(dirty) { return dirty }
-            if notify_watch_fetch_ok(mut s, id, reply, mut cmds) is .Some(dirty) { return dirty }
-            if notify_plan_fetch_ok(mut s, id, reply, mut cmds) is .Some(dirty) { return dirty }
-            if notify_system_fetch_ok(mut s, id, reply, mut cmds) is .Some(dirty) { return dirty }
-            false
+            if notify_home_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+            if notify_listen_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+            if notify_watch_fetch_ok(mut s, id, reply) is .Some(d) { return d }
+            if notify_plan_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+            notify_system_fetch_ok(mut s, id, reply, mut cmds) ?? false
         }
         .FetchErr(id, why) => {
-            if notify_home_fetch_err(mut s, id, why) is .Some(dirty) { return dirty }
-            if notify_watch_fetch_err(mut s, id, why) is .Some(dirty) { return dirty }
-            if notify_plan_fetch_err(mut s, id, why) is .Some(dirty) { return dirty }
-            if notify_system_fetch_err(mut s, id, why) is .Some(dirty) { return dirty }
+            if notify_home_fetch_err(mut s, id, why) is .Some(d) { return d }
+            if notify_watch_fetch_err(mut s, id, why) is .Some(d) { return d }
+            if notify_plan_fetch_err(mut s, id, why) is .Some(d) { return d }
+            if notify_system_fetch_err(mut s, id, why) is .Some(d) { return d }
             notify_listen_fetch_err(mut s, id, why)
         }
         _ => false,

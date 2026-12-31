@@ -2,29 +2,21 @@
 /// playback resolution, progress checkpoints, handoff, episode listing, stream & cover proxies.
 namespace lark_http
 
-priv fn listen_device_play_response<T: std.Json>(router: lark_core.Router, pb: T) -> HttpResponse needs { std.sys.Fs } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_bool("browser", false)
-    w.field("tv", pb)
-    w.field("playbacks", router.media_playback_snapshot())
-    w.field("history", router.media_history_snapshot())
-    w.field("listen_history", router.listen_history())
-    w.end_object()
-    HttpResponse.json(200u16, w.finish())
-}
+priv const REMOTE_LISTEN_STREAM_MAX_SLICE: u64 = 4u64 * 1024u64 * 1024u64
+priv const REMOTE_LISTEN_COVER_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
-priv fn listen_browser_play_response<T: std.Json>(router: lark_core.Router, resolved: T) -> HttpResponse needs { std.sys.Fs } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_bool("browser", true)
-    w.field("playback", resolved)
-    w.field("listen_history", router.listen_history())
-    w.end_object()
-    HttpResponse.json(200u16, w.finish())
-}
+@derive(std.Json) priv struct ListenSearchReq { query: str = "" }
+@derive(std.Json) priv struct ListenPlayReq { query: str = "", mode: str = "latest", target: str = "", station_id: str = "", protocol: str = "", device: str = "browser" }
+@derive(std.Json) priv struct ListenProgressReq { media_key: str = "", file_index: i64 = 0i64, position_secs: f64 = 0.0, duration_secs: f64 = 0.0, finished: bool = false }
+@derive(std.Json) priv struct ListenHandoffBody { media_key: str = "", device: str = "tv", target: str = "", station_id: str = "", protocol: str = "" }
+@derive(std.Json) priv struct ListenSearchResp { ok: bool = true, result: lark_api.ListenSearchResult }
+@derive(std.Json) priv struct ListenDeviceResp { ok: bool = true, browser: bool = false, tv: lark_api.ActiveMediaPlayback, playbacks: Vec<lark_api.ActiveMediaPlayback>, history: Vec<lark_api.MediaHistoryEntry>, listen_history: Vec<lark_api.ListenHistoryItem> }
+@derive(std.Json) priv struct ListenBrowserResp { ok: bool = true, browser: bool = true, playback: lark_api.ListenPlayback, listen_history: Vec<lark_api.ListenHistoryItem> }
+@derive(std.Json) priv struct ListenProgressResp { ok: bool = true, saved: bool, listen_history: Vec<lark_api.ListenHistoryItem> }
+@derive(std.Json) priv struct ListenHandoffResp { ok: bool = true, browser: bool, playback: lark_api.ListenPlayback, playbacks: Vec<lark_api.ActiveMediaPlayback>, listen_history: Vec<lark_api.ListenHistoryItem> }
+@derive(std.Json) priv struct ListenRemoveResp { ok: bool = true, removed: bool, listen_history: Vec<lark_api.ListenHistoryItem> }
+
+
 
 /// Handles `GET /remote/api/listen/history`.
 pub fn handle_remote_listen_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
@@ -40,129 +32,80 @@ pub fn handle_remote_listen_mutation(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
     if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
-
-    if subpath == "search" {
-        let body = parse_json_object(req, true)?
-        let query = json_required_text(body, "query", 240u64, "Enter a podcast name or query to search")?
-        let res = router.listen_search(query)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        lark_core.write_raw_json_field(mut w, "result", std.json.encode(res))
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    if subpath == "play_podcast" {
-        let body = parse_json_object(req, true)?
-        let query = json_required_text(body, "query", 2048u64, "Enter a podcast name or feed URL")?
-        let mode = json_optional_text(body, "mode", 16u64)? ?? "latest"
-        let target = json_optional_text(body, "target", 120u64)? ?? ""
-        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
-        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
-        let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
-        if device == "tv" || (device.is_empty() && !target.is_empty()) {
-            let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq {
-                query: query.clone(),
-                mode: mode.clone(),
-                target: target.clone(),
-                station_id: station_id.clone(),
-                protocol: protocol.clone(),
-            })) {
-                .Ok(p) => p,
-                .Err(e) => fail http_error(e.status(), e.message()),
+    match subpath {
+        "search" => {
+            let b = decode_json_body<ListenSearchReq>(req, true)?
+            json_ok(ListenSearchResp { result: router.listen_search(req_str(b.query, 240u64, "Enter a podcast name or query to search")?) })
+        }
+        "play_podcast" => {
+            let b = decode_json_body<ListenPlayReq>(req, true)?
+            let query = req_str(b.query, 2048u64, "Enter a podcast name or feed URL")?
+            let mode = bound_str(b.mode, 16u64, "mode")?
+            let target = bound_str(b.target, 120u64, "target")?
+            let device = std.text.ascii_lower_str(bound_str(b.device, 16u64, "device")?.trim())
+            if device == "tv" || (device.is_empty() && !target.is_empty()) {
+                let preq = lark_core.PodcastPlayReq {
+                    query,
+                    mode,
+                    target,
+                    station_id: bound_str(b.station_id, 64u64, "station_id")?,
+                    protocol: bound_str(b.protocol, 24u64, "protocol")?,
+                }
+                let tv = router.listen_play_podcast(preq) catch { e => fail map_core_error(e) }
+                return json_ok(ListenDeviceResp {
+                    tv,
+                    playbacks: router.media_playback_snapshot(),
+                    history: router.media_history_snapshot(),
+                    listen_history: router.listen_history(),
+                })
             }
-            return listen_device_play_response(router, pb)
+            let playback = router.listen_browser_podcast(query, mode) catch { e => fail map_core_error(e) }
+            json_ok(ListenBrowserResp { playback, listen_history: router.listen_history() })
         }
-        let resolved = match (try router.listen_browser_podcast(query, mode)) {
-            .Ok(p) => p,
-            .Err(e) => fail http_error(e.status(), e.message()),
+        "progress" => {
+            let b = decode_json_body<ListenProgressReq>(req, true)?
+            let saved = router.listen_save_progress(
+                req_str(b.media_key, 2300u64, "media_key is required")?,
+                b.file_index,
+                b.position_secs,
+                b.duration_secs,
+                b.finished,
+            )
+            json_ok(ListenProgressResp { saved, listen_history: router.listen_history() })
         }
-        return listen_browser_play_response(router, resolved)
-    }
-
-    if subpath == "progress" {
-        let body = parse_json_object(req, true)?
-        let media_key = json_required_text(body, "media_key", 2300u64, "media_key is required")?
-        let idx_i = json_optional_i64(body, "file_index")? ?? 0i64
-        let pos = json_optional_f64(body, "position_secs")? ?? 0.0
-        let dur = json_optional_f64(body, "duration_secs")? ?? 0.0
-        let finished = json_optional_bool(body, "finished")? ?? false
-        let saved = router.listen_save_progress(media_key, idx_i, pos, dur, finished)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_bool("saved", saved)
-        w.field("listen_history", router.listen_history())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    if subpath == "handoff" {
-        let body = parse_json_object(req, true)?
-        let media_key = json_optional_text(body, "media_key", 2300u64)? ?? ""
-        let device = json_optional_text(body, "device", 16u64)? ?? "tv"
-        let target = json_optional_text(body, "target", 120u64)? ?? ""
-        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
-        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
-        let pb = match (try router.listen_handoff(lark_core.ListenHandoffReq {
-            media_key,
-            device: device.clone(),
-            target,
-            station_id,
-            protocol,
-        })) {
-            .Ok(p) => p,
-            .Err(e) => fail http_error(e.status(), e.message()),
+        "handoff" => {
+            let b = decode_json_body<ListenHandoffBody>(req, true)?
+            let device = bound_str(b.device, 16u64, "device")?
+            let hreq = lark_core.ListenHandoffReq {
+                media_key: bound_str(b.media_key, 2300u64, "media_key")?,
+                device: device.clone(),
+                target: bound_str(b.target, 120u64, "target")?,
+                station_id: bound_str(b.station_id, 64u64, "station_id")?,
+                protocol: bound_str(b.protocol, 24u64, "protocol")?,
+            }
+            let playback = router.listen_handoff(hreq) catch { e => fail map_core_error(e) }
+            json_ok(ListenHandoffResp {
+                browser: std.text.ascii_lower_str(device.trim()) == "browser",
+                playback,
+                playbacks: router.media_playback_snapshot(),
+                listen_history: router.listen_history(),
+            })
         }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_bool("browser", std.text.ascii_lower_str(device.trim()) == "browser")
-        w.field("playback", pb)
-        w.field("playbacks", router.media_playback_snapshot())
-        w.field("listen_history", router.listen_history())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        "history/remove" => {
+            let b = decode_json_body<ListenProgressReq>(req, true)?
+            let removed = router.listen_remove_history(req_str(b.media_key, 2300u64, "media_key is required")?)
+            json_ok(ListenRemoveResp { removed, listen_history: router.listen_history() })
+        }
+        _ => fail http_error(404u16, "Not found"),
     }
-
-    if subpath == "history/remove" {
-        let body = parse_json_object(req, true)?
-        let media_key = json_required_text(body, "media_key", 2300u64, "media_key is required")?
-        let removed = router.listen_remove_history(media_key)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_bool("removed", removed)
-        w.field("listen_history", router.listen_history())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    fail http_error(404u16, "Not found")
 }
 
 /// Handles `GET /remote/api/listen/episodes?q=<query_or_feed_url>&limit=<n>`.
-pub fn handle_remote_listen_episodes_get(
-    router: lark_core.Router,
-    req: HttpRequest,
-) -> HttpResponse needs { http.Client } fails { HttpError } {
+pub fn handle_remote_listen_episodes_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
     let q = (req.query_param("q") ?? (req.query_param("url") ?? "")).trim()
-    if q.is_empty() {
-        fail http_error(400u16, "Query or feed URL is required")
-    }
-    let limit: u64 = match req.query_param("limit") {
-        .Some(raw) => {
-            let v_opt: Option<i64> = try std.num.parse_i64(raw.trim())
-            let v = v_opt ?? 30i64
-            if v < 1i64 { 1u64 } else if v > 50i64 { 50u64 } else { v.to_u64() }
-        }
-        .None => 30u64,
-    }
-    let (feed_url, feed) = match (try router.listen_podcast_episodes(q, limit)) {
-        .Ok(v) => v,
-        .Err(e) => fail http_error(e.status(), e.message()),
-    }
+    if q.is_empty() { fail http_error(400u16, "Query or feed URL is required") }
+    let limit = parse_clamped_i64(req.query_param("limit"), 30i64, 1i64, 50i64).to_u64()
+    let (feed_url, feed) = router.listen_podcast_episodes(q, limit) catch { e => fail map_core_error(e) }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
@@ -175,42 +118,36 @@ pub fn handle_remote_listen_episodes_get(
     HttpResponse.json(200u16, w.finish())
 }
 
-priv const REMOTE_LISTEN_STREAM_MAX_SLICE: u64 = 4u64 * 1024u64 * 1024u64
-priv const REMOTE_LISTEN_COVER_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv fn require_public_http_url(req: HttpRequest, kind: str) -> str fails { HttpError } {
+    let url = (req.query_param("url") ?? "").trim()
+    if url.is_empty() { fail http_error(400u16, "${kind} URL is required") }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail http_error(400u16, "Only http(s) ${std.text.ascii_lower_str(kind)} URLs are supported")
+    }
+    if web_lookup.is_private_or_local_url(url) {
+        fail http_error(403u16, "Refusing private or local ${std.text.ascii_lower_str(kind)} URL")
+    }
+    url
+}
 
 priv fn guess_audio_content_type(url: str) -> str {
-    let clean = match (try std.text.split_once(url, "?")) {
-        .Ok(p) => p.before,
-        .Err(_) => url,
-    }
+    let clean = match (try std.text.split_once(url, "?")) { .Ok(p) => p.before, .Err(_) => url }
     let low = std.text.ascii_lower_str(clean)
-    if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") { return "audio/mp4" }
-    if low.ends_with(".ogg") || low.ends_with(".opus") { return "audio/ogg" }
-    if low.ends_with(".wav") { return "audio/wav" }
-    if low.ends_with(".flac") { return "audio/flac" }
-    "audio/mpeg"
+    if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") { "audio/mp4" }
+    else if low.ends_with(".ogg") || low.ends_with(".opus") { "audio/ogg" }
+    else if low.ends_with(".wav") { "audio/wav" }
+    else if low.ends_with(".flac") { "audio/flac" }
+    else { "audio/mpeg" }
 }
 
 /// Handles `GET /remote/api/listen/stream?url=<public_audio_url>` with Range `206` / `200` support.
-pub fn handle_remote_listen_stream_get(
-    req: HttpRequest,
-) -> HttpResponse needs { http.Client } fails { HttpError } {
-    let range_hdr = req.header("range")
-    let (start, end_req, want_partial): (u64, u64, bool) = match bs_proxy.parse_proxy_range(range_hdr, .None, REMOTE_LISTEN_STREAM_MAX_SLICE) {
+pub fn handle_remote_listen_stream_get(req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let (start, end_req, want_partial): (u64, u64, bool) = match bs_proxy.parse_proxy_range(req.header("range"), .None, REMOTE_LISTEN_STREAM_MAX_SLICE) {
         .Window { start, end, is_partial } => (start, end, is_partial),
         .NeedTotalForSuffix { .. } => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
         .Unsatisfiable => fail http_error(416u16, "Requested byte range not satisfiable"),
     }
-    let url = (req.query_param("url") ?? "").trim()
-    if url.is_empty() {
-        fail http_error(400u16, "Audio URL is required")
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        fail http_error(400u16, "Only http(s) audio URLs are supported")
-    }
-    if web_lookup.is_private_or_local_url(url) {
-        fail http_error(403u16, "Refusing private or local audio URL")
-    }
+    let url = require_public_http_url(req, "Audio")?
     let slice = match lark_media.media_http_range(url, start, end_req) {
         .Ok(v) => v,
         .Err(e) => fail http_error(502u16, e.message()),
@@ -223,27 +160,15 @@ pub fn handle_remote_listen_stream_get(
         HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
     ]
     if want_partial && len > 0u64 {
-        let actual_end = start + len - 1u64
-        hdrs.push(HttpHeader { name: "Content-Range", value: "bytes ${start}-${actual_end}/${total}" })
+        hdrs.push(HttpHeader { name: "Content-Range", value: "bytes ${start}-${start + len - 1u64}/${total}" })
         return HttpResponse.bytes(206u16, ct, move slice.body, move hdrs)
     }
     HttpResponse.bytes(200u16, ct, move slice.body, move hdrs)
 }
 
 /// Handles `GET /remote/api/listen/cover?url=<public_image_url>`.
-pub fn handle_remote_listen_cover_get(
-    req: HttpRequest,
-) -> HttpResponse needs { http.Client } fails { HttpError } {
-    let url = (req.query_param("url") ?? "").trim()
-    if url.is_empty() {
-        fail http_error(400u16, "Cover URL is required")
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        fail http_error(400u16, "Only http(s) cover URLs are supported")
-    }
-    if web_lookup.is_private_or_local_url(url) {
-        fail http_error(403u16, "Refusing private or local cover URL")
-    }
+pub fn handle_remote_listen_cover_get(req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let url = require_public_http_url(req, "Cover")?
     let req0 = http.ClientRequest.get(url)
         .with_max_response_bytes(REMOTE_LISTEN_COVER_MAX_BYTES)
         .with_header("User-Agent", "Lark/0.41 (household listening)") catch {
@@ -252,16 +177,10 @@ pub fn handle_remote_listen_cover_get(
     let resp = http.execute_with_redirects(req0, http.RedirectConfig {}) catch {
         e => fail http_error(502u16, "Cover fetch failed: ${e.describe()}"),
     }
-    if !resp.is_ok() {
-        fail http_error(502u16, "Cover upstream returned HTTP ${resp.status}")
-    }
+    if !resp.is_ok() { fail http_error(502u16, "Cover upstream returned HTTP ${resp.status}") }
     let ct = resp.header("content-type") ?? "image/jpeg"
-    let ct_l = std.text.ascii_lower_str(ct.trim())
-    if !ct_l.starts_with("image/") {
+    if !std.text.ascii_lower_str(ct.trim()).starts_with("image/") {
         fail http_error(415u16, "Cover URL did not return an image")
     }
-    let hdrs: Vec<HttpHeader> = [
-        HttpHeader { name: "Cache-Control", value: "private, max-age=86400" },
-    ]
-    HttpResponse.bytes(200u16, ct, move resp.body, move hdrs)
+    HttpResponse.bytes(200u16, ct, move resp.body, [HttpHeader { name: "Cache-Control", value: "private, max-age=86400" }])
 }
