@@ -91,13 +91,13 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 v.id("remote-tab-body")
                 v.tabindex("-1")
                 draw_panel_stations(s, mut v)
-                draw_panel_calendar(s, mut v)
-                draw_panel_notes(s, mut v)
-                draw_panel_history(s, mut v)
+                draw_panel_listen(s, mut v)
                 draw_panel_media(s, mut v)
-                draw_panel_settings(s, mut v)
+                draw_panel_plan(s, mut v)
+                draw_panel_system(s, mut v)
             }
         }
+        draw_listen_mini_player(s, mut v)
         draw_listen_overlay(s, mut v)
         draw_footer(s, mut v)
     }
@@ -150,13 +150,12 @@ priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
         v.id("tabs-nav")
         v.class("tabs-bar")
         v.aria_label("Primary")
-        let tabs: [(u8, str); 6] = [
-            (0u8, "Stations"),
-            (1u8, "Calendar"),
-            (2u8, "Notes"),
-            (3u8, "Log"),
-            (4u8, "Media"),
-            (5u8, "System"),
+        let tabs: [(u8, str); 5] = [
+            (0u8, "Home"),
+            (1u8, "Listen"),
+            (2u8, "Watch"),
+            (3u8, "Plan"),
+            (4u8, "System"),
         ]
         for (idx, label) in tabs {
             let name = tab_name(idx)
@@ -313,39 +312,77 @@ priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_panel_calendar(s: State, mut v: web.View<Msg>) {
+priv fn draw_panel_plan(s: State, mut v: web.View<Msg>) {
     v.div { v =>
-        v.id("panel-calendar")
+        v.id("panel-plan")
         v.class("tab-panel")
         v.hidden(s.active_tab != "calendar")
-        draw_calendar_tab(s, mut v)
+        v.div { v =>
+            v.class("subtabs-bar")
+            v.role("tablist")
+            v.aria_label("Plan sections")
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if s.plan_sub == "calendar" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if s.plan_sub == "calendar" { "true" } else { "false" })
+                v.on_click(.PlanSubTab(0u8))
+                v.text("Calendar")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if s.plan_sub == "notes" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if s.plan_sub == "notes" { "true" } else { "false" })
+                v.on_click(.PlanSubTab(1u8))
+                v.text("Notes")
+            }
+        }
+        v.div { v =>
+            v.id("panel-calendar")
+            v.hidden(s.plan_sub != "calendar")
+            draw_calendar_tab(s, mut v)
+        }
+        v.div { v =>
+            v.id("panel-notes")
+            v.hidden(s.plan_sub != "notes")
+            draw_notes_tab(s, mut v)
+        }
     }
 }
 
-priv fn draw_panel_notes(s: State, mut v: web.View<Msg>) {
+priv fn draw_panel_system(s: State, mut v: web.View<Msg>) {
     v.div { v =>
-        v.id("panel-notes")
-        v.class("tab-panel")
-        v.hidden(s.active_tab != "notes")
-        draw_notes_tab(s, mut v)
-    }
-}
-
-priv fn draw_panel_history(s: State, mut v: web.View<Msg>) {
-    v.div { v =>
-        v.id("panel-history")
-        v.class("tab-panel")
-        v.hidden(s.active_tab != "history")
-        draw_history_tab(s, mut v)
-    }
-}
-
-priv fn draw_panel_settings(s: State, mut v: web.View<Msg>) {
-    v.div { v =>
-        v.id("panel-settings")
+        v.id("panel-system")
         v.class("tab-panel")
         v.hidden(s.active_tab != "settings")
-        draw_settings_tab(s, mut v)
+        v.div { v =>
+            v.class("subtabs-bar")
+            v.role("tablist")
+            v.aria_label("System sections")
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if s.sys_sub != "log" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if s.sys_sub != "log" { "true" } else { "false" })
+                v.on_click(.SysSubTab(0u8))
+                v.text("Daemon & Voice")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if s.sys_sub == "log" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if s.sys_sub == "log" { "true" } else { "false" })
+                v.on_click(.SysSubTab(1u8))
+                v.text("Activity Log")
+            }
+        }
+        v.div { v =>
+            v.id("panel-settings")
+            v.hidden(s.sys_sub == "log")
+            draw_settings_tab(s, mut v)
+        }
+        v.div { v =>
+            v.id("panel-history")
+            v.hidden(s.sys_sub != "log")
+            draw_history_tab(s, mut v)
+        }
     }
 }
 

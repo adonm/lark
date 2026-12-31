@@ -41,8 +41,12 @@ test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
 test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar parse/import" {
     let st = init_state(sample_init_json())
     let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .Tab(2u8), web.Event.empty(), mut cmds)
-    assert st.active_tab == "notes"
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
+    assert st.active_tab == "listen"
+    assert on(mut st, .Tab(3u8), web.Event.empty(), mut cmds)
+    assert st.active_tab == "calendar"
+    assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds)
+    assert st.plan_sub == "notes"
     cmds.clear()
     assert on(mut st, .PasteText, web.Event.text(web.EVENT_INPUT, "2026-05-03 09:00 Soccer (weekly)"), mut cmds)
     assert st.paste_text.contains("Soccer")
@@ -184,6 +188,7 @@ test "lark_wasm: Cmds.clock anchors wall time without timeout drift and Canvas2d
     }
     let wire = lark_ui.encode_ui_state(ui)
     set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
+    st.dock_compact = false
     st.target = "virtual"
 
     let cmds = web.Cmds.new<Msg>()
@@ -315,9 +320,12 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
     }"#
     let st = init_state(init_json)
     assert st.active_tab == "media"
-    assert tab_index("media") == 4u8
-    assert tab_name(4u8) == "media"
-    assert tab_index("settings") == 5u8
+    assert tab_index("listen") == 1u8
+    assert tab_name(1u8) == "listen"
+    assert tab_index("media") == 2u8
+    assert tab_name(2u8) == "media"
+    assert tab_index("calendar") == 3u8
+    assert tab_index("settings") == 4u8
 
     // 1. SSR renders Media tab with priority lists, badges, and masked secret hints
     let v0 = web.View.new<Msg>()
@@ -634,6 +642,9 @@ test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses
     let wire = lark_ui.encode_ui_state(ui)
     set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
     st.target = "virtual"
+    // Default dock_compact is true (compact by default); expand dial to verify timer polling.
+    assert st.dock_compact
+    st.dock_compact = false
     let cmds = web.Cmds.new<Msg>()
     init(mut st, mut cmds)
     assert !st.raf_pending
@@ -669,14 +680,14 @@ test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media
     assert st.active_tab == "status"
     assert st.flash_msg.is_empty()
     assert notify(mut st, .PopState("/remote?tab=notes"), mut cmds)
-    assert st.active_tab == "notes"
+    assert st.active_tab == "calendar" && st.plan_sub == "notes"
 
     // Quick timer preset dispatches POST /remote/api/timers without reload.
     assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds)
     assert st.ui_action_req != 0u32 && st.ui_busy
 
     // Recurring calendar event delete requires two-tap confirmation.
-    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
+    assert on(mut st, .PlanSubTab(0u8), web.Event.empty(), mut cmds)
     assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds)
     assert st.confirm_del_cal_id == "e1"
     assert st.cal_mut_req == 0u32
@@ -727,18 +738,15 @@ test "lark_wasm: Listen overlay SSR IDs, open/close, focus, and Escape key handl
     let v0 = web.View.new<Msg>()
     draw(st, mut v0)
     let html0 = v0.render_html(.Static)
-    assert html0.contains("id=\"listen-overlay\"")
-    assert html0.contains("role=\"dialog\"")
-    assert html0.contains("aria-modal=\"true\"")
+    assert html0.contains("id=\"listen-player-dialog\"")
+    assert html0.contains("closedby=\"any\"")
+    assert html0.contains("id=\"listen-mini-player\"")
+    assert html0.contains("id=\"panel-listen\"")
     assert html0.contains("id=\"listen-search-input\"")
-    assert html0.contains("id=\"listen-device-select\"")
-    assert html0.contains("id=\"listen-status\"")
-    assert html0.contains("id=\"listen-collision\"")
-    assert html0.contains("id=\"listen-results\"")
-    assert html0.contains("id=\"listen-now\"")
+    assert html0.contains("id=\"listen-device\"")
+    assert html0.contains("id=\"listen-dropzone\"")
     assert html0.contains("<audio id=\"listen-audio\"")
     assert html0.contains("id=\"listen-history\"")
-    assert html0.contains("id=\"listen-open-btn\"")
     assert html0.contains("data-listen-token=\"tok-1\"")
     assert !st.listen.open
 
@@ -775,7 +783,7 @@ test "lark_wasm: Listen overlay SSR IDs, open/close, focus, and Escape key handl
     assert st.listen.open
     assert st.listen.hist_req != 0u32
     let focus_cmd = find_host_cmd_text(c_open, web.CMD_FOCUS_SEL) ?? ""
-    assert focus_cmd == "#listen-search-input"
+    assert focus_cmd == "#listen-close-btn"
     let fetch_cmd = find_host_cmd_text(c_open, web.CMD_FETCH_EX) ?? ""
     assert fetch_cmd.contains("GET") && fetch_cmd.contains("/remote/api/listen/history")
 
@@ -848,16 +856,16 @@ test "lark_wasm: Listen search, collision cards, URL submission, and TV device c
     assert notify(mut st, .FetchOk(sreq, search_rep), mut c_srep)
     assert st.listen.collision
     assert st.listen.results.len() == 3u64
-    assert st.listen.status.contains("Multiple media types found")
+    assert st.listen.status.contains("multiple media types")
 
     let v_res = web.View.new<Msg>()
     draw(st, mut v_res)
     let html_res = v_res.render_html(.Static)
-    assert html_res.contains("Dune Cast [podcast]")
-    assert html_res.contains("Play latest")
-    assert html_res.contains("Dune [audiobook]")
+    assert html_res.contains("Dune Cast")
+    assert html_res.contains("Play Latest")
+    assert html_res.contains("Dune")
     assert html_res.contains("Play / Resume")
-    assert html_res.contains("Use Watch &amp; Cast or ask Lark for movies/TV.")
+    assert html_res.contains("Use the Watch tab or ask Lark for movies/TV.")
 
     // 3. Direct RSS URL routes to /remote/api/listen/play_podcast; generic URL routes to play_audiobook.
     let _ = on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "https://example.org/show/feed.xml"), mut c_in)
@@ -890,7 +898,7 @@ test "lark_wasm: Listen search, collision cards, URL submission, and TV device c
     }
     let c_tv = web.Cmds.new<Msg>()
     assert notify(mut st, .FetchOk(cast_req, tv_rep), mut c_tv)
-    assert st.listen.status == "Casting 'Dune Cast Ep 1' to Living Room TV."
+    assert st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
 }
 
 test "lark_wasm: Listen browser playback port commands, multi-file queue advance on ended, and checkpoints" {
@@ -933,10 +941,10 @@ test "lark_wasm: Listen browser playback port commands, multi-file queue advance
 
     let c_ab = web.Cmds.new<Msg>()
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-autoplay-blocked", data: "" }), mut c_ab)
-    assert st.listen.status.contains("tap the audio Play button")
+    assert st.listen.status.contains("tap Play")
     let c_err = web.Cmds.new<Msg>()
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-error", data: "" }), mut c_err)
-    assert st.listen.status.contains("Try casting to the TV instead")
+    assert st.listen.status.contains("transferring to a TV or VoCat")
 
     // 4. First file ended auto-advances queue to file 2/2, emits new listen-load port + progress POST.
     let c_end1 = web.Cmds.new<Msg>()
@@ -983,10 +991,10 @@ test "lark_wasm: Listen history resume, restart, and remove actions" {
     let v = web.View.new<Msg>()
     draw(st, mut v)
     let html = v.render_html(.Static)
-    assert html.contains("Hardcore History · Podcast")
+    assert html.contains("Hardcore History")
     assert html.contains("05:10 / 1:00:00")
-    assert html.contains("Hyperion · Audiobook")
-    assert html.contains("file 2/4")
+    assert html.contains("Hyperion")
+    assert html.contains("Part 2/4")
 
     // 1. Podcast resume (via exact media_key handoff) & restart
     let c_pres = web.Cmds.new<Msg>()
@@ -1026,4 +1034,47 @@ test "lark_wasm: Listen history resume, restart, and remove actions" {
     assert notify(mut st, .FetchOk(rm_req, rm_rep), mut c_rm_ok)
     assert st.listen.history.len() == 1u64
     assert st.listen.history[0u64].media_key == "book:2"
+}
+
+test "lark_wasm: Phase M2 unified output picker, speed/sleep cycle, local library, chapters, bookmarks & episodes" {
+    let st = init_state(sample_init_json())
+    let cmds = web.Cmds.new<Msg>()
+
+    // 1. Unified output picker parses room & TV targets cleanly
+    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "vocat:kitchen"), mut cmds)
+    assert st.listen.device == "vocat" && st.listen.station_id == "kitchen" && st.listen.target.is_empty()
+    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "tv:living-tv"), mut cmds)
+    assert st.listen.device == "tv" && st.listen.target == "living-tv" && st.listen.station_id.is_empty()
+    assert on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "browser"), mut cmds)
+    assert st.listen.device == "browser"
+
+    // 2. Speed & sleep timer cycle emit port commands
+    cmds.clear()
+    assert on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds)
+    assert st.listen.rate == 1.25
+    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-rate\n1.25")
+    cmds.clear()
+    assert on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds)
+    assert st.listen.sleep_mins == 15u32
+    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-sleep\n15")
+
+    // 3. Switching to Listen tab triggers workspace fetches (library + history + subscriptions)
+    cmds.clear()
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
+    assert st.active_tab == "listen"
+    assert st.listen.lib_req != 0u32 && st.listen.hist_req != 0u32 && st.listen.sub_req != 0u32
+
+    // 4. Local library reply renders book cards and Play dispatches work_id="local:<id>"
+    let lib_rep = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"audiobook_dir":"/home/user/audiobooks","books":[{"id":"dune","title":"Dune","author":"Frank Herbert","total_duration_secs":72000.0,"track_count":1,"chapter_count":12,"total_bytes":420000000}]}"#,
+    }
+    let lreq = st.listen.lib_req
+    cmds.clear()
+    assert notify(mut st, .FetchOk(lreq, lib_rep), mut cmds)
+    assert st.listen.library.len() == 1u64
+    cmds.clear()
+    assert on(mut st, .ListenLibraryPlay(0u32), web.Event.empty(), mut cmds)
+    let f_play = find_host_cmd_text(cmds, web.CMD_FETCH_EX) ?? ""
+    assert f_play.contains("/remote/api/listen/play_audiobook") && f_play.contains("local:dune")
 }

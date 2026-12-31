@@ -12,18 +12,16 @@ pub fn render_remote_page(
     data_dir: str = "",
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
-    let page_title = if active_tab == "calendar" {
-        "Calendar | Lark Household"
-    } else if active_tab == "notes" {
-        "Notes | Lark Household"
-    } else if active_tab == "history" {
-        "Log | Lark Household"
+    let page_title = if active_tab == "listen" {
+        "Listen | Lark Household"
+    } else if active_tab == "calendar" || active_tab == "notes" {
+        "Plan | Lark Household"
     } else if active_tab == "media" {
-        "Media | Lark Household"
-    } else if active_tab == "settings" {
+        "Watch | Lark Household"
+    } else if active_tab == "settings" || active_tab == "history" {
         "System | Lark Household"
     } else {
-        "Stations | Lark Household"
+        "Home | Lark Household"
     }
 
     let wasm_url = remote_asset_url_cached(asset_cache, data_dir, "vocat.wasm")

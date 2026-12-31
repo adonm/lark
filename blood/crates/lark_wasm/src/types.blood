@@ -727,6 +727,62 @@ pub struct ListenPlaybackView {
     pub duration_secs: f64 = 0.0
     pub source_label: str = ""
     pub quality_label: str = ""
+    pub artwork_url: str = ""
+    pub chapters: Vec<LocalAudiobookChapterView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobookView {
+    pub id: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub narrator: str = ""
+    pub cover_path: str = ""
+    pub total_duration_secs: f64 = 0.0
+    pub track_count: i64 = 0i64
+    pub chapter_count: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobookChapterView {
+    pub book_id: str = ""
+    pub chapter_index: i64 = 0i64
+    pub track_index: i64 = 0i64
+    pub title: str = ""
+    pub start_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenEpisodeView {
+    pub guid: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    pub mime: str = ""
+    pub size_bytes: u64 = 0u64
+    pub published_epoch: i64 = 0i64
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenBookmarkView {
+    pub id: str = ""
+    pub media_key: str = ""
+    pub title: str = ""
+    pub note: str = ""
+    pub file_index: i64 = 0i64
+    pub position_secs: f64 = 0.0
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PodcastSubscriptionView {
+    pub feed_url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub artwork_url: str = ""
+    pub added_at_ms: i64 = 0i64
 }
 
 @derive(Eq, Show, std.Json)
@@ -739,6 +795,8 @@ pub struct ListenPlayPodcastPayload {
     pub query: str = ""
     pub mode: str = "latest"
     pub device: str = "browser"
+    pub target: str = ""
+    pub station_id: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -747,6 +805,8 @@ pub struct ListenPlayAudiobookPayload {
     pub work_id: str = ""
     pub restart: bool = false
     pub device: str = "browser"
+    pub target: str = ""
+    pub station_id: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -816,4 +876,74 @@ pub struct ListenRemoveReplyView {
     pub message: str = ""
     pub removed: bool = false
     pub listen_history: Option<Vec<ListenHistoryItemView>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenLibraryReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub audiobook_dir: str = ""
+    pub books: Vec<LocalAudiobookView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenEpisodesReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub feed_url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub artwork_url: str = ""
+    pub episodes: Vec<ListenEpisodeView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenBookmarksReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub bookmarks: Vec<ListenBookmarkView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSubscriptionsReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub subscriptions: Vec<PodcastSubscriptionView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenLibraryRemovePayload {
+    pub id: str = ""
+    pub delete_files: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenBookmarkAddPayload {
+    pub media_key: str = ""
+    pub title: str = ""
+    pub note: str = ""
+    pub file_index: i64 = 0i64
+    pub position_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenBookmarkRemovePayload {
+    pub id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSubscribePayload {
+    pub feed_url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub artwork_url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenUnsubscribePayload {
+    pub feed_url: str = ""
 }

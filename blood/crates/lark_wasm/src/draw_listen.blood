@@ -1,51 +1,118 @@
-/// Podcast & audiobook listening player overlay dialog (SSR + WASM island).
+/// First-class `Listen` tab, persistent cross-tab mini-player bar, and native `<dialog closedby="any">`
+/// full audiobook/podcast player sheet with chapters, bookmarks, local library upload, and episode browser.
 namespace lark_wasm
 
-priv fn listen_result_meta(item: ListenSearchItemView) -> str {
-    let parts: Vec<str> = []
-    if !item.author.is_empty() { parts.push(item.author.clone()) }
-    if item.year > 0u16 { parts.push("${item.year}") }
-    if !item.source.is_empty() { parts.push(item.source.clone()) }
-    std.text.join(parts, " · ")
+priv fn listen_format_dur(secs: f64) -> str {
+    if secs <= 0.0 { return "" }
+    let total = secs.to_i64()
+    let h = total / 3600i64
+    let m = (total % 3600i64) / 60i64
+    if h > 0i64 { "${h}h ${m}m" } else { "${m}m" }
 }
 
-priv fn listen_history_meta(entry: ListenHistoryItemView) -> str {
-    let parts: Vec<str> = []
-    if !entry.author.is_empty() { parts.push(entry.author.clone()) }
-    if entry.finished {
-        parts.push("finished")
-    } else if entry.position_secs > 0.0 || entry.duration_secs > 0.0 {
-        parts.push("${format_mmss(entry.position_secs)} / ${format_mmss(entry.duration_secs)}")
-    }
-    if entry.file_count > 1i64 {
-        parts.push("file ${entry.file_index + 1i64}/${entry.file_count}")
-    }
-    std.text.join(parts, " · ")
+priv fn listen_format_mb(bytes: i64) -> str {
+    if bytes <= 0i64 { return "" }
+    let mb = bytes / 1_048_576i64
+    if mb > 0i64 { "${mb} MB" } else { "${bytes / 1024i64} KB" }
 }
 
 priv fn listen_now_time_text(ls: ListenState) -> str {
-    let cur = format_mmss(ls.current_time_secs)
     if ls.duration_secs > 0.0 {
-        "${cur} / ${format_mmss(ls.duration_secs)}"
+        "${format_mmss(ls.current_time_secs)} / ${format_mmss(ls.duration_secs)}"
+    } else if ls.current_time_secs > 0.0 {
+        format_mmss(ls.current_time_secs)
     } else {
-        cur
+        ""
+    }
+}
+
+priv fn listen_pct(pos: f64, dur: f64) -> i64 {
+    if dur <= 0.0 || pos <= 0.0 { return 0i64 }
+    let p = ((pos / dur) * 100.0).to_i64()
+    if p > 100i64 { 100i64 } else if p < 0i64 { 0i64 } else { p }
+}
+
+priv fn draw_listen_output_select(s: State, select_id: str, mut v: web.View<Msg>) {
+    let ls = s.listen
+    v.select { v =>
+        v.id(select_id)
+        v.class("listen-output-select")
+        v.aria_label("Playback output device")
+        v.prop_str("value", ls.output_key.clone())
+        v.on_change(.ListenDeviceChange)
+        v.option { v =>
+            v.attr("value", "browser")
+            v.prop_bool("selected", ls.output_key == "browser")
+            v.text("This Browser")
+        }
+        for st in s.snapshot.stations {
+            if !st.online { continue }
+            let val = "vocat:${st.id}"
+            v.option { v =>
+                v.attr("value", val.clone())
+                v.prop_bool("selected", ls.output_key == val)
+                v.text("Room · ${st.name}")
+            }
+        }
+        v.option { v =>
+            v.attr("value", "vocat")
+            v.prop_bool("selected", ls.output_key == "vocat")
+            v.text("Any Online VoCat Speaker")
+        }
+        for t in s.snapshot.media.cast_targets {
+            if !t.enabled { continue }
+            let val = "tv:${t.id}"
+            v.option { v =>
+                v.attr("value", val.clone())
+                v.prop_bool("selected", ls.output_key == val)
+                v.text("TV · ${t.name}")
+            }
+        }
+        v.option { v =>
+            v.attr("value", "tv")
+            v.prop_bool("selected", ls.output_key == "tv")
+            v.text("Auto TV")
+        }
     }
 }
 
 priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web.View<Msg>) {
+    let kind_label = if item.source == "local" {
+        "MY LIBRARY"
+    } else if item.media_type == "podcast" {
+        "PODCAST"
+    } else if item.media_type == "movie" || item.media_type == "series" {
+        "VIDEO"
+    } else {
+        "AUDIOBOOK"
+    }
+    let author_bit = if item.author.is_empty() { "" } else { " — ${item.author}" }
+    let year_bit = if item.year > 0u16 { " (${item.year})" } else { "" }
+    let src_bit = if item.source.is_empty() { "" } else { " · ${item.source}" }
     v.li { v =>
         v.class("listen-row")
-        let title = if item.title.is_empty() { "Untitled" } else { item.title }
-        let mtype = if item.media_type.is_empty() { "item" } else { item.media_type }
         v.div { v =>
-            v.class("listen-now-title")
-            v.text("${title} [${mtype}]")
-        }
-        let meta = listen_result_meta(item)
-        if !meta.is_empty() {
+            v.class("listen-row-main")
+            if !item.cover_url.is_empty() {
+                let src = if item.cover_url.starts_with("/") {
+                    item.cover_url.clone()
+                } else {
+                    "/remote/api/listen/cover?url=${listen_url_encode(item.cover_url)}"
+                }
+                v.el("img") { v =>
+                    v.class("listen-thumb")
+                    v.attr("src", src)
+                    v.attr("alt", "")
+                    v.attr("loading", "lazy")
+                }
+            }
             v.div { v =>
-                v.class("meta-line")
-                v.text(meta)
+                v.class("listen-row-text")
+                v.strong { v => v.text("${item.title}${author_bit}${year_bit}") }
+                v.span { v =>
+                    v.class("meta-line")
+                    v.text("${kind_label}${src_bit}")
+                }
             }
         }
         v.div { v =>
@@ -55,7 +122,7 @@ priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web
                     v.type_attr("button")
                     v.class("btn-primary btn-sm")
                     v.on_click(.ListenResultPodcastLatest(idx))
-                    v.text("Play latest")
+                    v.text("Play Latest")
                 }
                 v.button { v =>
                     v.type_attr("button")
@@ -63,7 +130,24 @@ priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web
                     v.on_click(.ListenResultPodcastResume(idx))
                     v.text("Resume")
                 }
-            } else if item.media_type == "audiobook" {
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost btn-sm")
+                    v.on_click(.ListenBrowseEpisodesResult(idx))
+                    v.text("Episodes")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost btn-sm")
+                    v.on_click(.ListenSubscribeResult(idx))
+                    v.text("Subscribe")
+                }
+            } else if item.media_type == "movie" || item.media_type == "series" {
+                v.span { v =>
+                    v.class("meta-line")
+                    v.text("Use the Watch tab or ask Lark for movies/TV.")
+                }
+            } else {
                 v.button { v =>
                     v.type_attr("button")
                     v.class("btn-primary btn-sm")
@@ -74,44 +158,46 @@ priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web
                     v.type_attr("button")
                     v.class("btn-ghost btn-sm")
                     v.on_click(.ListenResultAudiobookRestart(idx))
-                    v.text("Restart")
-                }
-            } else {
-                v.span { v =>
-                    v.class("meta-line")
-                    v.text("Use Watch & Cast or ask Lark for movies/TV.")
+                    v.text("Start Over")
                 }
             }
         }
     }
 }
 
-priv fn draw_listen_history_item(entry: ListenHistoryItemView, idx: u32, mut v: web.View<Msg>) {
+priv fn draw_listen_history_item(item: ListenHistoryItemView, idx: u32, mut v: web.View<Msg>) {
+    let pct = listen_pct(item.position_secs, item.duration_secs)
+    let pos_text = if item.finished {
+        "Finished"
+    } else if item.duration_secs > 0.0 {
+        "${format_mmss(item.position_secs)} / ${format_mmss(item.duration_secs)} (${pct}%)"
+    } else {
+        format_mmss(item.position_secs)
+    }
+    let part_text = if item.file_count > 1i64 {
+        " · Part ${item.file_index + 1i64}/${item.file_count}"
+    } else {
+        ""
+    }
+    let author_bit = if item.author.is_empty() { "" } else { " — ${item.author}" }
+    let kind_label = if item.kind == "podcast" { "PODCAST" } else { "AUDIOBOOK" }
     v.li { v =>
         v.class("listen-row")
-        let kind = if entry.kind == "podcast" {
-            "Podcast"
-        } else if entry.kind == "audiobook" {
-            "Audiobook"
-        } else {
-            entry.kind
-        }
-        let title = if !entry.title.is_empty() {
-            entry.title
-        } else if !entry.media_key.is_empty() {
-            entry.media_key
-        } else {
-            "Untitled"
-        }
         v.div { v =>
-            v.class("listen-now-title")
-            v.text("${title} · ${kind}")
-        }
-        let meta = listen_history_meta(entry)
-        if !meta.is_empty() {
-            v.div { v =>
+            v.class("listen-row-text")
+            v.strong { v => v.text("${item.title}${author_bit}") }
+            v.span { v =>
                 v.class("meta-line")
-                v.text(meta)
+                v.text("${kind_label}${part_text} · ${pos_text}")
+            }
+            if !item.finished && item.duration_secs > 0.0 {
+                v.div { v =>
+                    v.class("listen-progress-track")
+                    v.div { v =>
+                        v.class("listen-progress-fill")
+                        v.attr("style", "width:${pct}%")
+                    }
+                }
             }
         }
         v.div { v =>
@@ -126,11 +212,11 @@ priv fn draw_listen_history_item(entry: ListenHistoryItemView, idx: u32, mut v: 
                 v.type_attr("button")
                 v.class("btn-ghost btn-sm")
                 v.on_click(.ListenHistoryRestart(idx))
-                v.text("Restart")
+                v.text("Start Over")
             }
             v.button { v =>
                 v.type_attr("button")
-                v.class("btn-danger btn-sm")
+                v.class("btn-ghost btn-sm")
                 v.on_click(.ListenHistoryRemove(idx))
                 v.text("Remove")
             }
@@ -138,153 +224,704 @@ priv fn draw_listen_history_item(entry: ListenHistoryItemView, idx: u32, mut v: 
     }
 }
 
-priv fn draw_listen_overlay(s: State, mut v: web.View<Msg>) {
+priv fn draw_listen_library_section(s: State, mut v: web.View<Msg>) {
+    let ls = s.listen
+    v.section { v =>
+        v.class("card listen-upload-card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v => v.class("card-title"); v.text("Local Audiobook Library") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-ghost btn-sm")
+                v.on_click(.ListenLibraryScan)
+                v.text("Rescan Folder")
+            }
+        }
+        if !ls.audiobook_dir.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.text("Folder: ${ls.audiobook_dir} (auto-watched)")
+            }
+        }
+        // Drag-and-drop / multi-file upload box (wired to remote-hook.js chunked uploader)
+        v.div { v =>
+            v.id("listen-dropzone")
+            v.class("listen-dropzone")
+            v.div { v =>
+                v.class("listen-upload-fields")
+                v.input { v =>
+                    v.type_attr("text")
+                    v.id("listen-upload-title")
+                    v.placeholder("Book title (optional — auto-read from M4B/MP3 tags)")
+                    v.value_prop(ls.upload_title.clone())
+                    v.on_input(.ListenUploadTitleInput)
+                }
+                v.input { v =>
+                    v.type_attr("text")
+                    v.id("listen-upload-author")
+                    v.placeholder("Author (optional)")
+                    v.value_prop(ls.upload_author.clone())
+                    v.on_input(.ListenUploadAuthorInput)
+                }
+            }
+            v.label { v =>
+                v.class("listen-drop-label")
+                v.attr("for", "listen-upload-input")
+                v.text("Drop .m4b / .mp3 / .m4a files here or click to upload")
+            }
+            v.input { v =>
+                    v.type_attr("file")
+                v.id("listen-upload-input")
+                v.class("listen-file-input")
+                v.attr("accept", ".m4b,.m4a,.mp3,.mp4,.ogg,.opus,.flac,.wav,audio/*")
+                v.bool_attr("multiple", true)
+            }
+            if ls.upload_progress >= 0i32 {
+                v.div { v =>
+                    v.class("listen-progress-track")
+                    v.div { v =>
+                        v.class("listen-progress-fill")
+                        v.attr("style", "width:${ls.upload_progress}%")
+                    }
+                }
+            }
+            if !ls.upload_status.is_empty() {
+                v.p { v =>
+                    v.class("meta-line")
+                    v.role("status")
+                    v.text(ls.upload_status)
+                }
+            }
+        }
+
+        if ls.library.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.text("No local audiobooks yet. Drop .m4b or .mp3 files above, or copy them into your household audiobooks folder.")
+            }
+        } else {
+            v.ul { v =>
+                v.id("listen-library-list")
+                v.class("listen-book-grid")
+                for i in 0..ls.library.len() {
+                    let b = ls.library[i]
+                    let dur = listen_format_dur(b.total_duration_secs)
+                    let sz = listen_format_mb(b.total_bytes)
+                    let ch_bit = if b.chapter_count > 0i64 { "${b.chapter_count} ch" } else { "${b.track_count} track(s)" }
+                    let meta = if !dur.is_empty() && !sz.is_empty() {
+                        "${ch_bit} · ${dur} · ${sz}"
+                    } else if !dur.is_empty() {
+                        "${ch_bit} · ${dur}"
+                    } else {
+                        "${ch_bit} · ${sz}"
+                    }
+                    v.li { v =>
+                        v.class("listen-book-card")
+                        v.div { v =>
+                            v.class("listen-row-main")
+                            if !b.cover_path.is_empty() {
+                                v.el("img") { v =>
+                                    v.class("listen-cover-sm")
+                                    v.attr("src", "/remote/api/listen/cover?book=${b.id}")
+                                    v.attr("alt", "")
+                                    v.attr("loading", "lazy")
+                                }
+                            } else {
+                                v.div { v =>
+                                    v.class("listen-cover-sm listen-cover-placeholder")
+                                    v.aria_hidden()
+                                    v.text("AB")
+                                }
+                            }
+                            v.div { v =>
+                                v.class("listen-row-text")
+                                v.strong { v => v.text(b.title) }
+                                if !b.author.is_empty() {
+                                    v.span { v => v.class("meta-line"); v.text(b.author) }
+                                }
+                                v.span { v => v.class("meta-line"); v.text(meta) }
+                            }
+                        }
+                        v.div { v =>
+                            v.class("listen-row-actions")
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-primary btn-sm")
+                                v.on_click(.ListenLibraryPlay(i.to_u32()))
+                                v.text("Listen")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
+                                v.on_click(.ListenLibraryRestart(i.to_u32()))
+                                v.text("Restart")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
+                                v.on_click(.ListenLibraryRemove(i.to_u32()))
+                                v.text("Delete")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_listen_discover_section(s: State, mut v: web.View<Msg>) {
+    let ls = s.listen
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Search Podcasts, Audiobooks & RSS") }
+        v.form { v =>
+            v.id("listen-search-form")
+            v.class("listen-overlay-row")
+            v.on_submit(.ListenSearchSubmit)
+            v.input { v =>
+                    v.type_attr("search")
+                v.id("listen-search-input")
+                v.placeholder("Search podcasts, books, local library, or paste RSS/audio URL…")
+                v.value_prop(ls.query.clone())
+                v.on_input(.ListenQueryInput)
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.class("btn-primary")
+                v.text("Search")
+            }
+        }
+        if ls.collision {
+            v.p { v =>
+                v.id("listen-collision")
+                v.class("listen-warn")
+                v.text("Multiple media types matched — pick Podcast or Audiobook below.")
+            }
+        }
+        if !ls.results.is_empty() {
+            v.ul { v =>
+                v.id("listen-results")
+                v.class("listen-list")
+                for i in 0..ls.results.len() {
+                    draw_listen_result_item(ls.results[i], i.to_u32(), mut v)
+                }
+            }
+        }
+        if !ls.episodes.is_empty() {
+            v.div { v =>
+                v.class("listen-episodes-box")
+                v.div { v =>
+                    v.class("card-head")
+                    v.h3 { v => v.class("card-title"); v.text("Episodes · ${ls.episodes_title}") }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.on_click(.ListenCloseEpisodes)
+                        v.text("Close")
+                    }
+                }
+                v.ul { v =>
+                    v.class("listen-list")
+                    for i in 0..ls.episodes.len() {
+                        let ep = ls.episodes[i]
+                        let dur = listen_format_dur(ep.duration_secs)
+                        v.li { v =>
+                            v.class("listen-row")
+                            v.div { v =>
+                                v.class("listen-row-text")
+                                v.strong { v => v.text(ep.title) }
+                                if !dur.is_empty() {
+                                    v.span { v => v.class("meta-line"); v.text(dur) }
+                                }
+                            }
+                            v.div { v =>
+                                v.class("listen-row-actions")
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-primary btn-sm")
+                                    v.on_click(.ListenPlayEpisode(i.to_u32()))
+                                    v.text("Play")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.h3 { v => v.class("card-title"); v.text("Subscribed Podcasts") }
+        if ls.subscriptions.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.text("No podcast subscriptions yet. Search a show above and click Subscribe.")
+            }
+        } else {
+            v.ul { v =>
+                v.class("listen-list")
+                for i in 0..ls.subscriptions.len() {
+                    let sub = ls.subscriptions[i]
+                    v.li { v =>
+                        v.class("listen-row")
+                        v.div { v =>
+                            v.class("listen-row-text")
+                            v.strong { v => v.text(sub.title) }
+                            if !sub.author.is_empty() {
+                                v.span { v => v.class("meta-line"); v.text(sub.author) }
+                            }
+                        }
+                        v.div { v =>
+                            v.class("listen-row-actions")
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-primary btn-sm")
+                                v.on_click(.ListenBrowseEpisodesSub(i.to_u32()))
+                                v.text("Episodes")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
+                                v.on_click(.ListenUnsubscribe(i.to_u32()))
+                                v.text("Remove")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// First-class `Listen` tab panel (`active_tab == "listen"`).
+priv fn draw_panel_listen(s: State, mut v: web.View<Msg>) {
     let ls = s.listen
     v.div { v =>
-        v.class("listen-overlay-backdrop")
-        v.hidden(!ls.open)
-        v.on_click(.ListenClose)
+        v.id("panel-listen")
+        v.class("tab-panel")
+        v.hidden(s.active_tab != "listen")
+
+        // Unified Output Selector + 1-Tap Handoff bar
+        v.section { v =>
+            v.class("card listen-output-bar")
+            v.div { v =>
+                v.class("listen-overlay-row")
+                v.label { v =>
+                    v.class("field-label")
+                    v.attr("for", "listen-device")
+                    v.text("Play On")
+                }
+                draw_listen_output_select(s, "listen-device", mut v)
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost btn-sm")
+                    v.on_click(.ListenHandoffNow)
+                    v.text("Transfer Here")
+                }
+                if ls.queue.is_some() {
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-primary btn-sm")
+                        v.on_click(.ListenOpen)
+                        v.text("Full Player")
+                    }
+                }
+            }
+            if !ls.status.is_empty() {
+                v.p { v =>
+                    v.id("listen-status")
+                    v.class("meta-line")
+                    v.role("status")
+                    v.text(ls.status)
+                }
+            }
+        }
+
+        // Sub-tabs: My Library | Continue | Podcasts & Search
+        v.div { v =>
+            v.class("subtabs-bar")
+            v.role("tablist")
+            v.aria_label("Listen sections")
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if ls.sub_tab == "library" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if ls.sub_tab == "library" { "true" } else { "false" })
+                v.on_click(.ListenSubTab(0u8))
+                v.text("My Library (${ls.library.len()})")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if ls.sub_tab == "continue" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if ls.sub_tab == "continue" { "true" } else { "false" })
+                v.on_click(.ListenSubTab(1u8))
+                v.text("Continue (${ls.history.len()})")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if ls.sub_tab == "discover" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.aria("selected", if ls.sub_tab == "discover" { "true" } else { "false" })
+                v.on_click(.ListenSubTab(2u8))
+                v.text("Podcasts & Search")
+            }
+        }
+
+        v.div { v =>
+            v.hidden(ls.sub_tab != "library")
+            draw_listen_library_section(s, mut v)
+        }
+        v.div { v =>
+            v.hidden(ls.sub_tab != "continue")
+            v.section { v =>
+                v.class("card")
+                v.h2 { v => v.class("card-title"); v.text("Continue Listening") }
+                v.ul { v =>
+                    v.id("listen-history")
+                    v.class("listen-list")
+                    if ls.history.is_empty() {
+                        v.li { v =>
+                            v.class("meta-line")
+                            v.text(if !ls.history_error.is_empty() { ls.history_error } else { "No listening progress yet." })
+                        }
+                    } else {
+                        for i in 0..ls.history.len() {
+                            draw_listen_history_item(ls.history[i], i.to_u32(), mut v)
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.hidden(ls.sub_tab != "discover")
+            draw_listen_discover_section(s, mut v)
+        }
     }
-    v.section { v =>
-        v.id("listen-overlay")
-        v.class("card listen-overlay")
-        v.role("dialog")
-        v.attr("aria-modal", "true")
-        v.attr("aria-labelledby", "listen-overlay-title")
-        v.hidden(!ls.open)
+}
+
+/// Persistent sticky cross-tab mini-player bar whenever browser audio is loaded.
+priv fn draw_listen_mini_player(s: State, mut v: web.View<Msg>) {
+    let ls = s.listen
+    let has_q = ls.queue.is_some()
+    let time_text = listen_now_time_text(ls)
+    v.div { v =>
+        v.id("listen-mini-player")
+        v.class("listen-mini-player")
+        v.hidden(!has_q)
+        v.button { v =>
+            v.type_attr("button")
+            v.class("listen-mini-info")
+            v.on_click(.ListenOpen)
+            v.strong { v => v.class("listen-mini-title"); v.text(ls.now_title) }
+            if !time_text.is_empty() {
+                v.span { v => v.class("listen-now-time"); v.text(time_text) }
+            }
+        }
+        v.div { v =>
+            v.class("listen-mini-controls")
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-ghost listen-touch-btn")
+                v.aria_label("Rewind 15 seconds")
+                v.on_click(.ListenSkipBack)
+                v.text("-15s")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-primary listen-touch-btn")
+                v.aria_label(if ls.playing { "Pause" } else { "Play" })
+                v.on_click(.ListenPlayToggle)
+                v.text(if ls.playing { "Pause" } else { "Play" })
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-ghost listen-touch-btn")
+                v.aria_label("Forward 30 seconds")
+                v.on_click(.ListenSkipFwd)
+                v.text("+30s")
+            }
+        }
+    }
+}
+
+/// Native `<dialog closedby="any">` full audiobook & podcast player sheet (with persistent `<audio id="listen-audio">`).
+priv fn draw_listen_overlay(s: State, mut v: web.View<Msg>) {
+    let ls = s.listen
+    let has_prev = match ls.queue {
+        .Some(q) => q.files.len() > 1u64 && q.index > 0u64,
+        .None => false,
+    }
+    let has_next = match ls.queue {
+        .Some(q) => q.files.len() > 1u64 && q.index + 1u64 < q.files.len(),
+        .None => false,
+    }
+    let raw_t = listen_now_time_text(ls)
+    let time_text = if raw_t.is_empty() { "0:00" } else { raw_t }
+
+    // Keep `<audio id="listen-audio">` mounted outside the dialog so audio never pauses when dialog closes/opens!
+    v.audio { v =>
+        v.id("listen-audio")
+        v.class("visually-hidden")
+        v.attr("preload", "metadata")
+    }
+
+    v.el("dialog") { v =>
+        v.id("listen-player-dialog")
+        v.class("listen-dialog")
+        v.attr("closedby", "any")
+        v.attr("aria-labelledby", "listen-dialog-title")
+        if ls.open { v.bool_attr("open", true) }
 
         v.div { v =>
             v.class("listen-overlay-head")
             v.h2 { v =>
-                v.id("listen-overlay-title")
+                v.id("listen-dialog-title")
                 v.class("card-title")
-                v.text("Podcasts & Audiobooks")
+                v.text(if ls.queue.is_some() { ls.now_title } else { "Listening Player" })
             }
             v.button { v =>
                 v.type_attr("button")
-                v.class("btn-ghost btn-sm")
+                v.id("listen-close-btn")
+                v.class("btn-ghost listen-touch-btn")
                 v.on_click(.ListenClose)
                 v.text("Close")
             }
         }
 
-        v.form { v =>
-            v.class("listen-overlay-row")
-            v.on_submit(.ListenSearchSubmit)
-            v.input { v =>
-                v.type_attr("search")
-                v.id("listen-search-input")
-                v.placeholder("Title, podcast, book, or RSS URL")
-                v.aria_label("Search titles, podcasts, books, or RSS URL")
-                v.prop_str("value", ls.query)
-                v.on_input(.ListenQueryInput)
-            }
-            v.select { v =>
-                v.id("listen-device-select")
-                v.aria_label("Playback device")
-                v.prop_str("value", ls.device)
-                v.on_change(.ListenDeviceChange)
-                v.option { v =>
-                    v.attr("value", "browser")
-                    v.prop_bool("selected", ls.device == "browser")
-                    v.text("This browser")
-                }
-                v.option { v =>
-                    v.attr("value", "tv")
-                    v.prop_bool("selected", ls.device == "tv")
-                    v.text("Default TV")
-                }
-                v.option { v =>
-                    v.attr("value", "vocat")
-                    v.prop_bool("selected", ls.device == "vocat")
-                    v.text("VoCat room speaker")
-                }
+        // Sheet tabs: Player | Chapters & Tracks | Bookmarks
+        v.div { v =>
+            v.class("subtabs-bar")
+            v.role("tablist")
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if ls.sheet_tab == "controls" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.on_click(.ListenSheetTab(0u8))
+                v.text("Player")
             }
             v.button { v =>
-                v.type_attr("submit")
-                v.class("btn-primary btn-sm")
-                v.disabled(ls.search_req != 0u32 || ls.play_req != 0u32)
-                v.text("Search / Play URL")
+                v.type_attr("button")
+                v.class(if ls.sheet_tab == "chapters" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.on_click(.ListenSheetTab(1u8))
+                v.text("Chapters")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if ls.sheet_tab == "bookmarks" { "subtab-btn is-active" } else { "subtab-btn" })
+                v.on_click(.ListenSheetTab(2u8))
+                v.text("Bookmarks (${ls.bookmarks.len()})")
             }
         }
 
-        v.p { v =>
-            v.id("listen-status")
-            v.class("meta-line")
-            v.role("status")
-            v.text(ls.status)
-        }
-
-        v.p { v =>
-            v.id("listen-collision")
-            v.class("listen-warn")
-            v.hidden(!ls.collision)
-            if ls.collision {
-                v.text("Multiple media types match. Pick the medium you meant — specify movie, TV, audiobook, or podcast next time too.")
-            }
-        }
-
-        v.ul { v =>
-            v.id("listen-results")
-            v.class("listen-list")
-            for i in 0..ls.results.len() {
-                draw_listen_result_item(ls.results[i], i.to_u32(), mut v)
-            }
-        }
-
+        // Player Controls view
         v.div { v =>
-            v.id("listen-now")
-            v.class("listen-row")
-            v.div { v =>
-                v.class("listen-now-title")
-                v.text(ls.now_title)
-            }
-            v.audio { v =>
-                v.id("listen-audio")
-                v.bool_attr("controls", true)
-                v.attr("preload", "none")
-            }
-            v.div { v =>
-                v.class("listen-now-time")
-                v.text(listen_now_time_text(ls))
-            }
-            if ls.queue is .Some(q) && q.files.len() > 1u64 {
+            v.hidden(ls.sheet_tab != "controls")
+            if ls.queue is .Some(q) && !q.artwork_url.is_empty() {
+                let art_src = if q.artwork_url.starts_with("/") {
+                    q.artwork_url.clone()
+                } else {
+                    "/remote/api/listen/cover?url=${listen_url_encode(q.artwork_url)}"
+                }
                 v.div { v =>
-                    v.class("listen-row-actions")
-                    v.button { v =>
-                        v.type_attr("button")
-                        v.class("btn-ghost btn-sm")
-                        v.disabled(q.index == 0u64)
-                        v.on_click(.ListenQueuePrev)
-                        v.text("Prev file")
+                    v.class("listen-dialog-art-wrap")
+                    v.el("img") { v =>
+                        v.class("listen-dialog-art")
+                        v.attr("src", art_src)
+                        v.attr("alt", "")
                     }
-                    v.button { v =>
-                        v.type_attr("button")
-                        v.class("btn-ghost btn-sm")
-                        v.disabled(q.index + 1u64 >= q.files.len())
-                        v.on_click(.ListenQueueNext)
-                        v.text("Next file")
+                }
+            }
+            v.div { v =>
+                v.class("listen-scrubber-wrap")
+                v.input { v =>
+                    v.type_attr("range")
+                    v.id("listen-scrubber")
+                    v.class("listen-scrubber")
+                    v.aria_label("Playback position")
+                    v.attr("min", "0")
+                    v.attr("max", if ls.duration_secs > 1.0 { "${ls.duration_secs.to_i64()}" } else { "100" })
+                    v.attr("step", "1")
+                    v.value_prop("${ls.current_time_secs.to_i64()}")
+                    v.on_input(.ListenSeekInput)
+                }
+                v.div { v =>
+                    v.class("listen-scrubber-times")
+                    v.span { v => v.id("listen-now-title"); v.class("listen-now-title"); v.text(ls.now_title) }
+                    v.span { v => v.id("listen-now-time"); v.class("listen-now-time"); v.text(time_text) }
+                }
+            }
+
+            // Primary Transport (≥44px mobile touch targets)
+            v.div { v =>
+                v.class("listen-transport")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.id("listen-prev-btn")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.disabled(!has_prev)
+                    v.on_click(.ListenQueuePrev)
+                    v.text("Prev")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.on_click(.ListenSkipBack)
+                    v.text("-15s")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-primary listen-play-main")
+                    v.on_click(.ListenPlayToggle)
+                    v.text(if ls.playing { "Pause" } else { "Play" })
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.on_click(.ListenSkipFwd)
+                    v.text("+30s")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.id("listen-next-btn")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.disabled(!has_next)
+                    v.on_click(.ListenQueueNext)
+                    v.text("Next")
+                }
+            }
+
+            // Speed, Sleep Timer, Bookmark, and Output Handoff pills
+            v.div { v =>
+                v.class("listen-tools-row")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.on_click(.ListenSpeedCycle)
+                    v.text("Speed ${listen_rate_label(ls.rate)}")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.on_click(.ListenSleepCycle)
+                    v.text(listen_sleep_label(ls.sleep_mins, ls.sleep_remaining_secs))
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost listen-touch-btn")
+                    v.on_click(.ListenBookmarkAdd)
+                    v.text("+ Bookmark")
+                }
+            }
+
+            v.div { v =>
+                v.class("listen-overlay-row")
+                draw_listen_output_select(s, "listen-sheet-device", mut v)
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-primary btn-sm")
+                    v.on_click(.ListenHandoffNow)
+                    v.text("Transfer")
+                }
+            }
+        }
+
+        // Chapters & Tracks drawer
+        v.div { v =>
+            v.hidden(ls.sheet_tab != "chapters")
+            match ls.queue {
+                .None => {
+                    v.p { v => v.class("meta-line"); v.text("Nothing loaded yet.") }
+                }
+                .Some(q) => {
+                    if !q.chapters.is_empty() {
+                        v.ul { v =>
+                            v.class("listen-list")
+                            for i in 0..q.chapters.len() {
+                                let ch = q.chapters[i]
+                                v.li { v =>
+                                    v.class("listen-row listen-row-inline")
+                                    v.button { v =>
+                                        v.type_attr("button")
+                                        v.class("listen-chapter-btn")
+                                        v.on_click(.ListenChapterJump(i.to_u32()))
+                                        v.strong { v => v.text(ch.title) }
+                                        v.span { v => v.class("meta-line"); v.text(format_mmss(ch.start_secs)) }
+                                    }
+                                }
+                            }
+                        }
+                    } else if q.files.len() > 1u64 {
+                        v.ul { v =>
+                            v.class("listen-list")
+                            for i in 0..q.files.len() {
+                                let f = q.files[i]
+                                let active = i == q.index
+                                v.li { v =>
+                                    v.class("listen-row listen-row-inline")
+                                    v.button { v =>
+                                        v.type_attr("button")
+                                        v.class(if active { "listen-chapter-btn is-active" } else { "listen-chapter-btn" })
+                                        v.on_click(.ListenTrackJump(i.to_u32()))
+                                        v.strong { v => v.text(if f.title.is_empty() { "Part ${i + 1u64}" } else { f.title }) }
+                                        if f.duration_secs > 0.0 {
+                                            v.span { v => v.class("meta-line"); v.text(format_mmss(f.duration_secs)) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        v.p { v => v.class("meta-line"); v.text("No chapter markers in this audio file.") }
                     }
                 }
             }
         }
 
-        v.h3 { v =>
-            v.class("card-title")
-            v.text("Listening History")
-        }
-
-        v.ul { v =>
-            v.id("listen-history")
-            v.class("listen-list")
-            if ls.history.is_empty() {
-                v.li { v =>
-                    v.class("meta-line")
-                    v.text(if !ls.history_error.is_empty() { ls.history_error } else { "No listening progress yet." })
+        // Bookmarks drawer
+        v.div { v =>
+            v.hidden(ls.sheet_tab != "bookmarks")
+            v.div { v =>
+                v.class("listen-overlay-row")
+                v.input { v =>
+                    v.type_attr("text")
+                    v.placeholder("Optional bookmark note…")
+                    v.value_prop(ls.bookmark_note.clone())
+                    v.on_input(.ListenBookmarkNoteInput)
                 }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-primary btn-sm")
+                    v.on_click(.ListenBookmarkAdd)
+                    v.text("Save Now")
+                }
+            }
+            if ls.bookmarks.is_empty() {
+                v.p { v => v.class("meta-line"); v.text("No bookmarks saved for this title yet.") }
             } else {
-                for i in 0..ls.history.len() {
-                    draw_listen_history_item(ls.history[i], i.to_u32(), mut v)
+                v.ul { v =>
+                    v.class("listen-list")
+                    for i in 0..ls.bookmarks.len() {
+                        let bm = ls.bookmarks[i]
+                        v.li { v =>
+                            v.class("listen-row")
+                            v.div { v =>
+                                v.class("listen-row-text")
+                                v.strong { v => v.text(bm.title) }
+                                v.span { v => v.class("meta-line"); v.text("Part ${bm.file_index + 1i64} · ${format_mmss(bm.position_secs)}") }
+                            }
+                            v.div { v =>
+                                v.class("listen-row-actions")
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-primary btn-sm")
+                                    v.on_click(.ListenBookmarkJump(i.to_u32()))
+                                    v.text("Jump")
+                                }
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.on_click(.ListenBookmarkRemove(i.to_u32()))
+                                    v.text("Delete")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -37,16 +37,18 @@ priv fn is_form_urlencoded(raw: str) -> bool {
 
 /// Normalizes a `/remote` tab query/form parameter into one of the six canonical tabs.
 pub fn normalize_remote_tab(tab_raw: str) -> str {
-    let t = tab_raw.trim()
-    if t == "calendar" {
+    let t = std.text.ascii_lower_str(tab_raw.trim())
+    if t == "listen" {
+        "listen"
+    } else if t == "calendar" || t == "plan" {
         "calendar"
     } else if t == "notes" || t == "memories" {
         "notes"
-    } else if t == "history" {
+    } else if t == "history" || t == "log" {
         "history"
-    } else if t == "media" {
+    } else if t == "media" || t == "watch" {
         "media"
-    } else if t == "settings" {
+    } else if t == "settings" || t == "system" {
         "settings"
     } else {
         "status"

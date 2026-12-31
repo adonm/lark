@@ -1,4 +1,5 @@
-/// Podcast & audiobook listening player state, reducers, and browser `<audio>` port bridge
+/// Podcast & audiobook listening player state, reducers, unified output routing,
+/// local library, bookmarks, podcast subscriptions, and browser `<audio>` port bridge
 /// for the `/remote` blood-web WASM island.
 namespace lark_wasm
 
@@ -31,6 +32,9 @@ priv struct ListenLoadCmd {
     media_key: str
     file_index: u64
     duration_secs: f64
+    title: str
+    author: str
+    artwork: str
 }
 
 priv struct ListenErrInfo {
@@ -41,15 +45,38 @@ priv struct ListenErrInfo {
 
 pub struct ListenState {
     pub open: bool = false
+    pub sub_tab: str = "library"
+    pub sheet_tab: str = "controls"
     pub query: str = ""
     pub device: str = "browser"
+    pub target: str = ""
+    pub station_id: str = ""
+    pub output_key: str = "browser"
     pub status: str = ""
     pub collision: bool = false
     pub results: Vec<ListenSearchItemView> = []
     pub history: Vec<ListenHistoryItemView> = []
     pub history_error: str = ""
+    pub library: Vec<LocalAudiobookView> = []
+    pub audiobook_dir: str = ""
+    pub library_loaded: bool = false
+    pub upload_title: str = ""
+    pub upload_author: str = ""
+    pub upload_status: str = ""
+    pub upload_progress: i32 = -1i32
+    pub bookmarks: Vec<ListenBookmarkView> = []
+    pub bookmark_note: str = ""
+    pub subscriptions: Vec<PodcastSubscriptionView> = []
+    pub episodes_feed_url: str = ""
+    pub episodes_title: str = ""
+    pub episodes_artwork: str = ""
+    pub episodes: Vec<ListenEpisodeView> = []
     pub queue: Option<ListenPlaybackView> = .None
     pub now_title: str = "Nothing playing in browser"
+    pub playing: bool = false
+    pub rate: f64 = 1.0
+    pub sleep_mins: u32 = 0u32
+    pub sleep_remaining_secs: i64 = 0i64
     pub current_time_secs: f64 = 0.0
     pub duration_secs: f64 = 0.0
     pub finished: bool = false
@@ -59,6 +86,10 @@ pub struct ListenState {
     pub hist_req: u32 = 0u32
     pub progress_req: u32 = 0u32
     pub remove_req: u32 = 0u32
+    pub lib_req: u32 = 0u32
+    pub ep_req: u32 = 0u32
+    pub bm_req: u32 = 0u32
+    pub sub_req: u32 = 0u32
 }
 
 priv fn listen_is_http_url(q: str) -> bool {
@@ -100,6 +131,56 @@ priv fn listen_parse_time_pair(data: str) -> (f64, f64) {
     }
 }
 
+priv fn listen_url_encode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apply_listen_output_key(mut ls: ListenState, raw: str) {
+    let k = raw.trim()
+    if k == "tv" {
+        ls.output_key = "tv"
+        ls.device = "tv"
+        ls.target = ""
+        ls.station_id = ""
+    } else if k.starts_with("tv:") {
+        ls.output_key = k.clone()
+        ls.device = "tv"
+        ls.target = k[3u64..k.len()].trim()
+        ls.station_id = ""
+    } else if k == "vocat" {
+        ls.output_key = "vocat"
+        ls.device = "vocat"
+        ls.target = ""
+        ls.station_id = ""
+    } else if k.starts_with("vocat:") {
+        ls.output_key = k.clone()
+        ls.device = "vocat"
+        ls.target = ""
+        ls.station_id = k[6u64..k.len()].trim()
+    } else {
+        ls.output_key = "browser"
+        ls.device = "browser"
+        ls.target = ""
+        ls.station_id = ""
+    }
+}
+
 priv fn listen_track_title(pb: ListenPlaybackView) -> str {
     let base = if pb.title.is_empty() { "Audio" } else { pb.title }
     let n = pb.files.len()
@@ -111,7 +192,7 @@ priv fn listen_track_title(pb: ListenPlaybackView) -> str {
 }
 
 priv fn listen_load_port_payload(cmd: ListenLoadCmd) -> str {
-    "listen-load\n${cmd.url}\n${cmd.seek_secs}\n${cmd.media_key}\n${cmd.file_index}\n${cmd.duration_secs}"
+    "listen-load\n${cmd.url}\n${cmd.seek_secs}\n${cmd.media_key}\n${cmd.file_index}\n${cmd.duration_secs}\n${cmd.title}\n${cmd.author}\n${cmd.artwork}"
 }
 
 priv fn listen_device_status(device: str) -> str {
@@ -120,14 +201,79 @@ priv fn listen_device_status(device: str) -> str {
     "Resolving audio…"
 }
 
+priv fn listen_rate_label(rate: f64) -> str {
+    if rate < 0.85 { "0.75×" }
+    else if rate < 1.12 { "1.0×" }
+    else if rate < 1.37 { "1.25×" }
+    else if rate < 1.62 { "1.5×" }
+    else if rate < 1.87 { "1.75×" }
+    else if rate < 2.25 { "2.0×" }
+    else { "2.5×" }
+}
+
+priv fn next_listen_rate(rate: f64) -> f64 {
+    if rate < 0.85 { 1.0 }
+    else if rate < 1.12 { 1.25 }
+    else if rate < 1.37 { 1.5 }
+    else if rate < 1.62 { 1.75 }
+    else if rate < 1.87 { 2.0 }
+    else if rate < 2.25 { 2.5 }
+    else { 0.75 }
+}
+
+priv fn next_listen_sleep(mins: u32) -> u32 {
+    if mins == 0u32 { 15u32 }
+    else if mins == 15u32 { 30u32 }
+    else if mins == 30u32 { 60u32 }
+    else if mins == 60u32 { 999u32 }
+    else { 0u32 }
+}
+
+priv fn listen_sleep_label(mins: u32, rem: i64) -> str {
+    if mins == 0u32 { return "Sleep" }
+    if mins == 999u32 { return "Sleep: Chapter" }
+    if rem > 0i64 { return "Sleep ${format_mmss(rem.to_f64())}" }
+    "Sleep ${mins}m"
+}
+
 priv fn refresh_listen_history(mut s: State, mut cmds: web.Cmds<Msg>) {
     let _ = start_fetch(mut s, mut cmds, .ListenHistory, "GET", "/remote/api/listen/history", "")
 }
 
+priv fn refresh_listen_library(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let _ = start_fetch(mut s, mut cmds, .ListenLibrary, "GET", "/remote/api/listen/library", "")
+}
+
+priv fn refresh_listen_subscriptions(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let _ = start_fetch(mut s, mut cmds, .ListenSubscriptions, "GET", "/remote/api/listen/subscriptions", "")
+}
+
+priv fn refresh_listen_bookmarks(mut s: State, mut cmds: web.Cmds<Msg>, media_key: str) {
+    let url = if media_key.trim().is_empty() {
+        "/remote/api/listen/bookmarks"
+    } else {
+        "/remote/api/listen/bookmarks?media_key=${listen_url_encode(media_key.trim())}"
+    }
+    let _ = start_fetch(mut s, mut cmds, .ListenBookmarks, "GET", url, "")
+}
+
+priv fn refresh_listen_workspace(mut s: State, mut cmds: web.Cmds<Msg>) {
+    refresh_listen_library(mut s, mut cmds)
+    refresh_listen_history(mut s, mut cmds)
+    refresh_listen_subscriptions(mut s, mut cmds)
+    if s.listen.queue is .Some(q) && !q.media_key.is_empty() {
+        refresh_listen_bookmarks(mut s, mut cmds, q.media_key.clone())
+    }
+}
+
 priv fn open_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     s.listen.open = true
-    cmds.focus_sel("#listen-search-input")
+    cmds.port("remote-hook", "listen-dialog-open")
+    cmds.focus_sel("#listen-close-btn")
     refresh_listen_history(mut s, mut cmds)
+    if s.listen.queue is .Some(q) && !q.media_key.is_empty() {
+        refresh_listen_bookmarks(mut s, mut cmds, q.media_key.clone())
+    }
     true
 }
 
@@ -137,6 +283,7 @@ priv fn close_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         send_listen_progress(mut s, mut cmds, .InProgress)
     }
     s.listen.open = false
+    cmds.port("remote-hook", "listen-dialog-close")
     true
 }
 
@@ -163,10 +310,15 @@ priv fn send_listen_progress(mut s: State, mut cmds: web.Cmds<Msg>, mode: Listen
 priv fn start_listen_play_podcast(mut s: State, mut cmds: web.Cmds<Msg>, req: ListenPlayPodcastReq) {
     s.listen.pending_query = req.query.clone()
     s.listen.status = listen_device_status(s.listen.device)
+    if s.listen.device != "browser" {
+        cmds.port("remote-hook", "listen-pause")
+    }
     let payload = std.json.encode(ListenPlayPodcastPayload {
         query: req.query.clone(),
         mode: req.mode.clone(),
         device: s.listen.device.clone(),
+        target: s.listen.target.clone(),
+        station_id: s.listen.station_id.clone(),
     })
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/play_podcast", payload)
 }
@@ -182,6 +334,8 @@ priv fn start_listen_play_audiobook(mut s: State, mut cmds: web.Cmds<Msg>, req: 
         work_id: req.work_id.clone(),
         restart: req.start is .Restart,
         device: s.listen.device.clone(),
+        target: s.listen.target.clone(),
+        station_id: s.listen.station_id.clone(),
     })
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/play_audiobook", payload)
 }
@@ -190,6 +344,7 @@ priv fn start_listen_handoff(mut s: State, mut cmds: web.Cmds<Msg>, req: ListenH
     s.listen.status = listen_device_status(req.device)
     if req.device != "browser" {
         cmds.port("remote-hook", "listen-pause")
+        s.listen.playing = false
     }
     let payload = std.json.encode(req)
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/handoff", payload)
@@ -201,6 +356,7 @@ priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         s.listen.status = "Enter a title, podcast, book, or RSS URL."
         return true
     }
+    s.listen.sub_tab = "discover"
     if listen_is_http_url(q) {
         if listen_url_looks_podcast(q) {
             start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q.clone(), mode: "latest" })
@@ -213,7 +369,7 @@ priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         }
         return true
     }
-    s.listen.status = "Searching movies/TV, audiobooks, and podcasts…"
+    s.listen.status = "Searching library, audiobooks, and podcasts…"
     let payload = std.json.encode(ListenSearchPayload { query: q })
     let _ = start_fetch(mut s, mut cmds, .ListenSearch, "POST", "/remote/api/listen/search", payload)
     true
@@ -234,19 +390,61 @@ priv fn load_listen_browser_playback(mut s: State, move pb: ListenPlaybackView, 
     s.listen.current_time_secs = seek
     s.listen.duration_secs = dur
     s.listen.finished = false
+    s.listen.playing = true
     s.listen.status = if seek > 1.0 {
         "${label} · resuming at ${format_mmss(seek)}"
     } else {
         label.clone()
     }
+    let mk = pb.media_key.clone()
     cmds.port("remote-hook", listen_load_port_payload(ListenLoadCmd {
         url: f.url.clone(),
         seek_secs: seek,
-        media_key: pb.media_key.clone(),
+        media_key: mk.clone(),
         file_index: idx,
         duration_secs: dur,
+        title: pb.title.clone(),
+        author: pb.author.clone(),
+        artwork: pb.artwork_url.clone(),
     }))
+    if s.listen.rate != 1.0 {
+        cmds.port("remote-hook", "listen-rate\n${s.listen.rate}")
+    }
     s.listen.queue = .Some(move pb)
+    refresh_listen_bookmarks(mut s, mut cmds, mk)
+}
+
+priv fn listen_jump_track(mut s: State, target_idx: u64, seek_secs: f64, mut cmds: web.Cmds<Msg>) -> bool {
+    let .Some(q) = s.listen.queue else { return false }
+    if target_idx >= q.files.len() { return false }
+    if target_idx == q.index {
+        let clamped = if seek_secs < 0.0 { 0.0 } else { seek_secs }
+        s.listen.current_time_secs = clamped
+        cmds.port("remote-hook", "listen-seek\n${clamped}")
+        return true
+    }
+    let updated = q.clone()
+    updated.index = target_idx
+    updated.position_secs = if seek_secs < 0.0 { 0.0 } else { seek_secs }
+    let f = updated.files[target_idx]
+    let dur = if f.duration_secs > 0.0 { f.duration_secs } else { 0.0 }
+    s.listen.now_title = listen_track_title(updated)
+    s.listen.current_time_secs = updated.position_secs
+    s.listen.duration_secs = dur
+    s.listen.playing = true
+    cmds.port("remote-hook", listen_load_port_payload(ListenLoadCmd {
+        url: f.url.clone(),
+        seek_secs: updated.position_secs,
+        media_key: updated.media_key.clone(),
+        file_index: target_idx,
+        duration_secs: dur,
+        title: updated.title.clone(),
+        author: updated.author.clone(),
+        artwork: updated.artwork_url.clone(),
+    }))
+    s.listen.queue = .Some(move updated)
+    send_listen_progress(mut s, mut cmds, .InProgress)
+    true
 }
 
 priv fn listen_step_queue(mut s: State, delta: i64, mut cmds: web.Cmds<Msg>) -> bool {
@@ -255,29 +453,20 @@ priv fn listen_step_queue(mut s: State, delta: i64, mut cmds: web.Cmds<Msg>) -> 
     if n == 0u64 { return false }
     let next_i = q.index.to_i64() + delta
     if next_i < 0i64 || next_i.to_u64() >= n { return false }
-    let next_idx = next_i.to_u64()
-    let updated = q.clone()
-    updated.index = next_idx
-    updated.position_secs = 0.0
-    let f = updated.files[next_idx]
-    let dur = if f.duration_secs > 0.0 { f.duration_secs } else { 0.0 }
-    s.listen.now_title = listen_track_title(updated)
-    s.listen.current_time_secs = 0.0
-    s.listen.duration_secs = dur
-    cmds.port("remote-hook", listen_load_port_payload(ListenLoadCmd {
-        url: f.url.clone(),
-        seek_secs: 0.0,
-        media_key: updated.media_key.clone(),
-        file_index: next_idx,
-        duration_secs: dur,
-    }))
-    s.listen.queue = .Some(move updated)
-    send_listen_progress(mut s, mut cmds, .InProgress)
-    true
+    listen_jump_track(mut s, next_i.to_u64(), 0.0, mut cmds)
 }
 
 priv fn listen_on_ended(mut s: State, data: str, mut cmds: web.Cmds<Msg>) -> bool {
     let .Some(q) = s.listen.queue else { return false }
+    // Sleep timer "End of Chapter/Track": pause before advancing!
+    if s.listen.sleep_mins == 999u32 {
+        s.listen.sleep_mins = 0u32
+        s.listen.sleep_remaining_secs = 0i64
+        s.listen.playing = false
+        s.listen.status = "Sleep timer paused at end of track."
+        send_listen_progress(mut s, mut cmds, .InProgress)
+        return true
+    }
     if q.index + 1u64 < q.files.len() {
         return listen_step_queue(mut s, 1i64, mut cmds)
     }
@@ -286,6 +475,7 @@ priv fn listen_on_ended(mut s: State, data: str, mut cmds: web.Cmds<Msg>) -> boo
     if dur > 0.0 { s.listen.duration_secs = dur }
     let title = if q.title.is_empty() { "Audio" } else { q.title }
     s.listen.finished = true
+    s.listen.playing = false
     s.listen.status = "Finished '${title}'."
     send_listen_progress(mut s, mut cmds, .Finished)
     cmds.port("remote-hook", "listen-clear")
@@ -310,6 +500,53 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
     if pe.event == "listen-time" {
         return listen_apply_time(mut s, pe.data)
     }
+    if pe.event == "listen-state" {
+        s.listen.playing = pe.data.trim() == "playing"
+        return true
+    }
+    if pe.event == "listen-sleep-tick" {
+        let rem_opt: Option<i64> = try std.num.parse_i64(pe.data.trim())
+        let rem = rem_opt ?? 0i64
+        s.listen.sleep_remaining_secs = rem
+        if rem <= 0i64 && s.listen.sleep_mins != 999u32 {
+            s.listen.sleep_mins = 0u32
+        }
+        return true
+    }
+    if pe.event == "listen-sheet-closed" {
+        if s.listen.open {
+            s.listen.open = false
+            if !s.listen.finished { send_listen_progress(mut s, mut cmds, .InProgress) }
+            return true
+        }
+        return false
+    }
+    if pe.event == "listen-upload-progress" {
+        match (try std.text.split_once(pe.data, "\t")) {
+            .Ok(pair) => {
+                let p_opt: Option<i64> = try std.num.parse_i64(pair.before.trim())
+                s.listen.upload_progress = (p_opt ?? 0i64).to_i32()
+                s.listen.upload_status = pair.after.trim()
+            }
+            .Err(_) => {
+                s.listen.upload_status = pe.data.trim()
+            }
+        }
+        return true
+    }
+    if pe.event == "listen-upload-done" {
+        s.listen.upload_progress = -1i32
+        s.listen.upload_status = if pe.data.trim().is_empty() { "Upload complete." } else { pe.data.trim() }
+        s.listen.upload_title = ""
+        s.listen.upload_author = ""
+        refresh_listen_library(mut s, mut cmds)
+        return true
+    }
+    if pe.event == "listen-upload-error" {
+        s.listen.upload_progress = -1i32
+        s.listen.upload_status = if pe.data.trim().is_empty() { "Upload failed." } else { pe.data.trim() }
+        return true
+    }
     if pe.event == "listen-checkpoint" {
         let _ = listen_apply_time(mut s, pe.data)
         send_listen_progress(mut s, mut cmds, .InProgress)
@@ -319,15 +556,17 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
         return listen_on_ended(mut s, pe.data, mut cmds)
     }
     if pe.event == "listen-autoplay-blocked" {
-        s.listen.status = "Ready — tap the audio Play button to start listening."
+        s.listen.playing = false
+        s.listen.status = "Ready — tap Play to start listening."
         return true
     }
     if pe.event == "listen-error" {
+        s.listen.playing = false
         let detail = pe.data.trim()
         s.listen.status = if !detail.is_empty() {
-            "Browser audio error (${detail}). Try casting to a TV or VoCat speaker."
+            "Browser audio error (${detail}). Try transferring to a TV or VoCat speaker."
         } else {
-            "Couldn't play this audio in the browser. Try casting to the TV instead."
+            "Couldn't play this audio in the browser. Try transferring to a TV or VoCat speaker."
         }
         return true
     }
@@ -357,13 +596,14 @@ priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool 
         return true
     }
     s.listen.collision = rep.result.collision
+    let n = rep.result.items.len()
     s.listen.results = move rep.result.items
-    if s.listen.results.is_empty() {
-        s.listen.status = "No matches found."
+    s.listen.status = if n == 0u64 {
+        "No matching audiobooks or podcasts found."
     } else if s.listen.collision {
-        s.listen.status = "Multiple media types found — choose one."
+        "Found ${n} matches across multiple media types — pick one below."
     } else {
-        s.listen.status = "Found ${s.listen.results.len()} matching item(s)."
+        "Found ${n} match(es)."
     }
     true
 }
@@ -405,8 +645,8 @@ priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: 
         } else {
             "audio"
         }
-        let target = if !tv_pb.target_name.is_empty() { tv_pb.target_name } else { "TV" }
-        s.listen.status = "Casting '${title}' to ${target}."
+        let target = if !tv_pb.target_name.is_empty() { tv_pb.target_name } else { "speaker" }
+        s.listen.status = "Playing '${title}' on ${target}."
         if playbacks is .Some(pbs) {
             s.snapshot.media_playback = move pbs
         }
@@ -448,6 +688,70 @@ priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool
     true
 }
 
+priv fn handle_listen_library_reply(mut s: State, reply: web.FetchReply) -> bool {
+    let parsed: Option<ListenLibraryReplyView> = try {
+        .Some(std.json.decode<ListenLibraryReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(rep) = parsed else { return false }
+    if reply.status >= 400u32 || !rep.ok {
+        s.listen.status = listen_err_msg(ListenErrInfo { status: reply.status, error: rep.error, message: rep.message })
+        return true
+    }
+    s.listen.library = move rep.books
+    if !rep.audiobook_dir.is_empty() { s.listen.audiobook_dir = rep.audiobook_dir }
+    s.listen.library_loaded = true
+    true
+}
+
+priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> bool {
+    let parsed: Option<ListenEpisodesReplyView> = try {
+        .Some(std.json.decode<ListenEpisodesReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(rep) = parsed else {
+        s.listen.status = "Failed to load episodes (HTTP ${reply.status})."
+        return true
+    }
+    if reply.status >= 400u32 || !rep.ok {
+        s.listen.status = listen_err_msg(ListenErrInfo { status: reply.status, error: rep.error, message: rep.message })
+        return true
+    }
+    s.listen.episodes_feed_url = rep.feed_url
+    s.listen.episodes_title = rep.title
+    s.listen.episodes_artwork = rep.artwork_url
+    let n = rep.episodes.len()
+    s.listen.episodes = move rep.episodes
+    s.listen.status = "Loaded ${n} episode(s) for ${s.listen.episodes_title}."
+    true
+}
+
+priv fn handle_listen_bookmarks_reply(mut s: State, reply: web.FetchReply) -> bool {
+    let parsed: Option<ListenBookmarksReplyView> = try {
+        .Some(std.json.decode<ListenBookmarksReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(rep) = parsed else { return false }
+    if reply.status >= 400u32 || !rep.ok { return false }
+    s.listen.bookmarks = move rep.bookmarks
+    true
+}
+
+priv fn handle_listen_subscriptions_reply(mut s: State, reply: web.FetchReply) -> bool {
+    let parsed: Option<ListenSubscriptionsReplyView> = try {
+        .Some(std.json.decode<ListenSubscriptionsReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(rep) = parsed else { return false }
+    if reply.status >= 400u32 || !rep.ok { return false }
+    s.listen.subscriptions = move rep.subscriptions
+    true
+}
+
 priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> bool {
     let parsed: Option<ListenProgressReplyView> = try {
         .Some(std.json.decode<ListenProgressReplyView>(reply.body)?)
@@ -459,7 +763,7 @@ priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> boo
     if rep.listen_history is .Some(lh) {
         s.listen.history = move lh
         s.listen.history_error = ""
-        return s.listen.open
+        return s.listen.open || s.active_tab == "listen"
     }
     false
 }
@@ -486,24 +790,39 @@ priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool 
         s.listen.history = move lh
         s.listen.history_error = ""
     }
+    s.listen.status = "Removed from listening history."
     true
 }
 
 priv fn handle_listen_fetch_err(mut s: State, id: u32, why: str) -> bool {
     if take_req(mut s.listen.search_req, id) {
-        s.listen.collision = false
-        s.listen.results = []
-        s.listen.status = "Network error: ${why}"
+        s.listen.status = "Search network error: ${why}"
         return true
     }
-    if take_req(mut s.listen.play_req, id) || take_req(mut s.listen.remove_req, id) {
-        s.listen.status = "Network error: ${why}"
+    if take_req(mut s.listen.play_req, id) {
+        s.listen.status = "Playback network error: ${why}"
         return true
     }
     if take_req(mut s.listen.hist_req, id) {
-        s.listen.history_error = "Network error: ${why}"
+        s.listen.history_error = "History network error: ${why}"
         return true
     }
-    let _ = take_req(mut s.listen.progress_req, id)
+    if take_req(mut s.listen.progress_req, id) { return false }
+    if take_req(mut s.listen.remove_req, id) {
+        s.listen.status = "Remove failed: ${why}"
+        return true
+    }
+    if take_req(mut s.listen.lib_req, id) {
+        s.listen.status = "Library error: ${why}"
+        return true
+    }
+    if take_req(mut s.listen.ep_req, id) {
+        s.listen.status = "Episodes error: ${why}"
+        return true
+    }
+    if take_req(mut s.listen.bm_req, id) || take_req(mut s.listen.sub_req, id) {
+        s.listen.status = "Network error: ${why}"
+        return true
+    }
     false
 }

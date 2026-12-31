@@ -393,18 +393,24 @@ function listenAudioTimes(audio, meta) {
 
 function flushListenKeepalive(st) {
   const ls = st.listen;
-  if (!ls.meta || !ls.meta.mediaKey || !ls.audio || ls.finished || ls.switching) return;
-  // Never overwrite a saved bookmark with 0 before the initial resume seek succeeds.
+  if (!ls || !ls.audio || !ls.meta || !ls.meta.mediaKey || ls.finished) return;
   if (ls.pendingSeek > 0.5) return;
-  const [pos, dur] = listenAudioTimes(ls.audio, ls.meta);
+  const pos = ls.audio.currentTime || 0;
+  const dur = Number.isFinite(ls.audio.duration) && ls.audio.duration > 0 ? ls.audio.duration : ls.meta.durationSecs || 0;
+  if (pos <= 0 && !ls.audio.ended) return;
+  const token = st.el ? (st.el.getAttribute("data-listen-token") || "") : "";
+  if (!token) return;
   try {
-    void fetch("/remote/api/listen/progress", {
+    fetch("/remote/api/listen/progress", {
       method: "POST",
       keepalive: true,
-      headers: { "X-Lark-Remote-Token": listenToken(st.el), "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Lark-Remote-Token": token,
+      },
       body: JSON.stringify({
         media_key: ls.meta.mediaKey,
-        file_index: ls.meta.fileIndex,
+        file_index: ls.meta.fileIndex || 0,
         position_secs: pos,
         duration_secs: dur,
         finished: false,
@@ -413,101 +419,358 @@ function flushListenKeepalive(st) {
   } catch {}
 }
 
-function applyPendingSeek(audio, ls) {
-  if (!(ls.pendingSeek > 0.5)) return true;
-  const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-  const target = dur > 0 ? Math.min(ls.pendingSeek, Math.max(0, dur - 0.25)) : ls.pendingSeek;
-  if (audio.seekable && audio.seekable.length > 0) {
-    const end = audio.seekable.end(audio.seekable.length - 1);
-    if (end > 0 && end < target && dur === 0) return false;
-  }
+function updateMediaSession(st) {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  const ls = st.listen;
+  const audio = ls.audio;
+  if (!ls.meta) return;
   try {
-    ls.initSeek = true;
-    audio.currentTime = target;
-    if (Math.abs(audio.currentTime - target) < 2.0 || audio.currentTime > 0.5) {
-      ls.pendingSeek = 0;
-      return true;
+    const artwork = ls.meta.artwork ? [{ src: ls.meta.artwork, sizes: "512x512" }] : [];
+    if (typeof MediaMetadata !== "undefined") {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: ls.meta.title || "Lark Listening",
+        artist: ls.meta.author || "Lark Household",
+        artwork,
+      });
+    }
+    navigator.mediaSession.setActionHandler("play", () => { if (audio) audio.play().catch(() => {}); });
+    navigator.mediaSession.setActionHandler("pause", () => { if (audio) audio.pause(); });
+    navigator.mediaSession.setActionHandler("seekbackward", (d) => {
+      if (audio) audio.currentTime = Math.max(0, (audio.currentTime || 0) - ((d && d.seekOffset) || 15));
+    });
+    navigator.mediaSession.setActionHandler("seekforward", (d) => {
+      if (audio) {
+        const dur = Number.isFinite(audio.duration) ? audio.duration : Infinity;
+        audio.currentTime = Math.min(dur, (audio.currentTime || 0) + ((d && d.seekOffset) || 30));
+      }
+    });
+    navigator.mediaSession.setActionHandler("seekto", (d) => {
+      if (audio && d && typeof d.seekTime === "number") audio.currentTime = Math.max(0, d.seekTime);
+    });
+    navigator.mediaSession.setActionHandler("previoustrack", () => {
+      if (st.ctx) st.ctx.push("listen-prev", "");
+    });
+    navigator.mediaSession.setActionHandler("nexttrack", () => {
+      if (st.ctx) st.ctx.push("listen-next", "");
+    });
+  } catch {}
+}
+
+function syncMediaPosition(st) {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  const audio = st.listen && st.listen.audio;
+  if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+  try {
+    if (typeof navigator.mediaSession.setPositionState === "function") {
+      navigator.mediaSession.setPositionState({
+        duration: audio.duration,
+        playbackRate: audio.playbackRate || 1,
+        position: Math.min(audio.duration, Math.max(0, audio.currentTime || 0)),
+      });
     }
   } catch {}
-  return false;
+}
+
+function clearSleepTimer(st) {
+  const ls = st.listen;
+  if (ls.sleepTimer) {
+    clearInterval(ls.sleepTimer);
+    ls.sleepTimer = null;
+  }
+  ls.sleepUntilMs = 0;
+  if (ls.audio) ls.audio.volume = 1;
+}
+
+function setSleepTimer(st, mins) {
+  clearSleepTimer(st);
+  const ls = st.listen;
+  if (!mins || mins <= 0 || mins >= 999) {
+    if (st.ctx) st.ctx.push("listen-sleep-tick", "0");
+    return;
+  }
+  ls.sleepUntilMs = Date.now() + mins * 60 * 1000;
+  ls.sleepTimer = setInterval(() => {
+    const remMs = ls.sleepUntilMs - Date.now();
+    const remSec = Math.max(0, Math.ceil(remMs / 1000));
+    if (st.ctx) st.ctx.push("listen-sleep-tick", String(remSec));
+    if (ls.audio && remMs <= 3000 && remMs > 0) {
+      ls.audio.volume = Math.max(0.05, remMs / 3000);
+    }
+    if (remMs <= 0) {
+      clearSleepTimer(st);
+      if (ls.audio && !ls.audio.paused) {
+        try { ls.audio.pause(); } catch {}
+      }
+      if (ls.audio) ls.audio.volume = 1;
+    }
+  }, 1000);
+}
+
+function ensureListenDialog(st) {
+  const dlg = document.getElementById("listen-player-dialog");
+  if (!dlg || st.listen.dialog === dlg) return dlg;
+  st.listen.dialog = dlg;
+  const sig = st.listen.abort ? st.listen.abort.signal : undefined;
+  const opts = sig ? { signal: sig } : undefined;
+  dlg.addEventListener("close", () => {
+    if (st.ctx) st.ctx.push("listen-sheet-closed", "");
+  }, opts);
+  // Mandatory fallback for browsers without native <dialog closedby="any"> support (e.g. Safari)
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    dlg.addEventListener("click", (event) => {
+      if (event.target !== dlg) return;
+      const rect = dlg.getBoundingClientRect();
+      const inside =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width;
+      if (!inside) dlg.close();
+    }, opts);
+  }
+  return dlg;
+}
+
+function openListenDialog(st) {
+  const dlg = ensureListenDialog(st);
+  if (!dlg) return;
+  try {
+    if (!dlg.open) dlg.showModal();
+  } catch {}
+}
+
+function closeListenDialog(st) {
+  const dlg = ensureListenDialog(st);
+  if (!dlg) return;
+  try {
+    if (dlg.open) dlg.close();
+  } catch {}
+}
+
+async function uploadAudiobookFiles(st, files) {
+  if (!files || !files.length) return;
+  const token = st.el ? (st.el.getAttribute("data-listen-token") || "") : "";
+  if (!token) {
+    if (st.ctx) st.ctx.push("listen-upload-error", "Missing remote token.");
+    return;
+  }
+  const titleEl = document.getElementById("listen-upload-title");
+  const authorEl = document.getElementById("listen-upload-author");
+  const title = titleEl ? titleEl.value.trim() : "";
+  const author = authorEl ? authorEl.value.trim() : "";
+  const CHUNK_SIZE = 2 * 1024 * 1024;
+  let totalBytes = 0;
+  for (const f of files) totalBytes += f.size || 0;
+  let sentBytes = 0;
+  try {
+    for (let fi = 0; fi < files.length; fi++) {
+      const file = files[fi];
+      const fsize = file.size || 0;
+      let offset = 0;
+      do {
+        const end = Math.min(fsize, offset + CHUNK_SIZE);
+        const slice = file.slice(offset, end);
+        const isFinal = end >= fsize;
+        const qs = new URLSearchParams({
+          title,
+          author,
+          filename: file.name,
+          offset: String(offset),
+          final: isFinal ? "1" : "0",
+        });
+        const resp = await fetch("/remote/api/listen/upload?" + qs.toString(), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Lark-Remote-Token": token,
+          },
+          body: slice,
+        });
+        if (!resp.ok) {
+          let msg = "Upload failed (HTTP " + resp.status + ")";
+          try {
+            const j = await resp.json();
+            if (j && j.error) msg = j.error;
+          } catch {}
+          if (st.ctx) st.ctx.push("listen-upload-error", msg);
+          return;
+        }
+        sentBytes += (end - offset);
+        offset = end;
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 100;
+        if (st.ctx) st.ctx.push("listen-upload-progress", pct + "\tUploading " + file.name + " (" + pct + "%)");
+      } while (offset < fsize);
+    }
+    if (st.ctx) st.ctx.push("listen-upload-done", "Uploaded " + files.length + " file(s) to local library.");
+  } catch (err) {
+    if (st.ctx) st.ctx.push("listen-upload-error", "Upload error: " + String(err && err.message ? err.message : err));
+  }
+}
+
+function wireListenUploadListeners(st) {
+  if (typeof document === "undefined") return;
+  const sig = st.listen.abort ? st.listen.abort.signal : undefined;
+  const opts = sig ? { signal: sig } : undefined;
+  document.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t && t.id === "listen-upload-input" && t.files && t.files.length) {
+      uploadAudiobookFiles(st, Array.from(t.files));
+      t.value = "";
+    }
+  }, opts);
+  document.addEventListener("dragover", (ev) => {
+    const dz = ev.target && ev.target.closest ? ev.target.closest("#listen-dropzone") : null;
+    if (!dz) return;
+    ev.preventDefault();
+    dz.classList.add("is-dragover");
+  }, opts);
+  document.addEventListener("dragleave", (ev) => {
+    const dz = ev.target && ev.target.closest ? ev.target.closest("#listen-dropzone") : null;
+    if (dz) dz.classList.remove("is-dragover");
+  }, opts);
+  document.addEventListener("drop", (ev) => {
+    const dz = ev.target && ev.target.closest ? ev.target.closest("#listen-dropzone") : null;
+    if (!dz) return;
+    ev.preventDefault();
+    dz.classList.remove("is-dragover");
+    if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+      uploadAudiobookFiles(st, Array.from(ev.dataTransfer.files));
+    }
+  }, opts);
+  document.addEventListener("keydown", (ev) => {
+    const audio = st.listen && st.listen.audio;
+    if (!audio || !st.listen.meta || !st.listen.meta.mediaKey) return;
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || (ev.target && ev.target.isContentEditable)) return;
+    if (ev.code === "Space" && st.listen.dialog && st.listen.dialog.open) {
+      ev.preventDefault();
+      if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+    } else if (ev.key === "ArrowLeft" && st.listen.dialog && st.listen.dialog.open) {
+      ev.preventDefault();
+      audio.currentTime = Math.max(0, (audio.currentTime || 0) - 15);
+    } else if (ev.key === "ArrowRight" && st.listen.dialog && st.listen.dialog.open) {
+      ev.preventDefault();
+      const dur = Number.isFinite(audio.duration) ? audio.duration : Infinity;
+      audio.currentTime = Math.min(dur, (audio.currentTime || 0) + 30);
+    }
+  }, opts);
 }
 
 function ensureListenAudio(st) {
-  if (typeof document === "undefined") return null;
-  const ls = st.listen;
   const audio = document.getElementById("listen-audio");
-  if (!audio || ls.audio === audio) return audio;
-  if (ls.abort) { try { ls.abort.abort(); } catch {} }
-  const ctl = new AbortController();
-  ls.abort = ctl;
-  ls.audio = audio;
-  const opts = { signal: ctl.signal };
-  const push = (ev) => {
-    if (!st.ctx) return;
-    const [pos, dur] = listenAudioTimes(audio, ls.meta);
-    st.ctx.push(ev, pos + "\t" + dur);
+  if (!audio) return null;
+  if (st.listen.audio === audio) return audio;
+  if (st.listen.abort) {
+    try { st.listen.abort.abort(); } catch {}
+  }
+  const ac = new AbortController();
+  st.listen.audio = audio;
+  st.listen.abort = ac;
+  const opts = { signal: ac.signal };
+
+  const applyPendingSeek = () => {
+    const ls = st.listen;
+    if (ls.pendingSeek <= 0.5) return;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const hasSeekable = audio.seekable && audio.seekable.length > 0;
+    if (audio.readyState < 1 || (!hasSeekable && dur <= 0)) return;
+    const maxPos = dur > 1 ? Math.max(0, dur - 1) : ls.pendingSeek;
+    const target = Math.min(ls.pendingSeek, maxPos);
+    ls.pendingSeek = 0;
+    try { audio.currentTime = target; } catch {}
   };
 
-  audio.addEventListener("loadedmetadata", () => {
-    ls.switching = false;
-    applyPendingSeek(audio, ls);
-    const [pos, dur] = listenAudioTimes(audio, ls.meta);
-    ls.lastSec = Math.floor(pos);
-    ls.lastDur = Math.floor(dur);
-    if (st.ctx) st.ctx.push("listen-time", pos + "\t" + dur);
-    const p = audio.play ? audio.play() : null;
-    if (p && typeof p.catch === "function") {
-      p.catch(() => { if (st.ctx) st.ctx.push("listen-autoplay-blocked", ""); });
-    }
-  }, opts);
+  const pushTime = (force) => {
+    const ls = st.listen;
+    const sec = Math.floor(audio.currentTime || 0);
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.floor(audio.duration) : 0;
+    if (!force && sec === ls.lastSec && dur === ls.lastDur) return;
+    ls.lastSec = sec;
+    ls.lastDur = dur;
+    if (st.ctx) st.ctx.push("listen-time", `${audio.currentTime || 0}\t${dur}`);
+    syncMediaPosition(st);
+  };
 
-  audio.addEventListener("canplay", () => {
-    if (ls.pendingSeek > 0.5) {
-      applyPendingSeek(audio, ls);
+  const reportCheckpoint = (force) => {
+    const ls = st.listen;
+    if (ls.switching || ls.finished || ls.pendingSeek > 0.5) return;
+    const now = Date.now();
+    if (!force && now - ls.lastReportMs < 8000) return;
+    ls.lastReportMs = now;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+    if (st.ctx) st.ctx.push("listen-checkpoint", `${audio.currentTime || 0}\t${dur}`);
+  };
+
+  const onReady = () => {
+    applyPendingSeek();
+    const ls = st.listen;
+    ls.switching = false;
+    pushTime(true);
+    updateMediaSession(st);
+    if (!ls.initSeek) {
+      ls.initSeek = true;
+      const p = audio.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          if (st.ctx) st.ctx.push("listen-autoplay-blocked", "");
+        });
+      }
     }
+  };
+  audio.addEventListener("loadedmetadata", onReady, opts);
+  audio.addEventListener("canplay", onReady, opts);
+
+  audio.addEventListener("play", () => {
+    const ls = st.listen;
+    // Smart pause rewind: rewind 2s if paused for >30s so user never misses their sentence.
+    if (ls.pausedAtMs > 0 && Date.now() - ls.pausedAtMs > 30000 && audio.currentTime > 2.5) {
+      try { audio.currentTime = Math.max(0, audio.currentTime - 2.0); } catch {}
+    }
+    ls.pausedAtMs = 0;
+    if (st.ctx) st.ctx.push("listen-state", "playing");
+    syncMediaPosition(st);
   }, opts);
 
   audio.addEventListener("timeupdate", () => {
-    if (!st.ctx || ls.switching) return;
-    if (ls.pendingSeek > 0.5) {
-      applyPendingSeek(audio, ls);
-      return;
-    }
-    const [pos, dur] = listenAudioTimes(audio, ls.meta);
-    const sec = Math.floor(pos), dSec = Math.floor(dur);
-    if (sec !== ls.lastSec || dSec !== ls.lastDur) {
-      ls.lastSec = sec;
-      ls.lastDur = dSec;
-      st.ctx.push("listen-time", pos + "\t" + dur);
-    }
-    const now = Date.now();
-    if (!audio.paused && now - ls.lastReportMs > 5000) {
-      ls.lastReportMs = now;
-      st.ctx.push("listen-checkpoint", pos + "\t" + dur);
-    }
+    pushTime(false);
+    if (!audio.paused) reportCheckpoint(false);
   }, opts);
 
   audio.addEventListener("pause", () => {
-    if (ls.switching || ls.finished || ls.pendingSeek > 0.5) return;
-    if (!audio.ended && ls.meta) push("listen-checkpoint");
+    st.listen.pausedAtMs = Date.now();
+    if (st.ctx) st.ctx.push("listen-state", "paused");
+    if (!audio.ended) reportCheckpoint(true);
   }, opts);
 
   audio.addEventListener("seeked", () => {
-    if (ls.switching) return;
-    if (ls.initSeek) { ls.initSeek = false; return; }
-    if (!audio.ended && ls.meta && ls.pendingSeek <= 0.5) push("listen-checkpoint");
+    pushTime(true);
+    reportCheckpoint(true);
   }, opts);
 
   audio.addEventListener("ended", () => {
-    if (ls.switching) return;
-    push("listen-ended");
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+    if (st.ctx) st.ctx.push("listen-state", "paused");
+    if (st.ctx) st.ctx.push("listen-ended", `${audio.currentTime || dur}\t${dur}`);
   }, opts);
+
   audio.addEventListener("error", () => {
-    if (ls.switching || !st.ctx) return;
+    const ls = st.listen;
+    // Automatic authenticated proxy fallback if third-party host blocks CORS/mixed-content
+    if (ls.origUrl && !ls.usedProxy && /^https?:\/\//i.test(ls.origUrl)) {
+      ls.usedProxy = true;
+      ls.initSeek = false;
+      audio.src = "/remote/api/listen/stream?url=" + encodeURIComponent(ls.origUrl);
+      audio.load();
+      return;
+    }
+    if (!st.ctx) return;
     const code = audio.error ? audio.error.code : 0;
     const detail = code === 2 ? "network error" : code === 3 ? "decode error" : code === 4 ? "unsupported format or unreachable URL" : "playback failed";
     st.ctx.push("listen-error", detail);
   }, opts);
+
+  wireListenUploadListeners(st);
+  ensureListenDialog(st);
   return audio;
 }
 
@@ -516,20 +779,25 @@ function loadListenAudio(st, lines) {
   const audio = ensureListenAudio(st);
   if (!audio || !url) return;
   const ls = st.listen;
-  // Save old track progress BEFORE swapping metadata, then suppress pause event from src swap.
   if (ls.meta && ls.meta.mediaKey && !ls.finished && !audio.paused && ls.pendingSeek <= 0.5) {
     flushListenKeepalive(st);
   }
   ls.switching = true;
   try { audio.pause(); } catch {}
+  ls.origUrl = url;
+  ls.usedProxy = url.startsWith("/remote/api/listen/stream");
   ls.meta = {
     mediaKey: lines[2] || "",
     fileIndex: Math.max(0, parseInt(lines[3] || "0", 10) || 0),
     durationSecs: Number(lines[4] || "0") || 0,
+    title: lines[5] || "",
+    author: lines[6] || "",
+    artwork: lines[7] || "",
   };
   ls.pendingSeek = Number(lines[1] || "0") || 0;
   ls.initSeek = false;
   ls.finished = false;
+  ls.pausedAtMs = 0;
   ls.lastReportMs = 0;
   ls.lastSec = -1;
   ls.lastDur = -1;
@@ -547,8 +815,9 @@ export default {
       speakerSource: null, speakerGain: null, speakerAnalyser: null, speakToken: 0,
       vuTimer: null, vuAnalyser: null,
       listen: {
-        audio: null, abort: null, meta: null, pendingSeek: 0, initSeek: false,
+        audio: null, dialog: null, abort: null, meta: null, pendingSeek: 0, initSeek: false,
         switching: false, finished: false, lastReportMs: 0, lastSec: -1, lastDur: -1,
+        pausedAtMs: 0, origUrl: "", usedProxy: false, sleepTimer: null, sleepUntilMs: 0,
         onPageHide: null, onVisChange: null,
       },
     };
@@ -585,23 +854,57 @@ export default {
     st.ctx = ctx;
     const lines = String(data || "").split("\n");
     const cmd = lines.shift() || "";
+    const audio = st.listen.audio || ensureListenAudio(st);
     if (cmd === "mic-start") startMic(st);
     else if (cmd === "mic-stop") finishMic(st);
     else if (cmd === "mic-cancel") { st.micChunks = []; st.workletChunks = []; stopMic(st); }
     else if (cmd === "stop-speak") stopPlayback(st);
     else if (cmd === "speak") speak(st, lines);
     else if (cmd === "listen-load") loadListenAudio(st, lines);
-    else if (cmd === "listen-pause") {
-      if (st.listen.audio && !st.listen.audio.paused) {
-        try { st.listen.audio.pause(); } catch {}
+    else if (cmd === "listen-toggle") {
+      if (audio) {
+        if (audio.paused) audio.play().catch(() => {}); else audio.pause();
       }
     }
-    else if (cmd === "listen-clear") { st.listen.finished = true; st.listen.meta = null; }
+    else if (cmd === "listen-pause") {
+      if (audio && !audio.paused) { try { audio.pause(); } catch {} }
+    }
+    else if (cmd === "listen-seek") {
+      if (audio) {
+        const sec = Math.max(0, Number(lines[0] || "0") || 0);
+        try { audio.currentTime = sec; } catch {}
+      }
+    }
+    else if (cmd === "listen-skip") {
+      if (audio) {
+        const delta = Number(lines[0] || "0") || 0;
+        const dur = Number.isFinite(audio.duration) ? audio.duration : Infinity;
+        try { audio.currentTime = Math.min(dur, Math.max(0, (audio.currentTime || 0) + delta)); } catch {}
+      }
+    }
+    else if (cmd === "listen-rate") {
+      if (audio) {
+        const r = Number(lines[0] || "1") || 1;
+        audio.playbackRate = Math.min(3, Math.max(0.5, r));
+        syncMediaPosition(st);
+      }
+    }
+    else if (cmd === "listen-sleep") {
+      setSleepTimer(st, parseInt(lines[0] || "0", 10) || 0);
+    }
+    else if (cmd === "listen-dialog-open") openListenDialog(st);
+    else if (cmd === "listen-dialog-close") closeListenDialog(st);
+    else if (cmd === "listen-clear") {
+      clearSleepTimer(st);
+      st.listen.finished = true;
+      st.listen.meta = null;
+    }
   },
   destroyed(el) {
     const st = states.get(el);
     if (!st) return;
     states.delete(el);
+    clearSleepTimer(st);
     if (st.listen.onPageHide && typeof window !== "undefined") {
       window.removeEventListener("pagehide", st.listen.onPageHide);
     }
@@ -613,6 +916,5 @@ export default {
     stopMic(st);
     stopPlayback(st);
     stopVU(st);
-    if (st.audioCtx) { try { st.audioCtx.close(); } catch {} }
   },
 };
