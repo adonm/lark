@@ -1,23 +1,16 @@
 /// Lark binary wire protocol v2 (TCP-only, little-endian framing).
-///
 /// Must stay byte-for-byte identical to `firmware/main/proto.h` (verified via `lark abi-gen` / `pkg/abi`).
 namespace lark_proto
 
-// ---- Outer framing & transport constants -----------------------------------
-
+// Outer framing, transport & audio cadence (20 ms @ 16 kHz mono s16le = 320 samples)
 pub const PROTO_MAGIC: u8 = 0x4c
 pub const PROTO_VERSION: u8 = 2
 pub const PROTO_HDR_LEN: u64 = 8
 pub const PROTO_MAX_PAYLOAD: u64 = 327680
 pub const DEFAULT_DEVICE_PORT: u16 = 8766
+pub const REC_PCM_BYTES: u64 = 640
 
-/// Mic PCM chunk cadence (20 ms @ 16 kHz mono s16le).
-priv const REC_PCM_SAMPLES: u64 = 320
-pub const REC_PCM_BYTES: u64 = REC_PCM_SAMPLES * 2
-
-// ---- Message type bytes (20 messages, TCP-only) ----------------------------
-
-// Terminal -> Edge
+// Message types — Terminal -> Edge
 pub const MSG_HELLO: u8 = 0x01
 pub const MSG_TELEMETRY: u8 = 0x03
 pub const MSG_TAP: u8 = 0x04
@@ -29,7 +22,7 @@ pub const MSG_SENSORS: u8 = 0x0a
 pub const MSG_PING: u8 = 0x0f
 pub const MSG_PONG: u8 = 0x10
 
-// Edge -> Terminal
+// Message types — Edge -> Terminal
 pub const MSG_WELCOME: u8 = 0x81
 pub const MSG_REJECT: u8 = 0x82
 pub const MSG_REC_CTRL: u8 = 0x86
@@ -41,8 +34,7 @@ pub const MSG_VOLUME: u8 = 0x8c
 pub const MSG_LED: u8 = 0x8d
 pub const MSG_UI_STATE: u8 = 0x90
 
-// ---- Capability & telemetry flag bits --------------------------------------
-
+// Capability, VU & telemetry flags
 pub const HELLO_FLAG_BATTERY: u8 = 1 << 0
 pub const HELLO_FLAG_AUDIO: u8 = 1 << 1
 pub const HELLO_FLAG_LED: u8 = 1 << 2
@@ -52,8 +44,6 @@ pub const HELLO_FLAG_ENV_SENSOR: u8 = 1 << 5
 pub const HELLO_FLAG_MUTE_SWITCH: u8 = 1 << 6
 pub const HELLO_FLAG_LOCAL_ANIM: u8 = 1 << 7
 
-// ---- Local VU overlay modes ------------------------------------------------
-
 pub const VU_MODE_OFF: u8 = 0
 pub const VU_MODE_MIC: u8 = 1
 pub const VU_MODE_SPEAKER: u8 = 2
@@ -61,8 +51,7 @@ pub const VU_MODE_SPEAKER: u8 = 2
 pub const TELEMETRY_FLAG_SLEEPING: u8 = 1 << 0
 pub const TELEMETRY_FLAG_CHARGING: u8 = 1 << 1
 
-// ---- Input kinds -----------------------------------------------------------
-
+// Input kinds
 pub const INPUT_KIND_BUTTON_CLICK: u8 = 0
 pub const INPUT_KIND_BUTTON_LONG: u8 = 1
 pub const INPUT_KIND_MUTE_CHANGED: u8 = 2
@@ -71,29 +60,24 @@ pub const INPUT_KIND_IMU_FLIP: u8 = 4
 pub const INPUT_KIND_VOICE_BARGE_IN: u8 = 5
 pub const INPUT_KIND_ROTARY_DELTA: u8 = 6
 
-// ---- Sensor flags & absent sentinels ---------------------------------------
-
+// Sensor flags & absent sentinels
 pub const SENSOR_FLAG_MUTED: u8 = 1 << 0
 pub const SENSOR_FLAG_ENV_VALID: u8 = 1 << 1
 pub const SENSOR_FLAG_IMU_VALID: u8 = 1 << 2
 pub const SENSOR_TEMP_ABSENT: i16 = -32768
 pub const SENSOR_HUMIDITY_ABSENT: u16 = 65535
 
-// ---- LED modes -------------------------------------------------------------
-
+// LED modes & display shapes
 pub const LED_MODE_OFF: u8 = 0
 pub const LED_MODE_ON: u8 = 1
 pub const LED_MODE_BLINK_SLOW: u8 = 2
 pub const LED_MODE_BLINK_FAST: u8 = 3
 pub const LED_MODE_PULSE: u8 = 4
 
-// ---- Display shapes --------------------------------------------------------
-
 pub const SHAPE_ROUND: u8 = 0
 pub const SHAPE_RECT: u8 = 1
 
-// ---- Audio & rejection & chime codes ---------------------------------------
-
+// Audio ops, rejection reasons & chime kinds
 pub const REC_OP_STOP: u8 = 0
 pub const REC_OP_START: u8 = 1
 pub const REC_OP_CANCEL: u8 = 2
@@ -132,45 +116,33 @@ pub enum ProtoError {
     BadField { msg: str },
 }
 
-/// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into a caller-supplied
-/// `std.bytes.Bytes` buffer (zero heap allocations when pre-sized).
-pub fn encode_tts_pcm_frame_into(
-    seq: u16,
-    pcm: [u8],
-    mut out: std.bytes.Bytes,
-) fails { ProtoError }
-    ensures { _ => out.len() == PROTO_HDR_LEN + pcm.len() } {
-    let payload_len = pcm.len()
-    if payload_len > PROTO_MAX_PAYLOAD {
-        fail .PayloadTooLarge { len: payload_len }
-    }
-    out.clear()
-    out.push_byte(PROTO_MAGIC)
-    out.push_byte(MSG_TTS_PCM)
-    out.push_u16_le(seq)
-    out.push_u32_le(payload_len.to_u32())
-    out.push_bytes(pcm)
-}
-
-/// Encodes one 8-byte `'L'` wire envelope followed by `payload`.
-pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError }
-    ensures { out => out.len() == PROTO_HDR_LEN + payload.len() } {
-    if payload.len() > PROTO_MAX_PAYLOAD {
-        fail .PayloadTooLarge { len: payload.len() }
-    }
-    let out = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + payload.len())
+@inline
+priv fn push_envelope(mut out: std.bytes.Bytes, msg_type: u8, seq: u16, payload: [u8]) {
     out.push_byte(PROTO_MAGIC)
     out.push_byte(msg_type)
     out.push_u16_le(seq)
     out.push_u32_le(payload.len().to_u32())
     out.push_bytes(payload)
+}
+
+/// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into `out` (zero-alloc when pre-sized).
+pub fn encode_tts_pcm_frame_into(seq: u16, pcm: [u8], mut out: std.bytes.Bytes) fails { ProtoError }
+    ensures { _ => out.len() == PROTO_HDR_LEN + pcm.len() } {
+    if pcm.len() > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: pcm.len() } }
+    out.clear()
+    push_envelope(mut out, MSG_TTS_PCM, seq, pcm)
+}
+
+/// Encodes one 8-byte `'L'` wire envelope followed by `payload`.
+pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError }
+    ensures { out => out.len() == PROTO_HDR_LEN + payload.len() } {
+    if payload.len() > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: payload.len() } }
+    let out = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + payload.len())
+    push_envelope(mut out, msg_type, seq, payload)
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Incremental TCP stream decoder for 8-byte `'L'` envelopes.
-///
-/// Handles arbitrary chunk boundaries (1-byte splits, coalesced multi-frame chunks,
-/// empty chunks) and rejects bad magic bytes or oversized lengths immediately.
 pub struct EnvelopeDecoder {
     priv buf: std.bytes.Bytes,
 }
@@ -186,41 +158,29 @@ pub fn EnvelopeDecoder.clear(mut d: EnvelopeDecoder) {
 }
 
 /// Appends `chunk` and extracts every complete envelope available in order.
-///
 /// Consumes all parsed frames before returning or failing on a subsequent malformed header.
 pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnvelope> fails { ProtoError } {
-    if chunk.len() > 0 {
-        d.buf.push_bytes(chunk)
-    }
+    if chunk.len() > 0 { d.buf.push_bytes(chunk) }
     let out: Vec<WireEnvelope> = []
     let pos: u64 = 0
     defer d.buf.consume(pos)
     loop {
         let avail = d.buf.len() - pos
-        if avail == 0 {
-            break
-        }
+        if avail == 0 { break }
         let view = d.buf.view_of()
         let magic = view[pos]
-        if magic != PROTO_MAGIC {
-            fail .BadMagic { byte: magic }
-        }
-        if avail < PROTO_HDR_LEN {
-            break
-        }
-        let msg_type = view[pos + 1]
-        let seq = std.bytes.load_u16_le(view, pos + 2)
+        if magic != PROTO_MAGIC { fail .BadMagic { byte: magic } }
+        if avail < PROTO_HDR_LEN { break }
         let payload_len = std.bytes.load_u32_le(view, pos + 4).to_u64()
-        if payload_len > PROTO_MAX_PAYLOAD {
-            fail .PayloadTooLarge { len: payload_len }
-        }
+        if payload_len > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: payload_len } }
         let total = PROTO_HDR_LEN + payload_len
-        if avail < total {
-            break
-        }
-        let payload_start = pos + PROTO_HDR_LEN
-        let payload = copy_bytes(view[payload_start..payload_start + payload_len])
-        out.push(WireEnvelope { msg_type, seq, payload })
+        if avail < total { break }
+        let start = pos + PROTO_HDR_LEN
+        out.push(WireEnvelope {
+            msg_type: view[pos + 1],
+            seq: std.bytes.load_u16_le(view, pos + 2),
+            payload: copy_bytes(view[start..start + payload_len]),
+        })
         pos += total
     }
     out

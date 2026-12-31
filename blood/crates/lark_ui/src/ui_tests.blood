@@ -1,121 +1,89 @@
 namespace lark_ui
 
-test "lark_ui: clock, civil date, countdown, and UiState binary wire round-trip" {
-    // 2026-12-24 06:55:00 UTC + 8h Perth = 14:55 THU 24 DEC
-    let utc_ms: i64 = 1_798_095_300_000i64
-    let perth_tz: i64 = 8i64 * 3600i64
-    assert format_clock_hhmm(utc_ms, perth_tz) == "14:55"
-    assert format_date_short(utc_ms, perth_tz) == "THU 24 DEC"
-    assert format_clock_hhmm(0i64, 0i64) == "--:--"
-    assert format_countdown(272_000i64) == "04:32"
-    assert format_countdown(3_661_000i64) == "1:01:01"
-    assert format_countdown(0i64) == "00:00"
+priv const SAMPLE_UTC_MS: i64 = 1_798_095_300_000i64
+priv const PERTH_TZ_SECS: i64 = 28_800i64
 
+priv fn blank_fb() -> Vec<u16> { Vec.filled(SCREEN_PIXELS, 0u16) }
+priv fn sample_vu() -> Vec<u8> { [20u8, 35u8, 50u8, 65u8, 80u8, 92u8, 90u8, 75u8, 60u8, 45u8, 30u8, 15u8] }
+priv fn render_fb(st: UiState, opts: RenderOptions, vu: [u8], mut fb: Vec<u16>) -> RenderResult {
+    render_ui(st, opts, vu, mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+}
+priv fn hit_at(st: UiState, x: u16, y: u16) -> Option<(HitId, HitBox)> { hit_test_ui(st, 0u64, true, x, y) }
+priv fn mk_item(id: str, label: str, action: str, arg: str, tag: str) -> UiItem {
+    UiItem { id: id.clone(), label: label.clone(), action: action.clone(), arg: arg.clone(), tag: tag.clone() }
+}
+priv fn mk_home(status: str, unix_ms: i64) -> UiState {
+    UiState { screen: "home", status: status.clone(), station_name: "Kitchen", unix_ms, tz_offset_secs: PERTH_TZ_SECS }
+}
+
+test "lark_ui: clock, civil date, countdown, and UiState binary wire round-trip" {
+    assert format_clock_hhmm(SAMPLE_UTC_MS, PERTH_TZ_SECS) == "14:55"
+    assert format_date_short(SAMPLE_UTC_MS, PERTH_TZ_SECS) == "THU 24 DEC"
+    assert format_clock_hhmm(0i64, 0i64) == "--:--"
+    assert format_countdown(272_000i64) == "04:32" && format_countdown(3_661_000i64) == "1:01:01" && format_countdown(0i64) == "00:00"
     let st = UiState {
-        screen: "home",
-        rev: 7u16,
-        status: "speaking",
-        station_name: "Kitchen",
-        unix_ms: utc_ms,
-        tz_offset_secs: perth_tz,
-        weather_text: "35° CLEAR",
-        weather_icon: "sun",
-        caption: "It is 35 degrees and clear in Perth right now.",
-        vu_mode: 2u8,
+        screen: "home", rev: 7u16, status: "speaking", station_name: "Kitchen",
+        unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS,
+        weather_text: "35° CLEAR", weather_icon: "sun",
+        caption: "It is 35 degrees and clear in Perth right now.", vu_mode: 2u8,
     }
-    let raw = encode_ui_state(st.clone())
-    assert raw.len() < 350u64
-    let dec = decode_ui_state(raw.view_of())
-    assert dec is .Some(d) && d == st
+    let raw = encode_ui_state(st)
+    assert raw.len() < 350u64 && (decode_ui_state(raw.view_of()) is .Some(d) && d == st)
 }
 
 test "lark_ui: renders all 8 Braun/TE screens, 60 FPS partial ticker/VU, and exact hit-testing" {
-    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
-    let vu: Vec<u8> = [20u8, 35u8, 50u8, 65u8, 80u8, 92u8, 90u8, 75u8, 60u8, 45u8, 30u8, 15u8]
+    let (fb, vu) = (blank_fb(), sample_vu())
+    let idle = mk_home("idle", SAMPLE_UTC_MS)
+    idle.weather_text = "35° CLEAR"
+    idle.weather_icon = "sun"
+    let r_idle = render_fb(idle, RenderOptions {}, vu.view_of(), mut fb)
+    assert r_idle.dirty.x1 == 360u16 && r_idle.dirty.y1 == 360u16 && !r_idle.needs_anim && r_idle.vu_mode == 0u8
+    assert hit_at(idle, 180u16, 140u16) is .Some((_, h1)) && h1.action == "listen"
+    assert hit_at(idle, 110u16, 284u16) is .Some((_, h2)) && h2.arg == "intercom"
+    assert hit_at(idle, 230u16, 284u16) is .Some((_, h3)) && h3.arg == "menu"
 
-    // 1. Home Idle + hit targets
-    let idle = UiState {
-        screen: "home",
-        status: "idle",
-        station_name: "Kitchen",
-        unix_ms: 1_798_095_300_000i64,
-        tz_offset_secs: 28800i64,
-        weather_text: "35° CLEAR",
-        weather_icon: "sun",
-    }
-    let r_idle = render_ui(idle.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert r_idle.dirty.x1 == 360u16 && r_idle.dirty.y1 == 360u16
-    assert !r_idle.needs_anim && r_idle.vu_mode == 0u8
-    assert hit_test_ui(idle.clone(), 0u64, true, 180u16, 140u16) is .Some((_, h1)) && h1.action == "listen"
-    assert hit_test_ui(idle.clone(), 0u64, true, 110u16, 284u16) is .Some((_, h2)) && h2.arg == "intercom"
-    assert hit_test_ui(idle.clone(), 0u64, true, 230u16, 284u16) is .Some((_, h3)) && h3.arg == "menu"
-
-    // 2. Home Speaking full + 60 FPS fast partial redraw
-    let speak = UiState {
-        screen: "home",
-        status: "speaking",
-        station_name: "Kitchen",
-        unix_ms: 1_798_095_300_000i64,
-        tz_offset_secs: 28800i64,
-        caption: "The quick brown fox jumps over the lazy dog across Perth.",
-        vu_mode: 2u8,
-    }
-    let r_sp_full = render_ui(speak.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    let speak = mk_home("speaking", SAMPLE_UTC_MS)
+    speak.caption = "The quick brown fox jumps over the lazy dog across Perth."
+    speak.vu_mode = 2u8
+    let r_sp_full = render_fb(speak, RenderOptions {}, vu.view_of(), mut fb)
     assert r_sp_full.needs_anim && r_sp_full.vu_mode == 2u8
-    let r_sp_fast = render_ui(speak.clone(), RenderOptions { elapsed_ms: 500u64, full_redraw: false }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    let r_sp_fast = render_fb(speak, RenderOptions { elapsed_ms: 500u64, full_redraw: false }, vu.view_of(), mut fb)
     assert r_sp_fast.dirty.y0 == HOME_TICKER_Y.to_u16() && r_sp_fast.dirty.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
     assert hit_test_ui(speak, 500u64, true, 180u16, 286u16) is .Some((_, hs)) && hs.action == "stop"
 
-    // 3. Menu + Volume + Stats + TimerAlert + Card + Pair + Offline
     let menu = UiState {
-        screen: "menu",
-        title: "Menu",
-        items: [
-            UiItem { id: "intercom", label: "Intercom", action: "menu-open", arg: "intercom", tag: "01" },
-            UiItem { id: "timers", label: "Timers", action: "menu-open", arg: "timers", tag: "02" },
-            UiItem { id: "volume", label: "Volume", action: "menu-open", arg: "volume", tag: "03" },
-            UiItem { id: "stats", label: "Stats", action: "menu-open", arg: "stats", tag: "04" },
+        screen: "menu", title: "Menu", items: [
+            mk_item("intercom", "Intercom", "menu-open", "intercom", "01"),
+            mk_item("timers", "Timers", "menu-open", "timers", "02"),
+            mk_item("volume", "Volume", "menu-open", "volume", "03"),
+            mk_item("stats", "Stats", "menu-open", "stats", "04"),
         ],
     }
-    let _ = render_ui(menu.clone(), RenderOptions { pressed_idx: 2i32 }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(menu, 0u64, true, 180u16, 180u16) is .Some((hid, hm)) && hid == HitId { raw: 2u32 } && hm.arg == "volume"
+    let _ = render_fb(menu, RenderOptions { pressed_idx: 2i32 }, vu.view_of(), mut fb)
+    assert hit_at(menu, 180u16, 180u16) is .Some((hid, hm)) && hid == HitId { raw: 2u32 } && hm.arg == "volume"
 
     let vol = UiState { screen: "volume", volume: 70u8 }
-    let _ = render_ui(vol.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(vol.clone(), 0u64, true, 100u16, 210u16) is .Some((_, hv1)) && hv1.arg == "-10"
-    assert hit_test_ui(vol, 0u64, true, 240u16, 210u16) is .Some((_, hv2)) && hv2.arg == "10"
+    let _ = render_fb(vol, RenderOptions {}, vu.view_of(), mut fb)
+    assert hit_at(vol, 100u16, 210u16) is .Some((_, hv1)) && hv1.arg == "-10"
+    assert hit_at(vol, 240u16, 210u16) is .Some((_, hv2)) && hv2.arg == "10"
 
     let alert = UiState { screen: "timer_alert", heading: "00:00", timer_label: "PASTA", ringing: true }
-    let _ = render_ui(alert.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(alert, 0u64, true, 10u16, 10u16) is .Some((_, ha)) && ha.action == "stop"
+    let _ = render_fb(alert, RenderOptions {}, vu.view_of(), mut fb)
+    assert hit_at(alert, 10u16, 10u16) is .Some((_, ha)) && ha.action == "stop"
 
-    let card = UiState { screen: "card", title: "TIMER", heading: "PASTA", body: "8 minutes remaining", accent: "mint", progress: 45i32 }
-    let _ = render_ui(card, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-
-    let pair = UiState { screen: "pair", title: "PAIR LARK", qr_size: 8u16, qr_bits_hex: "aa55aa55aa55aa55" }
-    let _ = render_ui(pair, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-
-    let stats = UiState { screen: "stats", stats: [UiStatRow { label: "Station", value: "Kitchen" }] }
-    let _ = render_ui(stats, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-
-    let off = render_ui(idle, RenderOptions { elapsed_ms: 60_000u64, linked: false }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    let _ = render_fb(UiState { screen: "card", title: "TIMER", heading: "PASTA", body: "8 minutes remaining", accent: "mint", progress: 45i32 }, RenderOptions {}, vu.view_of(), mut fb)
+    let _ = render_fb(UiState { screen: "pair", title: "PAIR LARK", qr_size: 8u16, qr_bits_hex: "aa55aa55aa55aa55" }, RenderOptions {}, vu.view_of(), mut fb)
+    let _ = render_fb(UiState { screen: "stats", stats: [UiStatRow { label: "Station", value: "Kitchen" }] }, RenderOptions {}, vu.view_of(), mut fb)
+    let off = render_fb(idle, RenderOptions { elapsed_ms: 60_000u64, linked: false }, vu.view_of(), mut fb)
     assert !off.needs_anim
 }
 
 test "lark_ui: monochrome NotoEmoji atlas renders inline emojis cleanly without duplication" {
-    assert emoji_atlas_index(0x2600u32).is_some()  // ☀
-    assert emoji_atlas_index(0x1F50Au32).is_some() // 🔊
-    assert emoji_atlas_index(0x1F389u32).is_some() // 🎉
-    assert starts_with_emoji("☀️ 35° CLEAR")
-    assert !starts_with_emoji("35° CLEAR")
-
-    // Variation selector U+FE0F does not add width or duplicate glyphs.
+    assert emoji_atlas_index(0x2600u32).is_some() && emoji_atlas_index(0x1F50Au32).is_some() && emoji_atlas_index(0x1F389u32).is_some()
+    assert starts_with_emoji("☀️ 35° CLEAR") && !starts_with_emoji("35° CLEAR")
     let w_plain = measure_text("☀", 2u32)
-    let w_vs16 = measure_text("☀️", 2u32)
-    assert w_plain == EMOJI_ADVANCE_PX * 2u32 && w_vs16 == w_plain
-
-    // Inline emoji paints non-background pixels inside a text run.
-    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    assert w_plain == EMOJI_ADVANCE_PX * 2u32 && measure_text("☀️", 2u32) == w_plain
+    let fb = blank_fb()
     draw_text(mut fb.items.slice_mut(0u64, SCREEN_PIXELS), 60i32, 100i32, "🔊 75% 🎉", 2u32, col_ink())
     let lit_emoji: u64 = 0u64
     for yy in 100u64..122u64 {
@@ -132,118 +100,64 @@ priv fn run_zero_alloc_anim_tick(caption: [u8], vu: [u8], mut fb: [u16]) -> Dirt
 }
 
 test "lark_ui: 60 FPS anim tick allocates 0 heap bytes and smart clock redraw schedules minute/timer ticks" {
-    let speak = UiState {
-        screen: "home",
-        status: "speaking",
-        station_name: "Kitchen",
-        unix_ms: 1_798_095_315_000i64, // :15 past the minute -> 45,000 ms to next minute
-        tz_offset_secs: 28800i64,
-        caption: "☀️ Sunny 34° in Perth right now! 🎉",
-        vu_mode: 2u8,
-    }
-    let raw = encode_ui_state(speak.clone())
+    let ts: i64 = 1_798_095_315_000i64
+    let speak = mk_home("speaking", ts)
+    speak.caption = "☀️ Sunny 34° in Perth right now! 🎉"
+    speak.vu_mode = 2u8
+    let raw = encode_ui_state(speak)
     let (off, len) = wire_caption_span(raw.view_of())
     assert len > 0u16 && (off.to_u64() + len.to_u64()) <= raw.len()
-    assert ui_anim_kind(speak.clone(), true) == ANIM_KIND_SPEAKING
-    assert next_clock_redraw_ms(speak.clone(), 0u64, true) == 45_000u16
-
-    // Active timer switches background cadence to 1000 ms; menu screen disables periodic redraws.
-    let timed = UiState {
-        screen: "home",
-        status: "idle",
-        unix_ms: 1_798_095_315_000i64,
-        timer_end_ms: 1_798_095_375_000i64,
-    }
-    assert next_clock_redraw_ms(timed, 0u64, true) == 1000u16
-    assert next_clock_redraw_ms(UiState { screen: "menu", unix_ms: 1_798_095_315_000i64 }, 0u64, true) == 0u16
-
-    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
-    let vu: Vec<u8> = [20u8, 40u8, 60u8, 80u8, 90u8, 70u8, 50u8, 30u8, 25u8, 45u8, 65u8, 85u8]
-    let d = run_zero_alloc_anim_tick(
-        raw.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())],
-        vu.view_of(),
-        mut fb.items.slice_mut(0u64, SCREEN_PIXELS),
-    )
+    assert ui_anim_kind(speak, true) == ANIM_KIND_SPEAKING && next_clock_redraw_ms(speak, 0u64, true) == 45_000u16
+    assert next_clock_redraw_ms(UiState { screen: "home", status: "idle", unix_ms: ts, timer_end_ms: ts + 60_000i64 }, 0u64, true) == 1000u16
+    assert next_clock_redraw_ms(UiState { screen: "menu", unix_ms: ts }, 0u64, true) == 0u16
+    let (fb, vu) = (blank_fb(), sample_vu())
+    let d = run_zero_alloc_anim_tick(raw.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
     assert d.y0 == HOME_TICKER_Y.to_u16() && d.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
 }
 
 test "lark_ui: choice, checklist, and canvas screens render and hit-test cleanly" {
-    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let fb = blank_fb()
     let vu: Vec<u8> = Vec.filled(12u64, 0u8)
-
     let choice = UiState {
-        screen: "choice",
-        title: "TIMER",
-        heading: "How long?",
-        items: [
-            UiItem { id: "c0", label: "10 min", action: "choice-pick", arg: "10 min", tag: "A" },
-            UiItem { id: "c1", label: "15 min", action: "choice-pick", arg: "15 min", tag: "B" },
-        ],
+        screen: "choice", title: "TIMER", heading: "How long?",
+        items: [mk_item("c0", "10 min", "choice-pick", "10 min", "A"), mk_item("c1", "15 min", "choice-pick", "15 min", "B")],
     }
-    let _ = render_ui(choice.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(choice, 0u64, true, 180u16, 110u16) is .Some((_, hc)) && hc.action == "choice-pick" && hc.arg == "10 min"
+    let _ = render_fb(choice, RenderOptions {}, vu.view_of(), mut fb)
+    assert hit_at(choice, 180u16, 110u16) is .Some((_, hc)) && hc.action == "choice-pick" && hc.arg == "10 min"
 
     let chk = UiState {
-        screen: "checklist",
-        title: "SHOPPING",
-        items: [
-            UiItem { id: "0", label: "Milk", action: "checklist-toggle", arg: "shared|shopping|0", tag: "" },
-            UiItem { id: "1", label: "Eggs", action: "checklist-toggle", arg: "shared|shopping|1", tag: "x" },
-        ],
+        screen: "checklist", title: "SHOPPING",
+        items: [mk_item("0", "Milk", "checklist-toggle", "shared|shopping|0", ""), mk_item("1", "Eggs", "checklist-toggle", "shared|shopping|1", "x")],
     }
-    let _ = render_ui(chk.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(chk, 0u64, true, 180u16, 140u16) is .Some((_, hk)) && hk.action == "checklist-toggle" && hk.arg == "shared|shopping|1"
+    let _ = render_fb(chk, RenderOptions {}, vu.view_of(), mut fb)
+    assert hit_at(chk, 180u16, 140u16) is .Some((_, hk)) && hk.action == "checklist-toggle" && hk.arg == "shared|shopping|1"
 
     let canvas = UiState {
-        screen: "canvas",
-        title: "SCORE",
+        screen: "canvas", title: "SCORE",
         body: "rect 60 80 240 160 surface\nbar 70 100 220 20 75 mint\nspark 70 140 220 70 orange 10,35,60,90,45\nline 60 220 300 220 sky\ntext 70 226 2 ink LYRA 3 : 2",
     }
-    let _ = render_ui(canvas.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(canvas, 0u64, true, 180u16, 286u16) is .Some((_, hcv)) && hcv.action == "menu-back"
+    let _ = render_fb(canvas, RenderOptions {}, vu.view_of(), mut fb)
+    assert hit_at(canvas, 180u16, 286u16) is .Some((_, hcv)) && hcv.action == "menu-back"
 }
 
 test "lark_ui: battery badge wire round-trip, legacy decode, and Home rendering" {
-    let st = UiState {
-        screen: "home",
-        station_name: "KITCHEN",
-        status: "idle",
-        battery_pct: 78i8,
-        charging: true,
-    }
+    let st = UiState { screen: "home", station_name: "KITCHEN", status: "idle", battery_pct: 78i8, charging: true }
     let raw = encode_ui_state(st)
     let .Some(dec) = decode_ui_state(raw.view_of()) else { assert false; return }
     assert dec.battery_pct == 78i8 && dec.charging
-
-    // Legacy payload without trailing battery_pct byte decodes cleanly with battery_pct == -1.
-    let legacy_len = raw.len() - 1u64
-    let .Some(legacy) = decode_ui_state(raw.view_of()[0u64..legacy_len]) else { assert false; return }
+    let .Some(legacy) = decode_ui_state(raw.view_of()[0u64..(raw.len() - 1u64)]) else { assert false; return }
     assert legacy.battery_pct == -1i8 && legacy.charging
 
-    // Home render draws non-background pixels in the battery badge row (y = 318..329)
-    // when battery_pct >= 0 and leaves that row pure background when battery_pct < 0.
-    let fb_with: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
-    let fb_without: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let (fb_with, fb_without) = (blank_fb(), blank_fb())
     let vu: Vec<u8> = Vec.filled(12u64, 0u8)
-    let _ = render_ui(st, RenderOptions {}, vu.view_of(), mut fb_with.items.slice_mut(0u64, SCREEN_PIXELS))
-    let _ = render_ui(UiState {
-        screen: "home",
-        station_name: "KITCHEN",
-        status: "idle",
-        battery_pct: -1i8,
-        charging: false,
-    }, RenderOptions {}, vu.view_of(), mut fb_without.items.slice_mut(0u64, SCREEN_PIXELS))
-
+    let _ = render_fb(st, RenderOptions {}, vu.view_of(), mut fb_with)
+    let _ = render_fb(UiState { screen: "home", station_name: "KITCHEN", status: "idle", battery_pct: -1i8, charging: false }, RenderOptions {}, vu.view_of(), mut fb_without)
     let diff_px = 0u64
-    let y = 316u64
-    while y < 332u64 {
-        let x = 120u64
-        while x < 240u64 {
+    for y in 316u64..332u64 {
+        for x in 120u64..240u64 {
             let idx = y * SCREEN_W.to_u64() + x
             if fb_with[idx] != fb_without[idx] { diff_px += 1u64 }
-            x += 1u64
         }
-        y += 1u64
     }
     assert diff_px >= 60u64
 }
@@ -252,78 +166,53 @@ test "lark_ui: battery badge wire round-trip, legacy decode, and Home rendering"
 priv fn hot_path_encode_ui_state_into(state: UiState, mut buf: std.bytes.Bytes) -> (u64, u16, u16, u16) {
     encode_ui_state_into(state, mut buf)
     let (cap_off, cap_len) = wire_caption_span(buf.view_of())
-    let redraw_ms = next_clock_redraw_ms(state, 1500u64, true)
-    (buf.len(), cap_off, cap_len, redraw_ms)
+    (buf.len(), cap_off, cap_len, next_clock_redraw_ms(state, 1500u64, true))
 }
 
 test "lark_ui: hot-path UI_STATE encoding performs zero heap allocations into reused buffer" {
     let state = UiState {
-        rev: 42u16,
-        screen: "home",
-        status: "listening",
-        station_name: "Kitchen",
-        weather_text: "22C Sunny",
-        weather_icon: "sun",
-        caption: "Setting a ten minute pasta timer.",
-        unix_ms: 1_767_225_600_000i64,
-        tz_offset_secs: 28_800i64,
-        volume: 65u8,
-        battery_pct: 84i8,
-        charging: true,
+        rev: 42u16, screen: "home", status: "listening", station_name: "Kitchen",
+        weather_text: "22C Sunny", weather_icon: "sun", caption: "Setting a ten minute pasta timer.",
+        unix_ms: 1_767_225_600_000i64, tz_offset_secs: PERTH_TZ_SECS, volume: 65u8, battery_pct: 84i8, charging: true,
     }
     let buf = std.bytes.Bytes.with_capacity(1024u64)
     let (n, cap_off, cap_len, redraw_ms) = hot_path_encode_ui_state_into(state, mut buf)
-    assert n > 53u64
-    assert cap_off > 50u64 && cap_len == 33u16
-    assert redraw_ms > 0u16
+    assert n > 53u64 && cap_off > 50u64 && cap_len == 33u16 && redraw_ms > 0u16
     assert buf.view_of().eq(encode_ui_state(state).view_of())
 }
 
 test "lark_ui: listening Now Playing screen renders progress and exposes all 4 touch controls" {
     let st = UiState {
-        screen: "listening",
-        status: "playing",
-        title: "NOW PLAYING",
-        heading: "Dune — Chapter 4",
-        body: "12:34 / 45:00",
-        progress: 28i32,
-        volume: 65u8,
+        screen: "listening", status: "playing", title: "NOW PLAYING",
+        heading: "Dune — Chapter 4", body: "12:34 / 45:00", progress: 28i32, volume: 65u8,
     }
-    let fb: Vec<u16> = Vec.with_capacity(SCREEN_PIXELS)
-    for _ in 0u64..SCREEN_PIXELS { fb.push(0u16) }
+    let fb = blank_fb()
     let vu: Vec<u8> = []
-    let res = render_ui(st, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    let res = render_fb(st, RenderOptions {}, vu.view_of(), mut fb)
     assert res.hits.len() == 4u64
-    let h_back = hit_test_ui(st, 0u64, true, 80u16, 225u16)
-    let h_tog = hit_test_ui(st, 0u64, true, 180u16, 225u16)
-    let h_fwd = hit_test_ui(st, 0u64, true, 260u16, 225u16)
-    let h_stop = hit_test_ui(st, 0u64, true, 180u16, 280u16)
-    assert h_back is .Some((_, b)) && b.action == "listen-back"
-    assert h_tog is .Some((_, t)) && t.action == "listen-toggle"
-    assert h_fwd is .Some((_, f)) && f.action == "listen-fwd"
-    assert h_stop is .Some((_, s)) && s.action == "listen-stop"
+    assert hit_at(st, 80u16, 225u16) is .Some((_, b)) && b.action == "listen-back"
+    assert hit_at(st, 180u16, 225u16) is .Some((_, t)) && t.action == "listen-toggle"
+    assert hit_at(st, 260u16, 225u16) is .Some((_, f)) && f.action == "listen-fwd"
+    assert hit_at(st, 180u16, 280u16) is .Some((_, s)) && s.action == "listen-stop"
 }
 
 @budget(max_heap_allocs: 0)
 priv fn run_all_zero_alloc_anim_modes(caption: [u8], vu: [u8], mut fb: [u16]) -> (DirtyRect, DirtyRect, DirtyRect, DirtyRect) {
-    let d_spk = render_ui_anim_zero_alloc(ANIM_KIND_SPEAKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
-    let d_rec = render_ui_anim_zero_alloc(ANIM_KIND_RECORDING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
-    let d_sub = render_ui_anim_zero_alloc(ANIM_KIND_SUBTLE, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
-    let d_thk = render_ui_anim_zero_alloc(ANIM_KIND_THINKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
-    (d_spk, d_rec, d_sub, d_thk)
+    (
+        render_ui_anim_zero_alloc(ANIM_KIND_SPEAKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb),
+        render_ui_anim_zero_alloc(ANIM_KIND_RECORDING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb),
+        render_ui_anim_zero_alloc(ANIM_KIND_SUBTLE, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb),
+        render_ui_anim_zero_alloc(ANIM_KIND_THINKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb),
+    )
 }
 
 test "lark_ui: all 60 FPS anim modes allocate 0 heap bytes and clip_dirty_rect enforces screen bounds" {
-    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
-    let vu: Vec<u8> = [10u8, 25u8, 40u8, 55u8, 70u8, 85u8, 60u8, 45u8, 30u8, 20u8, 15u8, 50u8]
+    let (fb, vu) = (blank_fb(), sample_vu())
     let cap = std.bytes.of_str("Checking the oven timer")
     let (d1, d2, d3, d4) = run_all_zero_alloc_anim_modes(cap.view_of(), vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert d1.x1 <= SCREEN_W.to_u16() && d1.y1 <= SCREEN_H.to_u16()
-    assert d2.x1 <= SCREEN_W.to_u16() && d2.y1 <= SCREEN_H.to_u16()
-    assert d3.x1 <= SCREEN_W.to_u16() && d3.y1 <= SCREEN_H.to_u16()
-    assert d4.x1 <= SCREEN_W.to_u16() && d4.y1 <= SCREEN_H.to_u16()
+    assert d1.x1 <= SCREEN_W.to_u16() && d1.y1 <= SCREEN_H.to_u16() && d2.x1 <= SCREEN_W.to_u16() && d2.y1 <= SCREEN_H.to_u16()
+    assert d3.x1 <= SCREEN_W.to_u16() && d3.y1 <= SCREEN_H.to_u16() && d4.x1 <= SCREEN_W.to_u16() && d4.y1 <= SCREEN_H.to_u16()
     let clipped = clip_dirty_rect(10u16, 20u16, 999u16, 888u16)
     assert clipped.x0 == 10u16 && clipped.y0 == 20u16 && clipped.x1 == SCREEN_W.to_u16() && clipped.y1 == SCREEN_H.to_u16()
-    let empty = clip_dirty_rect(200u16, 200u16, 100u16, 100u16)
-    assert empty == DirtyRect {}
+    assert clip_dirty_rect(200u16, 200u16, 100u16, 100u16) == DirtyRect {}
 }

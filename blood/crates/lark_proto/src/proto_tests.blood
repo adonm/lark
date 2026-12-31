@@ -1,605 +1,279 @@
 /// Unit, fixture, error-path, and property-based tests for `lark_proto`.
 namespace lark_proto
 
+priv fn check_codec<T: Eq>(msg: T, want: [u8], enc: (T) -> Vec<u8>, dec: ([u8]) -> T fails E) fails E {
+    let wire = enc(msg)
+    assert wire.view_of().eq(want)
+    assert dec(wire.view_of())? == msg
+}
+
+priv fn check_rt<T: Eq>(msg: T, enc: (T) -> Vec<u8>, dec: ([u8]) -> T fails E) fails E {
+    assert dec(enc(msg).view_of())? == msg
+}
+
+priv fn decode_once(bytes: [u8]) -> Vec<WireEnvelope> fails { ProtoError } {
+    let d = EnvelopeDecoder.new()
+    let out = d.push(bytes)?
+    assert d.buf.len() == 0
+    out
+}
+
+priv fn is_trunc<T>(r: Result<T, ProtoError>) -> bool { r is .Err(.Truncated) }
+
 // ---- Exact C firmware & TS Edge byte-vector fixtures -----------------------
 // All fixtures match `firmware/tests/testdata/proto_fixtures.h` byte-for-byte.
 
-test "fixture: envelope + tap wire bytes" {
-    let tap = TapMsg { x: 123, y: 234, rev_lo: 5678 }
-    let tap_wire = encode_tap(tap)
+test "fixture: envelope + terminal->edge wire bytes" {
     let want_tap: Vec<u8> = [0x7b, 0x00, 0xea, 0x00, 0x2e, 0x16]
-    assert tap_wire == want_tap
-    assert decode_tap(tap_wire.view_of())? == tap
+    check_codec(TapMsg { x: 123, y: 234, rev_lo: 5678 }, want_tap.view_of(), encode_tap, decode_tap)?
+    let env = encode_envelope(MSG_TAP, 0x1234, want_tap.view_of())?
+    assert env == [0x4cu8, 0x04, 0x34, 0x12, 0x06, 0x00, 0x00, 0x00, 0x7b, 0x00, 0xea, 0x00, 0x2e, 0x16]
+    assert decode_once(env.view_of())? == [WireEnvelope { msg_type: MSG_TAP, seq: 0x1234, payload: want_tap }]
 
-    let env = encode_envelope(MSG_TAP, 0x1234, tap_wire.view_of())?
-    let want_env: Vec<u8> = [
-        0x4c, 0x04, 0x34, 0x12, 0x06, 0x00, 0x00, 0x00,
-        0x7b, 0x00, 0xea, 0x00, 0x2e, 0x16,
-    ]
-    assert env == want_env
-
-    let dec = EnvelopeDecoder.new()
-    let got = dec.push(env.view_of())?
-    assert got.len() == 1
-    assert got[0].msg_type == MSG_TAP
-    assert got[0].seq == 0x1234
-    assert got[0].payload == want_tap
-    assert dec.buf.len() == 0
-}
-
-test "fixture: hello wire bytes" {
-    let m = HelloMsg {
-        proto_version: PROTO_VERSION,
-        flags: HELLO_FLAG_BATTERY | HELLO_FLAG_AUDIO,
-        width: 360,
-        height: 360,
-        shape: SHAPE_ROUND,
-        id: "vocat-33d8",
-        board: "esp-vocat",
-        firmware: "0.28.0",
-        token: "token",
-    }
-    let wire = encode_hello(m)
-    let want: Vec<u8> = [
-        0x02, 0x03, 0x68, 0x01, 0x68, 0x01, 0x00, 0x0a, 0x09, 0x06, 0x05,
+    check_codec(HelloMsg {
+        proto_version: PROTO_VERSION, flags: HELLO_FLAG_BATTERY | HELLO_FLAG_AUDIO,
+        width: 360, height: 360, shape: SHAPE_ROUND,
+        id: "vocat-33d8", board: "esp-vocat", firmware: "0.28.0", token: "token",
+    }, [
+        0x02u8, 0x03, 0x68, 0x01, 0x68, 0x01, 0x00, 0x0a, 0x09, 0x06, 0x05,
         0x76, 0x6f, 0x63, 0x61, 0x74, 0x2d, 0x33, 0x33, 0x64, 0x38,
         0x65, 0x73, 0x70, 0x2d, 0x76, 0x6f, 0x63, 0x61, 0x74,
-        0x30, 0x2e, 0x32, 0x38, 0x2e, 0x30,
-        0x74, 0x6f, 0x6b, 0x65, 0x6e,
-    ]
-    assert wire == want
-    assert decode_hello(wire.view_of())? == m
-}
-
-test "fixture: telemetry wire bytes" {
-    let m = TelemetryMsg {
-        wifi_rssi: -52,
-        battery_pct: 87,
-        cpu_pct: 42,
-        flags: TELEMETRY_FLAG_CHARGING,
-        free_heap: 123456,
-        uptime_s: 789,
-    }
-    let wire = encode_telemetry(m)
-    let want: Vec<u8> = [
-        0xcc, 0x57, 0x2a, 0x02,
-        0x40, 0xe2, 0x01, 0x00,
-        0x15, 0x03, 0x00, 0x00,
-    ]
-    assert wire == want
-    assert decode_telemetry(wire.view_of())? == m
-}
-
-test "fixture: rec_pcm and rec_end wire bytes" {
-    let pcm_msg = RecPcmMsg {
-        session: 7,
-        pcm: [0x01, 0x80, 0xff, 0x7f, 0x34, 0x12],
-    }
-    let pcm_wire = encode_rec_pcm(pcm_msg)
-    let want_pcm: Vec<u8> = [0x07, 0x00, 0x01, 0x80, 0xff, 0x7f, 0x34, 0x12]
-    assert pcm_wire == want_pcm
-    assert decode_rec_pcm(pcm_wire.view_of())? == pcm_msg
-
-    let end_msg = RecEndMsg { session: 7, cancelled: true }
-    let end_wire = encode_rec_end(end_msg)
-    let want_end: Vec<u8> = [0x07, 0x00, 0x01]
-    assert end_wire == want_end
-    assert decode_rec_end(end_wire.view_of())? == end_msg
-}
-
-test "fixture: tts_ack, ping/pong, input, sensors wire bytes" {
-    let ack = TtsAckMsg { aborted: true, audio_id: 0x01020304 }
-    let ack_wire = encode_tts_ack(ack)
-    let want_ack: Vec<u8> = [0x01, 0x04, 0x03, 0x02, 0x01]
-    assert ack_wire == want_ack
-    assert decode_tts_ack(ack_wire.view_of())? == ack
-
-    let ping_wire = encode_ping_pong(0xddccbbaa)
-    let want_ping: Vec<u8> = [0xaa, 0xbb, 0xcc, 0xdd]
-    assert ping_wire == want_ping
-    assert decode_ping_pong(ping_wire.view_of())? == 0xddccbbaa
-
-    let inp = InputMsg { kind: INPUT_KIND_BUTTON_CLICK, id: 1, value: 1 }
-    let inp_wire = encode_input(inp)
-    let want_inp: Vec<u8> = [0x00, 0x01, 0x01]
-    assert inp_wire == want_inp
-    assert decode_input(inp_wire.view_of())? == inp
-
-    let sens = SensorsMsg {
-        temp_c_x100: 2345,
-        humidity_x100: 5120,
-        battery_mv: 4120,
+        0x30, 0x2e, 0x32, 0x38, 0x2e, 0x30, 0x74, 0x6f, 0x6b, 0x65, 0x6e,
+    ], encode_hello, decode_hello)?
+    check_codec(TelemetryMsg {
+        wifi_rssi: -52, battery_pct: 87, cpu_pct: 42,
+        flags: TELEMETRY_FLAG_CHARGING, free_heap: 123456, uptime_s: 789,
+    }, [0xccu8, 0x57, 0x2a, 0x02, 0x40, 0xe2, 0x01, 0x00, 0x15, 0x03, 0x00, 0x00], encode_telemetry, decode_telemetry)?
+    check_codec(RecPcmMsg { session: 7, pcm: [0x01, 0x80, 0xff, 0x7f, 0x34, 0x12] }, [0x07u8, 0x00, 0x01, 0x80, 0xff, 0x7f, 0x34, 0x12], encode_rec_pcm, decode_rec_pcm)?
+    check_codec(RecEndMsg { session: 7, cancelled: true }, [0x07u8, 0x00, 0x01], encode_rec_end, decode_rec_end)?
+    check_codec(TtsAckMsg { aborted: true, audio_id: 0x01020304 }, [0x01u8, 0x04, 0x03, 0x02, 0x01], encode_tts_ack, decode_tts_ack)?
+    check_codec(0xddccbbaau32, [0xaau8, 0xbb, 0xcc, 0xdd], encode_ping_pong, decode_ping_pong)?
+    check_codec(InputMsg { kind: INPUT_KIND_BUTTON_CLICK, id: 1, value: 1 }, [0x00u8, 0x01, 0x01], encode_input, decode_input)?
+    check_codec(SensorsMsg {
+        temp_c_x100: 2345, humidity_x100: 5120, battery_mv: 4120,
         flags: SENSOR_FLAG_ENV_VALID | SENSOR_FLAG_IMU_VALID,
-    }
-    let sens_wire = encode_sensors(sens)
-    let want_sens: Vec<u8> = [0x29, 0x09, 0x00, 0x14, 0x18, 0x10, 0x06, 0x00]
-    assert sens_wire == want_sens
-    assert decode_sensors(sens_wire.view_of())? == sens
+    }, [0x29u8, 0x09, 0x00, 0x14, 0x18, 0x10, 0x06, 0x00], encode_sensors, decode_sensors)?
 }
 
-test "fixture: welcome, reject, frame, ctrl, chime, power, volume, led wire bytes" {
-    let welcome = WelcomeMsg {}
-    let welcome_wire = encode_welcome(welcome)
-    let want_welcome: Vec<u8> = [0x02]
-    assert welcome_wire == want_welcome
-    assert decode_welcome(welcome_wire.view_of())? == welcome
-
-    let rej = RejectMsg { reason: REJECT_BAD_TOKEN, msg: "bad token" }
-    let rej_wire = encode_reject(rej)
-    let want_rej: Vec<u8> = [
-        0x01, 0x09, 0x62, 0x61, 0x64, 0x20, 0x74, 0x6f, 0x6b, 0x65, 0x6e,
-    ]
-    assert rej_wire == want_rej
-    assert decode_reject(rej_wire.view_of())? == rej
-
-    let rc = RecCtrlMsg { op: REC_OP_START, session: 7 }
-    let rc_wire = encode_rec_ctrl(rc)
-    let want_rc: Vec<u8> = [0x01, 0x07, 0x00]
-    assert rc_wire == want_rc
-    assert decode_rec_ctrl(rc_wire.view_of())? == rc
-
-    let tc = TtsCtrlMsg { op: TTS_OP_START, audio_id: 0x01020304 }
-    let tc_wire = encode_tts_ctrl(tc)
-    let want_tc: Vec<u8> = [0x01, 0x04, 0x03, 0x02, 0x01]
-    assert tc_wire == want_tc
-    assert decode_tts_ctrl(tc_wire.view_of())? == tc
-
-    let chime = ChimeMsg { kind: CHIME_INTERCOM }
-    let chime_wire = encode_chime(chime)
-    let want_chime: Vec<u8> = [0x03]
-    assert chime_wire == want_chime
-    assert decode_chime(chime_wire.view_of())? == chime
-
-    let power = PowerMsg { level: 85 }
-    let power_wire = encode_power(power)
-    let want_power: Vec<u8> = [0x55]
-    assert power_wire == want_power
-    assert decode_power(power_wire.view_of())? == power
-
-    let vol = VolumeMsg { level: 60 }
-    let vol_wire = encode_volume(vol)
-    let want_vol: Vec<u8> = [0x3c]
-    assert vol_wire == want_vol
-    assert decode_volume(vol_wire.view_of())? == vol
-
-    let led = LedMsg { mode: LED_MODE_BLINK_FAST, r: 0x52, g: 0xd1, b: 0xa0, period_ms: 500 }
-    let led_wire = encode_led(led)
-    let want_led: Vec<u8> = [0x03, 0x52, 0xd1, 0xa0, 0xf4, 0x01]
-    assert led_wire == want_led
-    assert decode_led(led_wire.view_of())? == led
-
+test "fixture: edge->terminal wire bytes" {
+    check_codec(WelcomeMsg {}, [0x02u8], encode_welcome, decode_welcome)?
+    check_codec(RejectMsg { reason: REJECT_BAD_TOKEN, msg: "bad token" }, [0x01u8, 0x09, 0x62, 0x61, 0x64, 0x20, 0x74, 0x6f, 0x6b, 0x65, 0x6e], encode_reject, decode_reject)?
+    check_codec(RecCtrlMsg { op: REC_OP_START, session: 7 }, [0x01u8, 0x07, 0x00], encode_rec_ctrl, decode_rec_ctrl)?
+    check_codec(TtsCtrlMsg { op: TTS_OP_START, audio_id: 0x01020304 }, [0x01u8, 0x04, 0x03, 0x02, 0x01], encode_tts_ctrl, decode_tts_ctrl)?
+    check_codec(ChimeMsg { kind: CHIME_INTERCOM }, [0x03u8], encode_chime, decode_chime)?
+    check_codec(PowerMsg { level: 85 }, [0x55u8], encode_power, decode_power)?
+    check_codec(VolumeMsg { level: 60 }, [0x3cu8], encode_volume, decode_volume)?
+    check_codec(LedMsg { mode: LED_MODE_BLINK_FAST, r: 0x52, g: 0xd1, b: 0xa0, period_ms: 500 }, [0x03u8, 0x52, 0xd1, 0xa0, 0xf4, 0x01], encode_led, decode_led)?
 }
 
-// ---- Round-trips, clamping, sentinels, and TTS_PCM -------------------------
+// ---- Round-trips, clamping, sentinels, str8 clipping & TTS_PCM -------------
 
-test "round-trip: clamping, absent sentinels, and tts_pcm" {
-    // Power & Volume clamp values > 100 down to 100 (matching proto.ts)
-    let p_clamped = encode_power(PowerMsg { level: 150 })
-    assert p_clamped == [100u8]
-    assert decode_power(p_clamped.view_of())? == PowerMsg { level: 100 }
+test "round-trip: clamping, sentinels, boundaries, and tts_pcm" {
+    let p = encode_power(PowerMsg { level: 150 })
+    assert p == [100u8] && decode_power(p.view_of())? == PowerMsg { level: 100 }
+    let v = encode_volume(VolumeMsg { level: 255 })
+    assert v == [100u8] && decode_volume(v.view_of())? == VolumeMsg { level: 100 }
 
-    let v_clamped = encode_volume(VolumeMsg { level: 255 })
-    assert v_clamped == [100u8]
-    assert decode_volume(v_clamped.view_of())? == VolumeMsg { level: 100 }
+    check_codec(SensorsMsg {
+        temp_c_x100: SENSOR_TEMP_ABSENT, humidity_x100: SENSOR_HUMIDITY_ABSENT,
+        battery_mv: 0, flags: SENSOR_FLAG_MUTED, reserved: 0x5a,
+    }, [0x00u8, 0x80, 0xff, 0xff, 0x00, 0x00, 0x01, 0x5a], encode_sensors, decode_sensors)?
+    check_rt(TelemetryMsg {
+        wifi_rssi: -128, battery_pct: -1, cpu_pct: 100,
+        flags: TELEMETRY_FLAG_SLEEPING | TELEMETRY_FLAG_CHARGING, free_heap: 0xffffffff, uptime_s: 0,
+    }, encode_telemetry, decode_telemetry)?
+    check_rt(RecEndMsg { session: 0xffff, cancelled: false }, encode_rec_end, decode_rec_end)?
+    check_rt(TtsAckMsg { aborted: false, audio_id: 0 }, encode_tts_ack, decode_tts_ack)?
 
-    // Sensor absent sentinels round-trip cleanly across signed/unsigned boundaries
-    let absent = SensorsMsg {
-        temp_c_x100: SENSOR_TEMP_ABSENT,
-        humidity_x100: SENSOR_HUMIDITY_ABSENT,
-        battery_mv: 0,
-        flags: SENSOR_FLAG_MUTED,
-        reserved: 0x5a,
-    }
-    let absent_wire = encode_sensors(absent)
-    assert absent_wire == [0x00u8, 0x80, 0xff, 0xff, 0x00, 0x00, 0x01, 0x5a]
-    assert decode_sensors(absent_wire.view_of())? == absent
-
-    // Telemetry negative boundary (-128, -1)
-    let neg_t = TelemetryMsg {
-        wifi_rssi: -128,
-        battery_pct: -1,
-        cpu_pct: 100,
-        flags: TELEMETRY_FLAG_SLEEPING | TELEMETRY_FLAG_CHARGING,
-        free_heap: 0xffffffff,
-        uptime_s: 0,
-    }
-    assert decode_telemetry(encode_telemetry(neg_t).view_of())? == neg_t
-
-    // TTS PCM zero-alloc frame encoding (empty and odd-length chunks)
-    let tts_buf = std.bytes.Bytes.with_capacity(64u64)
+    let tts_buf = std.bytes.Bytes.with_capacity(64)
     let empty_pcm: Vec<u8> = []
-    encode_tts_pcm_frame_into(1u16, empty_pcm.view_of(), mut tts_buf)?
+    encode_tts_pcm_frame_into(1, empty_pcm.view_of(), mut tts_buf)?
     assert tts_buf.len() == PROTO_HDR_LEN
-    let odd_pcm: Vec<u8> = [0x11, 0x22, 0x33]
-    encode_tts_pcm_frame_into(2u16, odd_pcm.view_of(), mut tts_buf)?
-    assert tts_buf.len() == PROTO_HDR_LEN + 3u64
-
-    // RecEnd false and TtsAck false
-    let re_false = RecEndMsg { session: 0xffff, cancelled: false }
-    assert decode_rec_end(encode_rec_end(re_false).view_of())? == re_false
-    let ack_false = TtsAckMsg { aborted: false, audio_id: 0 }
-    assert decode_tts_ack(encode_tts_ack(ack_false).view_of())? == ack_false
+    encode_tts_pcm_frame_into(2, [0x11u8, 0x22, 0x33], mut tts_buf)?
+    assert tts_buf.len() == PROTO_HDR_LEN + 3
 }
 
 test "str8 clipping: >255-byte ASCII and multibyte UTF-8" {
-    let long_ascii = std.bytes.Bytes.with_capacity(300)
-    for _ in 0u64..300 {
-        long_ascii.push_byte(0x61) // 'a'
-    }
-    let long_s = long_ascii.to_str()?
-    assert long_s.len() == 300
+    let long_s = std.text.from_utf8(Vec.filled(300u64, 'a'))?
+    let rej_w = encode_reject(RejectMsg { reason: REJECT_BAD_HELLO, msg: long_s.clone() })
+    let rej_d = decode_reject(rej_w.view_of())?
+    assert rej_w.len() == 257 && rej_w[1] == 255 && rej_d.reason == REJECT_BAD_HELLO && rej_d.msg.len() == 255
 
-    let rej_wire = encode_reject(RejectMsg { reason: REJECT_BAD_HELLO, msg: long_s.clone() })
-    assert rej_wire.len() == 2 + 255
-    assert rej_wire[1] == 255
-    let rej_dec = decode_reject(rej_wire.view_of())?
-    assert rej_dec.reason == REJECT_BAD_HELLO
-    assert rej_dec.msg.len() == 255
-
-    let hello_wire = encode_hello(HelloMsg {
-        proto_version: PROTO_VERSION,
-        flags: 0,
-        width: 320,
-        height: 240,
-        shape: SHAPE_RECT,
-        id: long_s.clone(),
-        board: long_s.clone(),
-        firmware: long_s.clone(),
-        token: long_s,
+    let hw = encode_hello(HelloMsg {
+        proto_version: PROTO_VERSION, flags: 0, width: 320, height: 240, shape: SHAPE_RECT,
+        id: long_s.clone(), board: long_s.clone(), firmware: long_s.clone(), token: long_s,
     })
-    assert hello_wire.len() == 11 + 255 * 4
-    let hello_dec = decode_hello(hello_wire.view_of())?
-    assert hello_dec.id.len() == 255
-    assert hello_dec.board.len() == 255
-    assert hello_dec.firmware.len() == 255
-    assert hello_dec.token.len() == 255
+    let hd = decode_hello(hw.view_of())?
+    assert hw.len() == 11 + 255 * 4 && hd.id.len() == 255 && hd.board.len() == 255 && hd.firmware.len() == 255 && hd.token.len() == 255
 
-    // Multi-byte UTF-8 straddling byte 255: 1 ASCII byte + 100 x 3-byte '€' (E2 82 AC) = 301 bytes
+    // 1 ASCII byte + 100 x 3-byte '€' = 301 bytes -> clips at 1 + 84*3 = 253 bytes
     let mb = std.bytes.Bytes.with_capacity(301)
-    mb.push_byte(0x78) // 'x'
-    for _ in 0u64..100 {
-        mb.push_byte(0xe2)
-        mb.push_byte(0x82)
-        mb.push_byte(0xac)
-    }
-    let mb_s = mb.to_str()?
-    assert mb_s.len() == 301
-    let mb_wire = encode_reject(RejectMsg { reason: REJECT_BAD_VERSION, msg: mb_s })
-    // 1 + 84*3 = 253 bytes (next char would end at 256 > 255)
-    assert mb_wire[1] == 253
-    let mb_dec = decode_reject(mb_wire.view_of())?
-    assert mb_dec.msg.len() == 253
+    mb.push_byte('x')
+    for _ in 0u64..100 { mb.push_bytes([0xe2u8, 0x82, 0xac]) }
+    let mb_w = encode_reject(RejectMsg { reason: REJECT_BAD_VERSION, msg: mb.to_str()? })
+    assert mb_w[1] == 253 && decode_reject(mb_w.view_of())?.msg.len() == 253
 }
 
-// ---- Error cases -----------------------------------------------------------
+// ---- Error cases & incremental framing -------------------------------------
 
-test "errors: envelope bad magic and oversized payload" {
-    let dec = EnvelopeDecoder.new()
-    let bad_hdr: Vec<u8> = [0x4d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    let r1 = try dec.push(bad_hdr.view_of())
-    assert r1 == .Err(.BadMagic { byte: 0x4d })
+test "errors: envelope bad magic, oversized payload, and incremental decoder" {
+    assert (try decode_once([0x4du8, 0x01, 0, 0, 0, 0, 0, 0])) == .Err(.BadMagic { byte: 0x4d })
+    assert (try decode_once([0x00u8])) == .Err(.BadMagic { byte: 0x00 })
+    // Header declaring length PROTO_MAX_PAYLOAD + 1 = 327681 = 0x00050001 LE
+    assert (try decode_once([PROTO_MAGIC, MSG_UI_STATE, 1, 0, 0x01, 0x00, 0x05, 0x00])) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
 
-    // Single bad byte fails immediately without waiting for 8 bytes
-    let dec2 = EnvelopeDecoder.new()
-    let bad_one: Vec<u8> = [0x00]
-    assert (try dec2.push(bad_one.view_of())) == .Err(.BadMagic { byte: 0x00 })
+    let ok_env = encode_envelope(MSG_UI_STATE, 9, Vec.zeroed_u8(PROTO_MAX_PAYLOAD).view_of())?
+    let max_msgs = decode_once(ok_env.view_of())?
+    assert ok_env.len() == PROTO_HDR_LEN + PROTO_MAX_PAYLOAD && max_msgs.len() == 1 && max_msgs[0].payload.len() == PROTO_MAX_PAYLOAD
+    assert (try encode_envelope(MSG_UI_STATE, 9, Vec.zeroed_u8(PROTO_MAX_PAYLOAD + 1).view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
 
-    // Oversized payload in header (> PROTO_MAX_PAYLOAD)
-    let dec3 = EnvelopeDecoder.new()
-    let over_hdr = std.bytes.Bytes.with_capacity(8)
-    over_hdr.push_byte(PROTO_MAGIC)
-    over_hdr.push_byte(MSG_UI_STATE)
-    over_hdr.push_u16_le(1)
-    over_hdr.push_u32_le((PROTO_MAX_PAYLOAD + 1).to_u32())
-    assert (try dec3.push(over_hdr.view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
-
-    // encode_envelope rejects > PROTO_MAX_PAYLOAD, accepts exact PROTO_MAX_PAYLOAD
-    let exact_max = Vec.zeroed_u8(PROTO_MAX_PAYLOAD)
-    let ok_env = encode_envelope(MSG_UI_STATE, 9, exact_max.view_of())?
-    assert ok_env.len() == PROTO_HDR_LEN + PROTO_MAX_PAYLOAD
-    let dec4 = EnvelopeDecoder.new()
-    let max_msgs = dec4.push(ok_env.view_of())?
-    assert max_msgs.len() == 1
-    assert max_msgs[0].payload.len() == PROTO_MAX_PAYLOAD
-
-    let too_big = Vec.zeroed_u8(PROTO_MAX_PAYLOAD + 1)
-    assert (try encode_envelope(MSG_UI_STATE, 9, too_big.view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
-}
-
-test "envelope decoder: incremental buffered_len, empty chunks, clear, and error recovery" {
     let payload = encode_tap(TapMsg { x: 123, y: 234, rev_lo: 5678 })
     let env = encode_envelope(MSG_TAP, 0x1234, payload.view_of())?
-    assert env.len() == 14
+    let inc = EnvelopeDecoder.new()
+    let cuts: Vec<(u64, u64)> = [(0, 0), (0, 3), (3, 8), (8, 11)]
+    for c in cuts { assert inc.push(env.view_of()[c.0..c.1])?.len() == 0 && inc.buf.len() == c.1 }
+    assert inc.push(env.view_of()[11..14])? == [WireEnvelope { msg_type: MSG_TAP, seq: 0x1234, payload }] && inc.buf.len() == 0
 
-    let dec = EnvelopeDecoder.new()
-    assert dec.buf.len() == 0
+    assert inc.push(env.view_of()[0..5])?.len() == 0 && inc.buf.len() == 5
+    inc.clear()
+    assert inc.buf.len() == 0
 
-    // Empty chunk keeps state empty
-    let empty: Vec<u8> = []
-    assert dec.push(empty.view_of())?.len() == 0
-    assert dec.buf.len() == 0
-
-    // Partial header (3 bytes)
-    assert dec.push(env.view_of()[0..3])?.len() == 0
-    assert dec.buf.len() == 3
-
-    // Complete header (8 bytes total), still missing 6 payload bytes
-    assert dec.push(env.view_of()[3..8])?.len() == 0
-    assert dec.buf.len() == 8
-
-    // Partial payload (11 bytes total)
-    assert dec.push(env.view_of()[8..11])?.len() == 0
-    assert dec.buf.len() == 11
-
-    // Final 3 bytes complete the envelope
-    let done = dec.push(env.view_of()[11..14])?
-    assert done.len() == 1
-    assert done[0] == WireEnvelope { msg_type: MSG_TAP, seq: 0x1234, payload }
-    assert dec.buf.len() == 0
-
-    // Partial bytes followed by clear() resets cleanly
-    assert dec.push(env.view_of()[0..5])?.len() == 0
-    assert dec.buf.len() == 5
-    dec.clear()
-    assert dec.buf.len() == 0
-
-    // Coalesced valid frame + trailing bad magic consumes the valid frame before failing
-    let bad_stream = std.bytes.Bytes.with_capacity(env.len() + 1)
-    bad_stream.push_bytes(env.view_of())
-    bad_stream.push_byte(0x99)
-    assert (try dec.push(bad_stream.view_of())) == .Err(.BadMagic { byte: 0x99 })
-    assert dec.buf.len() == 1
-    dec.clear()
-    assert dec.buf.len() == 0
+    let bad = env.clone()
+    bad.push(0x99)
+    assert (try inc.push(bad.view_of())) == .Err(.BadMagic { byte: 0x99 }) && inc.buf.len() == 1
+    inc.clear()
+    assert inc.buf.len() == 0
 }
 
 test "errors: truncated payloads and invalid utf8" {
-    let empty: Vec<u8> = []
-    let one: Vec<u8> = [0x01]
-    let two: Vec<u8> = [0x01, 0x02]
-    let three: Vec<u8> = [0x01, 0x02, 0x03]
-    let four: Vec<u8> = [0x01, 0x02, 0x03, 0x04]
-    let five: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
-    let seven: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
-    let ten: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-    let eleven: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-
-    assert (try decode_hello(ten.view_of())) == .Err(.Truncated)
-    // HELLO header says id_len=5 but body only has 2 bytes
-    let short_hello: Vec<u8> = [2, 0, 0, 1, 0, 1, 0, 5, 0, 0, 0, 0x61, 0x62]
-    assert (try decode_hello(short_hello.view_of())) == .Err(.Truncated)
-    // HELLO invalid UTF-8 byte 0xff in id
-    let bad_utf8_hello: Vec<u8> = [2, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0xff]
-    assert (try decode_hello(bad_utf8_hello.view_of())) == .Err(.InvalidUtf8)
-
-    assert (try decode_telemetry(eleven.view_of())) == .Err(.Truncated)
-    assert (try decode_tap(five.view_of())) == .Err(.Truncated)
-    assert (try decode_rec_pcm(one.view_of())) == .Err(.Truncated)
-    assert (try decode_rec_end(two.view_of())) == .Err(.Truncated)
-    assert (try decode_tts_ack(four.view_of())) == .Err(.Truncated)
-    assert (try decode_input(two.view_of())) == .Err(.Truncated)
-    assert (try decode_sensors(seven.view_of())) == .Err(.Truncated)
-    assert (try decode_ping_pong(three.view_of())) == .Err(.Truncated)
-    assert (try decode_welcome(empty.view_of())) == .Err(.Truncated)
-    assert (try decode_reject(one.view_of())) == .Err(.Truncated)
-
-    // REJECT header says msg_len=4 but only 2 bytes follow
-    let short_rej: Vec<u8> = [1, 4, 0x61, 0x62]
-    assert (try decode_reject(short_rej.view_of())) == .Err(.Truncated)
-    // REJECT invalid UTF-8
-    let bad_utf8_rej: Vec<u8> = [1, 2, 0xfe, 0xff]
-    assert (try decode_reject(bad_utf8_rej.view_of())) == .Err(.InvalidUtf8)
-
-    assert (try decode_rec_ctrl(two.view_of())) == .Err(.Truncated)
-    assert (try decode_tts_ctrl(four.view_of())) == .Err(.Truncated)
-    assert (try decode_chime(empty.view_of())) == .Err(.Truncated)
-    assert (try decode_power(empty.view_of())) == .Err(.Truncated)
-    assert (try decode_volume(empty.view_of())) == .Err(.Truncated)
-    assert (try decode_led(five.view_of())) == .Err(.Truncated)
+    let b: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let s = b.view_of()
+    assert is_trunc(try decode_hello(s[0..10])) && is_trunc(try decode_telemetry(s[0..11]))
+    assert is_trunc(try decode_tap(s[0..5])) && is_trunc(try decode_rec_pcm(s[0..1]))
+    assert is_trunc(try decode_rec_end(s[0..2])) && is_trunc(try decode_tts_ack(s[0..4]))
+    assert is_trunc(try decode_input(s[0..2])) && is_trunc(try decode_sensors(s[0..7]))
+    assert is_trunc(try decode_ping_pong(s[0..3])) && is_trunc(try decode_welcome(s[0..0]))
+    assert is_trunc(try decode_reject(s[0..1])) && is_trunc(try decode_rec_ctrl(s[0..2]))
+    assert is_trunc(try decode_tts_ctrl(s[0..4])) && is_trunc(try decode_chime(s[0..0]))
+    assert is_trunc(try decode_power(s[0..0])) && is_trunc(try decode_volume(s[0..0]))
+    assert is_trunc(try decode_led(s[0..5]))
+    assert is_trunc(try decode_hello([2u8, 0, 0, 1, 0, 1, 0, 5, 0, 0, 0, 0x61, 0x62]))
+    assert (try decode_hello([2u8, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0xff])) == .Err(.InvalidUtf8)
+    assert is_trunc(try decode_reject([1u8, 4, 0x61, 0x62]))
+    assert (try decode_reject([1u8, 2, 0xfe, 0xff])) == .Err(.InvalidUtf8)
 }
+
+// ---- Property-based tests --------------------------------------------------
 
 test "property: random chunk splits across concatenated envelopes match single-shot" (seed: u64) {
     for trial in 0u64..20 {
         let t = std.tape.fresh(seed * 1009 + trial + 1)
-        let msg_count = t.uint_span(1, 8)
         let expected: Vec<WireEnvelope> = []
         let stream = std.bytes.Bytes.new()
-
-        for _ in 0u64..msg_count {
+        for _ in 0u64..t.uint_span(1, 8) {
             let msg_type = t.draw<u8>()
             let seq = t.draw<u16>()
             let payload = t.bytes(96)
-            let env_bytes = encode_envelope(msg_type, seq, payload.view_of())?
-            stream.push_bytes(env_bytes.view_of())
+            stream.push_bytes(encode_envelope(msg_type, seq, payload.view_of())?.view_of())
             expected.push(WireEnvelope { msg_type, seq, payload })
         }
-
         let wire = stream.view_of()
+        assert decode_once(wire)? == expected
 
-        // Single-shot decode
-        let single_dec = EnvelopeDecoder.new()
-        let single = single_dec.push(wire)?
-        assert single == expected
-        assert single_dec.buf.len() == 0
-
-        // Random chunk splits (including 0-byte and 1-byte chunks)
         let split_dec = EnvelopeDecoder.new()
         let streamed: Vec<WireEnvelope> = []
         let off: u64 = 0
         while off < wire.len() {
             let rem = wire.len() - off
-            let max_step = if rem < 17 { rem } else { 17 }
-            let step = t.uint_span(0, max_step)
-            let batch = split_dec.push(wire[off..off + step])?
-            streamed.append_move(move batch)
+            let step = t.uint_span(0, if rem < 17 { rem } else { 17 })
+            streamed.append_move(move split_dec.push(wire[off..off + step])?)
             off += step
         }
-        assert streamed == expected
-        assert split_dec.buf.len() == 0
+        assert streamed == expected && split_dec.buf.len() == 0
 
-        // Strict 1-byte-at-a-time streaming decode
         let byte_dec = EnvelopeDecoder.new()
-        let byte_streamed: Vec<WireEnvelope> = []
-        for i in 0u64..wire.len() {
-            let batch = byte_dec.push(wire[i..i + 1])?
-            byte_streamed.append_move(move batch)
-        }
-        assert byte_streamed == expected
-        assert byte_dec.buf.len() == 0
+        let byte_out: Vec<WireEnvelope> = []
+        for i in 0u64..wire.len() { byte_out.append_move(move byte_dec.push(wire[i..i + 1])?) }
+        assert byte_out == expected && byte_dec.buf.len() == 0
     }
 }
 
 test "property: every message struct round-trips over random inputs" (seed: u64) {
     for trial in 0u64..15 {
         let t = std.tape.fresh(seed * 3037 + trial + 1)
+        check_rt(HelloMsg {
+            proto_version: t.draw<u8>(), flags: t.draw<u8>(), width: t.draw<u16>(), height: t.draw<u16>(),
+            shape: t.draw<u8>(), id: t.ascii(64), board: t.ascii(64), firmware: t.ascii(32), token: t.utf8(64),
+        }, encode_hello, decode_hello)?
+        check_rt(TelemetryMsg {
+            wifi_rssi: t.draw<i8>(), battery_pct: t.draw<i8>(), cpu_pct: t.draw<u8>(),
+            flags: t.draw<u8>(), free_heap: t.draw<u32>(), uptime_s: t.draw<u32>(),
+        }, encode_telemetry, decode_telemetry)?
+        check_rt(TapMsg { x: t.draw<u16>(), y: t.draw<u16>(), rev_lo: t.draw<u16>() }, encode_tap, decode_tap)?
+        check_rt(RecPcmMsg { session: t.draw<u16>(), pcm: t.bytes(128) }, encode_rec_pcm, decode_rec_pcm)?
+        check_rt(RecEndMsg { session: t.draw<u16>(), cancelled: t.bool() }, encode_rec_end, decode_rec_end)?
+        check_rt(TtsAckMsg { aborted: t.bool(), audio_id: t.draw<u32>() }, encode_tts_ack, decode_tts_ack)?
+        check_rt(InputMsg { kind: t.draw<u8>(), id: t.draw<u8>(), value: t.draw<u8>() }, encode_input, decode_input)?
+        check_rt(SensorsMsg {
+            temp_c_x100: t.draw<i16>(), humidity_x100: t.draw<u16>(),
+            battery_mv: t.draw<u16>(), flags: t.draw<u8>(), reserved: t.draw<u8>(),
+        }, encode_sensors, decode_sensors)?
+        check_rt(t.draw<u32>(), encode_ping_pong, decode_ping_pong)?
+        check_rt(WelcomeMsg { proto_version: t.draw<u8>() }, encode_welcome, decode_welcome)?
+        check_rt(RejectMsg { reason: t.draw<u8>(), msg: t.utf8(64) }, encode_reject, decode_reject)?
+        check_rt(RecCtrlMsg { op: t.draw<u8>(), session: t.draw<u16>() }, encode_rec_ctrl, decode_rec_ctrl)?
+        check_rt(TtsCtrlMsg { op: t.draw<u8>(), audio_id: t.draw<u32>() }, encode_tts_ctrl, decode_tts_ctrl)?
+        check_rt(ChimeMsg { kind: t.draw<u8>() }, encode_chime, decode_chime)?
+        check_rt(LedMsg { mode: t.draw<u8>(), r: t.draw<u8>(), g: t.draw<u8>(), b: t.draw<u8>(), period_ms: t.draw<u16>() }, encode_led, decode_led)?
 
-        let hello = HelloMsg {
-            proto_version: t.draw<u8>(),
-            flags: t.draw<u8>(),
-            width: t.draw<u16>(),
-            height: t.draw<u16>(),
-            shape: t.draw<u8>(),
-            id: t.ascii(64),
-            board: t.ascii(64),
-            firmware: t.ascii(32),
-            token: t.utf8(64),
-        }
-        assert decode_hello(encode_hello(hello).view_of())? == hello
-
-        let telem = TelemetryMsg {
-            wifi_rssi: t.draw<i8>(),
-            battery_pct: t.draw<i8>(),
-            cpu_pct: t.draw<u8>(),
-            flags: t.draw<u8>(),
-            free_heap: t.draw<u32>(),
-            uptime_s: t.draw<u32>(),
-        }
-        assert decode_telemetry(encode_telemetry(telem).view_of())? == telem
-
-        let tap = TapMsg { x: t.draw<u16>(), y: t.draw<u16>(), rev_lo: t.draw<u16>() }
-        assert decode_tap(encode_tap(tap).view_of())? == tap
-
-        let rec_pcm = RecPcmMsg { session: t.draw<u16>(), pcm: t.bytes(128) }
-        assert decode_rec_pcm(encode_rec_pcm(rec_pcm).view_of())? == rec_pcm
-
-        let rec_end = RecEndMsg { session: t.draw<u16>(), cancelled: t.bool() }
-        assert decode_rec_end(encode_rec_end(rec_end).view_of())? == rec_end
-
-        let tts_ack = TtsAckMsg { aborted: t.bool(), audio_id: t.draw<u32>() }
-        assert decode_tts_ack(encode_tts_ack(tts_ack).view_of())? == tts_ack
-
-        let inp = InputMsg { kind: t.draw<u8>(), id: t.draw<u8>(), value: t.draw<u8>() }
-        assert decode_input(encode_input(inp).view_of())? == inp
-
-        let sens = SensorsMsg {
-            temp_c_x100: t.draw<i16>(),
-            humidity_x100: t.draw<u16>(),
-            battery_mv: t.draw<u16>(),
-            flags: t.draw<u8>(),
-            reserved: t.draw<u8>(),
-        }
-        assert decode_sensors(encode_sensors(sens).view_of())? == sens
-
-        let ts = t.draw<u32>()
-        assert decode_ping_pong(encode_ping_pong(ts).view_of())? == ts
-
-        let welcome = WelcomeMsg { proto_version: t.draw<u8>() }
-        assert decode_welcome(encode_welcome(welcome).view_of())? == welcome
-
-        let rej = RejectMsg { reason: t.draw<u8>(), msg: t.utf8(64) }
-        assert decode_reject(encode_reject(rej).view_of())? == rej
-
-        let rc = RecCtrlMsg { op: t.draw<u8>(), session: t.draw<u16>() }
-        assert decode_rec_ctrl(encode_rec_ctrl(rc).view_of())? == rc
-
-        let tc = TtsCtrlMsg { op: t.draw<u8>(), audio_id: t.draw<u32>() }
-        assert decode_tts_ctrl(encode_tts_ctrl(tc).view_of())? == tc
+        let p = t.draw<u8>()
+        let v = t.draw<u8>()
+        assert decode_power(encode_power(PowerMsg { level: p }).view_of())? == PowerMsg { level: clamp_pct(p) }
+        assert decode_volume(encode_volume(VolumeMsg { level: v }).view_of())? == VolumeMsg { level: clamp_pct(v) }
 
         let tts_pcm = t.bytes(128)
-        let tts_fbuf = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + tts_pcm.len())
-        encode_tts_pcm_frame_into(7u16, tts_pcm.view_of(), mut tts_fbuf)?
-        let tts_fdec = EnvelopeDecoder.new()
-        let tts_frames = tts_fdec.push(tts_fbuf.view_of())?
-        assert tts_frames.len() == 1u64 && tts_frames[0].msg_type == MSG_TTS_PCM && tts_frames[0].payload == tts_pcm
-
-        let chime = ChimeMsg { kind: t.draw<u8>() }
-        assert decode_chime(encode_chime(chime).view_of())? == chime
-
-        let p_in = t.draw<u8>()
-        let p_want = if p_in > 100 { 100u8 } else { p_in }
-        assert decode_power(encode_power(PowerMsg { level: p_in }).view_of())? == PowerMsg { level: p_want }
-
-        let v_in = t.draw<u8>()
-        let v_want = if v_in > 100 { 100u8 } else { v_in }
-        assert decode_volume(encode_volume(VolumeMsg { level: v_in }).view_of())? == VolumeMsg { level: v_want }
-
-        let led = LedMsg {
-            mode: t.draw<u8>(),
-            r: t.draw<u8>(),
-            g: t.draw<u8>(),
-            b: t.draw<u8>(),
-            period_ms: t.draw<u16>(),
-        }
-        assert decode_led(encode_led(led).view_of())? == led
+        let fbuf = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + tts_pcm.len())
+        encode_tts_pcm_frame_into(7, tts_pcm.view_of(), mut fbuf)?
+        let frames = decode_once(fbuf.view_of())?
+        assert frames.len() == 1 && frames[0].msg_type == MSG_TTS_PCM && frames[0].payload == tts_pcm
     }
 }
 
+// ---- Hot-path zero-allocation budget tests ---------------------------------
+
 @budget(max_heap_allocs: 0)
 priv fn hot_path_decode_fixed_wire(
-    telemetry_wire: [u8],
-    sensors_wire: [u8],
-    tts_ack_wire: [u8],
-    rec_ctrl_wire: [u8],
-    tts_ctrl_wire: [u8],
-    led_wire: [u8],
-    tap_wire: [u8],
-    input_wire: [u8],
+    tel: [u8], sens: [u8], ack: [u8], rc: [u8], tc: [u8], led: [u8], tap: [u8], inp: [u8],
 ) -> bool {
-    let t_ok = (try decode_telemetry(telemetry_wire)).is_ok()
-    let s_ok = (try decode_sensors(sensors_wire)).is_ok()
-    let a_ok = (try decode_tts_ack(tts_ack_wire)).is_ok()
-    let rc_ok = (try decode_rec_ctrl(rec_ctrl_wire)).is_ok()
-    let tc_ok = (try decode_tts_ctrl(tts_ctrl_wire)).is_ok()
-    let l_ok = (try decode_led(led_wire)).is_ok()
-    let p_ok = (try decode_tap(tap_wire)).is_ok()
-    let i_ok = (try decode_input(input_wire)).is_ok()
-    t_ok && s_ok && a_ok && rc_ok && tc_ok && l_ok && p_ok && i_ok
+    (try decode_telemetry(tel)).is_ok() && (try decode_sensors(sens)).is_ok()
+        && (try decode_tts_ack(ack)).is_ok() && (try decode_rec_ctrl(rc)).is_ok()
+        && (try decode_tts_ctrl(tc)).is_ok() && (try decode_led(led)).is_ok()
+        && (try decode_tap(tap)).is_ok() && (try decode_input(inp)).is_ok()
 }
 
 test "hot-path fixed-size wire decoders perform zero heap allocations" {
-    let tel = encode_telemetry(TelemetryMsg {
-        wifi_rssi: -52, battery_pct: 94, cpu_pct: 12,
-        flags: TELEMETRY_FLAG_CHARGING, free_heap: 256_000, uptime_s: 3600,
-    })
-    let sens = encode_sensors(SensorsMsg {
-        temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120, flags: 0, reserved: 0,
-    })
-    let ack = encode_tts_ack(TtsAckMsg { aborted: false, audio_id: 99 })
-    let rc = encode_rec_ctrl(RecCtrlMsg { op: REC_OP_START, session: 7 })
-    let tc = encode_tts_ctrl(TtsCtrlMsg { op: TTS_OP_START, audio_id: 99 })
-    let led = encode_led(LedMsg { mode: LED_MODE_PULSE, r: 255, g: 90, b: 31, period_ms: 1400 })
-    let tap = encode_tap(TapMsg { x: 180, y: 180, rev_lo: 1 })
-    let inp = encode_input(InputMsg { kind: INPUT_KIND_MUTE_CHANGED, id: 0, value: 1 })
+    let tel = encode_telemetry(TelemetryMsg { wifi_rssi: -52, battery_pct: 94, cpu_pct: 12, flags: TELEMETRY_FLAG_CHARGING, free_heap: 256_000, uptime_s: 3600 })
+    let sens = encode_sensors(SensorsMsg { temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120, flags: 0, reserved: 0 })
     assert hot_path_decode_fixed_wire(
-        tel.view_of(), sens.view_of(), ack.view_of(), rc.view_of(),
-        tc.view_of(), led.view_of(), tap.view_of(), inp.view_of(),
+        tel.view_of(), sens.view_of(),
+        encode_tts_ack(TtsAckMsg { aborted: false, audio_id: 99 }).view_of(),
+        encode_rec_ctrl(RecCtrlMsg { op: REC_OP_START, session: 7 }).view_of(),
+        encode_tts_ctrl(TtsCtrlMsg { op: TTS_OP_START, audio_id: 99 }).view_of(),
+        encode_led(LedMsg { mode: LED_MODE_PULSE, r: 255, g: 90, b: 31, period_ms: 1400 }).view_of(),
+        encode_tap(TapMsg { x: 180, y: 180, rev_lo: 1 }).view_of(),
+        encode_input(InputMsg { kind: INPUT_KIND_MUTE_CHANGED, id: 0, value: 1 }).view_of(),
     )
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hot_path_frame_tts_pcm_chunk(
-    pcm: [u8],
-    mut tts_buf: std.bytes.Bytes,
-) -> u64 fails { ProtoError } {
-    encode_tts_pcm_frame_into(12u16, pcm, mut tts_buf)?
+priv fn hot_path_frame_tts_pcm_chunk(pcm: [u8], mut tts_buf: std.bytes.Bytes) -> u64 fails { ProtoError } {
+    encode_tts_pcm_frame_into(12, pcm, mut tts_buf)?
     tts_buf.len()
 }
 
 test "hot-path TTS_PCM chunk framing performs zero heap allocations" {
     let pcm: Vec<u8> = Vec.filled(REC_PCM_BYTES, 0x5au8)
-    let tts_buf = std.bytes.Bytes.with_capacity(1024u64)
-    let tts_len = hot_path_frame_tts_pcm_chunk(pcm.view_of(), mut tts_buf)?
-    assert tts_len == PROTO_HDR_LEN + REC_PCM_BYTES
-    let expected_tts = encode_envelope(MSG_TTS_PCM, 12u16, pcm.view_of())?
-    assert tts_buf.view_of().eq(expected_tts.view_of())
+    let tts_buf = std.bytes.Bytes.with_capacity(1024)
+    assert hot_path_frame_tts_pcm_chunk(pcm.view_of(), mut tts_buf)? == PROTO_HDR_LEN + REC_PCM_BYTES
+    assert tts_buf.view_of().eq(encode_envelope(MSG_TTS_PCM, 12, pcm.view_of())?.view_of())
 }
