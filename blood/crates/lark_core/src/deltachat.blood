@@ -2,120 +2,70 @@
 namespace lark_core
 
 /// Pure-Blood Delta Chat household service backed directly by `deltachat.DcStore` (`blood_dc.db`).
-/// Zero subprocesses and zero FFI.
 pub struct DcService {
     pub accounts_dir: str,
     pub relay: str,
 }
 
 /// Constructs a `DcService` pointing at `accounts_dir/blood_dc.db`.
-pub fn DcService.new(
-    accounts_dir: str,
-    relay: str = DEFAULT_CHATMAIL_RELAY,
-) -> DcService {
-    let eff_relay = if relay.trim().is_empty() { DEFAULT_CHATMAIL_RELAY } else { relay.trim() }
-    DcService {
-        accounts_dir: accounts_dir.clone(),
-        relay: eff_relay,
-    }
+pub fn DcService.new(accounts_dir: str, relay: str = DEFAULT_CHATMAIL_RELAY) -> DcService {
+    let r = relay.trim()
+    DcService { accounts_dir: accounts_dir.clone(), relay: if r.is_empty() { DEFAULT_CHATMAIL_RELAY } else { r } }
 }
 
-priv fn dc_store_path(accounts_dir: str) -> str {
-    std.path.join(accounts_dir, "blood_dc.db")
+priv fn dc_store_path(accounts_dir: str) -> str { std.path.join(accounts_dir, "blood_dc.db") }
+priv fn dc_store_exists(db_path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(db_path)).ok() ?? false }
+
+priv fn open_dc_store(db_path: str) -> deltachat.DcStore needs { std.sys.Fs } fails { DeltaChatError } {
+    deltachat.DcStore.open(db_path) catch { e => fail DeltaChatError { msg: "open blood_dc.db failed: ${e.msg}" } }
 }
 
 /// Returns the household bot's Chatmail address from `blood_dc.db` (or `""` if uninitialized).
 pub fn DcService.household_address(svc: DcService) -> str needs { std.sys.Fs } {
     let db_path = dc_store_path(svc.accounts_dir)
-    if !((try std.sys.Fs.exists(db_path)).ok() ?? false) {
-        return ""
-    }
+    if !dc_store_exists(db_path) { return "" }
     let .Ok(store) = (try deltachat.DcStore.open(db_path)) else { return "" }
     defer deltachat.DcStore.close(move store)
-    match (try store.get_account()) {
-        .Ok(.Some(acc)) => acc.addr,
-        _ => "",
-    }
-}
-
-priv fn open_dc_store(db_path: str) -> deltachat.DcStore needs { std.sys.Fs } fails { DeltaChatError } {
-    match (try deltachat.DcStore.open(db_path)) {
-        .Ok(s) => move s,
-        .Err(e) => fail DeltaChatError { msg: "open blood_dc.db failed: ${e.msg}" },
-    }
+    match (try store.get_account()) { .Ok(.Some(acc)) => acc.addr, _ => "" }
 }
 
 /// Reads the household bot's Chatmail pairing QR code from `blood_dc.db` and shortens it for screens.
 pub fn DcService.get_pairing_qr(svc: DcService) -> str needs { std.sys.Fs } fails { DeltaChatError } {
     let db_path = dc_store_path(svc.accounts_dir)
-    if !((try std.sys.Fs.exists(db_path)).ok() ?? false) {
-        fail DeltaChatError { msg: "Household Delta Chat account not initialized yet" }
-    }
+    if !dc_store_exists(db_path) { fail DeltaChatError { msg: "Household Delta Chat account not initialized yet" } }
     let store = open_dc_store(db_path)?
     defer deltachat.DcStore.close(move store)
-
-    let acc_opt = match (try store.get_account()) {
-        .Ok(a) => a,
-        .Err(e) => fail DeltaChatError { msg: "load account failed: ${e.msg}" },
-    }
-    let .Some(acc) = acc_opt else {
-        fail DeltaChatError { msg: "Household has no Delta Chat account" }
-    }
-    let tok_opt = match (try store.get_latest_invite_tokens()) {
-        .Ok(t) => t,
-        .Err(e) => fail DeltaChatError { msg: "load invite tokens failed: ${e.msg}" },
-    }
-    let .Some(tok) = tok_opt else {
-        fail DeltaChatError { msg: "Household Delta Chat invite tokens missing" }
-    }
-    let full = deltachat.build_securejoin_qr(deltachat.SecureJoinQrParams {
-        fpr_hex: acc.fingerprint,
-        invitenumber: tok.invitenumber,
-        auth: tok.auth,
-        addr: acc.addr,
-        display_name: acc.display_name,
-    })
-    shorten_deltachat_invite(full)
+    let acc_opt = store.get_account() catch { e => fail DeltaChatError { msg: "load account failed: ${e.msg}" } }
+    let .Some(acc) = acc_opt else { fail DeltaChatError { msg: "Household has no Delta Chat account" } }
+    let tok_opt = store.get_latest_invite_tokens() catch { e => fail DeltaChatError { msg: "load invite tokens failed: ${e.msg}" } }
+    let .Some(tok) = tok_opt else { fail DeltaChatError { msg: "Household Delta Chat invite tokens missing" } }
+    shorten_deltachat_invite(deltachat.build_securejoin_qr(deltachat.SecureJoinQrParams {
+        fpr_hex: acc.fingerprint, invitenumber: tok.invitenumber, auth: tok.auth,
+        addr: acc.addr, display_name: acc.display_name,
+    }))
 }
 
 /// Lists all verified human contacts paired with the household Delta Chat bot.
 pub fn DcService.list_paired_contacts(svc: DcService) -> Vec<DcContact> needs { std.sys.Fs } fails { DeltaChatError } {
     let db_path = dc_store_path(svc.accounts_dir)
-    if !((try std.sys.Fs.exists(db_path)).ok() ?? false) {
-        return []
-    }
+    if !dc_store_exists(db_path) { return [] }
     let store = open_dc_store(db_path)?
     defer deltachat.DcStore.close(move store)
-
-    let self_addr = match (try store.get_account()) {
-        .Ok(.Some(acc)) => acc.addr,
-        _ => "",
-    }
-    let recs = match (try store.list_verified_contacts(self_addr)) {
-        .Ok(v) => v,
-        .Err(e) => fail DeltaChatError { msg: "list contacts failed: ${e.msg}" },
-    }
-    let out: Vec<DcContact> = []
-    for rec in recs {
-        out.push(dc_contact_from_record(rec))
-    }
+    let self_addr = match (try store.get_account()) { .Ok(.Some(acc)) => acc.addr, _ => "" }
+    let recs = store.list_verified_contacts(self_addr) catch { e => fail DeltaChatError { msg: "list contacts failed: ${e.msg}" } }
+    let out: Vec<DcContact> = Vec.with_capacity(recs.len())
+    for rec in recs { out.push(dc_contact_from_record(rec)) }
     out
 }
 
 /// Unpairs `contact_id` from `blood_dc.db` and returns its contact key for remote-token revocation.
 pub fn DcService.unpair_contact(svc: DcService, contact_id: i64) -> Option<str> needs { std.sys.Fs } fails { DeltaChatError } {
     let db_path = dc_store_path(svc.accounts_dir)
-    if !((try std.sys.Fs.exists(db_path)).ok() ?? false) {
-        fail DeltaChatError { msg: "Household Delta Chat account not initialized" }
-    }
+    if !dc_store_exists(db_path) { fail DeltaChatError { msg: "Household Delta Chat account not initialized" } }
     let store = open_dc_store(db_path)?
     defer deltachat.DcStore.close(move store)
-
-    match (try store.delete_contact(contact_id)) {
-        .Ok(.Some(addr)) => .Some(normalize_address(addr)),
-        .Ok(.None) => .None,
-        .Err(e) => fail DeltaChatError { msg: "unpair contact failed: ${e.msg}" },
-    }
+    let deleted = store.delete_contact(contact_id) catch { e => fail DeltaChatError { msg: "unpair contact failed: ${e.msg}" } }
+    match deleted { .Some(addr) => .Some(normalize_address(addr)), .None => .None }
 }
 
 /// Sends a one-time welcome message to a newly verified human contact if `dc_welcome:*` version is behind.
@@ -125,92 +75,52 @@ pub fn DcService.send_welcome_if_needed(
     contact: DcContact,
     on_send: (i64, str) -> Result<(), DeltaChatError>,
 ) -> bool needs { std.sys.Fs } fails { DeltaChatError } {
-    if !is_verified_human_contact(contact, "") {
-        return false
-    }
+    if !is_verified_human_contact(contact, "") { return false }
     let key = "${DC_WELCOME_PREFIX}${lark_db.HOUSEHOLD_SCOPE}:${contact_key(contact)}"
-    let existing = ((try db.get_meta(key)).ok() ?? .None) ?? ""
-    if existing == DC_WELCOME_VERSION {
-        return false
-    }
-    match on_send(contact.id, welcome_text()) {
-        .Ok(_) => (),
-        .Err(e) => fail e,
-    }
+    if (((try db.get_meta(key)).ok() ?? .None) ?? "") == DC_WELCOME_VERSION { return false }
+    if on_send(contact.id, welcome_text()) is .Err(e) { fail e }
     if (try db.set_meta(key, DC_WELCOME_VERSION)) is .Err(_) { () }
     true
 }
 
-/// Decodes a 16 kHz mono WAV buffer (produced by `decode_voice_note_wav`) and transcribes it
-/// through `edge.transcribe_pcm` (in-process blood-stt engine).
-pub fn transcribe_voice_wav(
-    edge: lark_edge.Edge,
-    wav_bytes: [u8],
-) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
-    let wav = match (try audio_dsp.decode_wav16(wav_bytes)) {
-        .Ok(w) => w,
-        .Err(e) => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" },
-    }
+/// Decodes a 16 kHz mono WAV buffer and transcribes it through `edge.transcribe_pcm`.
+pub fn transcribe_voice_wav(edge: lark_edge.Edge, wav_bytes: [u8]) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
+    let wav = audio_dsp.decode_wav16(wav_bytes) catch { e => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" } }
     let pcm16 = if wav.sample_rate != audio_dsp.SAMPLE_RATE {
         audio_dsp.resample_pcm16(wav.pcm.view_of(), wav.sample_rate, audio_dsp.SAMPLE_RATE)
-    } else {
-        wav.pcm
-    }
-    match (try edge.transcribe_pcm(pcm16.view_of())) {
-        .Ok(text) => text.trim(),
-        .Err(e) => fail DeltaChatError { msg: "voice note STT failed: ${e.message()}" },
-    }
+    } else { wav.pcm }
+    let text = edge.transcribe_pcm(pcm16.view_of()) catch { e => fail DeltaChatError { msg: "voice note STT failed: ${e.message()}" } }
+    text.trim()
 }
 
 priv fn strip_marker_ci(text: str, marker_lower: str) -> (str, bool) {
     let low = std.text.lower(text)
-    if !low.contains(marker_lower) {
-        return (text.clone(), false)
-    }
+    if !low.contains(marker_lower) { return (text.clone(), false) }
     let out = std.bytes.Bytes.with_capacity(text.len())
-    let n = text.len()
-    let mlen = marker_lower.len()
-    let pos: u64 = 0u64
-    let found = false
+    let (n, mlen, pos, found) = (text.len(), marker_lower.len(), 0u64, false)
     while pos < n {
         match (try low.find_from(marker_lower, pos)) {
             .Ok(idx) => {
                 found = true
-                if idx > pos {
-                    let chunk: view str = text[pos..idx]
-                    out.push_str(chunk)
-                }
+                if idx > pos { let chunk: view str = text[pos..idx]; out.push_str(chunk) }
                 pos = idx + mlen
             }
-            .Err(_) => {
-                let tail: view str = text[pos..n]
-                out.push_str(tail)
-                break
-            }
+            .Err(_) => { let tail: view str = text[pos..n]; out.push_str(tail); break }
         }
     }
     (out.to_str() ?? "", found)
 }
 
-/// Strips voice-only `[confirm]`, `[done]`, and `[silent]` control markers from outgoing
-/// Delta Chat replies (converting bare `[confirm]` to `"Done."` and suppressing `[silent]`).
+/// Strips voice-only `[confirm]`, `[done]`, and `[silent]` control markers from outgoing Delta Chat replies.
 pub fn sanitize_dc_reply(raw: str) -> Option<str> {
     let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
+    if trimmed.is_empty() { return .None }
     let (s1, had_silent) = strip_marker_ci(trimmed, "[silent]")
     let (s2, had_confirm) = strip_marker_ci(s1, "[confirm]")
-    let (s3, _had_done) = strip_marker_ci(s2, "[done]")
+    let (s3, _) = strip_marker_ci(s2, "[done]")
     let cleaned = s3.trim()
-    if had_silent && cleaned.is_empty() {
-        return .None
-    }
     if cleaned.is_empty() {
-        if had_confirm {
-            return .Some("Done.")
-        }
-        return .None
+        return if !had_silent && had_confirm { .Some("Done.") } else { .None }
     }
     .Some(cleaned)
 }
@@ -225,8 +135,18 @@ pub struct DcInboundMessage {
     pub remote_enabled: bool,
 }
 
-/// Processes one verified inbound Delta Chat message using injectable voice-STT, slash-command,
-/// household turn, and SMTP reply callbacks.
+priv fn append_dc_msg(mut db: lark_db.LarkDb, contact_id: i64, now_ms: i64, is_reply: bool, sender: str, text: str, peer: str) needs { std.sys.Fs } {
+    let suffix = if is_reply { "reply" } else { "user" }
+    if (try db.append_message(lark_db.Message {
+        id: "dc:${contact_id}:${now_ms}:${suffix}", station_id: lark_db.HOUSEHOLD_SCOPE,
+        role: if is_reply { "assistant" } else { "user" },
+        sender: sender.clone(), text: text.clone(),
+        source: "deltachat", channel: "deltachat", card_title: "",
+        ts_ms: if is_reply { now_ms + 1i64 } else { now_ms }, peer: peer.clone(),
+    })) is .Err(_) { () }
+}
+
+/// Processes one verified inbound Delta Chat message using injectable callbacks.
 pub fn DcService.handle_incoming(
     _svc: DcService,
     mut db: lark_db.LarkDb,
@@ -239,74 +159,26 @@ pub fn DcService.handle_incoming(
     on_send: (i64, str) -> Result<(), DeltaChatError>,
 ) -> bool needs { std.sys.Fs } {
     let text = if msg.is_voice {
-        match msg.voice_path {
-            .Some(f) => match on_transcribe(f) {
-                .Ok(t) => t.trim(),
-                .Err(_) => return false,
-            },
-            .None => return false,
-        }
-    } else {
-        msg.text.trim()
-    }
+        let .Some(f) = msg.voice_path else { return false }
+        match on_transcribe(f) { .Ok(t) => t.trim(), .Err(_) => return false }
+    } else { msg.text.trim() }
     if text.is_empty() { return false }
-
-    let sender = contact_name(msg.contact)
-    let peer = normalize_address(msg.contact.address)
-    let is_private = false
-
+    let (sender, peer, is_private) = (contact_name(msg.contact), normalize_address(msg.contact.address), false)
     if !msg.is_voice && text.starts_with("/") {
         let outcome = dispatch_slash_command(
-            msg.contact,
-            parse_slash_command(text),
+            msg.contact, parse_slash_command(text),
             DcCommandFlags { is_group: false, remote_enabled: msg.remote_enabled },
-            on_say,
-            on_remote_issue,
-            on_remote_revoke,
+            on_say, on_remote_issue, on_remote_revoke,
         )
-        if outcome.reply_text is .Some(reply) {
-            let _ = on_send(msg.contact.id, reply)
-        }
+        if outcome.reply_text is .Some(reply) { let _ = on_send(msg.contact.id, reply) }
         if outcome.handled { return true }
         is_private = outcome.is_private
         text = outcome.text
     }
-
-    if (try db.append_message(lark_db.Message {
-        id: "dc:${msg.contact.id}:${msg.now_ms}:user",
-        station_id: lark_db.HOUSEHOLD_SCOPE,
-        role: "user",
-        sender: sender.clone(),
-        text: text.clone(),
-        source: "deltachat",
-        channel: "deltachat",
-        card_title: "",
-        ts_ms: msg.now_ms,
-        peer: peer.clone(),
-    })) is .Err(_) { () }
-
-    let reply_opt = on_turn(DcPeerTurn {
-        text,
-        sender,
-        peer: peer.clone(),
-        is_private,
-        contact_id: msg.contact.id,
-    })
-    let .Some(raw_reply) = reply_opt else { return true }
+    append_dc_msg(mut db, msg.contact.id, msg.now_ms, false, sender, text, peer)
+    let .Some(raw_reply) = on_turn(DcPeerTurn { text, sender, peer: peer.clone(), is_private, contact_id: msg.contact.id }) else { return true }
     let .Some(reply) = sanitize_dc_reply(raw_reply) else { return true }
-
-    if (try db.append_message(lark_db.Message {
-        id: "dc:${msg.contact.id}:${msg.now_ms}:reply",
-        station_id: lark_db.HOUSEHOLD_SCOPE,
-        role: "assistant",
-        sender: "Lark",
-        text: reply.clone(),
-        source: "deltachat",
-        channel: "deltachat",
-        card_title: "",
-        ts_ms: msg.now_ms + 1i64,
-        peer,
-    })) is .Err(_) { () }
+    append_dc_msg(mut db, msg.contact.id, msg.now_ms, true, "Lark", reply, peer)
     let _ = on_send(msg.contact.id, reply)
     true
 }

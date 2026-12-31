@@ -4,100 +4,61 @@ namespace lark_core
 /// Returns today's local `YYYY-MM-DD` string using the router's configured timezone.
 pub fn Router.today_ymd(r: Router) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
-    let tz_s = Shared.with_mutex(r.state) { st =>
-        resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name)
-    }
+    let tz_s = Shared.with_mutex(r.state) { st => resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name) }
     date.local_ymd_from_ms(now_ms, tz_s)
 }
 
 /// Lists all raw household calendar event rules stored in `lark.db`.
 pub fn Router.list_calendar_events(r: Router) -> Vec<lark_db.CalendarEvent> needs { std.sys.Fs } fails { lark_db.DbError } {
-    Shared.with_mutex(r.state) { mut st =>
-        st.db.list_calendar_events()?
-    }
+    Shared.with_mutex(r.state) { mut st => st.db.list_calendar_events()? }
 }
 
 /// Expands upcoming household calendar occurrences for the next `days_ahead` days starting today.
-pub fn Router.upcoming_calendar_occurrences(
-    r: Router,
-    days_ahead: i64 = 30i64,
-) -> (str, Vec<lark_db.CalendarOccurrence>) needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+pub fn Router.upcoming_calendar_occurrences(r: Router, days_ahead: i64 = 30i64) -> (str, Vec<lark_db.CalendarOccurrence>) needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let today = r.today_ymd()
-    let occs = Shared.with_mutex(r.state) { mut st =>
-        st.db.upcoming_calendar_occurrences(today, days_ahead)?
-    }
+    let occs = Shared.with_mutex(r.state) { mut st => st.db.upcoming_calendar_occurrences(today, days_ahead)? }
     (today, occs)
 }
 
 /// Upserts one household calendar event into `lark.db` and notifies SSE listeners.
-pub fn Router.upsert_calendar_event(
-    r: Router,
-    ev: lark_db.CalendarEvent,
-) -> lark_db.CalendarEvent needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+pub fn Router.upsert_calendar_event(r: Router, ev: lark_db.CalendarEvent) -> lark_db.CalendarEvent needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let now_ms = wall_now_ms()
-    let saved = Shared.with_mutex(r.state) { mut st =>
-        st.db.upsert_calendar_event(ev, now_ms)?
-    }
+    let saved = Shared.with_mutex(r.state) { mut st => st.db.upsert_calendar_event(ev, now_ms)? }
     let _ = r.notifier.notify()
     saved
 }
 
 /// Deletes a household calendar event by ID from `lark.db` and notifies SSE listeners.
-pub fn Router.delete_calendar_event(
-    r: Router,
-    id: str,
-) -> bool needs { std.sys.Fs } fails { lark_db.DbError } {
-    let deleted = Shared.with_mutex(r.state) { mut st =>
-        st.db.delete_calendar_event(id)?
-    }
-    if deleted {
-        let _ = r.notifier.notify()
-    }
+pub fn Router.delete_calendar_event(r: Router, id: str) -> bool needs { std.sys.Fs } fails { lark_db.DbError } {
+    let deleted = Shared.with_mutex(r.state) { mut st => st.db.delete_calendar_event(id)? }
+    if deleted { let _ = r.notifier.notify() }
     deleted
 }
 
-priv fn parsed_to_db_calendar_events(items: Vec<ics.ParsedCalendarEvent>) -> Vec<lark_db.CalendarEvent> {
+/// Parses RFC 5545 iCalendar (`.ics`) text into normalized `lark_db.CalendarEvent` entries.
+pub fn parse_ics_calendar(raw: str) -> Vec<lark_db.CalendarEvent> {
+    let items = ics.parse_ics_calendar(raw)
     let out: Vec<lark_db.CalendarEvent> = Vec.with_capacity(items.len())
     for ev in items {
         out.push(lark_db.CalendarEvent {
-            title: ev.title.clone(),
-            start_date: ev.start_date.clone(),
-            start_time: ev.start_time.clone(),
-            end_time: ev.end_time.clone(),
-            r#recur: ev.r#recur.clone(),
-            recur_days: ev.recur_days.clone(),
-            until_date: ev.until_date.clone(),
-            who: ev.who.clone(),
-            location: ev.location.clone(),
-            notes: ev.notes.clone(),
-            source: ev.source.clone(),
+            title: ev.title.clone(), start_date: ev.start_date.clone(),
+            start_time: ev.start_time.clone(), end_time: ev.end_time.clone(),
+            r#recur: ev.r#recur.clone(), recur_days: ev.recur_days.clone(),
+            until_date: ev.until_date.clone(), who: ev.who.clone(),
+            location: ev.location.clone(), notes: ev.notes.clone(), source: ev.source.clone(),
         })
     }
     out
 }
 
-// ---- Pure-Blood RFC 5545 iCalendar (.ics) import parser ---------------------
-
-/// Parses RFC 5545 iCalendar (`.ics`) text into normalized `lark_db.CalendarEvent` entries.
-pub fn parse_ics_calendar(raw: str) -> Vec<lark_db.CalendarEvent> {
-    parsed_to_db_calendar_events(ics.parse_ics_calendar(raw))
-}
 /// Imports RFC 5545 `.ics` VEVENT entries directly into `lark.db` and notifies SSE listeners.
-pub fn Router.import_calendar_ics(
-    r: Router,
-    raw_ics: str,
-) -> (u64, Vec<lark_db.CalendarEvent>) needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+pub fn Router.import_calendar_ics(r: Router, raw_ics: str) -> (u64, Vec<lark_db.CalendarEvent>) needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let parsed = parse_ics_calendar(raw_ics)
     let saved: Vec<lark_db.CalendarEvent> = []
     let now_ms = wall_now_ms()
     Shared.with_mutex(r.state) { mut st =>
-        for ev in parsed {
-            let row = st.db.upsert_calendar_event(ev, now_ms)?
-            saved.push(row)
-        }
+        for ev in parsed { saved.push(st.db.upsert_calendar_event(ev, now_ms)?) }
     }
-    if !saved.is_empty() {
-        let _ = r.notifier.notify()
-    }
+    if !saved.is_empty() { let _ = r.notifier.notify() }
     (saved.len(), saved)
 }
