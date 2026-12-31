@@ -735,3 +735,32 @@ test "lark_fw: Phase R5 display overlay/backlight and media jitter/pacing polici
     assert lark_fw_media_debug_mic_copy_len(0u64, 1000u64, 320u64) == 320u64
     assert lark_fw_media_debug_mic_copy_len(150u64, 150u64, 320u64) == 0u64
 }
+
+test "lark_fw: Phase B6 migrated OTA status/error, audio VU/interleave, and net host/session/chime policies" {
+    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let n200 = lark_fw_ota_http_status_str(200u16, mut buf.items.slice_mut(0u64, 64u64))
+    assert n200 == 6u64 && buf[0] == '2' && buf[6] == 0u8
+    let n401 = lark_fw_ota_http_status_str(401u16, mut buf.items.slice_mut(0u64, 64u64))
+    assert n401 == 16u64 && buf[0] == '4' && buf[16] == 0u8
+    let nerr = lark_fw_ota_err_msg(OTA_ERR_BOARD_MISMATCH, mut buf.items.slice_mut(0u64, 64u64))
+    assert nerr > 10u64 && buf[0] == 'F' && buf[nerr] == 0u8
+
+    assert lark_fw_audio_vu_is_stale(200_000i64, 0i64, 140_000i64)
+    assert lark_fw_audio_vu_is_stale(300_000i64, 100_000i64, 140_000i64)
+    assert !lark_fw_audio_vu_is_stale(200_000i64, 100_000i64, 140_000i64)
+    let mono: Vec<i16> = [100i16, -200i16, 300i16]
+    let stereo: Vec<i16> = Vec.filled(6u64, 0i16)
+    let written = lark_fw_audio_interleave_stereo(mono.view_of(), mut stereo.items.slice_mut(0u64, 6u64))
+    assert written == 3u64
+    assert stereo[0] == 100i16 && stereo[1] == 100i16 && stereo[2] == -200i16 && stereo[3] == -200i16
+
+    assert lark_fw_net_is_mdns_host([])
+    assert lark_fw_net_is_mdns_host(std.bytes.of_str("mdns").view_of())
+    assert lark_fw_net_is_mdns_host(std.bytes.of_str("lark.local").view_of())
+    assert !lark_fw_net_is_mdns_host(std.bytes.of_str("192.168.1.50").view_of())
+    assert lark_fw_net_next_session_id(0u32) == 1u32
+    assert lark_fw_net_next_session_id(0xFFFF_FFFFu32) == 1u32
+    assert lark_fw_net_chime_to_tone(0u8) == 0u8
+    assert lark_fw_net_chime_to_tone(4u8) == 4u8
+    assert lark_fw_net_chime_to_tone(99u8) == 0xFFu8
+}

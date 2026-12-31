@@ -88,6 +88,7 @@ Set `CONFIG_LARK_WIFI_SSID`, `CONFIG_LARK_WIFI_PASSWORD`, `CONFIG_LARK_URL`
 
 ```sh
 lark fw build
+lark fw bench
 lark fw flash /dev/ttyACM0
 lark fw monitor /dev/ttyACM0
 ```

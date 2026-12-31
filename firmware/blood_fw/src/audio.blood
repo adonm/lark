@@ -417,3 +417,27 @@ pub fn lark_fw_media_debug_mic_copy_len(pos: u64, total_len: u64, frame_bytes: u
     let avail = total_len - pos
     if avail < frame_bytes { avail } else { frame_bytes }
 }
+
+/// Returns `true` when a VU timestamp is unset or older than `ttl_us` relative to `now_us`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_audio_vu_is_stale")
+pub fn lark_fw_audio_vu_is_stale(now_us: i64, updated_us: i64, ttl_us: i64) -> bool {
+    updated_us <= 0i64 || (now_us - updated_us) > ttl_us
+}
+
+/// Interleaves `mono` PCM16 frames into dual-channel `stereo` (`L = R = mono[i]`) with zero heap
+/// allocations, returning the number of mono frames written.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_audio_interleave_stereo")
+pub fn lark_fw_audio_interleave_stereo(mono: [i16], mut stereo: [i16]) -> u64
+    ensures { n => n <= mono.len() && n * 2u64 <= stereo.len() }
+{
+    let cap = stereo.len() / 2u64
+    let n = if mono.len() < cap { mono.len() } else { cap }
+    for i in 0u64..n {
+        let s = mono[i]
+        stereo[i * 2u64] = s
+        stereo[i * 2u64 + 1u64] = s
+    }
+    n
+}

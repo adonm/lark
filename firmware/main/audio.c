@@ -79,7 +79,7 @@ void audio_vu_get(uint8_t mode, uint8_t out_bars[12])
         return;
     }
     int64_t updated = atomic_load_explicit(ts, memory_order_acquire);
-    if (!updated || esp_timer_get_time() - updated > 140000LL) {
+    if (lark_fw_audio_vu_is_stale(esp_timer_get_time(), updated, 140000LL)) {
         memset(out_bars, 0, ANIM_VU_BARS);
         return;
     }
@@ -140,11 +140,7 @@ static esp_err_t write_speaker(const int16_t *mono, size_t frames)
     size_t pos = 0;
     while (pos < frames) {
         size_t chunk = frames - pos < FRAMES ? frames - pos : FRAMES;
-        for (size_t i = 0; i < chunk; ++i) {
-            int16_t s = mono[pos + i];
-            stereo[i * 2] = s;
-            stereo[i * 2 + 1] = s;
-        }
+        lark_fw_audio_interleave_stereo(mono + pos, chunk, stereo, chunk * CHANNELS);
         esp_err_t err = esp_codec_dev_write(speaker, stereo, chunk * CHANNELS * sizeof(int16_t));
         if (err != ESP_OK) return err;
         pos += chunk;

@@ -357,3 +357,39 @@ pub fn net_offline_self_heal_impl(mut st: [i64]) needs { EspHal } {
 pub fn lark_fw_net_offline_self_heal(mut st: [i64]) needs { EspHal } {
     net_offline_self_heal_impl(mut st)
 }
+
+priv fn bytes_eq_ascii(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Returns `true` when the configured edge host requests mDNS auto-discovery (`""`, `"mdns"`,
+/// `"auto"`, or `"lark.local"`).
+@budget(max_heap_allocs: 0)
+@export("lark_fw_net_is_mdns_host")
+pub fn lark_fw_net_is_mdns_host(host: [u8]) -> bool {
+    host.len() == 0u64
+        || bytes_eq_ascii(host, "mdns")
+        || bytes_eq_ascii(host, "auto")
+        || bytes_eq_ascii(host, "lark.local")
+}
+
+/// Advances the TCP session counter, wrapping cleanly past `0` so active session IDs are never 0.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_net_next_session_id")
+pub fn lark_fw_net_next_session_id(cur: u32) -> u32
+    ensures { next => next != 0u32 }
+{
+    let n = cur.wrapping_add(1u32)
+    if n == 0u32 { 1u32 } else { n }
+}
+
+/// Maps wire `LARK_CHIME_*` (`0..=4`) to firmware `audio_tone_t` (`0..=4`), returning `0xFF` if invalid.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_net_chime_to_tone")
+pub fn lark_fw_net_chime_to_tone(wire_kind: u8) -> u8 {
+    if wire_kind <= 4u8 { wire_kind } else { 0xFFu8 }
+}

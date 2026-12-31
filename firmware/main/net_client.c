@@ -455,14 +455,8 @@ bool lark_esp_hal_net_tts_close(bool is_end, uint32_t audio_id)
 
 void lark_esp_hal_net_chime(uint8_t tone)
 {
-    static const audio_tone_t map[] = {
-        [LARK_CHIME_TAP] = AUDIO_START_TONE,
-        [LARK_CHIME_THINK] = AUDIO_THINK_TONE,
-        [LARK_CHIME_CANCEL] = AUDIO_QUIET_TONE,
-        [LARK_CHIME_INTERCOM] = AUDIO_HAPPY_TONE,
-        [LARK_CHIME_RING] = AUDIO_RING_TONE,
-    };
-    if (tone < sizeof(map) / sizeof(map[0])) media_chime(map[tone]);
+    uint8_t mapped = lark_fw_net_chime_to_tone(tone);
+    if (mapped != 0xFF) media_chime((audio_tone_t)mapped);
 }
 
 void lark_esp_hal_net_set_volume(uint8_t level)
@@ -511,17 +505,11 @@ static void close_sockets(void)
     discard_rec_tx();
 }
 
-static bool is_mdns_host(const char *host)
-{
-    return !host || !host[0] || strcmp(host, "mdns") == 0 ||
-           strcmp(host, "auto") == 0 || strcmp(host, "lark.local") == 0;
-}
-
 static bool open_connection(uint32_t *out_session)
 {
     struct sockaddr_in remote;
     bool opened = false;
-    if (is_mdns_host(edge_host)) {
+    if (lark_fw_net_is_mdns_host((const uint8_t *)edge_host, strlen(edge_host))) {
         if (net_transport_discover_mdns(&remote, 1000)) {
             opened = net_transport_open(&remote);
         }
@@ -541,7 +529,7 @@ static bool open_connection(uint32_t *out_session)
     }
     if (!opened) return false;
 
-    if (++next_session == 0) ++next_session;
+    next_session = lark_fw_net_next_session_id(next_session);
     uint32_t session = next_session;
 
     atomic_store(&socket_session, session);

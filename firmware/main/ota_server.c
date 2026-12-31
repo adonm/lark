@@ -33,21 +33,11 @@ static bool pending_verification(void)
            state == ESP_OTA_IMG_PENDING_VERIFY;
 }
 
-static const char *http_status_str(uint16_t code)
-{
-    switch (code) {
-    case 200: return "200 OK";
-    case 400: return "400 Bad Request";
-    case 401: return "401 Unauthorized";
-    case 408: return "408 Request Timeout";
-    case 503: return "503 Service Unavailable";
-    default:  return "500 Internal Server Error";
-    }
-}
-
 static esp_err_t send_resp(httpd_req_t *req, uint16_t code, const char *ctype, const char *body)
 {
-    httpd_resp_set_status(req, http_status_str(code));
+    uint8_t status_buf[40];
+    lark_fw_ota_http_status_str(code, status_buf, sizeof(status_buf));
+    httpd_resp_set_status(req, (const char *)status_buf);
     httpd_resp_set_type(req, ctype);
     return httpd_resp_sendstr(req, body);
 }
@@ -169,14 +159,11 @@ static esp_err_t volume_post(httpd_req_t *req)
     return send_resp(req, 200, "application/json", reply);
 }
 
-static const char *ota_err_msg(uint8_t rc)
+static esp_err_t send_ota_err(httpd_req_t *req, uint8_t rc)
 {
-    switch (rc) {
-    case 1: case 2: return "Invalid image size\n";
-    case 4:         return "Firmware is for a different board\n";
-    case 5: case 6: return "Invalid firmware version\n";
-    default:        return "Invalid firmware image\n";
-    }
+    uint8_t msg[64];
+    lark_fw_ota_err_msg(rc, msg, sizeof(msg));
+    return send_resp(req, lark_fw_ota_status_http(rc), "text/plain", (const char *)msg);
 }
 
 static esp_err_t ota_upload_post(httpd_req_t *req)
@@ -188,7 +175,7 @@ static esp_err_t ota_upload_post(httpd_req_t *req)
     const size_t min_image = desc_off + sizeof(esp_app_desc_t);
     uint64_t fsm[4] = { 0 };
     uint8_t rc = lark_fw_ota_session_begin(fsm, 4, req->content_len, min_image, target->size);
-    if (rc) return send_resp(req, lark_fw_ota_status_http(rc), "text/plain", ota_err_msg(rc));
+    if (rc) return send_ota_err(req, rc);
 
     char chunk[2048];
     _Static_assert(sizeof(chunk) >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
@@ -203,7 +190,7 @@ static esp_err_t ota_upload_post(httpd_req_t *req)
     rc = lark_fw_ota_validate_app_desc((const uint8_t *)&image, sizeof(image),
                                        (const uint8_t *)cur->project_name, strlen(cur->project_name),
                                        (const uint8_t *)cur->version, strlen(cur->version), true);
-    if (rc) return send_resp(req, lark_fw_ota_status_http(rc), "text/plain", ota_err_msg(rc));
+    if (rc) return send_ota_err(req, rc);
 
     esp_ota_handle_t update;
     esp_err_t err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &update);
@@ -234,7 +221,7 @@ static esp_err_t ota_upload_post(httpd_req_t *req)
                                                  (const uint8_t *)cur->project_name, strlen(cur->project_name),
                                                  (const uint8_t *)cur->version, strlen(cur->version), true) == 0;
     rc = lark_fw_ota_session_finish(fsm, 4, verified, desc_ok);
-    if (rc) return send_resp(req, lark_fw_ota_status_http(rc), "text/plain", ota_err_msg(rc));
+    if (rc) return send_ota_err(req, rc);
     if (esp_ota_set_boot_partition(target) != ESP_OK) {
         return send_resp(req, 500, "text/plain", "Could not activate OTA image\n");
     }

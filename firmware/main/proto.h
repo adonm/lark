@@ -1,5 +1,6 @@
 // Native Lark binary wire protocol v2 (matches blood/crates/lark_proto/src/lib.blood).
 #pragma once
+#include "lark_proto_abi_gen.h"
 
 #include <stdbool.h>
 #include <stddef.h>

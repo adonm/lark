@@ -720,3 +720,31 @@ pub fn run_fw_monitor(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys
     }
     ""
 }
+
+/// Runs the ESP32-S3 QEMU `-icount shift=0` cycle benchmark suite (`firmware/qemu_bench/`)
+/// inside the ESP-IDF 5.5 container, printing Xtensa LX7 cycle counts and `liblark_fw.a` `.text` size.
+pub fn run_fw_bench() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let repo = resolve_repo_dir()?
+    let fw_dir = std.path.join(repo, "firmware")
+    let qb_dir = std.path.join(fw_dir, "qemu_bench")
+    if !((try std.sys.Fs.exists(std.path.join(qb_dir, "CMakeLists.txt"))).ok() ?? false) {
+        fail CliError.Config { msg: "firmware/qemu_bench not found under $repo" }
+    }
+    let cache_dir = std.path.join(resolve_cache_home(), "lark-qemu-bench-build")
+    try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create $cache_dir: ${kind.message()}" },
+    }
+    let script = "set -euo pipefail; idf.py -B /qb_build -DSDKCONFIG=/qb_build/sdkconfig build >/qb_build/build.log 2>&1 || { tail -n 30 /qb_build/build.log; exit 1; }; xtensa-esp32s3-elf-size --totals /firmware/main/blood_gen/liblark_fw.a | tail -n 1; timeout 30 idf.py -B /qb_build qemu --qemu-extra-args='-icount shift=0' 2>&1 | tee /qb_build/uart.log | grep -E 'BENCH_JSON|QEMU_BENCH_DONE' -m 7 || true; grep -q QEMU_BENCH_DONE /qb_build/uart.log"
+    let argv: Vec<str> = [
+        "podman", "run", "--rm",
+        "-v", "${fw_dir}:/firmware:Z",
+        "-v", "${cache_dir}:/qb_build:Z",
+        "-w", "/firmware/qemu_bench",
+        "docker.io/espressif/idf:release-v5.5",
+        "bash", "-lc", script,
+    ]
+    run_process_env("/usr/bin/host-spawn", argv, repo, [], [])?
+    "PASS ESP32-S3 QEMU -icount shift=0 cycle benchmarks\n"
+}

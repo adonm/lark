@@ -308,3 +308,50 @@ pub fn lark_fw_ota_next_chunk_len(remaining: u64, buf_cap: u64) -> u64
 {
     if remaining < buf_cap { remaining } else { buf_cap }
 }
+
+priv fn copy_cstr_bytes(src: str, mut out: [u8]) -> u64 {
+    if out.len() == 0u64 { return 0u64 }
+    let max_n = out.len() - 1u64
+    let n = if src.len() < max_n { src.len() } else { max_n }
+    for i in 0u64..n {
+        out[i] = src.byte(i)
+    }
+    out[n] = 0u8
+    n
+}
+
+/// Writes the NUL-terminated HTTP status line (e.g. `"200 OK"`) for `code` into `out`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_ota_http_status_str")
+pub fn lark_fw_ota_http_status_str(code: u16, mut out: [u8]) -> u64 {
+    let s = if code == 200u16 {
+        "200 OK"
+    } else if code == 400u16 {
+        "400 Bad Request"
+    } else if code == 401u16 {
+        "401 Unauthorized"
+    } else if code == 408u16 {
+        "408 Request Timeout"
+    } else if code == 503u16 {
+        "503 Service Unavailable"
+    } else {
+        "500 Internal Server Error"
+    }
+    copy_cstr_bytes(s, mut out)
+}
+
+/// Writes the NUL-terminated user-facing OTA error message for `err_code` into `out`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_ota_err_msg")
+pub fn lark_fw_ota_err_msg(err_code: u8, mut out: [u8]) -> u64 {
+    let s = if err_code == OTA_ERR_RANGE_SMALL || err_code == OTA_ERR_RANGE_LARGE {
+        "Invalid image size\n"
+    } else if err_code == OTA_ERR_BOARD_MISMATCH {
+        "Firmware is for a different board\n"
+    } else if err_code == OTA_ERR_BAD_VERSION || err_code == OTA_ERR_VERSION_DOWNGRADE {
+        "Invalid firmware version\n"
+    } else {
+        "Invalid firmware image\n"
+    }
+    copy_cstr_bytes(s, mut out)
+}
