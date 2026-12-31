@@ -58,11 +58,9 @@ priv struct DaemonFlags {
     stopping: std.sync.Atomic<bool>,
     ready: std.sync.Atomic<bool>,
     done: std.sync.Atomic<bool>,
-    ota_wake_seq: std.sync.Atomic<u64>,
     stop_flag: std.sync.WaitFlag,
     ready_flag: std.sync.WaitFlag,
     done_flag: std.sync.WaitFlag,
-    ota_wake_flag: std.sync.WaitFlag,
 }
 
 priv fn new_daemon_flags(http_port: u16, edge_port: u16) -> DaemonFlags {
@@ -72,41 +70,21 @@ priv fn new_daemon_flags(http_port: u16, edge_port: u16) -> DaemonFlags {
         stopping: std.sync.Atomic.new(false),
         ready: std.sync.Atomic.new(false),
         done: std.sync.Atomic.new(false),
-        ota_wake_seq: std.sync.Atomic.new(0u64),
         stop_flag: std.sync.WaitFlag.new(),
         ready_flag: std.sync.WaitFlag.new(),
         done_flag: std.sync.WaitFlag.new(),
-        ota_wake_flag: std.sync.WaitFlag.new(),
     }
 }
 
 priv fn release_daemon_flags(move flags: DaemonFlags) {
-    let DaemonFlags { stop_flag, ready_flag, done_flag, ota_wake_flag, .. } = move flags
+    let DaemonFlags { stop_flag, ready_flag, done_flag, .. } = move flags
     std.sync.WaitFlag.close(move stop_flag)
     std.sync.WaitFlag.close(move ready_flag)
     std.sync.WaitFlag.close(move done_flag)
-    std.sync.WaitFlag.close(move ota_wake_flag)
 }
 
-priv fn ota_wake_seq_load(flags: view Shared<DaemonFlags>) -> u64 {
-    Shared.with(flags) { f => f.ota_wake_seq.load(.Acquire) }
-}
 
-priv fn notify_ota_wake(flags: view Shared<DaemonFlags>) {
-    Shared.with(flags) { f =>
-        let _ = f.ota_wake_seq.fetch_add(1u64, .AcqRel)
-        f.ota_wake_flag.notify_all()
-    }
-}
 
-priv fn wait_stop_or_ota_wake(flags: view Shared<DaemonFlags>, timeout_ns: u64, seen_seq: u64) -> bool {
-    Shared.with(flags) { f =>
-        if f.stopping.load(.Acquire) { return true }
-        if f.ota_wake_seq.load(.Acquire) != seen_seq { return false }
-        let _ = f.ota_wake_flag.wait_timeout(timeout_ns)
-        f.stopping.load(.Acquire)
-    }
-}
 
 priv fn flags_stopping(flags: view Shared<DaemonFlags>) -> bool {
     Shared.with(flags) { f => f.stopping.load(.Acquire) }
@@ -130,7 +108,6 @@ priv fn signal_daemon_stop(
     Shared.with(flags) { f =>
         f.stopping.store(true, .Release)
         f.stop_flag.notify_all()
-        f.ota_wake_flag.notify_all()
     }
     http_handle.shutdown()
     proxy_handle.shutdown()
@@ -420,12 +397,8 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
         device_token: cfg.device_token.clone(),
         data_dir: cfg.data_dir.clone(),
         disable_models: cfg.skip_speech,
-        debug_audio_ring: cfg.debug_audio_ring,
     }
     let edge = lark_edge.Edge.new(edge_cfg)
-    if cfg.debug_audio_ring {
-        log_daemon("debug audio ring enabled (15 min / 28 MB in memory)")
-    }
 
     let edge_runner = match (try edge.start()) {
         .Ok(r) => move r,
@@ -495,11 +468,7 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     } else {
         cfg.media_proxy_port
     }
-    let restored_proxy_secret = router.restore_deploy_resume_snapshot(cfg.data_dir)
-    if restored_proxy_secret.is_some() {
-        log_daemon("restored active media continuity snapshot across restart")
-    }
-    let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), restored_proxy_secret)) {
+    let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), .None)) {
         .Ok(p) => move p,
         .Err(std.sys.IoError { kind, .. }) => {
             http_handle.shutdown()
@@ -656,7 +625,6 @@ priv fn release_edge_and_router(move edge: lark_edge.Edge, move router: lark_cor
 }
 
 priv enum TurnJob {
-    Speculate { terminal_id: str, transcript: str },
     Commit { terminal_id: str, transcript: str, speech_at_ms: u64, follow_up: bool },
     NotCaught { terminal_id: str, had_speech: bool, follow_up: bool },
     DelayedRec { terminal_id: str, follow_up: bool, expected_gen: u64 },
@@ -669,11 +637,6 @@ priv fn execute_turn_job(
     flags: view Shared<DaemonFlags>,
 ) needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     match job {
-        .Speculate { terminal_id, transcript } => {
-            if router.on_speculate(terminal_id, transcript) {
-                log_daemon("speculate: ${terminal_id} primed text=\"${transcript}\"")
-            }
-        }
         .Commit { terminal_id, transcript, speech_at_ms, follow_up } => {
             let now_ms = std.sys.Clock.now() / 1_000_000u64
             if speech_at_ms > 0u64 && now_ms > speech_at_ms {
@@ -683,7 +646,6 @@ priv fn execute_turn_job(
             let _ = router.on_commit(terminal_id, transcript, .None, follow_up)
         }
         .NotCaught { terminal_id, had_speech, follow_up } => {
-            router.clear_preemptive(terminal_id)
             log_daemon("not_caught: ${terminal_id} had_speech=${had_speech} follow_up=${follow_up}")
             router.on_not_caught(terminal_id, .None, lark_core.NotCaughtOptions { had_speech, follow_up })
         }
@@ -817,12 +779,6 @@ priv fn run_edge_event_pump(
                             value,
                         })
                         enqueue_fast_work(turn_sink, work)
-                    }
-                    .Speculate { terminal_id, transcript, .. } => {
-                        let _ = turn_sink.try_send(.Speculate {
-                            terminal_id: terminal_id.clone(),
-                            transcript: transcript.clone(),
-                        })
                     }
                     .Commit { terminal_id, transcript, speech_at_ms, follow_up, .. } => {
                         let _ = turn_sink.try_send(.Commit {
@@ -1382,8 +1338,6 @@ pub fn Daemon.run(move d: Daemon)
     defer release_edge_slot(move edge_dc_slot)
     let router_dc_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
     defer release_router_slot(move router_dc_slot)
-    let router_ota_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
-    defer release_router_slot(move router_ota_slot)
     let router_watch_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
     defer release_router_slot(move router_watch_slot)
     let http_watch_slot: Shared<Mutex<Option<lark_http.HttpHandle>>> = Shared.new_mutex(.Some(http_handle.share()))
@@ -1401,7 +1355,6 @@ pub fn Daemon.run(move d: Daemon)
         let t_weather = fork { run_weather_loop(config.clone(), router_weather_slot.share(), flags.share()) }
         let t_dc = fork { run_dc_supervisor(config.clone(), edge_dc_slot.share(), router_dc_slot.share(), flags.share()) }
         let t_mdns = fork { run_mdns_announcer(edge_port, http_port, flags.share()) }
-        let t_ota = fork { run_auto_ota_loop(config.clone(), edge_port, router_ota_slot.share(), flags.share()) }
         let t_fswatch = fork { FsWatchService.run_loop(config.clone(), router_watch_slot.share(), http_watch_slot.share(), flags.share()) }
 
         let _ = http_handle.wait_ready(5_000_000_000u64)
@@ -1421,10 +1374,6 @@ pub fn Daemon.run(move d: Daemon)
             }
         }
         let _ = router.flush_media_checkpoints()
-        let saved_resume = router.save_deploy_resume_snapshot(config.data_dir)
-        if saved_resume > 0u64 {
-            log_daemon("saved ${saved_resume} active media continuity item(s) for restart auto-resume")
-        }
 
         signal_daemon_stop(flags, http_handle, proxy_handle, router, edge)
 
@@ -1436,7 +1385,6 @@ pub fn Daemon.run(move d: Daemon)
         std.tasks.Task.join_ok(move t_weather)
         std.tasks.Task.join_ok(move t_mdns)
         std.tasks.Task.join_ok(move t_fswatch)
-        std.tasks.Task.join_ok(move t_ota)
         std.tasks.Task.join_ok(move t_dc)
         std.tasks.Task.join_ok(move t_speech)
     }

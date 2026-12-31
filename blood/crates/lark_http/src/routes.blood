@@ -66,8 +66,6 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(4u32, .Get, "/api/metrics", .System, "Prometheus-formatted pkg/metrics counters and histograms"),
         make_spec(5u32, .Get, "/api/status", .System, "Combined household, stations, terminals, weather, and auth status"),
         make_spec(6u32, .Get, "/api/diagnostics", .System, "Detailed daemon, speech pipeline, and terminal diagnostics"),
-        make_spec(7u32, .Get, "/api/debug/audio", .System, "List 15-minute opt-in debug audio captures"),
-        make_spec(8u32, .Get, "/api/debug/audio/{id}", .System, "Download one opt-in debug audio WAV capture"),
         make_spec(9u32, .Get, "/api/models", .System, "Inspect primary, fallback, and deep LLM model roles"),
         make_spec(10u32, .Patch, "/api/models", .System, "Hot-swap primary, fallback, or deep model specs"),
         make_spec(11u32, .Put, "/api/models", .System, "Hot-swap primary, fallback, or deep model specs", false),
@@ -133,7 +131,6 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(73u32, .Get, "/remote/api/vocat/state", .Remote, "Live virtual VoCat UI_STATE payloads"),
         make_spec(74u32, .Get, "/remote/api/calendar", .Remote, "Upcoming household calendar events"),
         make_spec(75u32, .Post, "/remote/api/calendar", .Remote, "Create or update a household calendar event"),
-        make_spec(76u32, .Post, "/remote/api/calendar/parse", .Remote, "Parse free-text calendar entries"),
         make_spec(77u32, .Post, "/remote/api/calendar/import_ics", .Remote, "Import RFC 5545 .ics VEVENT entries with RRULE support"),
         make_spec(78u32, .Post, "/remote/api/calendar/import", .Remote, "Bulk import parsed calendar events"),
         make_spec(79u32, .Delete, "/remote/api/calendar/{id}", .Remote, "Delete a household calendar event"),
@@ -208,8 +205,6 @@ priv fn openapi_response_desc(spec: LarkRouteSpec) -> str {
         "text/html SSR page"
     } else if spec.path == "/api/metrics" {
         "text/plain Prometheus metrics"
-    } else if spec.path == "/api/debug/audio/{id}" {
-        "audio/wav capture"
     } else {
         "JSON response"
     }

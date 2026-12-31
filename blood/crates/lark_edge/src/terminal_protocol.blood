@@ -244,7 +244,7 @@ priv fn handle_device_envelope(
     cancels: view Shared<Mutex<PlaybackCancelTable>>,
     events: view std.sync.Sink<EdgeEvent>,
     jobs: view std.sync.Sink<CaptureJob>,
-) needs { std.Log, std.sys.Clock } {
+) needs { std.Log } {
     match env.msg_type {
         lark_proto.MSG_PING => {
             if env.payload.len() == 4 {
@@ -376,7 +376,6 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_REC_PCM => {
             if (try lark_proto.decode_rec_pcm(env.payload.view_of())) is .Ok(m) {
-                let now_wall_ms = std.time.wall_ns() / 1_000_000i64
                 // Phase 1: briefly lock `reg` to check out `active_capture` and a pooled PCM
                 // frame buffer so Silero VAD runs with ZERO global `ServerRegistry` lock held.
                 let checked_out: Option<(CaptureSession, Option<audio_dsp.PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
@@ -445,8 +444,6 @@ priv fn handle_device_envelope(
                         if step.decision.stops() {
                             stop_capture_on_terminal(mut st, cap)
                             if step.decision.discards() {
-                                let out_tag = if step.decision is .DiscardIdle { "discard_idle" } else { "discard_noise" }
-                                record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, out_tag, "")
                                 cap.close()
                                 r.terminals.insert(terminal_id.clone(), move st)
                                 return (
@@ -459,31 +456,7 @@ priv fn handle_device_envelope(
                                     Option<CaptureJob>.None,
                                 )
                             }
-                            let turn_seq = if cap.spec_seq() != 0 {
-                                cap.spec_seq()
-                            } else {
-                                r.next_turn_seq += 1
-                                r.next_turn_seq
-                            }
-                            if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
-                                record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "commit_cached", cached_text)
-                                cap.close()
-                                r.terminals.insert(terminal_id.clone(), move st)
-                                return (
-                                    true,
-                                    .Some(.Commit {
-                                        terminal_id: terminal_id.clone(),
-                                        seq: turn_seq,
-                                        transcript: cached_text,
-                                        speech_at_ms: sp_at,
-                                        audio_ms: aud_ms,
-                                        follow_up: is_follow_up,
-                                    }),
-                                    Option<CaptureJob>.None,
-                                )
-                            }
                             if !has_stt_ready {
-                                record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "not_caught_no_stt", "")
                                 cap.close()
                                 r.terminals.insert(terminal_id.clone(), move st)
                                 return (
@@ -496,35 +469,25 @@ priv fn handle_device_envelope(
                                     Option<CaptureJob>.None,
                                 )
                             }
-                            let snap = snapshot_capture(cap)
+                            r.next_turn_seq += 1
+                            let turn_seq = r.next_turn_seq
+                            let snap_pcm = snapshot_capture_pcm(cap)
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (
                                 true,
                                 Option<EdgeEvent>.None,
-                                .Some(make_final_transcribe_job(terminal_id, conn_id, move snap, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
+                                .Some(make_final_transcribe_job(terminal_id, move snap_pcm, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
                             )
                         }
 
-                        let run_st = step.should_check_smart_turn && has_smart_turn_ready
-                        let run_stt = step.should_speculate && has_stt_ready
-                        let probe_job: Option<CaptureJob> = if (run_st || run_stt) && cap.begin_quiet_probe() {
-                            let spec_seq = if run_stt {
-                                r.next_turn_seq += 1
-                                r.next_turn_seq
-                            } else {
-                                0u64
-                            }
+                        let probe_job: Option<CaptureJob> = if step.should_check_smart_turn && has_smart_turn_ready && cap.begin_quiet_probe() {
                             .Some(.QuietProbe {
                                 terminal_id: terminal_id.clone(),
                                 conn_id,
                                 session: cap.session,
                                 probed_voiced_at_ms: cap.last_voiced_at_ms(),
-                                audio_ms: aud_ms,
                                 pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
-                                run_smart_turn: run_st,
-                                run_stt,
-                                spec_seq,
                             })
                         } else {
                             .None
@@ -584,7 +547,6 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_REC_END => {
             if (try lark_proto.decode_rec_end(env.payload.view_of())) is .Ok(m) {
-                let now_wall_ms = std.time.wall_ns() / 1_000_000i64
                 let (immediate_ev, job_opt): (Option<EdgeEvent>, Option<CaptureJob>) =
                     Shared.with_mutex(reg) { mut r =>
                         let has_stt_ready = r.stt_status.state == "ready"
@@ -608,7 +570,6 @@ priv fn handle_device_envelope(
                         save_capture_stats(mut st, cap)
                         let aud_ms = cap.audio_ms()
                         if m.cancelled {
-                            record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "cancelled", "")
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
@@ -616,31 +577,8 @@ priv fn handle_device_envelope(
                         let sp_at = cap.speech_at_ms()
                         let is_follow_up = cap.follow_up()
                         let had_speech = cap.voiced_ms() >= 500
-                        let turn_seq = if cap.spec_seq() != 0 {
-                            cap.spec_seq()
-                        } else {
-                            r.next_turn_seq += 1
-                            r.next_turn_seq
-                        }
-                        if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
-                            record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "commit_cached_rec_end", cached_text)
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (
-                                .Some(.Commit {
-                                    terminal_id: terminal_id.clone(),
-                                    seq: turn_seq,
-                                    transcript: cached_text,
-                                    speech_at_ms: sp_at,
-                                    audio_ms: aud_ms,
-                                    follow_up: is_follow_up,
-                                }),
-                                Option<CaptureJob>.None,
-                            )
-                        }
-                        let snap = snapshot_capture(cap)
-                        if snap.pcm.is_empty() || !has_stt_ready {
-                            record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "not_caught_rec_end", "")
+                        let snap_pcm = snapshot_capture_pcm(cap)
+                        if snap_pcm.is_empty() || !has_stt_ready {
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (
@@ -652,11 +590,13 @@ priv fn handle_device_envelope(
                                 Option<CaptureJob>.None,
                             )
                         }
+                        r.next_turn_seq += 1
+                        let turn_seq = r.next_turn_seq
                         cap.close()
                         r.terminals.insert(terminal_id.clone(), move st)
                         (
                             Option<EdgeEvent>.None,
-                            .Some(make_final_transcribe_job(terminal_id, conn_id, move snap, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
+                            .Some(make_final_transcribe_job(terminal_id, move snap_pcm, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
                         )
                     }
                 emit_event(events, .RecEnd {

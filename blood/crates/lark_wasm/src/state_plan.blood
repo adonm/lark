@@ -1,50 +1,9 @@
-/// Plan tab reducers, calendar parse/import/mutation helpers, and household notes handlers.
+/// Plan tab reducers, calendar mutation helpers, and household notes handlers.
 namespace lark_wasm
 
 priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.cal_req != 0u32 { return }
     let _ = start_fetch(mut s, mut cmds, .CalRefresh, "GET", "/remote/api/calendar", "")
-}
-
-priv fn send_parse(mut s: State, mut cmds: web.Cmds<Msg>, use_llm: bool) {
-    let text = s.paste_text.trim()
-    if text.is_empty() {
-        s.parse_status = "Paste at least one line of calendar text."
-        return
-    }
-    s.parse_status = if use_llm { "Parsing with Lark..." } else { "Parsing..." }
-    s.parse_in_flight = true
-    let payload = std.json.encode(ParseRequestView { text: text.clone(), use_llm })
-    let _ = start_fetch(mut s, mut cmds, .Parse, "POST", "/remote/api/calendar/parse", payload)
-}
-
-
-priv fn send_import(mut s: State, mut cmds: web.Cmds<Msg>) {
-    let events: Vec<ParsedEventView> = []
-    for item in s.preview {
-        if !item.keep || item.ev.title.trim().is_empty() || item.ev.start_date.trim().is_empty() {
-            continue
-        }
-        let ev = item.ev.clone()
-        ev.title = ev.title.trim()
-        ev.start_date = ev.start_date.trim()
-        ev.start_time = ev.start_time.trim()
-        ev.end_time = ev.end_time.trim()
-        ev.r#recur = ev.r#recur.trim()
-        ev.recur_days = ev.recur_days.trim()
-        ev.until_date = ev.until_date.trim()
-        ev.who = ev.who.trim()
-        ev.location = ev.location.trim()
-        ev.notes = ev.notes.trim()
-        events.push(move ev)
-    }
-    if events.is_empty() {
-        s.parse_status = "Select at least one valid event to save."
-        return
-    }
-    s.parse_status = "Saving..."
-    let payload = std.json.encode(ImportRequestView { events: move events })
-    let _ = start_fetch(mut s, mut cmds, .Import, "POST", "/remote/api/calendar/import", payload)
 }
 
 priv fn on_plan(
@@ -61,63 +20,6 @@ priv fn on_plan(
             if s.plan_sub == next { return false }
             s.plan_sub = next.clone()
             if next == "calendar" { refresh_calendar(mut s, mut cmds) }
-            true
-        }
-        .PasteText => {
-            s.paste_text = ev.value.clone()
-            true
-        }
-        .ParseQuick => {
-            send_parse(mut s, mut cmds, false)
-            true
-        }
-        .ParseLlm => {
-            send_parse(mut s, mut cmds, true)
-            true
-        }
-        .PreviewKeep(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].keep = ev.value == "1"
-            true
-        }
-        .PreviewTitle(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].ev.title = ev.value.clone()
-            true
-        }
-        .PreviewDate(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].ev.start_date = ev.value.clone()
-            true
-        }
-        .PreviewTime(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].ev.start_time = ev.value.clone()
-            true
-        }
-        .PreviewRecur(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].ev.r#recur = ev.value.clone()
-            true
-        }
-        .PreviewWho(idx) => {
-            let i = idx.to_u64()
-            if i >= s.preview.len() { return false }
-            s.preview[i].ev.who = ev.value.clone()
-            true
-        }
-        .ImportPreview => {
-            send_import(mut s, mut cmds)
-            true
-        }
-        .ClearPreview => {
-            s.preview.clear()
-            s.parse_status = ""
             true
         }
         .CalTitleInput => {
@@ -289,61 +191,6 @@ priv fn on_plan(
     }
 }
 
-priv fn handle_parse_reply(mut s: State, reply: web.FetchReply) -> bool {
-    s.parse_in_flight = false
-    let parsed: Option<ParseReplyView> = decode_reply<ParseReplyView>(reply)
-    let .Some(res) = parsed else {
-        s.parse_status = "Parse failed (HTTP ${reply.status})."
-        return true
-    }
-    if reply.status != 200u32 || !res.ok {
-        s.parse_status = if !res.error.is_empty() { res.error.clone() } else { "Parse failed." }
-        return true
-    }
-    s.preview.clear()
-    for ev in res.events {
-        let keep = !ev.duplicate
-        s.preview.push(PreviewItem { ev: ev.clone(), keep })
-    }
-    let n = s.preview.len()
-    let dups: u64 = 0u64
-    for item in s.preview {
-        if item.ev.duplicate { dups += 1u64 }
-    }
-    let suffix = if res.used_llm { " (Lark)" } else { "" }
-    let warn_txt = match res.warning {
-        .Some(w) if !w.is_empty() => " — ${w}",
-        _ => "",
-    }
-    if n == 0u64 {
-        s.parse_status = "No events found${suffix}.${warn_txt}"
-    } else if dups > 0u64 {
-        s.parse_status = "Found ${n} events (${dups} duplicate unchecked)${suffix}.${warn_txt}"
-    } else {
-        s.parse_status = "Found ${n} events${suffix}.${warn_txt}"
-    }
-    true
-}
-
-priv fn handle_import_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let parsed: Option<ImportReplyView> = decode_reply<ImportReplyView>(reply)
-    let .Some(res) = parsed else {
-        s.parse_status = "Import failed (HTTP ${reply.status})."
-        return true
-    }
-    if reply.status != 200u32 || !res.ok {
-        s.parse_status = if !res.error.is_empty() { res.error.clone() } else { "Import failed." }
-        return true
-    }
-    let msg = if !res.message.is_empty() { res.message.clone() } else { "Events saved." }
-    s.parse_status = msg.clone()
-    s.flash_tone = "ok"
-    s.flash_msg = msg
-    s.preview.clear()
-    refresh_calendar(mut s, mut cmds)
-    true
-}
-
 priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
     let parsed: Option<CalendarView> = decode_reply<CalendarView>(reply)
@@ -387,23 +234,12 @@ priv fn notify_plan_fetch_ok(
     reply: web.FetchReply,
     mut cmds: web.Cmds<Msg>,
 ) -> Option<bool> {
-    if take_req(mut s.parse_req, id) { return .Some(handle_parse_reply(mut s, reply)) }
-    if take_req(mut s.import_req, id) { return .Some(handle_import_reply(mut s, reply, mut cmds)) }
     if take_req(mut s.cal_req, id) { return .Some(handle_cal_reply(mut s, reply)) }
     if take_req(mut s.cal_mut_req, id) { return .Some(handle_cal_mutate_reply(mut s, reply, mut cmds)) }
     .None
 }
 
 priv fn notify_plan_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
-    if take_req(mut s.parse_req, id) {
-        s.parse_in_flight = false
-        s.parse_status = "Network error: ${why}"
-        return .Some(true)
-    }
-    if take_req(mut s.import_req, id) {
-        s.parse_status = "Save failed: ${why}"
-        return .Some(true)
-    }
     if take_req(mut s.cal_mut_req, id) {
         s.ui_busy = false
         s.flash_tone = "error"

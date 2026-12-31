@@ -114,12 +114,6 @@ pub fn Router.tick_timers(
                 }
             }
             apply_ui_effects(r, alert_effects)
-            if !t.notes.is_empty() {
-                let tune = timer_notes_to_tune(t.notes.view_of())
-                if !tune.is_empty() {
-                    if (try r.audio_tune(t.station_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))) is .Err(_) { () }
-                }
-            }
             if !t.wake_agent && !t.say.trim().is_empty() {
                 let _ = r.speak_phrase(tid, t.say, .Some(now_ms))
             }
@@ -599,24 +593,6 @@ pub fn Router.run_brain_prompt(
     r.run_brain_prompt_streaming(station_id, prompt, now_ms_opt, .None) { _delta => () }?
 }
 
-/// Commits a matched preemptive speculation's messages into the shared household `Brain` session.
-pub fn Router.commit_preemptive_session(
-    r: Router,
-    session_id: str,
-    messages: Vec<llm.ChatMessage>,
-) {
-    if session_id.trim().is_empty() || messages.is_empty() {
-        return
-    }
-    Shared.with_mutex(r.brain_slot) { mut bs =>
-        let brain_opt = std.mem.replace(mut bs.brain, .None)
-        if move brain_opt is .Some(brain) {
-            brain.append_session_messages(session_id, messages)
-            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
-            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-        }
-    }
-}
 
 /// TTL (ms) for cached LAN cast-device discovery results in `Router.media_discover_cached`.
 pub const MEDIA_DISCOVER_CACHE_TTL_MS: i64 = 15_000i64
@@ -769,43 +745,6 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         router.on_tool_phase(station_id, phase)
     }
 
-    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        match (try router.audio_metronome(station_id, bpm, beats, duration_s)) {
-            .Ok(j) => j,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-    }
-
-    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [lark_llm.TuneNote], title: Option<str>) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        let dsp_notes: Vec<audio_dsp.NoteEvent> = Vec.with_capacity(notes.len())
-        for i in 0u64..notes.len() {
-            dsp_notes.push(audio_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
-        }
-        match (try router.audio_tune(station_id, tempo, style, dsp_notes.view_of(), title)) {
-            .Ok(j) => j,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-    }
-
-    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        match (try router.audio_ambient(station_id, kind, duration_s, sleep_dim)) {
-            .Ok(j) => j,
-            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
-        }
-    }
-
     fn audio_stop(station_id: str) -> str fails { lark_llm.LlmError } {
         let .Some(router) = share_router_box(router_box) else {
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
@@ -823,30 +762,6 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         }
         defer Router.release(move router)
         router.display_card(station_id, card, duration_s)
-    }
-
-    fn display_choice(station_id: str, choice: lark_llm.DisplayChoice, duration_s: f64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        router.display_choice(station_id, choice, duration_s)
-    }
-
-    fn display_checklist(station_id: str, list: lark_llm.DisplayChecklist, duration_s: f64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        router.display_checklist(station_id, list, duration_s)
-    }
-
-    fn display_canvas(station_id: str, canvas: lark_llm.DisplayCanvas, duration_s: f64) -> str fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else {
-            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
-        }
-        defer Router.release(move router)
-        router.display_canvas(station_id, canvas, duration_s)
     }
 
     fn display_brightness(station_id: str, level: i64) -> str fails { lark_llm.LlmError } {

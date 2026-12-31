@@ -14,8 +14,6 @@ pub struct MetricsHistogramSummary {
 @derive(std.Eq, std.Show, std.Json)
 pub struct MetricsSummary {
     pub turns_total: u64 = 0u64,
-    pub fast_path_total: u64 = 0u64,
-    pub preemptive_hits_total: u64 = 0u64,
     pub timers_fired_total: u64 = 0u64,
     pub intercom_sent_total: u64 = 0u64,
     pub terminals_online: i64 = 0i64,

@@ -10,17 +10,6 @@ pub enum Msg {
     TargetPick
     Talk
     Stop
-    PasteText
-    ParseQuick
-    ParseLlm
-    PreviewKeep(u32)
-    PreviewTitle(u32)
-    PreviewDate(u32)
-    PreviewTime(u32)
-    PreviewRecur(u32)
-    PreviewWho(u32)
-    ImportPreview
-    ClearPreview
     VolumeInput(u32)
     MediaWatchQuery
     MediaWatchTarget
@@ -105,8 +94,6 @@ pub enum Msg {
 
 @derive(Copy, Eq, Show)
 pub enum ReqKind {
-    Parse
-    Import
     CalRefresh
     HistRefresh
     HistMore
@@ -199,10 +186,6 @@ pub struct State {
 
     // Plan / Calendar / Notes
     pub calendar: CalendarView = CalendarView {}
-    pub paste_text: str = ""
-    pub parse_status: str = ""
-    pub preview: Vec<PreviewItem> = []
-    pub parse_in_flight: bool = false
     pub cal_title: str = ""
     pub cal_date: str = ""
     pub cal_time: str = ""
@@ -213,8 +196,6 @@ pub struct State {
     pub note_key: str = ""
     pub note_val: str = ""
     pub note_append_drafts: Vec<(str, str)> = []
-    pub parse_req: u32 = 0u32
-    pub import_req: u32 = 0u32
     pub cal_req: u32 = 0u32
     pub cal_mut_req: u32 = 0u32
 
@@ -381,8 +362,6 @@ priv fn start_fetch(
     req.body = body.clone()
     cmds.fetch(id, req)
     match kind {
-        .Parse => s.parse_req = id,
-        .Import => s.import_req = id,
         .CalRefresh => s.cal_req = id,
         .HistRefresh => s.hist_req = id,
         .HistMore => s.hist_more_req = id,

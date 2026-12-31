@@ -117,7 +117,6 @@ priv struct RouterState {
     terminals: Map<str, TerminalState>,
     virtual_terminals: Map<str, TerminalState>,
     last_screens: Map<str, lark_edge.ScreenSpec>,
-    preemptive: Map<str, PreemptiveResult>,
     models: Map<str, str>,
     weather: Option<open_meteo.WeatherSnapshot>,
     next_stream: u32,
@@ -187,7 +186,6 @@ pub fn Router.new(
         terminals: Map.new(),
         virtual_terminals: Map.new(),
         last_screens: Map.new(),
-        preemptive: Map.new(),
         models: Map.new(),
         weather: .None,
         next_stream: 1u32,
@@ -295,9 +293,11 @@ pub fn Router.metrics_prometheus(r: Router) -> str {
     r.metrics.export_prometheus()
 }
 
-/// Records a structured OpenTelemetry voice-turn span tree into this Router's `pkg/otel` batch.
-pub fn Router.record_voice_turn_trace(r: Router, station_id: str, terminal_id: str, trace: VoiceTurnTrace) -> u64 {
-    r.tracer.record_voice_turn(station_id, terminal_id, trace)
+/// Records an observed endpointing silence wait (`ms`) into `LarkMetrics.endpoint_wait_ms`.
+pub fn Router.observe_endpoint_wait_ms(r: Router, wait_ms: u64) {
+    if wait_ms > 0u64 && wait_ms <= 30_000u64 {
+        r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64())
+    }
 }
 
 /// Records an OpenTelemetry media-remux span into this Router's `pkg/otel` batch.
@@ -341,49 +341,6 @@ priv fn share_edge(r: Router) -> Option<lark_edge.Edge> {
             .Some(e) => .Some(e.share()),
             .None => .None,
         }
-    }
-}
-
-/// Returns metadata for clips held in the opt-in 15-minute in-memory debug audio ring.
-pub fn Router.debug_audio_status(r: Router) -> lark_edge.DebugAudioStatus needs { std.sys.Clock } {
-    let edge_opt = share_edge(r)
-    defer {
-        if move edge_opt is .Some(e) {
-            lark_edge.Edge.release(move e)
-        }
-    }
-    if edge_opt is .Some(e) {
-        return e.debug_audio_status()
-    }
-    lark_edge.DebugAudioStatus {}
-}
-
-/// Encodes one clip from the in-memory debug audio ring as 16 kHz mono s16le WAV bytes.
-pub fn Router.debug_audio_wav(r: Router, clip_id: u64) -> Option<Vec<u8>> needs { std.sys.Clock } {
-    let edge_opt = share_edge(r)
-    defer {
-        if move edge_opt is .Some(e) {
-            lark_edge.Edge.release(move e)
-        }
-    }
-    if edge_opt is .Some(e) {
-        return e.debug_audio_wav(clip_id)
-    }
-    .None
-}
-
-priv fn alloc_stream_id(r: Router) -> u32 {
-    let from_edge: Option<u32> = Shared.with_mutex(r.edge) { mut edge_opt =>
-        match edge_opt {
-            .Some(e) => .Some(e.next_stream_id()),
-            .None => .None,
-        }
-    }
-    if from_edge is .Some(sid) { return sid }
-    Shared.with_mutex(r.state) { mut st =>
-        let sid = st.next_stream
-        st.next_stream += 1u32
-        sid
     }
 }
 
@@ -908,16 +865,6 @@ pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs }
             models: st.models.clone(),
             timers,
             weather: st.weather.clone(),
-        }
-    }
-}
-
-/// Returns `true` when `terminal_id` is currently connected and in `Idle` mode.
-pub fn Router.is_terminal_idle(r: Router, terminal_id: str) -> bool {
-    Shared.with_mutex(r.state) { mut st =>
-        match st.terminals.get_view(terminal_id) {
-            .Some(t) => t.mode is .Idle,
-            .None => false,
         }
     }
 }

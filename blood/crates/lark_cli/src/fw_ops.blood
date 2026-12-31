@@ -8,7 +8,6 @@ priv const OTA_VERIFY_DEADLINE_MS: u64 = 55_000u64
 priv const OTA_POLL_INTERVAL_NS: i64 = 1_500_000_000i64
 
 priv fn parse_hex_u32(s: str) -> Option<u32> {
-    // bandage-ignore-next-line code-duplication -- lark_cli is boundary-forbidden from importing lark_daemon (bandage.toml)
     if s.is_empty() || s.len() > 8u64 { return .None }
     let acc: u32 = 0u32
     let bs: [u8] = s
@@ -24,7 +23,6 @@ priv fn parse_hex_u32(s: str) -> Option<u32> {
 pub fn parse_proc_net_tcp_peers(proc_text: str, local_port: u16) -> Vec<str> {
     let ips: Vec<str> = []
     for raw_line in proc_text.lines() {
-        // bandage-ignore-next-line code-duplication -- lark_cli is boundary-forbidden from importing lark_daemon (bandage.toml)
         let line = raw_line.trim()
         if line.is_empty() || line.starts_with("sl") { continue }
         let cols: Vec<str> = []

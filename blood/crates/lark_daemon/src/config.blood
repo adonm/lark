@@ -53,8 +53,6 @@ pub struct RuntimeConfig {
     pub weather_location: Option<str> = .None,
     pub skip_speech: bool = false,
     pub skip_dc: bool = false,
-    pub auto_ota: bool = true,
-    pub debug_audio_ring: bool = false,
     pub otel_endpoint: str = "",
 }
 
@@ -110,11 +108,6 @@ priv fn parse_bool_str(v: str) -> bool {
 
 priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
     let .Some(v) = llm_auth.non_empty_env(name) else { return false }
-    parse_bool_str(v)
-}
-
-priv fn lark_env_bool(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let .Some(v) = read_lark_env_value(name) else { return false }
     parse_bool_str(v)
 }
 
@@ -459,17 +452,9 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     let relay = llm_auth.non_empty_env("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
     let skip_speech = flags.skip_speech ?? (env_bool("LARK_SKIP_SPEECH") || env_bool("LARK_DISABLE_SPEECH"))
     let skip_dc = flags.skip_dc ?? (env_bool("LARK_SKIP_DC") || env_bool("LARK_DISABLE_DC"))
-    let debug_audio_ring = match llm_auth.non_empty_env("LARK_DEBUG_AUDIO_RING") {
-        .Some(v) => parse_bool_str(v),
-        .None => lark_env_bool("LARK_DEBUG_AUDIO_RING"),
-    }
     let otel_endpoint = llm_auth.non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT")
         ?? llm_auth.non_empty_env("LARK_OTEL_ENDPOINT")
         ?? ""
-    let auto_ota = match llm_auth.non_empty_env("LARK_AUTO_OTA") {
-        .Some(v) => parse_bool_str(v),
-        .None => true,
-    }
 
     RuntimeConfig {
         repo_dir,
@@ -497,8 +482,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         },
         skip_speech,
         skip_dc,
-        auto_ota,
-        debug_audio_ring,
         otel_endpoint,
     }
 }

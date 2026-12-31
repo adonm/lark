@@ -711,36 +711,7 @@ test "lark_mdns_config encodes _lark._tcp.local PTR/SRV/TXT/A and TTL=0 goodbye 
     assert !mdns.is_matching_query(pkt.view_of(), ["_lark._tcp.local"], "lark.local")
 }
 
-test "auto-ota: semver comparison, ESP header parser, and /proc/net/tcp peer extraction" {
-    assert semver_is_newer("0.38.0", "0.36.0")
-    assert semver_is_newer("v0.38.0", "0.38.0-rc.1")
-    assert semver_is_newer("0.38.0-rc.2", "0.38.0-rc.1")
-    assert semver_is_newer("1.0.0", "0.99.9")
-    assert !semver_is_newer("0.38.0+sha1", "0.38.0+sha2")
-    assert !semver_is_newer("0.37.0", "0.37.0")
-    assert !semver_is_newer("0.35.0", "0.37.0")
-    assert !semver_is_newer("bad", "0.35.0")
-
-    let hdr: Vec<u8> = Vec.filled(96u64, 0u8)
-    hdr[0u64] = 0xe9u8
-    hdr[32u64] = 0x32u8
-    hdr[33u64] = 0x54u8
-    hdr[34u64] = 0xcdu8
-    hdr[35u64] = 0xabu8
-    let vbytes: [u8] = std.bytes.of_str("0.37.0")
-    for i in 0u64..vbytes.len() {
-        hdr[48u64 + i] = vbytes[i]
-    }
-    assert parse_esp_firmware_version(hdr.view_of()) == .Some("0.37.0")
-    hdr[0u64] = 0x00u8
-    assert parse_esp_firmware_version(hdr.view_of()) is .None
-
-    let sample_proc = "  sl  local_address rem_address   st\n   0: 00000000:223E CC08A8C0:C001 01\n   1: 00000000:223E 0100007F:C002 01\n   2: 00000000:223D B708A8C0:C003 01\n"
-    let peers = parse_proc_net_tcp_peers_for_port(sample_proc, 8766u16)
-    assert peers.len() == 1u64 && peers[0u64] == "192.168.8.204"
-}
-
-test "daemon: pkg/watch detects file writes and classifies Auth/Remote/OTA targets" {
+test "daemon: pkg/watch detects file writes and classifies Auth/Remote targets" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("lark-watch-test-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -759,7 +730,7 @@ test "daemon: pkg/watch detects file writes and classifies Auth/Remote/OTA targe
         let root_id = root_id_opt ?? 0u32
         let resolved_fw = (try std.sys.Fs.resolve(fw_dir)).ok() ?? fw_dir
         let roots: Vec<WatchedRoot> = [
-            WatchedRoot { root_id, dir: resolved_fw.clone(), cats: WATCH_CAT_OTA },
+            WatchedRoot { root_id, dir: resolved_fw.clone(), cats: WATCH_CAT_AUTH },
         ]
 
         let bin_file = std.path.join(resolved_fw, "lark.bin")
@@ -771,7 +742,7 @@ test "daemon: pkg/watch detects file writes and classifies Auth/Remote/OTA targe
             let n = w.next_batch(mut batch, 150u64)?
             if n > 0u64 {
                 for ev in batch {
-                    if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_OTA) != 0u8 {
+                    if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_AUTH) != 0u8 {
                         seen = true
                     }
                 }
@@ -787,9 +758,9 @@ test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
         let t0 = std.sys.Clock.now()
-        std.sys.Clock.TestControl.advance(std.time.Duration { ns: AUTO_OTA_RETRY_COOLDOWN_NS.to_i64() })
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 600_000_000_000u64.to_i64() })
         let t1 = std.sys.Clock.now()
-        assert t1 >= t0 + AUTO_OTA_RETRY_COOLDOWN_NS
+        assert t1 >= t0 + 600_000_000_000u64
 
         let tmp = std.r#test.TempDir.with_prefix("lark-auth-watch-")?
         defer std.r#test.TempDir.close_quiet(move tmp)

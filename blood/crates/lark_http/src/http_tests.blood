@@ -389,21 +389,12 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
                 let page_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get, .None)?
                 let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
 
-                // 2. Bulk paste quick parse (not duplicate yet)
-                let parse_body = "{\"text\":\"2026-05-03 09:00 Soccer (weekly)\\n2026-05-04 14:30 Dentist\",\"use_llm\":false}"
-                let p1 = do_http(.Post, "${base}/remote/api/calendar/parse", hdr_post, .Some(parse_body.clone()))?
-                let p1_txt = std.text.from_utf8_lossy(p1.body.view_of())
-
-                // 3. Import parsed events
+                // 2. Import calendar events
                 let imp_body = "{\"events\":[{\"title\":\"Soccer\",\"start_date\":\"2026-05-03\",\"start_time\":\"09:00\",\"recur\":\"weekly\"},{\"title\":\"Dentist\",\"start_date\":\"2026-05-04\",\"start_time\":\"14:30\"}]}"
                 let imp = do_http(.Post, "${base}/remote/api/calendar/import", hdr_post, .Some(imp_body))?
                 let imp_txt = std.text.from_utf8_lossy(imp.body.view_of())
 
-                // 4. Re-parse flags duplicates
-                let p2 = do_http(.Post, "${base}/remote/api/calendar/parse", hdr_post, .Some(parse_body))?
-                let p2_txt = std.text.from_utf8_lossy(p2.body.view_of())
-
-                // 5. List + Delete first event
+                // 3. List + Delete first event
                 let list_r = do_http(.Get, "${base}/remote/api/calendar", hdr_get, .None)?
                 let list_txt = std.text.from_utf8_lossy(list_r.body.view_of())
                 let list_json = match (try std.json.Value.parse(list_txt)) {
@@ -420,15 +411,9 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
                 let del_r = do_http(.Delete, "${base}/remote/api/calendar/${first_id}", hdr_get, .None)?
 
                 page_r.status == 200u16
-                    && page_html.contains("Bulk Paste Wall Calendar")
-                    && page_html.contains("cal-preview-table")
-                    && p1.status == 200u16
-                    && p1_txt.contains("\"duplicate\":false")
-                    && p1_txt.contains("Soccer")
+                    && page_html.contains("Calendar")
                     && imp.status == 200u16
                     && imp_txt.contains("\"saved\":2")
-                    && p2.status == 200u16
-                    && p2_txt.contains("\"duplicate\":true")
                     && list_r.status == 200u16
                     && list_txt.contains("Dentist")
                     && !first_id.is_empty()

@@ -7,7 +7,6 @@ namespace lark_daemon
 
 priv const WATCH_CAT_AUTH: u8 = 1u8
 priv const WATCH_CAT_REMOTE: u8 = 2u8
-priv const WATCH_CAT_OTA: u8 = 4u8
 priv const FS_WATCH_BATCH_MS: u64 = 250u64
 
 priv struct WatchedRoot {
@@ -42,9 +41,6 @@ priv fn collect_watch_targets(cfg: RuntimeConfig, router: lark_core.Router) -> V
     for d in lark_http.remote_asset_watch_dirs(cfg.data_dir) {
         add_watch_dir(mut targets, d, WATCH_CAT_REMOTE)
     }
-    for d in auto_ota_watch_dirs(cfg.data_dir, cfg.repo_dir) {
-        add_watch_dir(mut targets, d, WATCH_CAT_OTA)
-    }
     targets
 }
 
@@ -64,7 +60,7 @@ priv fn classify_watch_overflow_cats(roots: [WatchedRoot], root_id: u32) -> u8 {
             return r.cats
         }
     }
-    WATCH_CAT_AUTH | WATCH_CAT_REMOTE | WATCH_CAT_OTA
+    WATCH_CAT_AUTH | WATCH_CAT_REMOTE
 }
 
 priv fn release_http_handle_slot(move slot: Shared<Mutex<Option<lark_http.HttpHandle>>>) needs { std.sys.Fs, std.sys.Net } {
@@ -205,9 +201,6 @@ priv fn run_fs_watch_loop_libc(
         }
         if (hit_cats & WATCH_CAT_REMOTE) != 0u8 {
             http_handle.invalidate_remote_assets()
-        }
-        if (hit_cats & WATCH_CAT_OTA) != 0u8 {
-            notify_ota_wake(flags)
         }
     }
 }

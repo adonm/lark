@@ -1,4 +1,4 @@
-/// Pure zero-cap unit tests for `lark_parse` (RSS and LLM calendar JSON).
+/// Pure zero-cap unit tests for `lark_parse` (RSS feeds and durations).
 namespace lark_parse
 
 test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" {
@@ -16,13 +16,6 @@ test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" 
     assert feed.episodes[0].published_epoch == date.ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 9i64 * 3600i64 + 30i64 * 60i64
     assert parse_rss_date_epoch("Tue, 02 Jan 2024 10:00:00 +0000") == 1704189600i64
     assert parse_rss_date_epoch("not a date") == 0i64
-}
-
-test "parse_llm_calendar_json normalizes fenced dates, times, and rrules" {
-    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-05-01T14:15\",\"recur\":\"weekly\",\"who\":[\"Sam\",\"Jo\"]}]\n```"
-    let parsed = parse_llm_calendar_json(fenced)
-    assert parsed is .Some(list) && list.len() == 1u64 && list[0].start_time == "14:15" && list[0].r#recur == "weekly" && list[0].who == "Sam, Jo"
-    assert parse_llm_calendar_json("not json").is_none()
 }
 
 test "adversarial: malformed RSS never panics" {

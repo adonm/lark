@@ -7,7 +7,7 @@ priv const STATE_KEYS: [str; 9] = [
     "station_id", "include", "messages_limit", "messages_cursor",
     "channel", "sender", "memory_query", "memory_scope", "calendar_days",
 ]
-priv const STATE_INCLUDES: [str; 10] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "routines", "media"]
+priv const STATE_INCLUDES: [str; 9] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "media"]
 priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
@@ -272,14 +272,6 @@ priv fn run_state_tool(
         w.field_i64("days", cal_days)
         w.field("upcoming", occs)
         w.end_object()
-    }
-
-    if include.contains("routines") {
-        let rows = match (try db.list_routines()) {
-            .Ok(v) => v,
-            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
-        }
-        w.field("routines", rows)
     }
 
     if include.contains("media") {

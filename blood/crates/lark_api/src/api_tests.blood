@@ -4,7 +4,6 @@ namespace lark_api
 test "lark_api: shared DTOs round-trip JSON cleanly" {
     let m = MetricsSummary {
         turns_total: 12u64,
-        fast_path_total: 5u64,
         stt_ms: MetricsHistogramSummary { count: 12u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 260u64 },
     }
     assert std.json.decode<MetricsSummary>(std.json.encode(m))? == m

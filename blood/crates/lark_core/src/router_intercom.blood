@@ -370,3 +370,108 @@ pub fn Router.say_now(
     let .Some(tid) = r.terminal_for_station(station_id) else { return false }
     r.speak_phrase(tid, text, now_ms_opt).is_some()
 }
+
+priv fn replace_smart_quotes(raw: str) -> str {
+    // U+2019 RIGHT SINGLE QUOTATION MARK -> ASCII apostrophe
+    raw.replace("\u{2019}", "'")
+}
+
+priv fn normalize_ws_single(raw: str) -> str {
+    let words = std.text.split_whitespace(replace_smart_quotes(raw).trim())
+    std.text.join(words, " ")
+}
+
+priv fn normalize_target_name(raw: str) -> str {
+    std.text.lower(normalize_ws_single(raw))
+}
+
+priv fn list_contains_ci(haystack: [str], needle_lower: str) -> bool {
+    for i in 0u64..haystack.len() {
+        if std.text.lower(haystack[i]) == needle_lower { return true }
+    }
+    false
+}
+
+priv fn pick_best_station(
+    matches: Vec<lark_db.Station>,
+    exclude_id: Option<str>,
+    online_ids: [str],
+) -> Option<lark_db.Station> {
+    if matches.is_empty() { return .None }
+    if matches.len() == 1u64 { return .Some(matches[0u64].clone()) }
+    let candidates = matches.clone()
+    if exclude_id is .Some(excl) {
+        let excl_low = std.text.lower(excl)
+        let non_self: Vec<lark_db.Station> = []
+        for s in candidates {
+            if std.text.lower(s.id) != excl_low {
+                non_self.push(s.clone())
+            }
+        }
+        if non_self.len() == 1u64 { return .Some(non_self[0u64].clone()) }
+        if non_self.len() > 1u64 { candidates = non_self }
+    }
+    if !online_ids.is_empty() {
+        let online: Vec<lark_db.Station> = []
+        for s in candidates {
+            if list_contains_ci(online_ids, std.text.lower(s.id)) {
+                online.push(s.clone())
+            }
+        }
+        if online.len() == 1u64 { return .Some(online[0u64].clone()) }
+    }
+    .None
+}
+
+/// Resolves a station from `stations` by exact ID -> room name -> full `owner_name`
+/// -> unambiguous owner first name, preferring non-self (`exclude_id`) and online targets.
+pub fn resolve_station_in_list(
+    stations: [lark_db.Station],
+    query_raw: str,
+    exclude_id: Option<str> = .None,
+    online_ids: [str] = EMPTY_STRS,
+) -> Option<lark_db.Station> {
+    let query = normalize_target_name(query_raw)
+    if query.is_empty() { return .None }
+
+    for i in 0u64..stations.len() {
+        if std.text.lower(stations[i].id) == query {
+            return .Some(stations[i].clone())
+        }
+    }
+
+    let by_name: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        if normalize_target_name(stations[i].name) == query {
+            by_name.push(stations[i].clone())
+        }
+    }
+    if !by_name.is_empty() {
+        if pick_best_station(by_name, exclude_id, online_ids) is .Some(picked) {
+            return .Some(picked)
+        }
+    }
+
+    let by_owner: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        let owner = stations[i].owner_name.trim()
+        if !owner.is_empty() && normalize_target_name(owner) == query {
+            by_owner.push(stations[i].clone())
+        }
+    }
+    if !by_owner.is_empty() {
+        if pick_best_station(by_owner, exclude_id, online_ids) is .Some(picked) {
+            return .Some(picked)
+        }
+    }
+
+    let by_first: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        let norm_owner = normalize_target_name(stations[i].owner_name)
+        let parts = std.text.split_whitespace(norm_owner)
+        if !parts.is_empty() && parts[0u64] == query {
+            by_first.push(stations[i].clone())
+        }
+    }
+    pick_best_station(by_first, exclude_id, online_ids)
+}

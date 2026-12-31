@@ -2,6 +2,8 @@
 /// StreamId monotonicity, and voice capture tests for `lark_edge`.
 namespace lark_edge
 
+priv const TTS_FRAME_BYTES: u64 = lark_proto.REC_PCM_BYTES
+
 // ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
 
 priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
@@ -287,15 +289,20 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             let nc_ev = edge.recv_event_timeout(2000)
             assert nc_ev is .Some(.NotCaught { .. })
 
-            // Play a short chime over TCP v2 and verify Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
+            // Stream a short chime over TCP v2 and verify Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
             let chime_pcm = audio_dsp.synth_chime("tap", audio_dsp.SAMPLE_RATE)
-            let pb = edge.play_pcm("vocat-1", chime_pcm.view_of())?
-            assert !pb.aborted && pb.frames_sent >= 1 && pb.bytes_sent == chime_pcm.len()
+            let sid = edge.next_stream_id()
+            let started_sid = edge.speak_start("vocat-1", sid, "")?
+            assert started_sid == sid
+            let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
+            let streamed_bytes = edge.speak_pcm_paced("vocat-1", sid, chime_pcm.view_of(), mut pacer)?
+            assert streamed_bytes == chime_pcm.len()
+            edge.speak_end("vocat-1", sid)?
 
             let start_env = read_one_envelope(fd, mut dec, mut pending)?
             assert start_env.msg_type == lark_proto.MSG_TTS_CTRL
             let start_msg = lark_proto.decode_tts_ctrl(start_env.payload.view_of())?
-            assert start_msg.op == lark_proto.TTS_OP_START && start_msg.audio_id == pb.stream_id
+            assert start_msg.op == lark_proto.TTS_OP_START && start_msg.audio_id == sid
 
             let pcm_rx_bytes: u64 = 0
             let saw_end = false
@@ -305,18 +312,18 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
                     pcm_rx_bytes += env.payload.len()
                 } else if env.msg_type == lark_proto.MSG_TTS_CTRL {
                     let ctrl = lark_proto.decode_tts_ctrl(env.payload.view_of())?
-                    assert ctrl.op == lark_proto.TTS_OP_END && ctrl.audio_id == pb.stream_id
+                    assert ctrl.op == lark_proto.TTS_OP_END && ctrl.audio_id == sid
                     saw_end = true
                 }
             }
             assert pcm_rx_bytes == chime_pcm.len()
 
-            let ack_payload = lark_proto.encode_tts_ack(lark_proto.TtsAckMsg { aborted: false, audio_id: pb.stream_id })
+            let ack_payload = lark_proto.encode_tts_ack(lark_proto.TtsAckMsg { aborted: false, audio_id: sid })
             send_board_envelope(fd, lark_proto.MSG_TTS_ACK, 9, ack_payload.view_of())?
             let pb_done_ev = edge.recv_event_timeout(2000)
             assert pb_done_ev is .Some(.PlaybackDone { .. })
             if pb_done_ev is .Some(.PlaybackDone { stream_id, aborted, .. }) {
-                assert stream_id == pb.stream_id && !aborted
+                assert stream_id == sid && !aborted
             }
 
             edge.chime("vocat-1", .Intercom)?
@@ -418,88 +425,44 @@ test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
 }
 
 @tag("slow")
-test "paced pcm streaming frames 640B chunks, procedural audio, and barge-in abort" {
+test "paced pcm streaming pacer and barge-in cancel preemption" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let chime = audio_dsp.synth_chime("celebrate", audio_dsp.SAMPLE_RATE)
         assert chime.len() > 0 && chime.len() % 2 == 0
-        let tune = synth_tune_pcm16([audio_dsp.NoteEvent { note: "C5", beats: 0.5 }], 120.0, "chime")
-        assert tune.len() > 0 && tune.len() % 2 == 0
-        let metro = synth_metronome_pcm16(120, 4, 0.5)
-        assert metro.len() > 0 && metro.len() % 2 == 0
-
-        let cancel_src = std.tasks.CancelSource.new()
-        let ops: Vec<u8> = []
-        let frame_sizes: Vec<u64> = []
-        let ev = stream_paced_pcm16(
-            "board-1",
-            7,
-            chime.view_of(),
-            TTS_MAX_LEAD_MS,
-            cancel_src.token(),
-            { op, _id =>
-                ops.push(op)
-                true
-            },
-            { frame =>
-                frame_sizes.push(frame.len())
-                true
-            },
-        )
-        assert !ev.aborted
-        assert ev.stream_id == 7
-        assert ev.bytes_sent == chime.len()
-        assert ops.len() == 2 && ops[0] == lark_proto.TTS_OP_START && ops[1] == lark_proto.TTS_OP_END
-        for i in 0..frame_sizes.len() {
-            assert frame_sizes[i] <= TTS_FRAME_BYTES
-            if i + 1 < frame_sizes.len() {
-                assert frame_sizes[i] == TTS_FRAME_BYTES
-            }
-        }
 
         // Live concurrent barge-in preemption mid-stream over a 2.5s buffer with 20ms lead cap.
         let barge_src = std.tasks.CancelSource.new()
-        let long_pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 2500, 440.0, 4000.0)
-        let barge_ops: Vec<u8> = []
-        let barge_ev = scope {
+        let pacer = TtsPacer.new(20)
+        let committed: u64 = 0
+        let aborted = scope {
             let killer = fork { cancel_after_delay(barge_src.share(), 15) }
             defer std.tasks.Task.join_ok(move killer)
-            stream_paced_pcm16(
-                "board-1",
-                9,
-                long_pcm.view_of(),
-                20,
-                barge_src.token(),
-                { op, _id =>
-                    barge_ops.push(op)
-                    true
-                },
-                { _frame => true },
-            )
+            let tok = barge_src.token()
+            let stopped = false
+            for _ in 0u64..125u64 {
+                if !pacer.wait_and_commit(TTS_FRAME_BYTES, tok) {
+                    stopped = true
+                    break
+                }
+                committed += TTS_FRAME_BYTES
+            }
+            stopped
         }
-        assert barge_ev.aborted
-        assert barge_ev.bytes_sent < long_pcm.len()
-        assert barge_ops.len() == 2 && barge_ops[0] == lark_proto.TTS_OP_START && barge_ops[1] == lark_proto.TTS_OP_STOP
+        assert aborted && committed < 125u64 * TTS_FRAME_BYTES
         std.tasks.CancelSource.close(move barge_src)
 
-        // Pre-cancelled token aborts immediately without emitting frames.
+        // Pre-cancelled token aborts immediately.
+        let cancel_src = std.tasks.CancelSource.new()
         cancel_src.cancel()
-        let aborted_ev = stream_paced_pcm16(
-            "board-1",
-            8,
-            chime.view_of(),
-            TTS_MAX_LEAD_MS,
-            cancel_src.token(),
-            { _op, _id => true },
-            { _frame => true },
-        )
-        assert aborted_ev.aborted && aborted_ev.frames_sent == 0
+        let pacer2 = TtsPacer.new(TTS_MAX_LEAD_MS)
+        assert !pacer2.wait_and_commit(TTS_FRAME_BYTES, cancel_src.token())
         std.tasks.CancelSource.close(move cancel_src)
     }
 }
 
-// ---- Test 5: Voice capture session, speculation trigger, & diagnostic WAV --
+// ---- Test 5: Voice capture session, Smart Turn endpointing, & valid WAV ----
 
-test "capture session triggers speculation, smart turn commit, max guard, and valid wav" {
+test "capture session triggers smart turn commit, max guard, and valid wav" {
     let cfg = CaptureConfig {
         max_utterance_ms: 2000,
         quiet_ms: 400,
@@ -513,14 +476,13 @@ test "capture session triggers speculation, smart turn commit, max guard, and va
     let step1 = cap.ingest_pcm_energy(voiced.view_of(), 1000)
     assert step1.voiced && step1.in_voice && !step1.decision.stops()
 
-    // 2. Feed 200 ms of silence -> triggers speculation probe (>= 180 ms quiet).
+    // 2. Feed 200 ms of silence -> triggers Smart Turn probe (>= 180 ms quiet).
     let quiet_200 = Vec.zeroed_u8(6400)
     let step2 = cap.ingest_pcm_energy(quiet_200.view_of(), 1600)
-    assert step2.should_speculate
+    assert step2.should_check_smart_turn
     assert !step2.decision.stops()
 
-    // Record speculative transcript and high Smart Turn completion probability.
-    assert cap.observe_speculation(1, "what time is it", step2.audio_ms)
+    // Record high Smart Turn completion probability.
     cap.observe_smart_turn_prob(0.96)
 
     // 3. Feed another 220 ms of silence (total 420 ms >= 400 ms quiet_ms) -> CommitQuiet!
@@ -640,7 +602,7 @@ test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
     }
 }
 
-test "capture follow-up profile: proximity RMS rejection, short-blip discard, seeded room floor, and cached quiet-probe reuse" {
+test "capture follow-up profile: proximity RMS rejection, short-blip discard, seeded room floor, and Smart Turn probe" {
     let cfg = CaptureConfig.follow_up_profile(.Some(40.0), 4000.0)
     assert cfg.follow_up
     assert cfg.idle_timeout_ms == FOLLOW_UP_IDLE_MS
@@ -656,7 +618,7 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
     assert !st_bg.voiced && !st_bg.in_voice
     cap_bg.close()
 
-    // 2. Brief 60 ms loud click (< 80 ms min_voiced_frames, no words) discards as noise after cap_ms.
+    // 2. Brief 60 ms loud click (< 80 ms min_voiced_frames) discards as noise after cap_ms.
     let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone())
     let cough = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 60, 300.0, 5000.0)
     let _ = cap_blip.ingest_pcm_energy(cough.view_of(), 2000)
@@ -665,151 +627,22 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
     assert st_blip.decision is .DiscardNoise
     cap_blip.close()
 
-    // 2b. Short real reply ("Who's there?" — even with only 3 frames) commits once STT finds real words!
-    let cap_short = CaptureSession.new("vocat-fu", 4, cfg.clone())
-    let short_reply = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 60, 300.0, 5000.0)
-    let _ = cap_short.ingest_pcm_energy(short_reply.view_of(), 3000)
-    let q200_short = Vec.zeroed_u8(6400)
-    let st_qs = cap_short.ingest_pcm_energy(q200_short.view_of(), 3260)
-    let probed_short = cap_short.last_voiced_at_ms()
-    assert cap_short.observe_speculation_for(9, "Who's there?", st_qs.audio_ms, probed_short)
-    assert cap_short.observe_smart_turn_prob_for(0.95, probed_short)
-    assert cap_short.poll_silence(240).decision is .CommitQuiet
-    cap_short.close()
-
-    // 3. Real nearby speech + 180 ms quiet triggers ONE probe, caches transcript, and commits without duplicate STT.
+    // 3. Real nearby speech + 180 ms quiet triggers ONE Smart Turn probe and commits on quiet_ms.
     let cap_ok = CaptureSession.new("vocat-fu", 3, cfg)
     let speech = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 500, 300.0, 5000.0)
     let st_sp = cap_ok.ingest_pcm_energy(speech.view_of(), 4000)
     assert st_sp.voiced && st_sp.in_voice
     let q200 = Vec.zeroed_u8(6400)
     let st_q1 = cap_ok.ingest_pcm_energy(q200.view_of(), 4700)
-    assert st_q1.should_speculate
+    assert st_q1.should_check_smart_turn
     assert cap_ok.begin_quiet_probe()
     assert !cap_ok.begin_quiet_probe()
     let probed_at = cap_ok.last_voiced_at_ms()
     cap_ok.finish_quiet_probe(probed_at)
-    assert cap_ok.observe_speculation_for(7, "tell me more", st_q1.audio_ms, probed_at)
     assert cap_ok.observe_smart_turn_prob_for(0.91, probed_at)
-    assert cap_ok.cached_transcript_for_commit() == .Some("tell me more")
     let st_commit = cap_ok.poll_silence(220)
     assert st_commit.decision is .CommitQuiet
-
-    // 4. Further speech after the probe invalidates the cached transcript automatically.
-    let more = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 200, 300.0, 5000.0)
-    let _ = cap_ok.ingest_pcm_energy(more.view_of(), 5100)
-    assert cap_ok.cached_transcript_for_commit() is .None
     cap_ok.close()
-}
-
-@tag("slow")
-test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and serves valid WAV over live capture" {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        // 1. Disabled by default.
-        let off_edge = Edge.new(EdgeConfig { disable_models: true })
-        let off_st = off_edge.debug_audio_status()
-        assert !off_st.enabled && off_st.clips.is_empty() && off_st.used_bytes == 0u64
-        assert off_edge.debug_audio_wav(1u64) is .None
-        Edge.release(move off_edge)
-
-        // 2. Direct ring TTL & byte-cap eviction checks.
-        let reg = new_server_registry(EdgeConfig { debug_audio_ring: true, disable_models: true })
-        let pcm1 = Vec.zeroed_u8(6400u64)
-        record_debug_clip_locked(mut reg, "vocat-a", 1u16, 1_000_000i64, 200u64, 160u64, 1200.0, 40.0, 0.9, false, "commit", "hi", move pcm1)
-        assert reg.debug_clips.len() == 1u64 && reg.debug_audio_bytes == 6400u64
-        // 15m + 1ms later: first clip expires on prune.
-        prune_debug_audio_locked(mut reg, 1_000_000i64 + DEBUG_AUDIO_TTL_MS + 1i64)
-        assert reg.debug_clips.is_empty() && reg.debug_audio_bytes == 0u64
-
-        // Byte-cap eviction: two 16 MB clips exceed 28.8 MB -> oldest evicted, newest retained.
-        let big1 = Vec.zeroed_u8(16_000_000u64)
-        let big2 = Vec.zeroed_u8(16_000_000u64)
-        record_debug_clip_locked(mut reg, "vocat-a", 2u16, 2_000_000i64, 500_000u64, 400_000u64, 900.0, 30.0, 0.8, false, "commit", "one", move big1)
-        record_debug_clip_locked(mut reg, "vocat-a", 3u16, 2_001_000i64, 500_000u64, 400_000u64, 900.0, 30.0, 0.8, false, "commit", "two", move big2)
-        assert reg.debug_clips.len() == 1u64
-        assert reg.debug_clips[0u64].meta.transcript == "two"
-        assert reg.debug_audio_bytes == 16_000_000u64
-
-        // 3. Live capture over loopback TCP v2 records clip into ring and exports valid 16 kHz WAV.
-        let cfg = EdgeConfig {
-            host: "127.0.0.1",
-            port: 0,
-            device_token: "tok-debug-ring",
-            disable_models: true,
-            debug_audio_ring: true,
-            max_connections: 4,
-        }
-        let edge = Edge.new(cfg)
-        edge.configure_stt(.Synthetic { transcript: "hello from lark" })
-        defer Edge.release(move edge)
-
-        let runner = edge.start()?
-        let port = edge.bound_port()
-        let runner_box: Shared<Mutex<Option<EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
-        defer Shared.release_mutex_with(move runner_box) { move opt =>
-            if move opt is .Some(r) { EdgeRunner.close(move r) }
-        }
-
-        scope {
-            let srv_task = fork { run_edge_runner_box(runner_box.share()) }
-            defer std.tasks.Task.join_ok(move srv_task)
-            defer edge.close()
-
-            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-            defer std.sys.Net.close_quiet(move fd)
-            let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-                proto_version: lark_proto.PROTO_VERSION,
-                flags: lark_proto.HELLO_FLAG_AUDIO,
-                width: 360,
-                height: 360,
-                shape: lark_proto.SHAPE_ROUND,
-                id: "vocat-dbg",
-                board: "esp-vocat",
-                firmware: "2.1.0",
-                token: "tok-debug-ring",
-            })
-            send_board_envelope(fd, lark_proto.MSG_HELLO, 1, hello.view_of())?
-            let dec = lark_proto.EnvelopeDecoder.new()
-            let pending: Vec<lark_proto.WireEnvelope> = []
-            let _ = read_one_envelope(fd, mut dec, mut pending)?
-            assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
-
-            let rec_sess = edge.rec_start_mode("vocat-dbg", false)?
-            let _ = read_one_envelope(fd, mut dec, mut pending)?
-            assert edge.recv_event_timeout(2000) is .Some(.RecStart { .. })
-
-            let pcm_chunk = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 200, 300.0, 5000.0)
-            let expected_len = pcm_chunk.len()
-            let pcm_wire = lark_proto.encode_rec_pcm(lark_proto.RecPcmMsg { session: rec_sess, pcm: move pcm_chunk })
-            send_board_envelope(fd, lark_proto.MSG_REC_PCM, 2, pcm_wire.view_of())?
-            let rec_end = lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false })
-            send_board_envelope(fd, lark_proto.MSG_REC_END, 3, rec_end.view_of())?
-
-            let saw_commit = false
-            for _ in 0u64..4 {
-                if edge.recv_event_timeout(2000) is .Some(.Commit { transcript, .. }) {
-                    assert transcript == "hello from lark"
-                    saw_commit = true
-                    break
-                }
-            }
-            assert saw_commit
-
-            let st = edge.debug_audio_status()
-            assert st.enabled && st.clips.len() == 1u64
-            let meta = st.clips[0u64]
-            assert meta.terminal_id == "vocat-dbg"
-            assert meta.outcome == "commit"
-            assert meta.transcript == "hello from lark"
-            assert meta.pcm_bytes == expected_len
-            let .Some(wav) = edge.debug_audio_wav(meta.id) else {
-                assert false
-                return
-            }
-            let decoded = audio_dsp.decode_wav16(wav.view_of())?
-            assert decoded.sample_rate == audio_dsp.SAMPLE_RATE && decoded.channels == 1 && decoded.pcm.len() == expected_len
-        }
-    }
 }
 
 // ---- Zero-alloc hot-path budget & pkg/verify voice FSM model checker --------

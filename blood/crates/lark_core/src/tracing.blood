@@ -7,7 +7,7 @@ namespace lark_core
 
 /// Stage timings for one completed voice turn (`tap -> vad -> endpoint -> stt -> llm.ttft -> tts.ttfb -> playback`).
 @derive(Copy, Eq, Show)
-pub struct VoiceTurnTrace {
+priv struct VoiceTurnTrace {
     pub start_unix_ns: u64 = 0u64,
     pub vad_ms: f64 = 0.0,
     pub endpoint_ms: f64 = 0.0,
@@ -90,7 +90,7 @@ priv fn emit_child_stage(
 }
 
 /// Records a complete voice-turn OpenTelemetry trace tree (parent `lark.voice.turn` + stage child spans).
-pub fn LarkTracer.record_voice_turn(
+priv fn record_voice_turn(
     t: LarkTracer,
     station_id: str,
     terminal_id: str,

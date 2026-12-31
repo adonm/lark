@@ -1,5 +1,5 @@
 /// Per-terminal voice capture session: Silero VAD + energy gate, Smart Turn v3.2
-/// endpointing, periodic speculation trigger, max utterance guard, and diagnostic WAV buffer.
+/// endpointing, and max utterance guard.
 namespace lark_edge
 
 pub const ENDPOINT_FRAME_MS: u64 = 20
@@ -33,7 +33,6 @@ pub enum EndpointDecision {
     CommitQuiet
     CommitCap
     CommitMonologue
-    CommitNoWords
     DiscardIdle
     DiscardNoise
 }
@@ -53,7 +52,6 @@ pub struct CaptureConfig {
     pub idle_timeout_ms: u64 = ENDPOINT_IDLE_MS
     pub quiet_ms: u64 = ENDPOINT_QUIET_MS
     pub spec_quiet_ms: u64 = ENDPOINT_SPEC_QUIET_MS
-    pub spec_interval_ms: u64 = 0
     pub cap_ms: u64 = ENDPOINT_CAP_MS
     pub hesitation_cap_ms: u64 = ENDPOINT_HESITATION_CAP_MS
     pub monologue_ms: u64 = ENDPOINT_MONOLOGUE_MS
@@ -170,13 +168,7 @@ pub fn EnergyGate.stay_threshold(g: EnergyGate) -> f64 {
     g.floor + margin
 }
 
-/// Summary of partial/final transcript completeness and filler classification.
-@derive(Copy, Eq, Show)
-pub struct TranscriptInfo {
-    pub words: u64
-    pub filler_only: bool
-    pub incomplete: bool
-}
+
 
 priv fn is_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
@@ -210,27 +202,11 @@ priv fn is_filler_word(w: str) -> bool {
     }
 }
 
-priv fn is_incomplete_trailing_word(w: str) -> bool {
-    match w {
-        "and" | "but" | "or" | "nor" | "so" | "because" | "if" | "when" | "while" | "until"
-        | "although" | "though" | "unless" | "than" | "that" | "then"
-        | "a" | "an" | "the" | "this" | "these" | "those" | "my" | "your" | "his" | "her"
-        | "its" | "our" | "their" | "some" | "any" | "every" | "each" | "no"
-        | "to" | "of" | "in" | "on" | "at" | "for" | "from" | "with" | "by" | "as" | "into"
-        | "about" | "over" | "under" | "after" | "before" | "between" | "through"
-        | "is" | "am" | "are" | "was" | "were" | "be" | "been" | "being" | "do" | "does"
-        | "did" | "have" | "has" | "had" | "will" | "would" | "can" | "could" | "should"
-        | "shall" | "may" | "might" | "must"
-        | "um" | "umm" | "uh" | "uhh" | "er" | "erm" | "ah" | "eh" => true
-        _ => false
-    }
-}
-
-/// Inspects a transcript for word count, filler-only noise, and trailing incompleteness.
-pub fn inspect_transcript(text: str) -> TranscriptInfo {
+/// Returns `true` when `text` is empty, punctuation-only, or 1-2 pure filler words.
+pub fn is_filler_transcript(text: str) -> bool {
     let trimmed = text.trim()
     if trimmed.is_empty() {
-        return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
+        return true
     }
     let lower = ascii_lower_str(trimmed)
     let toks: Vec<str> = []
@@ -248,44 +224,23 @@ pub fn inspect_transcript(text: str) -> TranscriptInfo {
         toks.push(tok.to_owned())
     }
     if toks.is_empty() {
-        return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
+        return true
     }
     if toks.len() <= 2 {
-        let all_filler = for t in toks {
+        for t in toks {
             if !is_filler_word(t) {
-                break false
+                return false
             }
-        } else {
-            true
         }
-        if all_filler {
-            return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
-        }
+        return true
     }
-    let last_byte = trimmed.byte(trimmed.len() - 1)
-    let last_word = toks[toks.len() - 1]
-    let incomplete_comma = last_byte == ','
-    let terminated = last_byte == '.' || last_byte == ',' || last_byte == '?' || last_byte == '!'
-    let incomplete = incomplete_comma
-        || is_filler_word(last_word)
-        || (!terminated && is_incomplete_trailing_word(last_word))
-    TranscriptInfo {
-        words: toks.len(),
-        filler_only: false,
-        incomplete,
-    }
-}
-
-/// Returns `true` when `text` is empty, punctuation-only, or 1-2 pure filler words.
-pub fn is_filler_transcript(text: str) -> bool {
-    inspect_transcript(text).filler_only
+    false
 }
 
 /// Signal returned after ingesting a chunk or polling silence in `CaptureSession`.
 @derive(Copy, Eq, Show)
 pub struct CaptureStep {
     pub decision: EndpointDecision
-    pub should_speculate: bool
     pub should_check_smart_turn: bool
     pub voiced: bool
     pub in_voice: bool
@@ -293,7 +248,7 @@ pub struct CaptureStep {
 }
 
 /// Per-terminal voice capture session combining Silero VAD state, Smart Turn evaluation,
-/// periodic speculation trigger, max utterance guard, and a diagnostic WAV capture buffer.
+/// and max utterance guard.
 pub struct CaptureSession {
     pub terminal_id: str
     pub session: u16
@@ -310,14 +265,6 @@ pub struct CaptureSession {
     priv speech_at_ms: u64
     priv speech_frames: u64
     priv speech_rms: f64
-    priv has_words: bool
-    priv word_count: u64
-    priv incomplete: bool
-    priv last_spec_at_ms: u64
-    priv last_spec_voiced_at_ms: u64
-    priv has_spec_voiced: bool
-    priv spec_seq: u64
-    priv spec_transcript: str
     priv smart_turn_prob: f32
     priv smart_turn_voiced_at_ms: u64
     priv has_smart_turn: bool
@@ -355,14 +302,6 @@ pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig)
         speech_at_ms: 0,
         speech_frames: 0,
         speech_rms: 0.0,
-        has_words: false,
-        word_count: 0,
-        incomplete: false,
-        last_spec_at_ms: 0,
-        last_spec_voiced_at_ms: 0,
-        has_spec_voiced: false,
-        spec_seq: 0,
-        spec_transcript: "",
         smart_turn_prob: -1.0,
         smart_turn_voiced_at_ms: 0,
         has_smart_turn: false,
@@ -375,29 +314,15 @@ pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig)
 pub fn CaptureSession.is_voiced(s: CaptureSession) -> bool { s.voiced }
 pub fn CaptureSession.follow_up(s: CaptureSession) -> bool { s.config.follow_up }
 pub fn CaptureSession.speech_at_ms(s: CaptureSession) -> u64 { s.speech_at_ms }
-pub fn CaptureSession.speech_frames(s: CaptureSession) -> u64 { s.speech_frames }
 pub fn CaptureSession.voiced_ms(s: CaptureSession) -> u64 { s.speech_frames * ENDPOINT_FRAME_MS }
 pub fn CaptureSession.speech_rms(s: CaptureSession) -> f64 { s.speech_rms }
 pub fn CaptureSession.last_voiced_at_ms(s: CaptureSession) -> u64 { s.last_voiced_at_ms }
-pub fn CaptureSession.last_smart_turn_prob(s: CaptureSession) -> f32 { s.smart_turn_prob }
 pub fn CaptureSession.room_floor(s: CaptureSession) -> Option<f64> {
     if s.gate.ready && s.gate.floor > 0.0 { .Some(s.gate.floor) } else { .None }
 }
-pub fn CaptureSession.spec_seq(s: CaptureSession) -> u64 { s.spec_seq }
-pub fn CaptureSession.spec_transcript(s: CaptureSession) -> str { s.spec_transcript.clone() }
 pub fn CaptureSession.pcm_bytes(s: CaptureSession) -> [u8] from { s } { s.pcm_buf.view_of() }
 pub fn CaptureSession.audio_ms(s: CaptureSession) -> u64 {
     pcm16_duration_ms(s.pcm_buf.len(), audio_dsp.SAMPLE_RATE)
-}
-
-/// Returns the cached quiet-probe transcript when no newer voiced frames arrived after the probe.
-pub fn CaptureSession.cached_transcript_for_commit(s: CaptureSession) -> Option<str> {
-    if s.has_spec_voiced
-        && s.last_spec_voiced_at_ms == s.last_voiced_at_ms
-        && !s.spec_transcript.is_empty() {
-        return .Some(s.spec_transcript.clone())
-    }
-    .None
 }
 
 /// Marks a quiet probe in flight for `last_voiced_at_ms`; returns `false` if one is already running.
@@ -485,11 +410,8 @@ priv fn classify_at(s: CaptureSession, at_ms: u64) -> EndpointDecision {
         return if span >= s.config.monologue_ms { .CommitMonologue } else { .Continue }
     }
     let silence = if at_ms >= s.last_voiced_at_ms { at_ms - s.last_voiced_at_ms } else { 0 }
-    if !s.has_words && s.config.min_voiced_frames > 0 && s.speech_frames < s.config.min_voiced_frames {
+    if s.config.min_voiced_frames > 0 && s.speech_frames < s.config.min_voiced_frames {
         return if silence >= s.config.cap_ms { .DiscardNoise } else { .Continue }
-    }
-    if !s.has_words {
-        return if silence >= s.config.cap_ms { .CommitNoWords } else { .Continue }
     }
     let prob: f32 = if s.has_smart_turn && s.smart_turn_voiced_at_ms == s.last_voiced_at_ms {
         s.smart_turn_prob
@@ -499,13 +421,12 @@ priv fn classify_at(s: CaptureSession, at_ms: u64) -> EndpointDecision {
     if silence >= s.config.cap_ms {
         if prob >= 0.0
             && prob < SMART_TURN_HESITATION_THRESHOLD
-            && (s.word_count <= 5 || s.incomplete)
             && silence < s.config.hesitation_cap_ms {
             return .Continue
         }
         return .CommitCap
     }
-    if silence >= s.config.quiet_ms && prob >= SMART_TURN_THRESHOLD && !s.incomplete {
+    if silence >= s.config.quiet_ms && prob >= SMART_TURN_THRESHOLD {
         return .CommitQuiet
     }
     .Continue
@@ -519,15 +440,6 @@ priv fn build_step(s: CaptureSession, at_ms: u64) -> CaptureStep {
         0
     }
     let probe_busy = s.probe_in_flight && s.probe_voiced_at_ms == s.last_voiced_at_ms
-    let quiet_spec = s.voiced
-        && !s.in_voice
-        && silence >= s.config.spec_quiet_ms
-        && (!s.has_spec_voiced || s.last_spec_voiced_at_ms < s.last_voiced_at_ms)
-    let periodic_spec = s.voiced
-        && s.config.spec_interval_ms > 0
-        && at_ms >= s.last_spec_at_ms + s.config.spec_interval_ms
-        && (!s.has_spec_voiced || s.last_spec_voiced_at_ms < s.last_voiced_at_ms)
-    let should_speculate = !decision.stops() && !probe_busy && (quiet_spec || periodic_spec)
     let should_check_smart_turn = !decision.stops()
         && !probe_busy
         && s.voiced
@@ -537,7 +449,6 @@ priv fn build_step(s: CaptureSession, at_ms: u64) -> CaptureStep {
         && (!s.has_smart_turn || s.smart_turn_voiced_at_ms != s.last_voiced_at_ms)
     CaptureStep {
         decision,
-        should_speculate,
         should_check_smart_turn,
         voiced: s.voiced,
         in_voice: s.in_voice,
@@ -556,7 +467,6 @@ pub fn CaptureSession.ingest_pcm_with_vad(
     if s.closed {
         return CaptureStep {
             decision: .DiscardNoise,
-            should_speculate: false,
             should_check_smart_turn: false,
             voiced: s.voiced,
             in_voice: false,
@@ -599,7 +509,6 @@ pub fn CaptureSession.ingest_pcm_with_silero(
     if s.closed {
         return CaptureStep {
             decision: .DiscardNoise,
-            should_speculate: false,
             should_check_smart_turn: false,
             voiced: s.voiced,
             in_voice: false,
@@ -645,44 +554,6 @@ pub fn CaptureSession.observe_smart_turn_prob_for(
     }
     s.observe_smart_turn_prob(prob)
     true
-}
-
-/// Records a speculative STT probe result; returns `true` when it should be emitted as `Speculate`.
-pub fn CaptureSession.observe_speculation(
-    mut s: CaptureSession,
-    seq: u64,
-    transcript: str,
-    at_ms: u64,
-) -> bool {
-    s.last_spec_at_ms = at_ms
-    s.last_spec_voiced_at_ms = s.last_voiced_at_ms
-    s.has_spec_voiced = true
-    let info = inspect_transcript(transcript)
-    if info.filler_only || info.words == 0 {
-        return false
-    }
-    s.incomplete = info.incomplete
-    if !s.has_words || info.words >= s.word_count {
-        s.has_words = true
-        s.word_count = info.words
-    }
-    s.spec_seq = seq
-    s.spec_transcript = transcript.trim()
-    true
-}
-
-/// Records an async STT probe result only if no newer voiced frames arrived after `expected_voiced_at_ms`.
-pub fn CaptureSession.observe_speculation_for(
-    mut s: CaptureSession,
-    seq: u64,
-    transcript: str,
-    at_ms: u64,
-    expected_voiced_at_ms: u64,
-) -> bool {
-    if s.last_voiced_at_ms != expected_voiced_at_ms {
-        return false
-    }
-    s.observe_speculation(seq, transcript, at_ms)
 }
 
 /// Polls silence timeout progress when `extra_quiet_ms` have elapsed without new PCM packets.

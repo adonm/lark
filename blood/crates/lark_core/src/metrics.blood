@@ -6,8 +6,6 @@ namespace lark_core
 pub linear struct LarkMetrics {
     pub registry: metrics.Registry,
     pub turns_total: metrics.Counter,
-    pub fast_path_total: metrics.Counter,
-    pub preemptive_hits_total: metrics.Counter,
     pub timers_fired_total: metrics.Counter,
     pub intercom_sent_total: metrics.Counter,
     pub terminals_online: metrics.Gauge,
@@ -45,8 +43,6 @@ priv fn make_histogram(reg: metrics.Registry, name: str, help: str, buckets: [f6
 pub fn LarkMetrics.new() -> LarkMetrics {
     let reg = metrics.Registry.new()
     let turns_total = make_counter(reg, "lark_turns_total", "Total voice turns processed.")
-    let fast_path_total = make_counter(reg, "lark_fast_path_total", "Total zero-LLM fast-path turns.")
-    let preemptive_hits_total = make_counter(reg, "lark_preemptive_llm_hits_total", "Voice turns accelerated by preemptive speculative LLM generation.")
     let timers_fired_total = make_counter(reg, "lark_timers_fired_total", "Total household timers fired.")
     let intercom_sent_total = make_counter(reg, "lark_intercom_sent_total", "Total intercom announcements sent.")
     let terminals_online = make_gauge(reg, "lark_terminals_online", "Number of currently online terminals.")
@@ -66,8 +62,6 @@ pub fn LarkMetrics.new() -> LarkMetrics {
     LarkMetrics {
         registry: move reg,
         turns_total: move turns_total,
-        fast_path_total: move fast_path_total,
-        preemptive_hits_total: move preemptive_hits_total,
         timers_fired_total: move timers_fired_total,
         intercom_sent_total: move intercom_sent_total,
         terminals_online: move terminals_online,
@@ -86,8 +80,6 @@ pub fn LarkMetrics.share(m: LarkMetrics) -> LarkMetrics {
     LarkMetrics {
         registry: m.registry.share(),
         turns_total: m.turns_total.share(),
-        fast_path_total: m.fast_path_total.share(),
-        preemptive_hits_total: m.preemptive_hits_total.share(),
         timers_fired_total: m.timers_fired_total.share(),
         intercom_sent_total: m.intercom_sent_total.share(),
         terminals_online: m.terminals_online.share(),
@@ -106,8 +98,6 @@ pub fn LarkMetrics.close(move m: LarkMetrics) {
     let LarkMetrics {
         registry,
         turns_total,
-        fast_path_total,
-        preemptive_hits_total,
         timers_fired_total,
         intercom_sent_total,
         terminals_online,
@@ -129,8 +119,6 @@ pub fn LarkMetrics.close(move m: LarkMetrics) {
     metrics.Gauge.close(move terminals_online)
     metrics.Counter.close(move intercom_sent_total)
     metrics.Counter.close(move timers_fired_total)
-    metrics.Counter.close(move preemptive_hits_total)
-    metrics.Counter.close(move fast_path_total)
     metrics.Counter.close(move turns_total)
     metrics.Registry.close(move registry)
 }
@@ -177,8 +165,6 @@ priv fn summarize_histogram(h: metrics.Histogram) -> lark_api.MetricsHistogramSu
 pub fn LarkMetrics.summary(m: LarkMetrics) -> lark_api.MetricsSummary {
     lark_api.MetricsSummary {
         turns_total: m.turns_total.get(),
-        fast_path_total: m.fast_path_total.get(),
-        preemptive_hits_total: m.preemptive_hits_total.get(),
         timers_fired_total: m.timers_fired_total.get(),
         intercom_sent_total: m.intercom_sent_total.get(),
         terminals_online: m.terminals_online.get(),

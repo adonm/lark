@@ -1,7 +1,7 @@
 /// Voice commit pipeline, streaming LLM -> sentence TTS + 1-ahead prefetch, follow-up guard, and fast edge events.
 namespace lark_core
 
-// ---- Voice Commit, Instrument Confirm, Follow-Up Guard & Fast-path ----------
+// ---- Voice Commit, Instrument Confirm & Follow-Up Guard --------------------
 
 priv fn normalize_phrase_for_match(raw: str) -> str {
     let trimmed = std.text.lower(raw.trim())
@@ -483,16 +483,6 @@ priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
     }
 }
 
-priv fn has_active_tv_playback(playback: [lark_api.ActiveMediaPlayback]) -> bool {
-    for i in 0u64..playback.len() {
-        let st = std.text.lower(playback[i].state.trim())
-        if !st.is_empty() && st != "idle" && st != "stopped" {
-            return true
-        }
-    }
-    false
-}
-
 priv struct VoiceExchange {
     pub terminal_id: str,
     pub station_id: str,
@@ -530,22 +520,6 @@ priv fn persist_voice_exchange(
     }
 }
 
-priv fn find_matching_timer_ids(timers: [TimerState], label: str) -> Vec<str> {
-    let needle = std.text.lower(label.trim())
-    if needle.is_empty() { return [] }
-    let exact: Vec<str> = []
-    let partial: Vec<str> = []
-    for i in 0u64..timers.len() {
-        let low = std.text.lower(timers[i].label.trim())
-        if low == needle {
-            exact.push(timers[i].id.clone())
-        } else if !low.is_empty() && low.contains(needle) {
-            partial.push(timers[i].id.clone())
-        }
-    }
-    if !exact.is_empty() { exact } else { partial }
-}
-
 /// Handles a committed speech transcript from `terminal_id`:
 /// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
 /// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
@@ -579,22 +553,6 @@ pub fn Router.on_commit(
     if is_silent {
         let _ = commit_settle_idle(r, terminal_id, now_ms, "rec_ended", true)
         return .None
-    }
-
-    // Entry 2: Zero-LLM local fast-path when not replying to an armed Delta Chat message.
-    if !prep.armed_reply {
-        if commit_resolve_fast_command(r, prep, transcript, active_pb.view_of()) is .Some(cmd) {
-            return commit_exec_fast_path(r, terminal_id, prep, transcript, cmd, active_pb.view_of(), now_ms)
-        }
-    }
-
-    // Entry 2.5: Preemptive speculative LLM hit (manual taps only; never bypass follow-up gating).
-    if !prep.armed_reply && !prep.eff_follow_up {
-        if take_preemptive_hit(r, terminal_id, transcript, now_ms) is .Some(hit) {
-            return commit_apply_preemptive_hit(r, terminal_id, prep.station, transcript, hit, now_ms)
-        }
-    } else {
-        r.clear_preemptive(terminal_id)
     }
 
     // Entry 3: Shared household LLM turn via Brain.
@@ -947,7 +905,6 @@ pub fn Router.handle_fast_edge_event(
         }
         .RecEnd { terminal_id, session, cancelled } => {
             if cancelled {
-                r.clear_preemptive(terminal_id)
                 let now_ms = wall_now_ms()
                 let effects: Vec<UiEffect> = []
                 Shared.with_mutex(r.state) { mut st =>

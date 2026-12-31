@@ -6,25 +6,6 @@ namespace lark_core
 
 // ---- Shared test helpers ----------------------------------------------------
 
-priv fn assert_tape_pbt(seed_base: u64, trials: u64, prop: (mut std.Tape) -> bool) needs { std.test.Asserts } {
-    for i in 0u64..trials {
-        let seed = seed_base + i
-        let t = if i % 2u64 == 0u64 { std.tape.fresh(seed) } else { std.tape.fresh_biased(seed) }
-        assert prop(mut t)
-    }
-}
-
-priv fn draw_word(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
-    let alpha = "abcdefghijklmnopqrstuvwxyz"
-    let n = t.uint_span(min_len, max_len)
-    let b = std.bytes.Bytes.with_capacity(n)
-    for _ in 0u64..n {
-        let idx = t.pick(alpha.len())
-        b.push_byte(alpha.byte(idx))
-    }
-    b.to_str() ?? "word"
-}
-
 priv fn make_test_terminal_info(id: str, board: str = "esp-vocat", round: bool = true) -> lark_edge.TerminalInfo {
     lark_edge.TerminalInfo {
         id: id.clone(),
@@ -191,11 +172,7 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
             .Ok(_) => assert false,
         }
 
-        let tune = timer_notes_to_tune(["C5:150", "R:250", "G5:3000"])
-        assert tune.len() == 3u64
-        assert tune[0u64].note == "C5"
-        assert tune[1u64].note == "R"
-        assert tune[2u64].beats == 4.0
+
     }
 }
 
@@ -233,86 +210,7 @@ test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatter
 
 // ---- 3. Fast-path & PBT tests -----------------------------------------------
 
-test "fastpath: clock, date, weather, volume, timers, sleep/goodnight, stop, intercom & pronoun fallthrough" {
-    provide { std.sys.Host } {
-        assert match_fast_path("What time is it?") == .Some(FastPathCommand.Time)
-        assert match_fast_path("So what time is it?") == .Some(FastPathCommand.Time)
-        assert match_fast_path("Hey Lark, what time is it?") == .Some(FastPathCommand.Time)
-        assert match_fast_path("what's the time right now") == .Some(FastPathCommand.Time)
-        assert match_fast_path("What day is it today?") == .Some(FastPathCommand.Date)
-        assert match_fast_path("Um, can you tell me what's today's date?") == .Some(FastPathCommand.Date)
-        assert match_fast_path("What's today's date please?") == .Some(FastPathCommand.Date)
-        assert match_fast_path("What's the weather?") == .Some(FastPathCommand.Weather)
-        assert match_fast_path("Hey, how's the weather outside?") == .Some(FastPathCommand.Weather)
-        assert match_fast_path("How's the weather outside?") == .Some(FastPathCommand.Weather)
-        assert match_fast_path("weather") == .Some(FastPathCommand.Weather)
-        assert match_fast_path("Hey, can you hear me?") is .None
-
-        let ts_ms = parse_timer_at("2026-11-28T15:05:00Z", .Some(0i32), .Some("UTC"))?
-        assert format_spoken_time(ts_ms, .Some(0i32), .Some("UTC")) == "It's 3 oh 5 PM."
-        assert format_spoken_date(ts_ms, .Some(0i32), .Some("UTC")) == "Today is Saturday, November 28."
-        assert format_clock_hhmm(ts_ms, .Some(0i32), .Some("UTC")) == "15:05"
-        assert format_short_date(ts_ms, .Some(0i32), .Some("UTC")) == "SAT 28 NOV"
-
-        assert match_fast_path("volume up") == .Some(FastPathCommand.VolumeDelta { delta: 10i64 })
-        assert match_fast_path("Louder please!") == .Some(FastPathCommand.VolumeDelta { delta: 10i64 })
-        assert match_fast_path("quieter") == .Some(FastPathCommand.VolumeDelta { delta: -10i64 })
-        assert match_fast_path("set volume to 65%") == .Some(FastPathCommand.VolumeSet { level: 65i64 })
-        assert match_fast_path("volume 0 percent") == .Some(FastPathCommand.VolumeSet { level: 0i64 })
-        assert match_fast_path("set volume to 101%") is .None
-
-        assert match_fast_path("go to sleep") == .Some(FastPathCommand.Sleep)
-        assert match_fast_path("Goodnight!") == .Some(FastPathCommand.Sleep)
-        assert match_fast_path("stop") == .Some(FastPathCommand.Stop)
-        assert match_fast_path("be quiet please") == .Some(FastPathCommand.Stop)
-        assert match_fast_path("tell me a goodnight story") is .None
-
-        assert match_fast_path("Tell everyone dinner is ready") == .Some(FastPathCommand.Intercom { target: "all", message: "dinner is ready" })
-        assert match_fast_path("announce to all rooms: movie night starts in 5!") == .Some(FastPathCommand.Intercom { target: "all", message: "movie night starts in 5!" })
-        assert match_fast_path("tell Kitchen that the bus is here") == .Some(FastPathCommand.Intercom { target: "kitchen", message: "the bus is here" })
-        let targets = ["Living Room", "Office"]
-        assert match_fast_path("tell Living Room that lunch is ready", targets) == .Some(FastPathCommand.Intercom { target: "living room", message: "lunch is ready" })
-
-        assert match_fast_path("tell me a joke") is .None
-        assert match_fast_path("tell us about Mars") is .None
-        assert match_fast_path("what time do owls usually wake up?") is .None
-
-        let ok240 = std.text.repeat("a", 240u64)
-        let over241 = std.text.repeat("a", 241u64)
-        assert match_fast_path("tell everyone ${ok240}") == .Some(FastPathCommand.Intercom { target: "all", message: ok240 })
-        assert match_fast_path("tell everyone ${over241}") is .None
-    }
-}
-
-test "fastpath: std.Tape PBT invariants on bounded intercom and conversational non-false-positives" {
-    assert_tape_pbt(0x4c41_524bu64, 150u64) { mut t =>
-        let mode = t.pick(4u64)
-        if mode == 0u64 {
-            let openers = ["why does ", "explain how ", "write a poem about ", "tell me about ", "tell us why ", "describe the "]
-            let op = openers[t.pick(openers.len())]
-            let w1 = draw_word(mut t, 2u64, 10u64)
-            let w2 = draw_word(mut t, 2u64, 10u64)
-            match_fast_path("${op}${w1} ${w2}?").is_none()
-        } else if mode == 1u64 {
-            let msg_len = t.uint_span(1u64, 240u64)
-            let msg = draw_word(mut t, msg_len, msg_len)
-            match match_fast_path("tell everyone ${msg}") {
-                .Some(.Intercom { target, message }) => target == "all" && message == msg && std.text.char_count(message) <= INTERCOM_MAX_MESSAGE,
-                _ => false,
-            }
-        } else if mode == 2u64 {
-            let extra = t.uint_span(1u64, 40u64)
-            let msg = std.text.repeat("x", INTERCOM_MAX_MESSAGE + extra)
-            match_fast_path("tell Kitchen ${msg}").is_none()
-        } else {
-            let skip = INTERCOM_SKIP_TARGETS[t.pick(INTERCOM_SKIP_TARGETS.len())]
-            let w = draw_word(mut t, 3u64, 12u64)
-            match_fast_path("tell ${skip} ${w}").is_none()
-        }
-    }
-}
-
-test "fastpath: resolve_station_in_list matches ID -> name -> owner_name with disambiguation" {
+test "intercom: resolve_station_in_list matches ID -> name -> owner_name with disambiguation" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
@@ -756,22 +654,13 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
         assert parse_confirm_reply("[confirm] Pasta timer set for 8 minutes.") == .Some("Pasta timer set for 8 minutes.")
         assert parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
 
-        // Fast-path weather & volume via on_commit + RouterToolHost.
+        // RouterToolHost live tool calls.
         provide {
             tls.Unaudited,
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             RouterToolHost(router.tool_host_box()),
         } {
-            let wx_reply = router.on_commit("term-office", "what's the weather", .Some(1_795_651_210_000i64))
-            assert wx_reply == .Some("23 degrees and clear in Perth.")
-
-            let vol_reply = router.on_commit("term-office", "set volume to 70%", .Some(1_795_651_211_000i64))
-            assert vol_reply == .Some("Volume 70%.")
-
-            let sleep_reply = router.on_commit("term-office", "goodnight", .Some(1_795_651_212_000i64))
-            assert sleep_reply.is_none()
-
             // RouterToolHost live tool calls
             let tool_db = lark_db.LarkDb.open_memory()?
             defer lark_db.LarkDb.close(move tool_db)
@@ -874,27 +763,6 @@ test "esp-vocat ignores phantom capacitive shell buttons while hardware mute wor
         handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut eff_vm)
         assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
     }
-}
-
-test "parse_llm_calendar_json handles fenced arrays, events wrapper, ISO timestamps, and array fields" {
-    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-12-25T15:00:00\",\"start_time\":\"\",\"recur\":\"weekly\",\"recur_days\":[\"tue\",\"thu\"],\"who\":[\"Lyra\",\"Max\"]}]\n```"
-    let r1 = parse_llm_calendar_json(fenced)
-    assert r1 is .Some(evs) && evs.len() == 1u64
-        && evs[0u64].title == "Dentist"
-        && evs[0u64].start_date == "2026-12-25"
-        && evs[0u64].start_time == "15:00"
-        && evs[0u64].r#recur == "weekly"
-        && evs[0u64].recur_days == "tue,thu"
-        && evs[0u64].who == "Lyra, Max"
-
-    let wrapped = "{\"events\":[{\"title\":\"Bins\",\"start_date\":\"2026-12-29\",\"start_time\":\"18:00:00\",\"recur\":\"weekly\"}]}"
-    let r2 = parse_llm_calendar_json(wrapped)
-    assert r2 is .Some(evs2) && evs2.len() == 1u64 && evs2[0u64].start_time == "18:00"
-
-    let empty_ok = parse_llm_calendar_json("[]")
-    assert empty_ok is .Some(evs3) && evs3.is_empty()
-
-    assert parse_llm_calendar_json("Sorry, I cannot do that.").is_none()
 }
 
 // ---- pkg/verify VoCat UI mode machine model & transition conformance --------
@@ -1528,58 +1396,6 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
     }
 }
 
-test "fast-path parses calendar & routine voice commands and touch checklist toggles memory" {
-    provide { std.sys.Host } {
-        // Fast-path calendar & routine parsing
-        assert match_fast_path("What's on today?") == .Some(FastPathCommand.Calendar { days_offset: 0i64 })
-        assert match_fast_path("So what's on tomorrow?") == .Some(FastPathCommand.Calendar { days_offset: 1i64 })
-        assert match_fast_path("Run bedtime") == .Some(FastPathCommand.RunRoutine { name: "bedtime" })
-        assert match_fast_path("Start morning routine") == .Some(FastPathCommand.RunRoutine { name: "morning" })
-        assert match_fast_path("Start a timer for 5 minutes") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
-        assert match_fast_path("Start a song about space") is .None
-
-        // Interactive checklist-toggle updates memory row and re-renders Checklist
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let _ = db.put_memory(lark_db.MemoryPut {
-            scope: "shared",
-            key: "groceries",
-            value_json: "[\"Milk\",\"Eggs\"]",
-            updated_by: "test",
-            expected_version: .None,
-            updated_at: .Some(1_795_651_200_000i64),
-        })?
-
-        let info = make_test_terminal_info("vocat-chk", "esp-vocat", true)
-        let term = TerminalState {
-            id: info.id.clone(),
-            station_id: "kitchen",
-            capabilities: info.capabilities,
-            info,
-            mode: TerminalMode.Custom { title: "Groceries" },
-        }
-        let env = UiRenderEnv { now_ms: 1_795_651_205_000i64 }
-        let effects: Vec<UiEffect> = []
-        handle_pointer(mut db, mut term, "checklist-toggle", "shared|groceries|0", env, mut effects)
-        let updated = db.get_memory("shared", "groceries")?
-        assert updated is .Some(lark_db.MemoryRow { value_json: "[\"[x] Milk\",\"Eggs\"]", .. })
-        let saw_checklist = false
-        for ef in effects {
-            if ef is .Render { screen: .Checklist { .. }, .. } {
-                saw_checklist = true
-            }
-        }
-        assert saw_checklist
-
-        // choice-pick clears custom mode and emits tap chime
-        let eff2: Vec<UiEffect> = []
-        handle_pointer(mut db, mut term, "choice-pick", "Pizza", env, mut eff2)
-        assert term.mode is .Idle
-        assert !eff2.is_empty()
-    }
-}
-
 test "core: follow-up backchannel filter rejects conversational acknowledgements only" {
     assert is_follow_up_closer("mm-hmm")
     assert is_follow_up_closer("Okay!")
@@ -1588,40 +1404,6 @@ test "core: follow-up backchannel filter rejects conversational acknowledgements
     assert is_follow_up_closer("thank you so much")
     assert !is_follow_up_closer("Set a timer for 5 minutes")
     assert !is_follow_up_closer("What's the weather tomorrow?")
-}
-
-test "core: preemptive speculation guards mutating verbs and accelerates matching on_commit" {
-    assert is_safe_preemptive_candidate("Why is the sky blue during sunset?")
-    assert is_safe_preemptive_candidate("How many grams in a cup of flour?")
-    assert !is_safe_preemptive_candidate("Set a timer for 5 minutes")
-    assert !is_safe_preemptive_candidate("Tell Kitchen dinner is ready")
-    assert !is_safe_preemptive_candidate("Add milk to shopping list")
-    assert !is_safe_preemptive_candidate("okay")
-
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
-        let tmp = std.test.TempDir.with_prefix("lark-preemptive")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?
-        let router = Router.new(RouterConfig { data_dir: tmp.path().clone() }, move db)
-        defer Router.release(move router)
-
-        let info = lark_edge.TerminalInfo { id: "vocat-pre", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }
-        router.on_terminal_connected(info)
-        let now_ms = 1_795_651_220_000i64
-        store_preemptive_entry(router, "vocat-pre", PreemptiveResult {
-            norm_transcript: normalize_phrase_for_match("Why is the sky blue?"),
-            created_ms: now_ms - 250i64,
-            reply: "Rayleigh scattering scatters shorter blue wavelengths more strongly.",
-            llm_ms: 190u64,
-        })
-        let ans = provide { RouterToolHost(router.tool_host_box()) } {
-            router.on_commit("vocat-pre", "Why is the sky blue?", .Some(now_ms))
-        }
-        assert ans == .Some("Rayleigh scattering scatters shorter blue wavelengths more strongly.")
-        let m = router.metrics_summary()
-        assert m.preemptive_hits_total == 1u64
-        assert m.turns_total == 1u64
-    }
 }
 
 priv fn serve_mock_silent_llm_once(
@@ -1701,7 +1483,7 @@ test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap 
 }
 
 @tag("slow")
-test "core: follow-up disables preemptive speculation and [silent] side-talk skips SQLite persistence" {
+test "core: follow-up [silent] side-talk skips SQLite persistence" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
@@ -1751,20 +1533,7 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
         }
         assert router.try_begin_follow_up("vocat-fu-test", gen, .Some(now_ms + 300i64))
 
-        // 1. Preemptive speculation MUST NOT run during hands-free follow-up.
-        let spec_ran = provide { RouterToolHost(router.tool_host_box()) } {
-            router.on_speculate("vocat-fu-test", "Barry, you need to hit the", .Some(now_ms + 500i64))
-        }
-        assert !spec_ran
-
-        // 2. Even if a stale preemptive entry exists, follow-up on_commit ignores it, sends
-        //    [hands-free follow-up] to the LLM, and skips persisting [silent] side-talk to SQLite.
-        store_preemptive_entry(router, "vocat-fu-test", PreemptiveResult {
-            norm_transcript: normalize_phrase_for_match("Barry, you need to hit the"),
-            created_ms: now_ms + 400i64,
-            reply: "Stale speculative answer.",
-            llm_ms: 120u64,
-        })
+        // Follow-up on_commit sends [hands-free follow-up] to the LLM and skips persisting [silent] side-talk.
         scope {
             let llm_task = fork { serve_mock_silent_llm_once(llm_box.share(), req_box.share()) }
             defer std.tasks.Task.join_ok(move llm_task)
@@ -1777,9 +1546,6 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
 
         let captured_req = Shared.with_mutex(req_box) { s => s.clone() }
         assert captured_req.contains("[hands-free follow-up]")
-
-        let m = router.metrics_summary()
-        assert m.preemptive_hits_total == 0u64
 
         let (is_idle, hist_count) = Shared.with_mutex(router.state) { mut st =>
             let idle = match st.terminals.get_view("vocat-fu-test") {
@@ -1851,16 +1617,6 @@ test "media: bloodstream discovery parser and Router media snapshot secret redac
         assert !snap_json.contains("abcd")
     }
 }
-test "media: fastpath parses TV transport commands without colliding with plain stop" {
-    assert match_fast_path("pause the tv") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
-    assert match_fast_path("resume the movie") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0 })
-    assert match_fast_path("stop casting") == .Some(FastPathCommand.MediaControl { action: "stop", target: "", value: 0.0 })
-    assert match_fast_path("mute the living room tv") == .Some(FastPathCommand.MediaControl { action: "mute", target: "living room", value: 0.0 })
-    assert match_fast_path("skip ahead 30 seconds") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
-    assert match_fast_path("rewind 2 minutes") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: -120.0 })
-    assert match_fast_path("stop") == .Some(FastPathCommand.Stop)
-}
-
 test "media: Router.media_search, media_play, and media_control end-to-end with stubbed debrid and DLNA" {
     let hash = "0123456789abcdef0123456789abcdef01234567"
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
@@ -2040,119 +1796,6 @@ test "prompt: format_turn_prompt includes Station header, [private], timer IDs, 
         assert prompt.contains("Speaker: in person (Sam) [private]")
         assert prompt.contains("#t3 \"pasta\" 4m")
         assert prompt.contains("TV: Living Room playing \"Dune\"")
-    }
-}
-
-test "fastpath: wake-word intercom, spoken numbers, polite TV controls, bare pause/mute, timers, ambient, and brightness" {
-    // Intercom with wake word stripped cleanly while preserving message casing/punct.
-    assert match_fast_path("Hey Lark, tell everyone dinner is ready") == .Some(FastPathCommand.Intercom { target: "all", message: "dinner is ready" })
-    assert match_fast_path("Hey Lark, tell Kitchen that Bob is here!") == .Some(FastPathCommand.Intercom { target: "kitchen", message: "Bob is here!" })
-
-    // Spoken numbers in volume, brightness, and seek delta.
-    assert match_fast_path("set volume to fifty percent please") == .Some(FastPathCommand.VolumeSet { level: 50i64 })
-    assert match_fast_path("volume twenty five thanks") == .Some(FastPathCommand.VolumeSet { level: 25i64 })
-    assert match_fast_path("set brightness to 50") == .Some(FastPathCommand.BrightnessSet { level: 50i64 })
-    assert match_fast_path("brightness 80 percent please") == .Some(FastPathCommand.BrightnessSet { level: 80i64 })
-    assert match_fast_path("set screen brightness to forty") == .Some(FastPathCommand.BrightnessSet { level: 40i64 })
-
-    // TV controls with polite suffixes, bare controls, volume, and spoken seek deltas.
-    assert match_fast_path("pause the tv please") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
-    assert match_fast_path("pause it thanks") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
-    assert match_fast_path("resume it please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0 })
-    assert match_fast_path("pause") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("resume") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("unpause please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("mute") == .Some(FastPathCommand.MediaControl { action: "mute", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("unmute thanks") == .Some(FastPathCommand.MediaControl { action: "unmute", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("turn up the tv please") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: 10.0 })
-    assert match_fast_path("turn down the tv") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: -10.0 })
-    assert match_fast_path("tv louder") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: 10.0 })
-    assert match_fast_path("tv quieter please") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: -10.0 })
-    assert match_fast_path("set tv volume to 40") == .Some(FastPathCommand.MediaControl { action: "volume", target: "", value: 40.0 })
-    assert match_fast_path("set the tv volume to thirty five percent") == .Some(FastPathCommand.MediaControl { action: "volume", target: "", value: 35.0 })
-    assert match_fast_path("skip 30 seconds please") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
-    assert match_fast_path("skip thirty seconds") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
-    assert match_fast_path("rewind two minutes") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: -120.0 })
-    assert match_fast_path("skip half a minute") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
-    assert match_fast_path("skip intro") is .None
-
-    // Timer set & cancel fastpath.
-    assert match_fast_path("set a 5 minute timer") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
-    assert match_fast_path("set a five minute timer please") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
-    assert match_fast_path("10 minute pasta timer") == .Some(FastPathCommand.TimerSet { seconds: 600i64, label: "pasta" })
-    assert match_fast_path("timer for 3 minutes") == .Some(FastPathCommand.TimerSet { seconds: 180i64, label: "" })
-    assert match_fast_path("set a timer for half an hour") == .Some(FastPathCommand.TimerSet { seconds: 1800i64, label: "" })
-    assert match_fast_path("set a quarter hour timer") == .Some(FastPathCommand.TimerSet { seconds: 900i64, label: "" })
-    assert match_fast_path("cancel timer") == .Some(FastPathCommand.TimerCancel { label: "", all: false })
-    assert match_fast_path("cancel the pasta timer please") == .Some(FastPathCommand.TimerCancel { label: "pasta", all: false })
-    assert match_fast_path("cancel all timers") == .Some(FastPathCommand.TimerCancel { label: "", all: true })
-    assert match_fast_path("set an alarm for 7 am") is .None
-
-    // Ambient soundscapes (without false positives on song/movie names).
-    assert match_fast_path("play rain") == .Some(FastPathCommand.Ambient { kind: "rain" })
-    assert match_fast_path("play brown noise please") == .Some(FastPathCommand.Ambient { kind: "brown" })
-    assert match_fast_path("play ocean") == .Some(FastPathCommand.Ambient { kind: "ocean" })
-    assert match_fast_path("play campfire") == .Some(FastPathCommand.Ambient { kind: "campfire" })
-    assert match_fast_path("play pink noise") == .Some(FastPathCommand.Ambient { kind: "pink" })
-    assert match_fast_path("play lullaby") == .Some(FastPathCommand.Ambient { kind: "lullaby" })
-    assert match_fast_path("play rain on me by lady gaga") is .None
-}
-
-test "preemptive: strict read-only intent gate blocks non-questions and mutations, allows read-only lookups" {
-    assert is_safe_preemptive_candidate("What is the capital of Australia?")
-    assert is_safe_preemptive_candidate("Who wrote The Hitchhiker's Guide?")
-    assert is_safe_preemptive_candidate("Why is the sky blue during sunset?")
-    assert is_safe_preemptive_candidate("How many grams in a cup of flour?")
-    assert is_safe_preemptive_candidate("Tell me about Mars and its moons")
-    assert is_safe_preemptive_candidate("Can you explain photosynthesis simply?")
-    assert is_safe_preemptive_candidate("Convert 200 fahrenheit to celsius")
-    assert is_safe_preemptive_candidate("Calculate 17 times 24")
-
-    // Must block non-question statements, side-talk, and mutating/action verbs even inside questions.
-    assert !is_safe_preemptive_candidate("Barry, you need to hit the switch.")
-    assert !is_safe_preemptive_candidate("Put milk on the shopping list")
-    assert !is_safe_preemptive_candidate("Can you play Dune on the TV?")
-    assert !is_safe_preemptive_candidate("How do I set a timer for pasta?")
-    assert !is_safe_preemptive_candidate("What should I tell Kitchen right now?")
-    assert !is_safe_preemptive_candidate("Is the volume turned up enough?")
-    assert !is_safe_preemptive_candidate("Please cancel the dinner reminder")
-}
-
-test "preemptive: hit honors [confirm] and [silent] identically to normal commits" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
-        let tmp = std.test.TempDir.with_prefix("lark-pre-parity")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?
-        let router = Router.new(RouterConfig { data_dir: tmp.path().clone() }, move db)
-        defer Router.release(move router)
-
-        let info = lark_edge.TerminalInfo { id: "vocat-p2", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }
-        let now_ms = 1_795_777_200_000i64
-        router.on_terminal_connected(info, .Some(now_ms))
-
-        // 1. Preemptive [confirm] returns cleaned confirmation summary without raw marker.
-        store_preemptive_entry(router, "vocat-p2", PreemptiveResult {
-            norm_transcript: normalize_phrase_for_match("What is two plus two?"),
-            created_ms: now_ms,
-            reply: "[confirm] Checked.",
-            llm_ms: 80u64,
-        })
-        let r_conf = provide { RouterToolHost(router.tool_host_box()) } {
-            router.on_commit("vocat-p2", "What is two plus two?", .Some(now_ms + 500i64))
-        }
-        assert r_conf == .Some("Checked.")
-
-        // 2. Preemptive [silent] returns .None cleanly.
-        store_preemptive_entry(router, "vocat-p2", PreemptiveResult {
-            norm_transcript: normalize_phrase_for_match("What was that noise outside?"),
-            created_ms: now_ms + 1000i64,
-            reply: "[silent]",
-            llm_ms: 60u64,
-        })
-        let r_sil = provide { RouterToolHost(router.tool_host_box()) } {
-            router.on_commit("vocat-p2", "What was that noise outside?", .Some(now_ms + 1500i64))
-        }
-        assert r_sil.is_none()
     }
 }
 
@@ -2580,7 +2223,7 @@ test "history: TV and listening display limits stay compact while full DB remain
 test "tracing: pkg/otel records voice-turn parent/child spans and media remux spans" {
     let tr = LarkTracer.new("larkd-test", 77u64)
     defer LarkTracer.release(move tr)
-    let emitted = tr.record_voice_turn("kitchen", "kallsup-01", VoiceTurnTrace {
+    let emitted = record_voice_turn(tr, "kitchen", "kallsup-01", VoiceTurnTrace {
         start_unix_ns: 1_767_225_600_000_000_000u64,
         vad_ms: 18.0,
         endpoint_ms: 120.0,
@@ -2625,14 +2268,11 @@ test "calendar: parse_ics_calendar and Router.import_calendar_ics import RFC 554
         defer Router.release(move router)
         let (n, saved) = router.import_calendar_ics(ics)?
         assert n == 2u64 && saved.len() == 2u64
-        let auto = router.parse_calendar_text(ics, false)
-        assert auto.events.len() == 2u64
+
     }
 }
 
-test "fastpath & handoff: zero-LLM ListenResume matching and browser listening handoff" {
-    assert match_fast_path("resume my podcast") == .Some(FastPathCommand.ListenResume { kind: "podcast" })
-    assert match_fast_path("resume listening") == .Some(FastPathCommand.ListenResume { kind: "" })
+test "handoff: browser listening handoff" {
 
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
         {
@@ -2666,85 +2306,7 @@ test "fastpath & handoff: zero-LLM ListenResume matching and browser listening h
     }
 }
 
-priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveResult) {
-    Shared.with_mutex(r.state) { mut st =>
-        st.preemptive.insert(terminal_id.clone(), entry.clone())
-    }
-}
-
-test "lark_core: fast-paths match room transfer and track navigation" {
-    assert match_fast_path("move playback to the kitchen") == .Some(.ListenTransfer { target: "kitchen" })
-    assert match_fast_path("transfer to living room") == .Some(.ListenTransfer { target: "living room" })
-    assert match_fast_path("next chapter") == .Some(.MediaControl { action: "next_track", target: "", value: 0.0, require_active: true })
-    assert match_fast_path("previous chapter") == .Some(.MediaControl { action: "prev_track", target: "", value: 0.0, require_active: true })
-}
-
-test "lark_core: deploy resume snapshot preserves proxy tokens, secret, TV playback, and discards stale snapshots" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let dir = tmp.path()
-        let db1 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
-        let r1 = Router.new(RouterConfig { data_dir: dir.clone() }, move db1)
-        defer Router.release(move r1)
-
-        r1.configure_media_proxy(8767u16, "sec-keep-123")
-        Shared.with_mutex(r1.media_proxy) { mut st =>
-            let _u = st.registry.register_media(
-                "https://cdn.example.test/movie.mkv",
-                "movie.mkv",
-                "video/x-matroska",
-                123456u64,
-                "http://192.168.1.5:8767/s/sec-keep-123",
-            )
-            st.target_tokens.insert("tv-living", ["m1"])
-        }
-        Shared.with_mutex(r1.media_playback) { mut m =>
-            m.insert("tv-living", lark_api.ActiveMediaPlayback {
-                target_id: "tv-living",
-                target_name: "Living Room TV",
-                protocol: "airplay",
-                title: "Dune",
-                kind: "movie",
-                state: "playing",
-                position_secs: 420.0,
-                duration_secs: 9000.0,
-            })
-        }
-
-        let now_ms = 1_700_000_000_000i64
-        let saved = r1.save_deploy_resume_snapshot(dir, .Some(now_ms))
-        assert saved == 2u64
-
-        // Fresh restart restores secret, token lookup, and TV playback state.
-        let db2 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
-        let r2 = Router.new(RouterConfig { data_dir: dir.clone() }, move db2)
-        defer Router.release(move r2)
-
-        let sec_opt = r2.restore_deploy_resume_snapshot(dir, .Some(now_ms + 2_000i64))
-        assert sec_opt == .Some("sec-keep-123")
-        r2.configure_media_proxy(8767u16, sec_opt ?? "")
-        let .Some(entry) = r2.media_proxy_lookup("sec-keep-123", "m1") else { assert false; return }
-        assert entry.upstream_url == "https://cdn.example.test/movie.mkv"
-        assert entry.filename == "movie.mkv"
-        let snap = r2.media_playback_snapshot()
-        assert snap.len() == 1u64
-        assert snap[0].title == "Dune"
-
-        // One-shot: a second restore returns None.
-        assert r2.restore_deploy_resume_snapshot(dir, .Some(now_ms + 3_000i64)).is_none()
-
-        // Stale snapshot (>10 minutes old) is discarded cleanly.
-        let _ = r2.save_deploy_resume_snapshot(dir, .Some(now_ms))
-        let db3 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
-        let r3 = Router.new(RouterConfig { data_dir: dir.clone() }, move db3)
-        defer Router.release(move r3)
-        assert r3.restore_deploy_resume_snapshot(dir, .Some(now_ms + 700_000i64)).is_none()
-        assert r3.media_playback_snapshot().is_empty()
-    }
-}
-
-test "playback: unified kind/target parsing, merged history facade, Up Next queue, and voice fastpaths" {
+test "playback: unified kind/target parsing, merged history facade, and Up Next queue" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert PlaybackKind.parse("Movie") == .Some(.Movie)
         assert PlaybackKind.parse("tv") == .Some(.Series)
@@ -2754,9 +2316,6 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert parse_playback_target(lark_api.PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" })
             == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
 
-        assert match_fast_path("play next in queue") == .Some(.PlaybackQueueNext)
-        assert match_fast_path("play up next") == .Some(.PlaybackQueueNext)
-        assert match_fast_path("move this to living room") == .Some(.ListenTransfer { target: "living room" })
 
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig {}, move db)
@@ -2810,36 +2369,6 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert router.playback_queue_remove("u1")?
         assert router.playback_queue_clear()? == 1u64
         assert router.playback_queue_list()?.is_empty()
-    }
-}
-
-test "sim: deploy-resume atomic snapshot crash consistency under std.sim.SimDisk power-loss" (seed: u64) {
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.SimEnvStore(),
-        std.sim.SimDisk(),
-    } {
-        provide { std.sim.SimHost } {
-            std.sim.Env.seed(seed)
-            let snap_dir = "/sim-data"
-            std.sys.Fs.make_dir_all(snap_dir)?
-            let snap_path = std.path.join(snap_dir, "deploy-resume.json")
-            let payload_v1 = r#"{"saved_at_ms":1700000000000,"proxy_secret":"sec-v1","entries":[]}"#
-            let payload_v2 = r#"{"saved_at_ms":1700000005000,"proxy_secret":"sec-v2","entries":[]}"#
-            std.sys.Fs.write_atomic(snap_path, std.bytes.of_str(payload_v1).view_of())?
-            let _w2: Option<()> = try std.sys.Fs.write_atomic(snap_path, std.bytes.of_str(payload_v2).view_of())
-            // Trigger tape-driven power loss mid-flush (including POSIX zero-fill before fsync)
-            // and verify recovery either decodes intact v1/v2 JSON or cleanly rejects corrupt bytes.
-            std.sim.Env.disk_crash()
-            let recovered: Option<str> = try std.sys.Fs.read_text(snap_path)
-            if recovered is .Some(txt) {
-                if (try std.json.decode<DeployResumeSnapshot>(txt)) is .Ok(snap) {
-                    assert snap.proxy_secret == "sec-v1" || snap.proxy_secret == "sec-v2"
-                }
-            }
-        }
     }
 }
 

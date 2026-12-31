@@ -113,8 +113,8 @@ reason = "lark_api is a zero-cap pure-std shared wire DTO crate compiled for hos
 
 [[boundary]]
 from = "lark_parse"
-allow = ["std", "xml", "date", "ics"]
-reason = "lark_parse is a zero-cap pure parser crate (RSS, LLM calendar JSON, audio filename helpers) that cannot touch Fs, Net, Clock, or Process"
+allow = ["std", "xml", "date"]
+reason = "lark_parse is a zero-cap pure parser crate (RSS, audio duration helpers) that cannot touch Fs, Net, Clock, or Process"
 
 [[boundary]]
 from = "lark_edge"

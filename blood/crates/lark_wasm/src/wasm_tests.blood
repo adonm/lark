@@ -3,7 +3,7 @@
 namespace lark_wasm
 
 priv fn sample_init_json() -> str {
-    r#"{"token":"tok-1","active_tab":"plan","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=plan","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"fast_path_total":2,"preemptive_hits_total":0,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
+    r#"{"token":"tok-1","active_tab":"plan","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=plan","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
 }
 
 test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
@@ -33,12 +33,12 @@ test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
     assert out.contains("Soccer")
     assert out.contains("Timer set.")
     assert out.contains("Voice Latency Waterfall")
-    assert out.contains("Turns: 4 · Fast-path: 2")
+    assert out.contains("Turns: 4 · Timers fired: 0")
     assert out.contains("data-state=\"charging\"")
     assert out.contains("82%")
 }
 
-test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar parse/import" {
+test "lark_wasm: reducers switch tabs, switch plan subtabs, and add calendar events" {
     let st = init_state(sample_init_json())
     let cmds = web.Cmds.new<Msg>()
     assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
@@ -48,43 +48,14 @@ test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar pa
     assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds)
     assert st.plan_sub == "notes"
     cmds.clear()
-    assert on(mut st, .PasteText, web.Event.text(web.EVENT_INPUT, "2026-05-03 09:00 Soccer (weekly)"), mut cmds)
-    assert st.paste_text.contains("Soccer")
+    assert !on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, "Dentist"), mut cmds)
+    assert !on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, "2026-05-04"), mut cmds)
+    assert st.cal_title == "Dentist"
     cmds.clear()
-    assert on(mut st, .ParseQuick, web.Event.empty(), mut cmds)
-    assert st.parse_req != 0u32
-    assert st.parse_status == "Parsing..."
+    assert on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds)
+    assert st.cal_title.is_empty()
     assert cmds.host.len() == 1u64
     assert cmds.host[0].kind == web.CMD_FETCH_EX
-    // Decode the parse response with a duplicate row.
-    let reply = web.FetchReply {
-        status: 200u32,
-        body: r#"{"ok":true,"today":"2026-05-03","events":[{"title":"Soccer","start_date":"2026-05-03","start_time":"09:00","recur":"weekly","duplicate":true},{"title":"Dentist","start_date":"2026-05-04","start_time":"14:30","duplicate":false}]}"#,
-    }
-    cmds.clear()
-    assert notify(mut st, .FetchOk(st.parse_req, reply), mut cmds)
-    assert st.preview.len() == 2u64
-    assert !st.preview[0].keep
-    assert st.preview[1].keep
-    assert st.parse_status.contains("2 events")
-    // Edit the second row and select both rows.
-    let cmds2 = web.Cmds.new<Msg>()
-    assert on(mut st, .PreviewKeep(0u32), web.Event.text(web.EVENT_CHANGE, "1"), mut cmds2)
-    assert on(mut st, .PreviewTitle(1u32), web.Event.text(web.EVENT_INPUT, "Dentist 2pm"), mut cmds2)
-    assert st.preview[0].keep
-    assert st.preview[1].ev.title == "Dentist 2pm"
-    cmds2.clear()
-    assert on(mut st, .ImportPreview, web.Event.empty(), mut cmds2)
-    assert st.import_req != 0u32
-    assert st.parse_status == "Saving..."
-    let imp = web.FetchReply { status: 200u32, body: r#"{"ok":true,"saved":2,"message":"Saved 2 events."}"# }
-    let cmds3 = web.Cmds.new<Msg>()
-    assert notify(mut st, .FetchOk(st.import_req, imp), mut cmds3)
-    assert st.preview.is_empty()
-    assert st.flash_msg == "Saved 2 events."
-    assert st.cal_req != 0u32
-    cmds3.clear()
-    assert on(mut st, .ClearPreview, web.Event.empty(), mut cmds3)
 }
 
 test "lark_wasm: VoCat renders BWC2 Canvas2D frames, ticks, and routes hit boxes" {
@@ -167,7 +138,7 @@ test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" 
     assert !notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "pcm", data: "AAAA" }), mut c4)
     let voice_reply = web.FetchReply {
         status: 200u32,
-        body: r#"{"ok":true,"transcript":"hi","reply":"Hello","fast_path":true,"audio_wav_b64":"","audio_chunks_b64":[],"ui_state_b64":""}"#,
+        body: r#"{"ok":true,"transcript":"hi","reply":"Hello","audio_wav_b64":"","audio_chunks_b64":[],"ui_state_b64":""}"#,
     }
     let c5 = web.Cmds.new<Msg>()
     assert notify(mut st, .FetchOk(st.voice_req, voice_reply), mut c5)
@@ -269,16 +240,16 @@ test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calend
     assert html.contains("Voice Latency Waterfall")
     assert html.contains("Signed in as Sam")
 
-    // 2. Resume over SSR, then settle with memo enabled (paste input does not bump snapshot/calendar revs).
+    // 2. Resume over SSR, then settle with memo enabled (tab/flash updates do not bump snapshot/calendar revs).
     let n0 = host.resume_with(init, draw, mut out)
     assert n0 > 0u32
     assert host.state.snapshot_rev == 1u64
     assert host.state.calendar_rev == 1u64
     assert host.state.history_rev == 1u64
 
-    let n1 = host.dispatch_msg(.PasteText, web.Event.text(web.EVENT_INPUT, "Dentist Fri 2pm"), on, draw, mut out)
+    let n1 = host.dispatch_msg(.PlanSubTab(1u8), web.Event.empty(), on, draw, mut out)
     assert n1 > 0u32
-    let n2 = host.dispatch_msg(.PasteText, web.Event.text(web.EVENT_INPUT, "Dentist Fri 3pm"), on, draw, mut out)
+    let n2 = host.dispatch_msg(.PlanSubTab(0u8), web.Event.empty(), on, draw, mut out)
     assert n2 > 0u32
     // Second update keeps memoized subtrees retained cleanly without bumping revs.
     assert host.state.snapshot_rev == 1u64

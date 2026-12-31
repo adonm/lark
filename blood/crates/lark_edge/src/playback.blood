@@ -1,5 +1,5 @@
 /// Playback pacing, monotonic StreamId allocation, 20 ms PCM16 chunking,
-/// procedural audio helpers (chimes/tunes/metronome), and cancelable barge-in.
+/// and cancelable barge-in.
 namespace lark_edge
 
 /// Thread-safe, strictly monotonic positive 31-bit stream ID allocator (skips 0 on wrap).
@@ -160,90 +160,4 @@ pub fn pcm16_audio_bars(pcm: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(count, 0u8)
     pcm16_audio_bars_into(pcm, mut out.slice_mut(0u64, count))
     out
-}
-
-/// Streams a complete 16 kHz PCM buffer as paced 640-byte (20 ms) frames bracketed by
-/// `TTSCtrl Start` and `TTSCtrl End` (or `TTSCtrl Stop` on barge-in cancel).
-pub fn stream_paced_pcm16(
-    terminal_id: str,
-    stream_id: u32,
-    pcm: [u8],
-    max_lead_ms: u64,
-    cancel: std.tasks.CancelToken,
-    send_ctrl: (u8, u32) -> bool,
-    send_pcm: ([u8]) -> bool,
-) -> PlaybackEvent needs { std.sys.Clock, std.tasks.Tasks } {
-    if cancel.is_cancelled() {
-        return PlaybackEvent {
-            terminal_id: terminal_id.clone(),
-            stream_id,
-            aborted: true,
-            frames_sent: 0,
-            bytes_sent: 0,
-        }
-    }
-
-    if !send_ctrl(lark_proto.TTS_OP_START, stream_id) {
-        return PlaybackEvent {
-            terminal_id: terminal_id.clone(),
-            stream_id,
-            aborted: true,
-            frames_sent: 0,
-            bytes_sent: 0,
-        }
-    }
-
-    let pacer = TtsPacer.new(max_lead_ms)
-    let frames_sent: u64 = 0
-    let bytes_sent: u64 = 0
-    let aborted = false
-    let off: u64 = 0
-
-    while off < pcm.len() {
-        let end = if off + TTS_FRAME_BYTES > pcm.len() { pcm.len() } else { off + TTS_FRAME_BYTES }
-        let frame = pcm[off..end]
-        if !pacer.wait_and_commit(frame.len(), cancel) {
-            aborted = true
-            break
-        }
-        if !send_pcm(frame) {
-            aborted = true
-            break
-        }
-        frames_sent += 1
-        bytes_sent += frame.len()
-        off = end
-    }
-
-    if aborted || cancel.is_cancelled() {
-        let _ = send_ctrl(lark_proto.TTS_OP_STOP, stream_id)
-        return PlaybackEvent {
-            terminal_id: terminal_id.clone(),
-            stream_id,
-            aborted: true,
-            frames_sent,
-            bytes_sent,
-        }
-    }
-
-    let _ = send_ctrl(lark_proto.TTS_OP_END, stream_id)
-    PlaybackEvent {
-        terminal_id: terminal_id.clone(),
-        stream_id,
-        aborted: false,
-        frames_sent,
-        bytes_sent,
-    }
-}
-
-// ---- Procedural audio synthesis helpers (16 kHz mono s16le) ----------------
-
-/// Synthesizes a musical note sequence (`hum`, `chime`, `pluck`, `whistle`) at 16 kHz.
-pub fn synth_tune_pcm16(notes: [audio_dsp.NoteEvent], tempo_bpm: f64, style: str) -> Vec<u8> {
-    audio_dsp.synth_tune(notes, tempo_bpm, style, audio_dsp.SAMPLE_RATE)
-}
-
-/// Synthesizes a drift-free metronome click track at 16 kHz.
-pub fn synth_metronome_pcm16(bpm: u32, beats: u32, duration_s: f64) -> Vec<u8> {
-    audio_dsp.synth_metronome(bpm, beats, duration_s, audio_dsp.SAMPLE_RATE)
 }

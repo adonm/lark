@@ -18,13 +18,6 @@ pub struct EmitEvent {
     pub say: Option<str> = .None,
 }
 
-/// Musical note entry for `audio` (`op: "tune"`).
-@derive(std.Eq, std.Show, std.Json)
-pub struct TuneNote {
-    pub note: str,
-    pub beats: f64,
-}
-
 /// Status card screen payload for `display` (`action: "card"`).
 @derive(std.Eq, std.Show, std.Json)
 pub struct DisplayCard {
@@ -33,30 +26,6 @@ pub struct DisplayCard {
     pub body: Option<str> = .None,
     pub accent: Option<str> = .None,
     pub progress: Option<i64> = .None,
-}
-
-/// Interactive choice prompt payload for `display` (`action: "choice"`).
-@derive(std.Eq, std.Show, std.Json)
-pub struct DisplayChoice {
-    pub title: str,
-    pub prompt: str,
-    pub options: Vec<str>,
-}
-
-/// Tappable memory-backed checklist payload for `display` (`action: "checklist"`).
-@derive(std.Eq, std.Show, std.Json)
-pub struct DisplayChecklist {
-    pub title: str,
-    pub memory_key: str,
-    pub scope: str = "shared",
-}
-
-/// Declarative vector draw canvas payload for `display` (`action: "canvas"`).
-/// `ops_text` holds newline-separated compact draw ops (`rect`, `circle`, `line`, `text`, `bar`, `spark`).
-@derive(std.Eq, std.Show, std.Json)
-pub struct DisplayCanvas {
-    pub title: str,
-    pub ops_text: str,
 }
 
 /// Status LED command payload for `led`.
@@ -106,14 +75,8 @@ pub struct ToolContext {
 pub shareable service ToolHost default ToolHost.Unwired {
     fn on_emit(event: EmitEvent) fails { LlmError };
     fn on_tool_phase(station_id: str, phase: str);
-    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError };
-    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError };
-    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError };
     fn audio_stop(station_id: str) -> str fails { LlmError };
     fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError };
-    fn display_choice(station_id: str, choice: DisplayChoice, duration_s: f64) -> str fails { LlmError };
-    fn display_checklist(station_id: str, list: DisplayChecklist, duration_s: f64) -> str fails { LlmError };
-    fn display_canvas(station_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError };
     fn display_brightness(station_id: str, level: i64) -> str fails { LlmError };
     fn display_clear(station_id: str) -> str fails { LlmError };
     fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
@@ -145,28 +108,10 @@ pub shareable service ToolHost default ToolHost.Unwired {
 pub layer ToolHost.Unwired: ToolHost {
     fn on_emit(_event: EmitEvent) fails { LlmError } {}
     fn on_tool_phase(_station_id: str, _phase: str) {}
-    fn audio_metronome(_station_id: str, _bpm: i64, _beats: i64, _duration_s: i64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "audio is unavailable" }
-    }
-    fn audio_tune(_station_id: str, _tempo: i64, _style: str, _notes: [TuneNote], _title: Option<str>) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "audio is unavailable" }
-    }
-    fn audio_ambient(_station_id: str, _kind: str, _duration_s: i64, _sleep_dim: bool) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "ambient audio is unavailable" }
-    }
     fn audio_stop(_station_id: str) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "audio is unavailable" }
     }
     fn display_card(_station_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn display_choice(_station_id: str, _choice: DisplayChoice, _duration_s: f64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn display_checklist(_station_id: str, _list: DisplayChecklist, _duration_s: f64) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn display_canvas(_station_id: str, _canvas: DisplayCanvas, _duration_s: f64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "display is unavailable" }
     }
     fn display_brightness(_station_id: str, _level: i64) -> str fails { LlmError } {
@@ -569,23 +514,6 @@ priv fn check_one_of(val: str, choices: [str], name: str) fails { LlmError } {
     fail LlmError.ToolInput { msg: "${name} has invalid value \"${val}\"" }
 }
 
-/// Validates musical note names matching `^(?:[A-Ga-g](?:#|b)?[0-8]|R|rest)$`.
-pub fn is_valid_tune_note(note: str) -> bool {
-    if note == "R" || note == "rest" { return true }
-    let n = note.len()
-    if n < 2u64 || n > 3u64 { return false }
-    let p = note.byte(0u64)
-    let pitch_ok = (p >= 'A' && p <= 'G') || (p >= 'a' && p <= 'g')
-    if !pitch_ok { return false }
-    if n == 2u64 {
-        let oct = note.byte(1u64)
-        return oct >= '0' && oct <= '8'
-    }
-    let acc = note.byte(1u64)
-    let oct = note.byte(2u64)
-    (acc == '#' || acc == 'b') && oct >= '0' && oct <= '8'
-}
-
 priv fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
     w.begin_object()
     w.field_str("scope", row.scope)
@@ -842,14 +770,8 @@ priv fn run_emit_tool(
 
 // ---- Tool 5: audio (mutating) -----------------------------------------------
 
-priv const AUDIO_OPS: [str; 4] = ["metronome", "tune", "ambient", "stop"]
-priv const AUDIO_METRONOME_KEYS: [str; 4] = ["op", "bpm", "beats", "duration_s"]
-priv const AUDIO_TUNE_KEYS: [str; 5] = ["op", "style", "tempo", "notes", "title"]
-priv const AUDIO_AMBIENT_KEYS: [str; 4] = ["op", "kind", "duration_s", "sleep_dim"]
+priv const AUDIO_OPS: [str; 1] = ["stop"]
 priv const AUDIO_STOP_KEYS: [str; 1] = ["op"]
-priv const AUDIO_KINDS: [str; 6] = ["rain", "pink", "brown", "ocean", "campfire", "lullaby"]
-priv const AUDIO_STYLES: [str; 3] = ["hum", "chime", "pluck"]
-priv const NOTE_KEYS: [str; 2] = ["note", "beats"]
 
 priv fn run_audio_tool(
     args_json: str,
@@ -860,75 +782,12 @@ priv fn run_audio_tool(
         fail LlmError.ToolInput { msg: "audio.op is required" }
     }
     check_one_of(op, AUDIO_OPS, "audio.op")?
-    if op == "metronome" {
-        check_only_keys(obj, AUDIO_METRONOME_KEYS, "audio")?
-    } else if op == "tune" {
-        check_only_keys(obj, AUDIO_TUNE_KEYS, "audio")?
-    } else if op == "ambient" {
-        check_only_keys(obj, AUDIO_AMBIENT_KEYS, "audio")?
-    } else {
-        check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
-    }
+    check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
 
     let .Some(sid) = ctx.station_id else {
         fail LlmError.ToolInput { msg: "station_id is required" }
     }
     let station_id = std.text.lower(sid)
-
-    if op == "metronome" {
-        let .Some(bpm) = opt_int_field(obj, "bpm", "audio", true, 30i64, true, 240i64)? else {
-            fail LlmError.ToolInput { msg: "bpm is required" }
-        }
-        let beats = opt_int_field(obj, "beats", "audio", true, 1i64, true, 12i64)? ?? 4i64
-        let dur = opt_int_field(obj, "duration_s", "audio", true, 5i64, true, 300i64)? ?? 120i64
-        let out = ToolHost.audio_metronome(station_id, bpm, beats, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if op == "tune" {
-        let style = opt_str_field(obj, "style", "audio", 1u64, 16u64)? ?? "hum"
-        check_one_of(style, AUDIO_STYLES, "audio.style")?
-        let tempo = opt_int_field(obj, "tempo", "audio", true, 40i64, true, 240i64)? ?? 100i64
-        let title = opt_str_field(obj, "title", "audio", 0u64, 80u64)?
-        let .Some(nv) = obj.get_view("notes") else {
-            fail LlmError.ToolInput { msg: "notes must contain 1 to 64 entries" }
-        }
-        if !nv.is_array() {
-            fail LlmError.ToolInput { msg: "audio.notes must be an array" }
-        }
-        let n = nv.len()
-        if n < 1u64 || n > 64u64 {
-            fail LlmError.ToolInput { msg: "notes must contain 1 to 64 entries" }
-        }
-        let notes: Vec<TuneNote> = Vec.with_capacity(n)
-        for i in 0u64..n {
-            if nv.at_view(i) is .Some(item) {
-                let nobj = expect_json_object(item.encode(), "audio.notes")?
-                check_only_keys(nobj, NOTE_KEYS, "audio.notes")?
-                let .Some(note_s) = opt_str_field(nobj, "note", "audio.notes", 1u64, 8u64)? else {
-                    fail LlmError.ToolInput { msg: "notes[${i}].note is required" }
-                }
-                if !is_valid_tune_note(note_s) {
-                    fail LlmError.ToolInput { msg: "notes[${i}].note must look like C4, F#4, Bb3, or R" }
-                }
-                let .Some(beats_f) = opt_num_field(nobj, "beats", "audio.notes", true, 0.25, true, 8.0)? else {
-                    fail LlmError.ToolInput { msg: "notes[${i}].beats is required" }
-                }
-                notes.push(TuneNote { note: note_s, beats: beats_f })
-            }
-        }
-        let out = ToolHost.audio_tune(station_id, tempo, style, notes.view_of(), title)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if op == "ambient" {
-        let kind = opt_str_field(obj, "kind", "audio", 1u64, 32u64)? ?? "rain"
-        check_one_of(kind, AUDIO_KINDS, "audio.kind")?
-        let dur = opt_int_field(obj, "duration_s", "audio", true, 10i64, true, 3600i64)? ?? 600i64
-        let sleep_dim = opt_bool_field(obj, "sleep_dim", "audio")? ?? false
-        let out = ToolHost.audio_ambient(station_id, kind, dur, sleep_dim)?
-        return ToolResult { ok: true, json: out }
-    }
 
     let out = ToolHost.audio_stop(station_id)?
     ToolResult { ok: true, json: out }
@@ -936,11 +795,8 @@ priv fn run_audio_tool(
 
 // ---- Tool 6: display (mutating) ---------------------------------------------
 
-priv const DISPLAY_ACTIONS: [str; 6] = ["card", "choice", "checklist", "canvas", "brightness", "clear"]
+priv const DISPLAY_ACTIONS: [str; 3] = ["card", "brightness", "clear"]
 priv const DISPLAY_CARD_KEYS: [str; 7] = ["action", "heading", "title", "body", "accent", "progress", "duration_s"]
-priv const DISPLAY_CHOICE_KEYS: [str; 5] = ["action", "title", "heading", "options", "duration_s"]
-priv const DISPLAY_CHECKLIST_KEYS: [str; 5] = ["action", "title", "key", "scope", "duration_s"]
-priv const DISPLAY_CANVAS_KEYS: [str; 4] = ["action", "title", "ops", "duration_s"]
 priv const DISPLAY_BRIGHT_KEYS: [str; 2] = ["action", "level"]
 priv const DISPLAY_CLEAR_KEYS: [str; 1] = ["action"]
 priv const CUSTOM_ACCENTS: [str; 5] = ["mint", "peach", "sky", "warn", "danger"]
@@ -956,12 +812,6 @@ priv fn run_display_tool(
     check_one_of(action, DISPLAY_ACTIONS, "display.action")?
     if action == "card" {
         check_only_keys(obj, DISPLAY_CARD_KEYS, "display")?
-    } else if action == "choice" {
-        check_only_keys(obj, DISPLAY_CHOICE_KEYS, "display")?
-    } else if action == "checklist" {
-        check_only_keys(obj, DISPLAY_CHECKLIST_KEYS, "display")?
-    } else if action == "canvas" {
-        check_only_keys(obj, DISPLAY_CANVAS_KEYS, "display")?
     } else if action == "brightness" {
         check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")?
     } else {
@@ -988,48 +838,6 @@ priv fn run_display_tool(
         let progress = opt_int_field(obj, "progress", "display", true, 0i64, true, 100i64)?
         let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
         let out = ToolHost.display_card(station_id, DisplayCard { heading, title, body, accent, progress }, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if action == "choice" {
-        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? "CHOOSE"
-        let prompt = opt_str_field(obj, "heading", "display", 0u64, 120u64)? ?? ""
-        let .Some(ov) = obj.get_view("options") else {
-            fail LlmError.ToolInput { msg: "display.options array (2..4 choices) is required" }
-        }
-        let options = parse_str_or_list(ov, "display.options")?
-        if options.len() < 2u64 || options.len() > 4u64 {
-            fail LlmError.ToolInput { msg: "display.options must have 2..4 choices" }
-        }
-        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 45.0
-        let out = ToolHost.display_choice(station_id, DisplayChoice { title, prompt, options }, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if action == "checklist" {
-        let .Some(key) = opt_str_field(obj, "key", "display", 1u64, 128u64)? else {
-            fail LlmError.ToolInput { msg: "display.key (memory list key) is required for checklist" }
-        }
-        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? key.clone()
-        let raw_scope = opt_str_field(obj, "scope", "display", 0u64, 64u64)?
-        let scope = resolve_memory_scope(raw_scope, station_id)?
-        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 90.0
-        let out = ToolHost.display_checklist(station_id, DisplayChecklist { title, memory_key: key, scope }, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if action == "canvas" {
-        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? ""
-        let .Some(ops_v) = obj.get_view("ops") else {
-            fail LlmError.ToolInput { msg: "display.ops array is required for canvas" }
-        }
-        let ops_list = parse_str_or_list(ops_v, "display.ops")?
-        if ops_list.is_empty() || ops_list.len() > 24u64 {
-            fail LlmError.ToolInput { msg: "display.ops must contain 1..24 draw commands" }
-        }
-        let ops_text = std.text.join(ops_list, "\n")
-        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 45.0
-        let out = ToolHost.display_canvas(station_id, DisplayCanvas { title, ops_text }, dur)?
         return ToolResult { ok: true, json: out }
     }
 
@@ -1086,7 +894,9 @@ pub fn canonical_tool_name(name: str) -> str {
     low
 }
 
-priv fn execute_tool_inner(
+/// Executes one of the 10 native Lark tools (`state`, `patch`, `web`, `emit`,
+/// `audio`, `display`, `led`, `calc`, `media`, `listen`, accepting both short and `lark_*` prefixed names).
+pub fn execute_tool(
     name: str,
     args_json: str,
     ctx: ToolContext,
@@ -1094,9 +904,8 @@ priv fn execute_tool_inner(
     mut auth: llm_auth.AuthStore,
     deep_model: llm_auth.ModelRef,
     web_cache: web_lookup.WebCache,
-    wiki_base: str,
-    exa_url: str,
-    allow_run: bool,
+    wiki_base: str = web_lookup.DEFAULT_WIKIPEDIA_BASE_URL,
+    exa_url: str = web_lookup.DEFAULT_EXA_MCP_URL,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let canon = canonical_tool_name(name)
     if canon == "state" {
@@ -1129,27 +938,5 @@ priv fn execute_tool_inner(
     if canon == "listen" {
         return run_listen_tool(args_json, ctx)?
     }
-    if canon == "run" {
-        if !allow_run {
-            fail LlmError.ToolInput { msg: "nested lark_run is not allowed" }
-        }
-        return run_routine_tool(args_json, ctx, mut db, mut auth, deep_model, web_cache, wiki_base, exa_url)?
-    }
     fail LlmError.ToolInput { msg: "unknown tool \"${name}\"" }
-}
-
-/// Executes one of the 10 native Lark tools (`state`, `patch`, `web`, `emit`,
-/// `audio`, `display`, `led`, `calc`, `media`, `listen`, `run`, accepting both short and `lark_*` prefixed names).
-pub fn execute_tool(
-    name: str,
-    args_json: str,
-    ctx: ToolContext,
-    mut db: lark_db.LarkDb,
-    mut auth: llm_auth.AuthStore,
-    deep_model: llm_auth.ModelRef,
-    web_cache: web_lookup.WebCache,
-    wiki_base: str = web_lookup.DEFAULT_WIKIPEDIA_BASE_URL,
-    exa_url: str = web_lookup.DEFAULT_EXA_MCP_URL,
-) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    execute_tool_inner(name, args_json, ctx, mut db, mut auth, deep_model, web_cache, wiki_base, exa_url, true)?
 }

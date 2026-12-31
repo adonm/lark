@@ -10,17 +10,6 @@ priv const POLL_TICK_NS: u64 = 500_000_000
 priv const TOKEN_FD: u64 = 1
 priv const TOKEN_WAKER: u64 = 2
 
-/// Retention window (15 minutes) for the opt-in in-memory debug audio ring.
-pub const DEBUG_AUDIO_TTL_MS: i64 = 900_000i64
-
-/// Maximum RAM budget (~15 minutes @ 16 kHz mono s16le) for the debug audio ring.
-pub const DEBUG_AUDIO_MAX_BYTES: u64 = 28_800_000u64
-
-priv struct DebugAudioClip {
-    pub meta: DebugAudioClipMeta
-    pub pcm: Vec<u8>
-}
-
 // ---- Linear waker and per-terminal playback-cancel tables ------------------
 
 priv struct ConnWaker {
@@ -268,23 +257,13 @@ priv enum CaptureJob {
         conn_id: u64
         session: u16
         probed_voiced_at_ms: u64
-        audio_ms: u64
         pcm: Vec<u8>
-        run_smart_turn: bool
-        run_stt: bool
-        spec_seq: u64
     }
     FinalTranscribe {
         terminal_id: str
-        conn_id: u64
-        session: u16
         pcm: Vec<u8>
         speech_at_ms: u64
         audio_ms: u64
-        voiced_ms: u64
-        speech_rms: f64
-        room_floor: f64
-        smart_turn_prob: f32
         turn_seq: u64
         had_speech: bool
         follow_up: bool
@@ -292,14 +271,9 @@ priv enum CaptureJob {
 }
 
 priv struct FallbackTranscribeData {
-    pub session: u16
     pub pcm: Vec<u8>
     pub speech_at_ms: u64
     pub audio_ms: u64
-    pub voiced_ms: u64
-    pub speech_rms: f64
-    pub room_floor: f64
-    pub smart_turn_prob: f32
     pub turn_seq: u64
     pub had_speech: bool
     pub follow_up: bool
@@ -344,46 +318,25 @@ priv fn release_edge_shared_handles(
     Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
 }
 
-priv struct CaptureSnapshot {
-    pub session: u16
-    pub pcm: Vec<u8>
-    pub voiced_ms: u64
-    pub speech_rms: f64
-    pub room_floor: f64
-    pub smart_turn_prob: f32
-}
-
-priv fn snapshot_capture(cap: CaptureSession) -> CaptureSnapshot {
+priv fn snapshot_capture_pcm(cap: CaptureSession) -> Vec<u8> {
     let raw = cap.pcm_bytes()
     // For long monologue captures (>20 s), align the end boundary to the quietest 200 ms valley
     // within the final second so STT never truncates mid-word.
-    let pcm = if raw.len() > 640_000u64 {
+    if raw.len() > 640_000u64 {
         let total_frames = (raw.len() / audio_dsp.FRAME_10MS_BYTES).to_u32()
         let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }
         let cut = audio_dsp.find_quietest_cut_frame(raw, target, 50u32)
         let cut_bytes = cut.to_u64() * audio_dsp.FRAME_10MS_BYTES
         if cut_bytes > 0u64 && cut_bytes <= raw.len() {
-            lark_proto.copy_bytes(raw[0u64..cut_bytes])
-        } else {
-            lark_proto.copy_bytes(raw)
+            return lark_proto.copy_bytes(raw[0u64..cut_bytes])
         }
-    } else {
-        lark_proto.copy_bytes(raw)
     }
-    CaptureSnapshot {
-        session: cap.session,
-        pcm,
-        voiced_ms: cap.voiced_ms(),
-        speech_rms: cap.speech_rms(),
-        room_floor: cap.room_floor() ?? 0.0,
-        smart_turn_prob: cap.last_smart_turn_prob(),
-    }
+    lark_proto.copy_bytes(raw)
 }
 
 priv fn make_final_transcribe_job(
     terminal_id: str,
-    conn_id: u64,
-    move snap: CaptureSnapshot,
+    move pcm: Vec<u8>,
     speech_at_ms: u64,
     audio_ms: u64,
     turn_seq: u64,
@@ -392,15 +345,9 @@ priv fn make_final_transcribe_job(
 ) -> CaptureJob {
     .FinalTranscribe {
         terminal_id: terminal_id.clone(),
-        conn_id,
-        session: snap.session,
-        pcm: move snap.pcm,
+        pcm: move pcm,
         speech_at_ms,
         audio_ms,
-        voiced_ms: snap.voiced_ms,
-        speech_rms: snap.speech_rms,
-        room_floor: snap.room_floor,
-        smart_turn_prob: snap.smart_turn_prob,
         turn_seq,
         had_speech,
         follow_up,
@@ -514,10 +461,6 @@ priv struct ServerRegistry {
     pub tts_status: ModelStatus
     pub silero_status: ModelStatus
     pub smart_turn_status: ModelStatus
-    pub debug_audio_enabled: bool
-    pub next_debug_clip_id: u64
-    pub debug_clips: Vec<DebugAudioClip>
-    pub debug_audio_bytes: u64
 }
 
 priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
@@ -549,164 +492,6 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         tts_status: model_state.clone(),
         silero_status: model_state.clone(),
         smart_turn_status: model_state,
-        debug_audio_enabled: cfg.debug_audio_ring,
-        next_debug_clip_id: 1u64,
-        debug_clips: [],
-        debug_audio_bytes: 0u64,
-    }
-}
-
-priv fn prune_debug_audio_locked(mut r: ServerRegistry, now_wall_ms: i64) {
-    if r.debug_clips.is_empty() {
-        r.debug_audio_bytes = 0u64
-        return
-    }
-    let old = std.mem.take(mut r.debug_clips)
-    let kept: Vec<DebugAudioClip> = Vec.with_capacity(old.len())
-    let total_bytes: u64 = 0u64
-    for clip in move old {
-        let age_ms = now_wall_ms - clip.meta.ts_ms
-        if age_ms <= DEBUG_AUDIO_TTL_MS {
-            total_bytes += clip.pcm.len()
-            kept.push(move clip)
-        }
-    }
-    let drop_n: u64 = 0u64
-    while drop_n < kept.len() && total_bytes > DEBUG_AUDIO_MAX_BYTES {
-        total_bytes -= kept[drop_n].pcm.len()
-        drop_n += 1u64
-    }
-    if drop_n == 0u64 {
-        r.debug_clips = move kept
-        r.debug_audio_bytes = total_bytes
-        return
-    }
-    let trimmed: Vec<DebugAudioClip> = Vec.with_capacity(kept.len() - drop_n)
-    let idx: u64 = 0u64
-    for clip in move kept {
-        if idx >= drop_n {
-            trimmed.push(move clip)
-        }
-        idx += 1u64
-    }
-    r.debug_clips = move trimmed
-    r.debug_audio_bytes = total_bytes
-}
-
-priv fn record_debug_clip_locked(
-    mut r: ServerRegistry,
-    terminal_id: str,
-    session: u16,
-    now_wall_ms: i64,
-    audio_ms: u64,
-    voiced_ms: u64,
-    speech_rms: f64,
-    room_floor: f64,
-    smart_turn_prob: f32,
-    follow_up: bool,
-    outcome: str,
-    transcript: str,
-    move pcm: Vec<u8>,
-) {
-    if !r.debug_audio_enabled || pcm.is_empty() {
-        return
-    }
-    let id = r.next_debug_clip_id
-    r.next_debug_clip_id += 1u64
-    let pcm_bytes = pcm.len()
-    r.debug_audio_bytes += pcm_bytes
-    r.debug_clips.push(DebugAudioClip {
-        meta: DebugAudioClipMeta {
-            id,
-            terminal_id: terminal_id.clone(),
-            session,
-            ts_ms: now_wall_ms,
-            audio_ms,
-            voiced_ms,
-            speech_rms,
-            room_floor,
-            smart_turn_prob,
-            follow_up,
-            outcome: outcome.clone(),
-            transcript: transcript.clone(),
-            pcm_bytes,
-        },
-        pcm: move pcm,
-    })
-    prune_debug_audio_locked(mut r, now_wall_ms)
-}
-
-priv fn record_debug_clip_from_cap(
-    mut r: ServerRegistry,
-    cap: CaptureSession,
-    now_wall_ms: i64,
-    audio_ms: u64,
-    outcome: str,
-    transcript: str,
-) {
-    if !r.debug_audio_enabled {
-        return
-    }
-    let pcm = lark_proto.copy_bytes(cap.pcm_bytes())
-    if pcm.is_empty() {
-        return
-    }
-    let rf = cap.room_floor() ?? 0.0
-    record_debug_clip_locked(
-        mut r,
-        cap.terminal_id,
-        cap.session,
-        now_wall_ms,
-        audio_ms,
-        cap.voiced_ms(),
-        cap.speech_rms(),
-        rf,
-        cap.last_smart_turn_prob(),
-        cap.follow_up(),
-        outcome,
-        transcript,
-        move pcm,
-    )
-}
-
-priv fn record_debug_clip_shared(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    terminal_id: str,
-    session: u16,
-    audio_ms: u64,
-    voiced_ms: u64,
-    speech_rms: f64,
-    room_floor: f64,
-    smart_turn_prob: f32,
-    follow_up: bool,
-    outcome: str,
-    transcript: str,
-    pcm: [u8],
-) needs { std.sys.Clock } {
-    if pcm.is_empty() {
-        return
-    }
-    let now_wall_ms = std.time.wall_ns() / 1_000_000i64
-    Shared.with_mutex(reg) { mut r =>
-        if !r.debug_audio_enabled {
-            return
-        }
-        let copied = lark_proto.copy_bytes(pcm)
-        record_debug_clip_locked(
-            mut r,
-            terminal_id,
-            session,
-            now_wall_ms,
-            audio_ms,
-            voiced_ms,
-            speech_rms,
-            room_floor,
-            smart_turn_prob,
-            follow_up,
-            outcome,
-            transcript,
-            move copied,
-        )
     }
 }
 

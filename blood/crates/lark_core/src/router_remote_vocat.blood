@@ -9,7 +9,6 @@ pub struct RemoteVocatVoiceResult {
     pub pcm16: Vec<u8> = [],
     pub pcm_chunks: Vec<Vec<u8>> = [],
     pub ui_state: lark_ui.UiState = lark_ui.UiState {},
-    pub fast_path: bool = false,
 }
 
 /// Wraps raw 16 kHz mono signed-16-bit LE PCM in a canonical 44-byte RIFF/WAV container.
@@ -302,156 +301,6 @@ pub fn Router.remote_vocat_tap(
 
 /// Phase 3: runs a complete voice turn from raw 16 kHz mono s16le browser microphone PCM
 /// through in-process blood-stt -> local fast-path or household LLM + 7 tools -> in-process Phonon TTS.
-priv struct RemoteFastContext {
-    now_ms: i64,
-    tz_off: Option<i32>,
-    tz_name: Option<str>,
-    wx_opt: Option<open_meteo.WeatherSnapshot>,
-    all_stations: Vec<lark_db.Station>,
-    online_sids: Vec<str>,
-    eff_station_id: str,
-    speaker: str,
-}
-
-priv fn format_spoken_active_timers(r: Router, now_ms: i64) -> str needs { std.sys.Fs } {
-    let timers = Shared.with_mutex(r.state) { mut st =>
-        sorted_active_timer_list(mut st.db, .None)
-    }
-    if timers.is_empty() { return "No active timers." }
-    let (lbl, fire_ms) = timers[0u64]
-    let name = if lbl.is_empty() { "Timer" } else { "${lbl} timer" }
-    let extra = if timers.len() > 1u64 { " Plus ${timers.len() - 1u64} more." } else { "" }
-    "${name}: ${format_remaining(fire_ms - now_ms, 0i64)} left.${extra}"
-}
-
-priv fn format_spoken_calendar_day(
-    r: Router,
-    days_offset: i64,
-    now_ms: i64,
-    tz_off: Option<i32>,
-    tz_name: Option<str>,
-) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let tz_s = resolved_tz_offset_secs(now_ms, tz_off, tz_name)
-    let target_ms = now_ms + days_offset * 86_400_000i64
-    let target_ymd = date.local_ymd_from_ms(target_ms, tz_s)
-    let day_lbl = if days_offset == 0i64 { "today" } else { "tomorrow" }
-    let occs = Shared.with_mutex(r.state) { mut st =>
-        (try st.db.upcoming_calendar_occurrences(target_ymd, 1i64)).ok() ?? []
-    }
-    if occs.is_empty() { return "Nothing on the calendar ${day_lbl}." }
-    let parts: Vec<str> = []
-    let lim = if occs.len() > 4u64 { 4u64 } else { occs.len() }
-    for oi in 0u64..lim {
-        let oc = occs[oi]
-        let t_str = if oc.start_time.is_empty() { "" } else { " at ${oc.start_time}" }
-        let w_str = if oc.who.is_empty() { "" } else { " (${oc.who})" }
-        parts.push("${oc.title}${w_str}${t_str}")
-    }
-    let extra = if occs.len() > lim { " Plus ${occs.len() - lim} more." } else { "" }
-    "${if days_offset == 0i64 { "Today" } else { "Tomorrow" }}: ${std.text.join(parts, ", ")}.${extra}"
-}
-
-priv fn exec_remote_fast_intercom(
-    r: Router,
-    ctx: RemoteFastContext,
-    target: str,
-    message: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } {
-    let eff_to = if target == "all" {
-        "all"
-    } else {
-        match resolve_station_in_list(ctx.all_stations.view_of(), target, .None, ctx.online_sids.view_of()) {
-            .Some(dest) => dest.id,
-            .None => target.clone(),
-        }
-    }
-    let ic = r.deliver_intercom(IntercomRequest {
-        from_label: ctx.speaker.clone(),
-        from_station_id: .None,
-        target: eff_to,
-        message: message.clone(),
-    })
-    if !ic.matched {
-        "Target room not found."
-    } else if ic.count == 0u64 {
-        "No target rooms are online."
-    } else {
-        "Sent to ${ic.target_label}."
-    }
-}
-
-priv fn exec_remote_fast_listen_resume(
-    r: Router,
-    eff_station_id: str,
-    kind: str,
-) -> str needs { std.sys.Fs, lark_llm.ToolHost } {
-    let match_row: Option<lark_db.ListeningProgress> = Shared.with_mutex(r.state) { mut st =>
-        let hist = (try st.db.list_listening_progress(25u64)).ok() ?? []
-        for row in hist {
-            if !row.finished && (kind.is_empty() || row.kind == kind) {
-                break .Some(row.clone())
-            }
-        } else {
-            .None
-        }
-    }
-    let sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
-    match match_row {
-        .Some(row) => {
-            let q = if !row.feed_url.trim().is_empty() { row.feed_url.trim() } else { row.title.trim() }
-            match (try lark_llm.ToolHost.listen_play_podcast(lark_llm.ListenPodcastPlayRequest { query: q, mode: "resume", station_id: sid })) {
-                .Ok(_) => "Resuming ${row.title}.",
-                .Err(e) => "Couldn't resume playback: ${std.text.show(e)}",
-            }
-        }
-        .None => if kind.is_empty() { "Nothing in listening history to resume." } else { "No unfinished ${kind} to resume." },
-    }
-}
-
-priv fn try_exec_remote_fast_path(
-    r: Router,
-    cmd: FastPathCommand,
-    ctx: RemoteFastContext,
-) -> Option<str> needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
-    let sid = if ctx.eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { ctx.eff_station_id.clone() }
-    match cmd {
-        .Time => .Some(format_spoken_time(ctx.now_ms, ctx.tz_off, ctx.tz_name)),
-        .Date => .Some(format_spoken_date(ctx.now_ms, ctx.tz_off, ctx.tz_name)),
-        .Weather => .Some(match ctx.wx_opt {
-            .Some(wx) => wx.to_spoken(),
-            .None => "Weather is updating.",
-        }),
-        .Timers => .Some(format_spoken_active_timers(r, ctx.now_ms)),
-        .Calendar { days_offset } => .Some(format_spoken_calendar_day(r, days_offset, ctx.now_ms, ctx.tz_off, ctx.tz_name)),
-        .Intercom { target, message } => .Some(exec_remote_fast_intercom(r, ctx, target, message)),
-        .MediaControl { action, target, value, .. } => .Some(match (try lark_llm.ToolHost.media_control(target, sid, action, value)) {
-            .Ok(_) => "TV ${action}.",
-            .Err(e) => "Playback control failed: ${std.text.show(e)}",
-        }),
-        .ListenResume { kind } => .Some(exec_remote_fast_listen_resume(r, ctx.eff_station_id, kind)),
-        .ListenTransfer { target } => .Some(match (try lark_llm.ToolHost.playback_handoff(target, sid)) {
-            .Ok(m) => m,
-            .Err(e) => "Couldn't transfer playback: ${std.text.show(e)}",
-        }),
-        .PlaybackQueueNext => .Some(match (try lark_llm.ToolHost.playback_play_next(sid)) {
-            .Ok(m) => m,
-            .Err(e) => "Couldn't play next item: ${std.text.show(e)}",
-        }),
-        .RunRoutine { name } => {
-            let exists = Shared.with_mutex(r.state) { mut st =>
-                ((try st.db.get_routine(name)).ok() ?? .None).is_some()
-            }
-            if !exists { return .None }
-            .Some(match r.run_saved_routine(ctx.eff_station_id, name, ctx.now_ms) {
-                .Some(n) => "Ran ${name} (${n} steps).",
-                .None => "Routine ${name} failed.",
-            })
-        }
-        .Stop => .Some("Stopped."),
-        _ => .None,
-    }
-}
-
 priv struct RemoteVoiceMessageLog {
     target_id: str,
     eff_station_id: str,
@@ -562,49 +411,23 @@ pub fn Router.remote_vocat_voice(
             reply: "Didn't catch that.",
             pcm16: [],
             ui_state: move idle_ui,
-            fast_path: true,
         }
     }
 
-    let (known, all_stations, online_sids, tz_off, tz_name, wx_opt, voice_id) = Shared.with_mutex(r.state) { mut st =>
-        let stations = (try st.db.list_stations()).ok() ?? []
-        let kn = known_intercom_targets(stations.view_of())
-        let online: Vec<str> = []
-        st.terminals.for_each { _k, term => online.push(term.station_id.clone()) }
+    let voice_id = Shared.with_mutex(r.state) { mut st =>
         let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
-        (kn, stations, online, st.tz_offset_secs, st.tz_name.clone(), st.weather.clone(), hh.voice)
+        hh.voice
     }
 
-    let fast_ctx = RemoteFastContext {
-        now_ms,
-        tz_off,
-        tz_name,
-        wx_opt,
-        all_stations,
-        online_sids,
-        eff_station_id: eff_station_id.clone(),
-        speaker: speaker.clone(),
-    }
-    let fast_reply: Option<str> = match match_fast_path(transcript_raw, known.view_of()) {
-        .Some(cmd) => try_exec_remote_fast_path(r, cmd, fast_ctx),
-        .None => .None,
-    }
-    let used_fast = fast_reply.is_some()
-    let reply_text = match fast_reply {
-        .Some(txt) => txt,
-        .None => {
-            let ask_sid: Option<str> = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { .None } else { .Some(eff_station_id.clone()) }
-            match (try r.ask(transcript_raw, ask_sid, .Some(speaker.clone()), .Some(now_ms))) {
-                .Ok(ans) => ans.trim(),
-                .Err(e) => fail CoreError.Unavailable { msg: "Brain error: ${std.text.show(e)}" },
-            }
-        }
+    let ask_sid: Option<str> = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { .None } else { .Some(eff_station_id.clone()) }
+    let reply_text = match (try r.ask(transcript_raw, ask_sid, .Some(speaker.clone()), .Some(now_ms))) {
+        .Ok(ans) => ans.trim(),
+        .Err(e) => fail CoreError.Unavailable { msg: "Brain error: ${std.text.show(e)}" },
     }
 
     persist_remote_voice_messages(r, RemoteVoiceMessageLog { target_id: target_id.clone(), eff_station_id: eff_station_id.clone(), speaker: speaker.clone(), transcript_raw: transcript_raw.clone(), reply_text: reply_text.clone(), now_ms })
     let (tts_pcm, tts_chunks, tts_ms) = synthesize_remote_voice_reply(r, edge, reply_text, voice_id)
     r.metrics.turns_total.inc()
-    if used_fast { r.metrics.fast_path_total.inc() }
     if !tts_pcm.is_empty() { r.metrics.tts_turn_ms.observe(tts_ms) }
     r.metrics.turn_e2e_ms.observe((std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0)
 
@@ -629,6 +452,5 @@ pub fn Router.remote_vocat_voice(
         pcm16: move tts_pcm,
         pcm_chunks: move tts_chunks,
         ui_state: move ui_state,
-        fast_path: used_fast,
     }
 }

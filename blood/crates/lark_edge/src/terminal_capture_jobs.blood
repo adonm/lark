@@ -19,31 +19,6 @@ priv fn predict_smart_turn_tail(
     }
 }
 
-priv fn run_smart_turn_probe_task(
-    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
-    move pcm: Shared<Vec<u8>>,
-    move out: Shared<Mutex<Option<f32>>>,
-) {
-    defer Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { vad.SmartTurnEngine.close(move eng) }
-    }
-    defer Shared.release(move pcm)
-    defer Shared.release_mutex(move out)
-
-    let prob_opt: Option<f32> = Shared.with(pcm) { buf =>
-        let total = buf.len()
-        if total < SMART_TURN_MIN_BYTES {
-            return .None
-        }
-        let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
-        let tail = buf.view_of()[start..total]
-        predict_smart_turn_tail(smart_turn, tail)
-    }
-    if prob_opt is .Some(p) {
-        Shared.with_mutex(out) { mut slot => slot = .Some(p) }
-    }
-}
-
 priv fn transcribe_with_stt_backend(
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     pcm16: [u8],
@@ -79,27 +54,6 @@ priv fn transcribe_with_stt_backend(
     unwrap_edge(move res)?
 }
 
-priv fn run_stt_probe_task(
-    move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
-    move pcm: Shared<Vec<u8>>,
-    move hotwords: Shared<Vec<str>>,
-    move out: Shared<Mutex<Option<str>>>,
-) needs { std.tasks.Tasks } {
-    defer release_stt_slot(move stt)
-    defer Shared.release(move pcm)
-    defer Shared.release(move hotwords)
-    defer Shared.release_mutex(move out)
-
-    let text_opt: Option<str> = Shared.with(pcm) { buf =>
-        Shared.with(hotwords) { hw =>
-            (try transcribe_with_stt_backend(stt, buf.view_of(), hw.view_of())).ok()
-        }
-    }
-    if text_opt is .Some(t) {
-        Shared.with_mutex(out) { mut slot => slot = .Some(t) }
-    }
-}
-
 priv fn run_capture_job(
     job: CaptureJob,
     reg: view Shared<Mutex<ServerRegistry>>,
@@ -107,60 +61,24 @@ priv fn run_capture_job(
     smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
-) needs { std.sys.Clock, std.tasks.Tasks } {
+) needs { std.tasks.Tasks } {
     match job {
         .FinalTranscribe {
             terminal_id,
-            session,
             pcm,
             speech_at_ms,
             audio_ms,
-            voiced_ms,
-            speech_rms,
-            room_floor,
-            smart_turn_prob,
             turn_seq,
             had_speech,
             follow_up,
-            ..
         } => {
             let (stt_ready, hotwords) = Shared.with_mutex(reg) { mut r => (r.stt_status.state == "ready", r.stt_hotwords.clone()) }
             if pcm.is_empty() || !stt_ready {
-                record_debug_clip_shared(
-                    reg,
-                    terminal_id,
-                    session,
-                    audio_ms,
-                    voiced_ms,
-                    speech_rms,
-                    room_floor,
-                    smart_turn_prob,
-                    follow_up,
-                    "not_caught_no_stt",
-                    "",
-                    pcm.view_of(),
-                )
                 emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
                 return
             }
             let text = (try transcribe_with_stt_backend(stt, pcm.view_of(), hotwords.view_of())).ok() ?? ""
-            let is_filler = is_filler_transcript(text)
-            let outcome = if is_filler { "not_caught_filler" } else { "commit" }
-            record_debug_clip_shared(
-                reg,
-                terminal_id,
-                session,
-                audio_ms,
-                voiced_ms,
-                speech_rms,
-                room_floor,
-                smart_turn_prob,
-                follow_up,
-                outcome,
-                text,
-                pcm.view_of(),
-            )
-            if is_filler {
+            if is_filler_transcript(text) {
                 emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
             } else {
                 emit_event(events, .Commit {
@@ -173,87 +91,43 @@ priv fn run_capture_job(
                 })
             }
         }
-        .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, audio_ms, pcm, run_smart_turn, run_stt, spec_seq } => {
-            let pcm_shared = Shared.new(pcm.clone())
-            defer Shared.release(move pcm_shared)
-            let st_out: Shared<Mutex<Option<f32>>> = Shared.new_mutex(.None)
-            defer Shared.release_mutex(move st_out)
-            let stt_out: Shared<Mutex<Option<str>>> = Shared.new_mutex(.None)
-            defer Shared.release_mutex(move stt_out)
-
-            let hw_shared = Shared.new(if run_stt {
-                Shared.with_mutex(reg) { mut r => r.stt_hotwords.clone() }
+        .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, pcm } => {
+            let total = pcm.len()
+            let prob_opt: Option<f32> = if total >= SMART_TURN_MIN_BYTES {
+                let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
+                let tail = pcm.view_of()[start..total]
+                predict_smart_turn_tail(smart_turn, tail)
             } else {
-                []
-            })
-            defer Shared.release(move hw_shared)
-            scope {
-                let t_st: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_smart_turn {
-                    .Some(fork {
-                        run_smart_turn_probe_task(smart_turn.share(), pcm_shared.share(), st_out.share())
-                    })
-                } else {
-                    .None
-                }
-                let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt {
-                    .Some(fork {
-                        run_stt_probe_task(stt.share(), pcm_shared.share(), hw_shared.share(), stt_out.share())
-                    })
-                } else {
-                    .None
-                }
-                if move t_st is .Some(t) { std.tasks.Task.join_ok(move t) }
-                if move t_stt is .Some(t) { std.tasks.Task.join_ok(move t) }
+                .None
             }
 
-            let prob_opt = Shared.with_mutex(st_out) { mut slot => slot }
-            let text_opt = Shared.with_mutex(stt_out) { mut slot => slot.clone() }
-            let now_wall_ms = std.time.wall_ns() / 1_000_000i64
-
-            let (wake_needed, spec_ev, commit_ev, fallback_data):
-                (bool, Option<EdgeEvent>, Option<EdgeEvent>, Option<FallbackTranscribeData>) =
+            let (wake_needed, commit_ev, fallback_data):
+                (bool, Option<EdgeEvent>, Option<FallbackTranscribeData>) =
                 Shared.with_mutex(reg) { mut r =>
                     let .Some(st) = r.terminals.remove(terminal_id) else {
-                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                        return (false, Option<EdgeEvent>.None, .None)
                     }
                     if st.conn_id != conn_id {
                         r.terminals.insert(terminal_id.clone(), move st)
-                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                        return (false, Option<EdgeEvent>.None, .None)
                     }
                     let cap_opt = std.mem.replace(mut st.active_capture, .None)
                     let .Some(cap) = move cap_opt else {
                         r.terminals.insert(terminal_id.clone(), move st)
-                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                        return (false, Option<EdgeEvent>.None, .None)
                     }
                     if cap.session != session {
                         st.active_capture = .Some(move cap)
                         r.terminals.insert(terminal_id.clone(), move st)
-                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                        return (false, Option<EdgeEvent>.None, .None)
                     }
 
                     cap.finish_quiet_probe(probed_voiced_at_ms)
                     if prob_opt is .Some(prob) {
                         let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms)
                     }
-                    let emitted_spec: Option<EdgeEvent> = if text_opt is .Some(txt) {
-                        if cap.observe_speculation_for(spec_seq, txt, audio_ms, probed_voiced_at_ms) {
-                            .Some(.Speculate {
-                                terminal_id: terminal_id.clone(),
-                                seq: spec_seq,
-                                transcript: txt,
-                                speech_at_ms: cap.speech_at_ms(),
-                            })
-                        } else {
-                            .None
-                        }
-                    } else if run_stt {
-                        let _ = cap.observe_speculation_for(spec_seq, "", audio_ms, probed_voiced_at_ms)
-                        .None
-                    } else {
-                        .None
-                    }
 
-                    // Re-evaluate endpointing immediately now that Smart Turn & STT finished.
+                    // Re-evaluate endpointing immediately now that Smart Turn finished.
                     let post = cap.poll_silence(0)
                     if post.decision.stops() {
                         stop_capture_on_terminal(mut st, cap)
@@ -262,13 +136,10 @@ priv fn run_capture_job(
                         let sp_at = cap.speech_at_ms()
                         let aud_ms = post.audio_ms
                         if post.decision.discards() {
-                            let out_tag = if post.decision is .DiscardIdle { "discard_idle" } else { "discard_noise" }
-                            record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, out_tag, "")
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (
                                 true,
-                                move emitted_spec,
                                 .Some(.NotCaught {
                                     terminal_id: terminal_id.clone(),
                                     had_speech: false,
@@ -277,46 +148,18 @@ priv fn run_capture_job(
                                 .None,
                             )
                         }
-                        let turn_seq = if cap.spec_seq() != 0 {
-                            cap.spec_seq()
-                        } else {
-                            r.next_turn_seq += 1
-                            r.next_turn_seq
-                        }
-                        if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
-                            record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "commit_probe_cached", cached_text)
-                            cap.close()
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (
-                                true,
-                                move emitted_spec,
-                                .Some(.Commit {
-                                    terminal_id: terminal_id.clone(),
-                                    seq: turn_seq,
-                                    transcript: cached_text,
-                                    speech_at_ms: sp_at,
-                                    audio_ms: aud_ms,
-                                    follow_up: is_follow_up,
-                                }),
-                                .None,
-                            )
-                        }
-                        let snap = snapshot_capture(cap)
+                        r.next_turn_seq += 1
+                        let turn_seq = r.next_turn_seq
+                        let snap_pcm = snapshot_capture_pcm(cap)
                         cap.close()
                         r.terminals.insert(terminal_id.clone(), move st)
                         return (
                             true,
-                            move emitted_spec,
                             Option<EdgeEvent>.None,
                             .Some(FallbackTranscribeData {
-                                session: snap.session,
-                                pcm: move snap.pcm,
+                                pcm: move snap_pcm,
                                 speech_at_ms: sp_at,
                                 audio_ms: aud_ms,
-                                voiced_ms: snap.voiced_ms,
-                                speech_rms: snap.speech_rms,
-                                room_floor: snap.room_floor,
-                                smart_turn_prob: snap.smart_turn_prob,
                                 turn_seq,
                                 had_speech,
                                 follow_up: is_follow_up,
@@ -326,27 +169,19 @@ priv fn run_capture_job(
 
                     st.active_capture = .Some(move cap)
                     r.terminals.insert(terminal_id.clone(), move st)
-                    (false, move emitted_spec, Option<EdgeEvent>.None, .None)
+                    (false, Option<EdgeEvent>.None, .None)
                 }
 
             if wake_needed {
                 wake_conn(wakers, conn_id)
             }
-            if move spec_ev is .Some(ev) {
-                emit_event(events, move ev)
-            }
             if move commit_ev is .Some(ev) {
                 emit_event(events, move ev)
             } else if move fallback_data is .Some(fb) {
                 let FallbackTranscribeData {
-                    session: fb_sess,
                     pcm: pcm_all,
                     speech_at_ms: sp_at,
                     audio_ms: aud_ms,
-                    voiced_ms: v_ms,
-                    speech_rms: s_rms,
-                    room_floor: r_fl,
-                    smart_turn_prob: st_p,
                     turn_seq,
                     had_speech,
                     follow_up: is_follow_up,
@@ -354,23 +189,7 @@ priv fn run_capture_job(
                 let (stt_ready, fb_hotwords) = Shared.with_mutex(reg) { mut r => (r.stt_status.state == "ready", r.stt_hotwords.clone()) }
                 if !pcm_all.is_empty() && stt_ready {
                     let text = (try transcribe_with_stt_backend(stt, pcm_all.view_of(), fb_hotwords.view_of())).ok() ?? ""
-                    let is_filler = is_filler_transcript(text)
-                    let outcome = if is_filler { "not_caught_probe_filler" } else { "commit_probe_fallback" }
-                    record_debug_clip_shared(
-                        reg,
-                        terminal_id,
-                        fb_sess,
-                        aud_ms,
-                        v_ms,
-                        s_rms,
-                        r_fl,
-                        st_p,
-                        is_follow_up,
-                        outcome,
-                        text,
-                        pcm_all.view_of(),
-                    )
-                    if is_filler {
+                    if is_filler_transcript(text) {
                         emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up: is_follow_up })
                     } else {
                         emit_event(events, .Commit {
@@ -383,20 +202,6 @@ priv fn run_capture_job(
                         })
                     }
                 } else {
-                    record_debug_clip_shared(
-                        reg,
-                        terminal_id,
-                        fb_sess,
-                        aud_ms,
-                        v_ms,
-                        s_rms,
-                        r_fl,
-                        st_p,
-                        is_follow_up,
-                        "not_caught_probe_no_stt",
-                        "",
-                        pcm_all.view_of(),
-                    )
                     emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up: is_follow_up })
                 }
             }
@@ -412,7 +217,7 @@ priv fn capture_worker_shared(
     move wakers: Shared<Mutex<WakerTable>>,
     move events: std.sync.Sink<EdgeEvent>,
     move cancel_src: std.tasks.CancelSource,
-) needs { std.sys.Clock, std.tasks.Tasks } {
+) needs { std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)

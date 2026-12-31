@@ -1,7 +1,5 @@
-/// Household calendar facade and wall-calendar bulk parser.
+/// Household calendar facade and RFC 5545 `.ics` import (`blood-cal/pkg/ics`) into `lark.db`.
 namespace lark_core
-
-// ---- Household Calendar facade & wall-calendar bulk parser ------------------
 
 /// Returns today's local `YYYY-MM-DD` string using the router's configured timezone.
 pub fn Router.today_ymd(r: Router) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -58,26 +56,6 @@ pub fn Router.delete_calendar_event(
     deleted
 }
 
-/// Result of `Router.parse_calendar_text`, including optional diagnostic warning if LLM parsing failed.
-pub struct CalendarParseResult {
-    pub today: str,
-    pub events: Vec<lark_db.CalendarEvent>,
-    pub used_llm: bool,
-    pub warning: Option<str> = .None,
-}
-
-priv fn llm_error_summary(err: lark_llm.LlmError) -> str {
-    match err {
-        .Http { status, msg } => if status > 0u16 { "LLM HTTP ${status}: ${msg}" } else { "LLM error: ${msg}" },
-        .StallTimeout { ms } => "LLM timed out after ${ms / 1000u64}s",
-        .MissingCredential { provider, .. } => "No auth configured for ${provider}",
-        .AuthRefreshFailed { provider, msg } => "Auth refresh failed for ${provider}: ${msg}",
-        .Stream { msg } => "LLM stream error: ${msg}",
-        .Cancelled => "LLM request cancelled",
-        _ => "LLM unavailable: ${std.text.show(err)}",
-    }
-}
-
 priv fn parsed_to_db_calendar_events(items: Vec<ics.ParsedCalendarEvent>) -> Vec<lark_db.CalendarEvent> {
     let out: Vec<lark_db.CalendarEvent> = Vec.with_capacity(items.len())
     for ev in items {
@@ -96,105 +74,6 @@ priv fn parsed_to_db_calendar_events(items: Vec<ics.ParsedCalendarEvent>) -> Vec
         })
     }
     out
-}
-
-/// Parses an LLM-returned calendar JSON payload (array, fenced code block, or `{"events": [...]}`
-/// wrapper) into normalized `CalendarEvent` entries.
-pub fn parse_llm_calendar_json(raw: str) -> Option<Vec<lark_db.CalendarEvent>> {
-    match lark_parse.parse_llm_calendar_json(raw) {
-        .Some(evs) => .Some(parsed_to_db_calendar_events(evs)),
-        .None => .None,
-    }
-}
-/// Parses pasted wall-calendar or freeform schedule text into structured `CalendarEvent` previews.
-/// When `use_llm` is `false`, uses the instant deterministic Blood line parser. When `use_llm` is
-/// `true`, runs a stateless LLM extraction pass anchored to today's date (falling back to the
-/// deterministic parser with a diagnostic `warning` if the LLM is unavailable or returns invalid JSON).
-pub fn Router.parse_calendar_text(
-    r: Router,
-    raw_text: str,
-    use_llm: bool,
-) -> CalendarParseResult
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let today = r.today_ymd()
-    if raw_text.contains("BEGIN:VEVENT") {
-        return CalendarParseResult {
-            today,
-            events: parse_ics_calendar(raw_text),
-            used_llm: false,
-        }
-    }
-    if !use_llm {
-        return CalendarParseResult {
-            today: today.clone(),
-            events: lark_db.parse_calendar_lines(raw_text, today),
-            used_llm: false,
-        }
-    }
-    let now_ms = wall_now_ms()
-    let dow_s = match date.parse_ymd(today) {
-        .Some((y, m, d)) => date.dow_short(date.days_to_dow(date.ymd_to_days(y, m, d))),
-        .None => "",
-    }
-    let sys_prompt = "Extract household calendar events from the user's pasted wall-calendar text. Today is ${today} (${dow_s}). Return ONLY a valid JSON array of objects (no prose, no markdown). Each object: {\"title\":string,\"start_date\":\"YYYY-MM-DD\",\"start_time\":\"HH:MM\" or \"\",\"end_time\":\"HH:MM\" or \"\",\"recur\":\"\"|\"daily\"|\"weekly\"|\"weekdays\"|\"weekends\"|\"monthly\"|\"yearly\",\"recur_days\":\"\" or comma-separated mon/tue/wed/thu/fri/sat/sun,\"until_date\":\"YYYY-MM-DD\" or \"\",\"who\":string,\"location\":string,\"notes\":string}. Resolve relative dates (e.g. next Tue, 14 May) from today. Max 64 events."
-
-    let llm_res: Result<str, str> = {
-        let forked_opt: Option<(lark_llm.Brain, str)> = Shared.with_mutex(r.brain_slot) { mut bs =>
-            let b_opt = std.mem.replace(mut bs.brain, .None)
-            match move b_opt {
-                .Some(b) => {
-                    let f = b.fork_for_turn()
-                    let dbp = bs.db_path.clone()
-                    let prev = std.mem.replace(mut bs.brain, .Some(move b))
-                    if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
-                    .Some((move f, dbp))
-                }
-                .None => .None,
-            }
-        }
-        match move forked_opt {
-            .Some((fb, dbp)) => {
-                defer lark_llm.Brain.close(move fb)
-                let db_opt: Result<lark_db.LarkDb, lark_db.DbError> = if !dbp.is_empty() && dbp != ":memory:" {
-                    try lark_db.LarkDb.open(dbp)
-                } else {
-                    try lark_db.LarkDb.open_memory()
-                }
-                match move db_opt {
-                    .Ok(tdb) => {
-                        defer lark_db.LarkDb.close(move tdb)
-                        match (try fb.complete_stateless(mut tdb, sys_prompt, raw_text, now_ms)) {
-                            .Ok(txt) => .Ok(txt),
-                            .Err(e) => .Err(llm_error_summary(e)),
-                        }
-                    }
-                    .Err(e) => .Err("Calendar DB unavailable: ${std.text.show(e)}"),
-                }
-            }
-            .None => .Err("Lark LLM brain is not configured"),
-        }
-    }
-
-    let warning: Option<str> = match llm_res {
-        .Ok(raw_json) => match parse_llm_calendar_json(raw_json) {
-            .Some(parsed) => {
-                return CalendarParseResult {
-                    today,
-                    events: parsed,
-                    used_llm: true,
-                }
-            }
-            .None => .Some("Lark LLM did not return valid calendar JSON"),
-        }
-        .Err(msg) => .Some(msg),
-    }
-
-    CalendarParseResult {
-        today: today.clone(),
-        events: lark_db.parse_calendar_lines(raw_text, today),
-        used_llm: false,
-        warning,
-    }
 }
 
 // ---- Pure-Blood RFC 5545 iCalendar (.ics) import parser ---------------------

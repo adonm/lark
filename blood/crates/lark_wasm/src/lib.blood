@@ -1,7 +1,7 @@
 /// Freestanding zero-import `wasm32-unknown-unknown` blood-web island for Lark `/remote`.
 ///
 /// Compiles the entire household control surface (SSR + in-place hydration + BWOP patches),
-/// the exact shared `lark_ui` 360x360 VoCat renderer, and the calendar bulk-paste editor
+/// and the exact shared `lark_ui` 360x360 VoCat renderer
 /// into one browser WASM module.
 namespace lark_wasm
 

@@ -11,11 +11,9 @@ pub const TIMER_WAKE_MIN_SECONDS: i64 = 30i64
 pub const TIMER_LIMIT_PER_DEVICE: i64 = 8i64
 pub const TIMER_LIMIT_TOTAL: i64 = 32i64
 pub const TIMER_RECENT_MS: i64 = 600_000i64
-pub const TIMER_TUNE_TEMPO: f64 = 120.0
 
 priv const TIMER_RECENT_MAX: u64 = 64u64
 priv const TIMER_DEFAULT_NOTE_MS: u64 = 250u64
-priv const TIMER_MS_PER_BEAT: f64 = 500.0
 priv const VALID_CHIMES: [str; 4] = ["tap", "think", "intercom", "celebrate"]
 priv const VALID_RECURS: [str; 4] = ["", "daily", "weekdays", "weekends"]
 
@@ -255,27 +253,6 @@ pub fn parse_timer_notes_str(raw: str) -> Vec<str> fails { TimerError } {
     parse_timer_notes(parts.view_of())?
 }
 
-/// Converts stored timer notes (`NOTE:MS` or `NOTE`) into `audio_dsp.NoteEvent` entries at 120 BPM.
-pub fn timer_notes_to_tune(notes: [str]) -> Vec<audio_dsp.NoteEvent> {
-    let out: Vec<audio_dsp.NoteEvent> = []
-    let total_beats: f64 = 0.0
-    for i in 0u64..notes.len() {
-        if out.len() >= 64u64 { break }
-        let .Some((note, ms)) = parse_note_token(notes[i]) else { continue }
-        let raw_beats = ms.to_f64() / TIMER_MS_PER_BEAT
-        let clamped = if raw_beats < 0.25 {
-            0.25
-        } else if raw_beats > 4.0 {
-            4.0
-        } else {
-            raw_beats
-        }
-        if total_beats + clamped > 60.0 { break }
-        total_beats += clamped
-        out.push(audio_dsp.NoteEvent { note, beats: clamped })
-    }
-    out
-}
 
 priv fn parse_2digits(s: str, off: u64) -> Option<u64> {
     if off + 2u64 > s.len() { return .None }

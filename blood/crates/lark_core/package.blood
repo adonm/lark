@@ -16,7 +16,6 @@ Package {
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "web_lookup", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/web_lookup" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "llm_auth", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/llm_auth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "llm", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
         Dep { name: "bloodstream", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bloodstream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

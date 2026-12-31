@@ -5,6 +5,5 @@ Package {
     deps: [
         Dep { name: "xml", source: .Blood, caps: [] }
         Dep { name: "date", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/date" }, caps: [] }
-        Dep { name: "ics", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/ics" }, caps: [] }
     ]
 }

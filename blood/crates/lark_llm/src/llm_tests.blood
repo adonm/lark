@@ -39,44 +39,6 @@ priv fn test_tool_log_new() -> TestToolLog {
 }
 
 priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLog>>): ToolHost {
-    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push({
-                let __fmt0: str = "ambient:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(kind, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(duration_s, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(sleep_dim, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"ok\":true,\"op\":\"ambient\",\"kind\":\""
-        std.Show.show(kind, mut __fmt0)
-        __fmt0.push("\"}")
-        __fmt0
-    }
-    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push({
-                let __fmt0: str = "metronome:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(bpm, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(beats, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(duration_s, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"ok\":true,\"op\":\"metronome\",\"bpm\":"
-        std.Show.show(bpm, mut __fmt0)
-        __fmt0.push("}")
-        __fmt0
-    }
     fn audio_stop(station_id: str) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
             st.audio_calls.push({
@@ -86,28 +48,6 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
             })
         }
         "{\"ok\":true,\"op\":\"stop\"}"
-    }
-    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [TuneNote], title: std.Option<str>) -> str fails { LlmError } {
-        let t = (title ?? "")
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push({
-                let __fmt0: str = "tune:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(tempo, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(style, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(notes.len(), mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(t, mut __fmt0)
-                __fmt0
-            })
-        }
-        let __fmt0: str = "{\"ok\":true,\"op\":\"tune\",\"notes\":"
-        std.Show.show(notes.len(), mut __fmt0)
-        __fmt0.push("}")
-        __fmt0
     }
     fn display_brightness(station_id: str, level: i64) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
@@ -124,21 +64,6 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
         __fmt0.push("}")
         __fmt0
     }
-    fn display_canvas(station_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError } {
-        let dur_i = duration_s.to_i64()
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "canvas:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(canvas.title, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(dur_i, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"action\":\"canvas\"}"
-    }
     fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError } {
         let dur_i = duration_s.to_i64()
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
@@ -153,36 +78,6 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
             })
         }
         "{\"ok\":true,\"action\":\"card\"}"
-    }
-    fn display_checklist(station_id: str, list: DisplayChecklist, duration_s: f64) -> str fails { LlmError } {
-        let dur_i = duration_s.to_i64()
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "checklist:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(list.memory_key, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(dur_i, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"action\":\"checklist\"}"
-    }
-    fn display_choice(station_id: str, choice: DisplayChoice, duration_s: f64) -> str fails { LlmError } {
-        let dur_i = duration_s.to_i64()
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push({
-                let __fmt0: str = "choice:"
-                std.Show.show(station_id, mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(choice.options.len(), mut __fmt0)
-                __fmt0.push(":")
-                std.Show.show(dur_i, mut __fmt0)
-                __fmt0
-            })
-        }
-        "{\"ok\":true,\"action\":\"choice\"}"
     }
     fn display_clear(station_id: str) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
@@ -632,14 +527,10 @@ test "all 7 native tools execute with validation, household memory, web, and cal
             let r_emit_all = execute_tool("lark_emit", "{\"to\":\"all rooms\",\"say\":\"Movie time!\"}", ctx, mut db, mut auth, deep, web_cache)?
             assert r_emit_all.json.contains("\"to\":\"all\"")
 
-            // 5. audio: metronome, tune, ambient, stop + strict validation
-            let r_met = execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120,\"beats\":4}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_met.json.contains("\"bpm\":120")
-            let r_tune = execute_tool("audio", "{\"op\":\"tune\",\"style\":\"chime\",\"notes\":[{\"note\":\"C4\",\"beats\":1},{\"note\":\"F#4\",\"beats\":0.5},{\"note\":\"R\",\"beats\":0.5}]}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_tune.json.contains("\"notes\":3")
-            assert (try execute_tool("audio", "{\"op\":\"tune\",\"notes\":[{\"note\":\"Z9\",\"beats\":1}]}", ctx, mut db, mut auth, deep, web_cache)).is_err()
-            let r_amb = execute_tool("audio", "{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":60,\"sleep_dim\":true}", ctx, mut db, mut auth, deep, web_cache)?
-            assert r_amb.json.contains("\"kind\":\"rain\"")
+            // 5. audio: stop + reject removed ops
+            let r_stop = execute_tool("audio", "{\"op\":\"stop\"}", ctx, mut db, mut auth, deep, web_cache)?
+            assert r_stop.json.contains("\"op\":\"stop\"")
+            assert (try execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120}", ctx, mut db, mut auth, deep, web_cache)).is_err()
 
             // 6. display: card, brightness, clear (canvas removed!)
             let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut auth, deep, web_cache)?
@@ -660,7 +551,7 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         }
         assert mem_changes == 3u64
         assert emit_cnt == 2u64
-        assert audio_cnt == 3u64
+        assert audio_cnt == 1u64
         assert disp_cnt == 3u64
         assert led_cnt == 1u64
         assert hh_cnt == 1u64
@@ -668,11 +559,11 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         let oai_s = std.json.Value.parse(llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of()))?
         let ant_s = std.json.Value.parse(llm.tool_schemas_anthropic_json(lark_tool_schemas().view_of()))?
         let gem_s = std.json.Value.parse(llm.tool_schemas_gemini_json(lark_tool_schemas().view_of()))?
-        assert oai_s.is_array() && oai_s.len() == 11u64
-        assert ant_s.is_array() && ant_s.len() == 11u64
+        assert oai_s.is_array() && oai_s.len() == 10u64
+        assert ant_s.is_array() && ant_s.len() == 10u64
         assert gem_s.is_array() && gem_s.len() == 1u64
         // Verify every tool schema's parameters/input_schema serialized as a valid JSON object (never fallback string)
-        for i in 0u64..11u64 {
+        for i in 0u64..10u64 {
             let ok_oai = match oai_s.at_view(i) {
                 .Some(t) => match t.get_view("function") {
                     .Some(f) => match f.get_view("parameters") { .Some(p) => p.is_object(), .None => false },
@@ -689,7 +580,7 @@ test "all 7 native tools execute with validation, household memory, web, and cal
     }
 }
 
-test "lark_calc, lark_run routines, calendar tools, and interactive lark_display execute cleanly" {
+test "lark_calc and calendar tools execute cleanly" {
     provide { tls.Unaudited, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
@@ -744,54 +635,8 @@ test "lark_calc, lark_run routines, calendar tools, and interactive lark_display
                 ctx, mut db, mut auth, deep, wc,
             )?
             assert r_cbulk.ok && r_cbulk.json.contains("\"saved\":1")
-            let r_cst = execute_tool("state", "{\"include\":[\"calendar\",\"routines\"],\"calendar_days\":14}", ctx, mut db, mut auth, deep, wc)?
+            let r_cst = execute_tool("state", "{\"include\":[\"calendar\"],\"calendar_days\":14}", ctx, mut db, mut auth, deep, wc)?
             assert r_cst.ok && r_cst.json.contains("Dentist") && r_cst.json.contains("Soccer")
-
-            // 3. lark_run: batch, save, list, run, delete, and nested-run rejection
-            let r_batch = execute_tool(
-                "run",
-                "{\"op\":\"batch\",\"steps\":[{\"tool\":\"calc\",\"args\":{\"op\":\"expr\",\"expr\":\"6*7\"}},{\"tool\":\"emit\",\"args\":{\"say\":\"Done\"}}]}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_batch.ok && r_batch.json.contains("\"executed\":2") && r_batch.json.contains("42")
-            let r_save = execute_tool(
-                "run",
-                "{\"op\":\"save\",\"name\":\"bedtime\",\"description\":\"Wind down\",\"steps\":[{\"tool\":\"audio\",\"args\":{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":30}},{\"tool\":\"emit\",\"args\":{\"say\":\"Goodnight\"}}]}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_save.ok && r_save.json.contains("\"bedtime\"")
-            let r_list = execute_tool("run", "{\"op\":\"list\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_list.ok && r_list.json.contains("bedtime")
-            let r_run = execute_tool("run", "{\"op\":\"run\",\"name\":\"bedtime\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_run.ok && r_run.json.contains("\"executed\":2")
-            let r_nested = try execute_tool(
-                "run",
-                "{\"op\":\"batch\",\"steps\":[{\"tool\":\"run\",\"args\":{\"op\":\"list\"}}]}",
-                ctx, mut db, mut auth, deep, wc,
-            )
-            assert r_nested is .Err(LlmError.ToolInput { .. })
-            let r_del = execute_tool("run", "{\"op\":\"delete\",\"name\":\"bedtime\"}", ctx, mut db, mut auth, deep, wc)?
-            assert r_del.ok && r_del.json.contains("\"deleted\":true")
-
-            // 4. interactive lark_display (choice, checklist, canvas)
-            let r_ch = execute_tool(
-                "display",
-                "{\"action\":\"choice\",\"title\":\"Dinner\",\"heading\":\"Pick one\",\"options\":[\"Pizza\",\"Pasta\",\"Tacos\"]}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_ch.ok && r_ch.json.contains("choice")
-            let r_chk = execute_tool(
-                "display",
-                "{\"action\":\"checklist\",\"title\":\"Shop\",\"key\":\"groceries\"}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_chk.ok && r_chk.json.contains("checklist")
-            let r_cv = execute_tool(
-                "display",
-                "{\"action\":\"canvas\",\"title\":\"Chart\",\"ops\":[\"bar 10 40 180 20 75 mint\",\"text 10 20 Goal 2 cream\"]}",
-                ctx, mut db, mut auth, deep, wc,
-            )?
-            assert r_cv.ok && r_cv.json.contains("canvas")
         }
     }
 }
@@ -1381,7 +1226,6 @@ test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broade
     assert tool_phase_label("lark_state", "{}") == "CHECKING"
     assert tool_phase_label("lark_patch", "{\"station\":{}}") == "UPDATING"
     assert tool_phase_label("lark_patch", "{\"timer\":{}}") == "TIMER"
-    assert tool_phase_label("lark_run", "{}") == "RUNNING"
     assert tool_phase_label("lark_led", "{}") == "LED"
 }
 
@@ -1424,10 +1268,13 @@ test "llm: trim_session_messages leading-assistant fix, old ToolResult compactio
     let auth = llm_auth.AuthStore.new()
     let main_brain = Brain.new(BrainConfig { system_prompt: "Static." }, auth)
     defer Brain.close(move main_brain)
-    main_brain.append_session_messages("sid-hh", [
-        llm.ChatMessage.User { text: "seed" },
-        llm.ChatMessage.Assistant { text: "ok", tool_calls: [] },
-    ])
+    main_brain.sessions.insert("sid-hh", SessionState {
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
+        messages: [
+            llm.ChatMessage.User { text: "seed" },
+            llm.ChatMessage.Assistant { text: "ok", tool_calls: [] },
+        ],
+    })
     let fork_a = main_brain.fork_for_turn()
     defer Brain.close(move fork_a)
     let fork_b = main_brain.fork_for_turn()

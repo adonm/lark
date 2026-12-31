@@ -69,8 +69,6 @@ pub fn tool_phase_label(tool_name: str, args_json: str) -> str {
         "CALC"
     } else if canon == "state" {
         "CHECKING"
-    } else if canon == "run" {
-        "RUNNING"
     } else if canon == "led" {
         "LED"
     } else if canon == "patch" {
@@ -289,29 +287,6 @@ pub fn Brain.merge_turn_state(mut brain: Brain, updated: Brain) {
     }
 }
 
-/// concurrent turns, compacting old tool payloads and trimming to `MAX_HISTORY_MESSAGES`.
-pub fn Brain.append_session_messages(
-    mut brain: Brain,
-    session_id: str,
-    new_msgs: Vec<llm.ChatMessage>,
-) {
-    if session_id.trim().is_empty() || new_msgs.is_empty() {
-        return
-    }
-    let merged: Vec<llm.ChatMessage> = match brain.sessions.get_view(session_id) {
-        .Some(existing) => existing.messages.clone(),
-        .None => [],
-    }
-    for m in new_msgs {
-        merged.push(m.clone())
-    }
-    llm.trim_session_messages(mut merged, MAX_HISTORY_MESSAGES)
-    brain.sessions.insert(session_id.clone(), SessionState {
-        scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: merged,
-        appended: [],
-    })
-}
 
 /// Releases the `Brain` and its shared `web_cache` handle.
 pub fn Brain.close(move brain: Brain) {
@@ -526,22 +501,3 @@ pub fn Brain.run_turn(
     }
 }
 
-/// Runs a single stateless, tool-free completion (primary with fallback) for structured
-/// extraction tasks such as pasted wall-calendar parsing, without touching conversation history.
-pub fn Brain.complete_stateless(
-    mut brain: Brain,
-    mut db: lark_db.LarkDb,
-    system: str,
-    user: str,
-    now_ms: i64,
-    max_tokens: u64 = 4096u64,
-) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
-    let model_view = brain.get_models(mut db)?
-    let primary = parse_model_or_err(model_view.primary)?
-    let fallback = parse_model_or_err(model_view.fallback)?
-    let step = match (try llm.complete_stateless(mut brain.auth, primary, fallback, system, user, now_ms, max_tokens)) {
-        .Ok(s) => s,
-        .Err(e) => fail map_llm_err(e),
-    }
-    step.text
-}

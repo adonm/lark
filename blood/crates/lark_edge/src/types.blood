@@ -14,9 +14,6 @@ pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 /// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
 pub const TTS_BUFFER_MS: u64 = 12000u64
 
-/// Canonical 20 ms mono s16le PCM frame length in bytes (320 * 2).
-pub const TTS_FRAME_BYTES: u64 = lark_proto.REC_PCM_BYTES
-
 /// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS),
 /// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
@@ -247,49 +244,10 @@ pub struct EdgeConfig {
     pub stt_lang: str = DEFAULT_STT_LANG
     pub tts_lang: str = "en"
     pub disable_models: bool = false
-    pub debug_audio_ring: bool = false
     pub max_connections: u64 = 16
     pub handshake_timeout_ms: u64 = 5000
     pub read_idle_timeout_ms: u64 = 75000
     pub ping_interval_ms: u64 = 12000
-}
-
-/// Summary of a paced PCM16 or TTS playback stream sent to a terminal.
-@derive(Eq, Show, std.Json)
-pub struct PlaybackEvent {
-    pub terminal_id: str
-    pub stream_id: u32
-    pub aborted: bool = false
-    pub frames_sent: u64 = 0
-    pub bytes_sent: u64 = 0
-}
-
-/// Metadata for one captured audio clip retained in the opt-in 15-minute in-memory debug ring.
-@derive(Eq, Show, std.Json)
-pub struct DebugAudioClipMeta {
-    pub id: u64
-    pub terminal_id: str
-    pub session: u16
-    pub ts_ms: i64
-    pub audio_ms: u64
-    pub voiced_ms: u64
-    pub speech_rms: f64
-    pub room_floor: f64
-    pub smart_turn_prob: f32
-    pub follow_up: bool
-    pub outcome: str
-    pub transcript: str
-    pub pcm_bytes: u64
-}
-
-/// Snapshot of the opt-in in-memory debug audio ring buffer (`GET /api/debug/audio`).
-@derive(Eq, Show, std.Json)
-pub struct DebugAudioStatus {
-    pub enabled: bool = false
-    pub ttl_s: u64 = 900
-    pub max_bytes: u64 = 28_800_000
-    pub used_bytes: u64 = 0
-    pub clips: Vec<DebugAudioClipMeta> = []
 }
 
 // ---- High-level screen descriptor & renderer -------------------------------
@@ -347,7 +305,7 @@ pub struct HomeState {
     pub charging: bool = false
 }
 
-/// Item entry for Menu, Intercom, Timers, and Checklist screens.
+/// Item entry for Menu, Intercom, and Timers screens.
 pub struct ListItem {
     pub id: str
     pub label: str
@@ -374,9 +332,6 @@ pub enum ScreenSpec {
     Pair { label: str = "Pair Lark", invite: str = "" }
     Stats { stats: Vec<StatItem>, page: u32 = 0 }
     CustomCard { params: CustomCardParams }
-    Choice { title: str, prompt: str, options: Vec<str> }
-    Checklist { title: str, scope: str, key: str, items: Vec<ListItem>, page: u32 = 0 }
-    Canvas { title: str, ops_text: str }
     Listening { title: str, subtitle: str = "", playing: bool = true, progress: i32 = 0i32, volume: u8 = 55u8 }
 }
 
@@ -556,41 +511,6 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             accent: card_accent_str(params.accent),
             progress: match params.progress { .Some(p) => p.to_i32(), .None => -1i32 },
         }
-        .Choice { title, prompt, options } => {
-            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(options.len())
-            let tags: [str; 4] = ["A", "B", "C", "D"]
-            for i in 0u64..options.len() {
-                let tag = if i < 4u64 { tags[i].clone() } else { "0${i + 1u64}" }
-                ui_items.push(lark_ui.UiItem {
-                    id: "choice-${i}",
-                    label: options[i].clone(),
-                    action: "choice-pick",
-                    arg: options[i].clone(),
-                    tag,
-                })
-            }
-            lark_ui.UiState {
-                screen: "choice",
-                rev,
-                title: title.clone(),
-                heading: prompt.clone(),
-                items: move ui_items,
-            }
-        }
-        .Checklist { title, scope, key, items, page } => lark_ui.UiState {
-            screen: "checklist",
-            rev,
-            title: title.clone(),
-            active_id: "${scope}|${key}",
-            page,
-            items: to_ui_items(items.view_of()),
-        }
-        .Canvas { title, ops_text } => lark_ui.UiState {
-            screen: "canvas",
-            rev,
-            title: title.clone(),
-            body: ops_text.clone(),
-        }
     }
 }
 
@@ -623,7 +543,6 @@ pub enum EdgeEvent {
     RecStart { terminal_id: str, session: u16 }
     RecEnd { terminal_id: str, session: u16, cancelled: bool }
     AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false }
-    Speculate { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64 }
     Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false }
     NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false }
     PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool }
