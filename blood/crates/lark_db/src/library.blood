@@ -1,0 +1,385 @@
+/// Normalized local audiobook library, chapter/track metadata, bookmarks, and podcast subscriptions.
+namespace lark_db
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobook {
+    pub id: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub narrator: str = ""
+    pub dir_path: str = ""
+    pub cover_path: str = ""
+    pub total_duration_secs: f64 = 0.0
+    pub track_count: i64 = 0i64
+    pub chapter_count: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+    pub mtime_ms: i64 = 0i64
+    pub added_at_ms: i64 = 0i64
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobookTrack {
+    pub book_id: str = ""
+    pub track_index: i64 = 0i64
+    pub title: str = ""
+    pub file_path: str = ""
+    pub mime: str = ""
+    pub duration_secs: f64 = 0.0
+    pub size_bytes: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobookChapter {
+    pub book_id: str = ""
+    pub chapter_index: i64 = 0i64
+    pub track_index: i64 = 0i64
+    pub title: str = ""
+    pub start_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalAudiobookDetail {
+    pub book: LocalAudiobook = LocalAudiobook {}
+    pub tracks: Vec<LocalAudiobookTrack> = []
+    pub chapters: Vec<LocalAudiobookChapter> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListeningBookmark {
+    pub id: str = ""
+    pub media_key: str = ""
+    pub title: str = ""
+    pub note: str = ""
+    pub file_index: i64 = 0i64
+    pub position_secs: f64 = 0.0
+    pub created_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PodcastSubscription {
+    pub feed_url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub artwork_url: str = ""
+    pub added_at_ms: i64 = 0i64
+    pub last_checked_ms: i64 = 0i64
+}
+
+priv fn local_audiobook_from_row(row: bsqlite.OutRow) -> LocalAudiobook {
+    LocalAudiobook {
+        id: col_str(row, 0u64),
+        title: col_str(row, 1u64),
+        author: col_str(row, 2u64),
+        narrator: col_str(row, 3u64),
+        dir_path: col_str(row, 4u64),
+        cover_path: col_str(row, 5u64),
+        total_duration_secs: col_f64(row, 6u64),
+        track_count: col_i64(row, 7u64),
+        chapter_count: col_i64(row, 8u64),
+        total_bytes: col_i64(row, 9u64),
+        mtime_ms: col_i64(row, 10u64),
+        added_at_ms: col_i64(row, 11u64),
+        updated_at_ms: col_i64(row, 12u64),
+    }
+}
+
+priv fn local_track_from_row(row: bsqlite.OutRow) -> LocalAudiobookTrack {
+    LocalAudiobookTrack {
+        book_id: col_str(row, 0u64),
+        track_index: col_i64(row, 1u64),
+        title: col_str(row, 2u64),
+        file_path: col_str(row, 3u64),
+        mime: col_str(row, 4u64),
+        duration_secs: col_f64(row, 5u64),
+        size_bytes: col_i64(row, 6u64),
+    }
+}
+
+priv fn local_chapter_from_row(row: bsqlite.OutRow) -> LocalAudiobookChapter {
+    LocalAudiobookChapter {
+        book_id: col_str(row, 0u64),
+        chapter_index: col_i64(row, 1u64),
+        track_index: col_i64(row, 2u64),
+        title: col_str(row, 3u64),
+        start_secs: col_f64(row, 4u64),
+        duration_secs: col_f64(row, 5u64),
+    }
+}
+
+priv fn bookmark_from_row(row: bsqlite.OutRow) -> ListeningBookmark {
+    ListeningBookmark {
+        id: col_str(row, 0u64),
+        media_key: col_str(row, 1u64),
+        title: col_str(row, 2u64),
+        note: col_str(row, 3u64),
+        file_index: col_i64(row, 4u64),
+        position_secs: col_f64(row, 5u64),
+        created_at_ms: col_i64(row, 6u64),
+    }
+}
+
+priv fn subscription_from_row(row: bsqlite.OutRow) -> PodcastSubscription {
+    PodcastSubscription {
+        feed_url: col_str(row, 0u64),
+        title: col_str(row, 1u64),
+        author: col_str(row, 2u64),
+        artwork_url: col_str(row, 3u64),
+        added_at_ms: col_i64(row, 4u64),
+        last_checked_ms: col_i64(row, 5u64),
+    }
+}
+
+/// Inserts or updates a local audiobook and replaces its normalized tracks and chapters.
+pub fn LarkDb.upsert_local_audiobook(
+    mut ldb: LarkDb,
+    book: LocalAudiobook,
+    tracks: [LocalAudiobookTrack],
+    chapters: [LocalAudiobookChapter],
+) needs { std.sys.Fs } fails { DbError } {
+    let bid = book.id.trim()
+    if bid.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(bid),
+        val_text(book.title),
+        val_text(book.author),
+        val_text(book.narrator),
+        val_text(book.dir_path),
+        val_text(book.cover_path),
+        bsqlite.OwnedVal.Real(book.total_duration_secs),
+        bsqlite.OwnedVal.Int(tracks.len().to_i64()),
+        bsqlite.OwnedVal.Int(chapters.len().to_i64()),
+        bsqlite.OwnedVal.Int(book.total_bytes),
+        bsqlite.OwnedVal.Int(book.mtime_ms),
+        bsqlite.OwnedVal.Int(book.added_at_ms),
+        bsqlite.OwnedVal.Int(book.updated_at_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO local_audiobooks (id, title, author, narrator, dir_path, cover_path, total_duration_secs, track_count, chapter_count, total_bytes, mtime_ms, added_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, author = excluded.author, narrator = excluded.narrator, dir_path = excluded.dir_path, cover_path = excluded.cover_path, total_duration_secs = excluded.total_duration_secs, track_count = excluded.track_count, chapter_count = excluded.chapter_count, total_bytes = excluded.total_bytes, mtime_ms = excluded.mtime_ms, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+    let bid_param: Vec<bsqlite.OwnedVal> = [val_text(bid)]
+    let _ = db_exec_params(mut ldb, "DELETE FROM local_audiobook_tracks WHERE book_id = ?", bid_param.view_of())?
+    let _ = db_exec_params(mut ldb, "DELETE FROM local_audiobook_chapters WHERE book_id = ?", bid_param.view_of())?
+    for t in tracks {
+        let tp: Vec<bsqlite.OwnedVal> = [
+            val_text(bid),
+            bsqlite.OwnedVal.Int(t.track_index),
+            val_text(t.title),
+            val_text(t.file_path),
+            val_text(t.mime),
+            bsqlite.OwnedVal.Real(t.duration_secs),
+            bsqlite.OwnedVal.Int(t.size_bytes),
+        ]
+        let _ = db_exec_params(
+            mut ldb,
+            "INSERT INTO local_audiobook_tracks (book_id, track_index, title, file_path, mime, duration_secs, size_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            tp.view_of(),
+        )?
+    }
+    for ch in chapters {
+        let cp: Vec<bsqlite.OwnedVal> = [
+            val_text(bid),
+            bsqlite.OwnedVal.Int(ch.chapter_index),
+            bsqlite.OwnedVal.Int(ch.track_index),
+            val_text(ch.title),
+            bsqlite.OwnedVal.Real(ch.start_secs),
+            bsqlite.OwnedVal.Real(ch.duration_secs),
+        ]
+        let _ = db_exec_params(
+            mut ldb,
+            "INSERT INTO local_audiobook_chapters (book_id, chapter_index, track_index, title, start_secs, duration_secs) VALUES (?, ?, ?, ?, ?, ?)",
+            cp.view_of(),
+        )?
+    }
+}
+
+/// Lists all local audiobooks ordered by most recently updated.
+pub fn LarkDb.list_local_audiobooks(
+    mut ldb: LarkDb,
+) -> Vec<LocalAudiobook> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(
+        mut ldb,
+        "SELECT id, title, author, narrator, dir_path, cover_path, total_duration_secs, track_count, chapter_count, total_bytes, mtime_ms, added_at_ms, updated_at_ms FROM local_audiobooks ORDER BY updated_at_ms DESC, title ASC",
+    )?
+    let out: Vec<LocalAudiobook> = Vec.with_capacity(rows.rows.len())
+    for row in rows.rows {
+        out.push(local_audiobook_from_row(row))
+    }
+    out
+}
+
+/// Loads one local audiobook along with all its tracks and chapters.
+pub fn LarkDb.get_local_audiobook(
+    mut ldb: LarkDb,
+    book_id: str,
+) -> Option<LocalAudiobookDetail> needs { std.sys.Fs } fails { DbError } {
+    let bid = book_id.trim()
+    if bid.is_empty() { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(bid)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT id, title, author, narrator, dir_path, cover_path, total_duration_secs, track_count, chapter_count, total_bytes, mtime_ms, added_at_ms, updated_at_ms FROM local_audiobooks WHERE id = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    let book = local_audiobook_from_row(rows.rows[0])
+    let t_rows = db_query_params(
+        mut ldb,
+        "SELECT book_id, track_index, title, file_path, mime, duration_secs, size_bytes FROM local_audiobook_tracks WHERE book_id = ? ORDER BY track_index ASC",
+        params.view_of(),
+    )?
+    let tracks: Vec<LocalAudiobookTrack> = Vec.with_capacity(t_rows.rows.len())
+    for r in t_rows.rows { tracks.push(local_track_from_row(r)) }
+    let c_rows = db_query_params(
+        mut ldb,
+        "SELECT book_id, chapter_index, track_index, title, start_secs, duration_secs FROM local_audiobook_chapters WHERE book_id = ? ORDER BY chapter_index ASC",
+        params.view_of(),
+    )?
+    let chapters: Vec<LocalAudiobookChapter> = Vec.with_capacity(c_rows.rows.len())
+    for r in c_rows.rows { chapters.push(local_chapter_from_row(r)) }
+    .Some(LocalAudiobookDetail { book, tracks, chapters })
+}
+
+/// Deletes a local audiobook (cascading to tracks and chapters).
+pub fn LarkDb.delete_local_audiobook(
+    mut ldb: LarkDb,
+    book_id: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    let bid = book_id.trim()
+    if bid.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(bid)]
+    let n = db_exec_params(mut ldb, "DELETE FROM local_audiobooks WHERE id = ?", params.view_of())?
+    n > 0i64
+}
+
+/// Removes local audiobooks from the DB whose IDs are no longer present on disk.
+pub fn LarkDb.prune_missing_local_audiobooks(
+    mut ldb: LarkDb,
+    live_ids: [str],
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let existing = ldb.list_local_audiobooks()?
+    let removed: u64 = 0u64
+    for book in existing {
+        let found = for lid in live_ids {
+            if lid == book.id { break true }
+        } else {
+            false
+        }
+        if !found {
+            if ldb.delete_local_audiobook(book.id)? {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+/// Inserts or updates a bookmark for any podcast or audiobook (`media_key`).
+pub fn LarkDb.upsert_listening_bookmark(
+    mut ldb: LarkDb,
+    bm: ListeningBookmark,
+) needs { std.sys.Fs } fails { DbError } {
+    let bid = bm.id.trim()
+    let mk = bm.media_key.trim()
+    if bid.is_empty() || mk.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(bid),
+        val_text(mk),
+        val_text(bm.title),
+        val_text(bm.note),
+        bsqlite.OwnedVal.Int(bm.file_index),
+        bsqlite.OwnedVal.Real(bm.position_secs),
+        bsqlite.OwnedVal.Int(bm.created_at_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO listening_bookmarks (id, media_key, title, note, file_index, position_secs, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, note = excluded.note, file_index = excluded.file_index, position_secs = excluded.position_secs",
+        params.view_of(),
+    )?
+}
+
+/// Lists bookmarks for `media_key` (or all bookmarks if `media_key` is empty), ordered by position.
+pub fn LarkDb.list_listening_bookmarks(
+    mut ldb: LarkDb,
+    media_key: str = "",
+) -> Vec<ListeningBookmark> needs { std.sys.Fs } fails { DbError } {
+    let mk = media_key.trim()
+    let rows = if mk.is_empty() {
+        db_query(
+            mut ldb,
+            "SELECT id, media_key, title, note, file_index, position_secs, created_at_ms FROM listening_bookmarks ORDER BY created_at_ms DESC LIMIT 200",
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [val_text(mk)]
+        db_query_params(
+            mut ldb,
+            "SELECT id, media_key, title, note, file_index, position_secs, created_at_ms FROM listening_bookmarks WHERE media_key = ? ORDER BY file_index ASC, position_secs ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<ListeningBookmark> = Vec.with_capacity(rows.rows.len())
+    for row in rows.rows { out.push(bookmark_from_row(row)) }
+    out
+}
+
+/// Deletes a listening bookmark by ID.
+pub fn LarkDb.delete_listening_bookmark(
+    mut ldb: LarkDb,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    let bid = id.trim()
+    if bid.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(bid)]
+    let n = db_exec_params(mut ldb, "DELETE FROM listening_bookmarks WHERE id = ?", params.view_of())?
+    n > 0i64
+}
+
+/// Subscribes to or updates a podcast RSS/Atom feed.
+pub fn LarkDb.upsert_podcast_subscription(
+    mut ldb: LarkDb,
+    sub: PodcastSubscription,
+) needs { std.sys.Fs } fails { DbError } {
+    let url = sub.feed_url.trim()
+    if url.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(url),
+        val_text(sub.title),
+        val_text(sub.author),
+        val_text(sub.artwork_url),
+        bsqlite.OwnedVal.Int(sub.added_at_ms),
+        bsqlite.OwnedVal.Int(sub.last_checked_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO podcast_subscriptions (feed_url, title, author, artwork_url, added_at_ms, last_checked_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(feed_url) DO UPDATE SET title = excluded.title, author = excluded.author, artwork_url = excluded.artwork_url, last_checked_ms = excluded.last_checked_ms",
+        params.view_of(),
+    )?
+}
+
+/// Lists all saved podcast subscriptions newest-first.
+pub fn LarkDb.list_podcast_subscriptions(
+    mut ldb: LarkDb,
+) -> Vec<PodcastSubscription> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query(
+        mut ldb,
+        "SELECT feed_url, title, author, artwork_url, added_at_ms, last_checked_ms FROM podcast_subscriptions ORDER BY added_at_ms DESC, title ASC",
+    )?
+    let out: Vec<PodcastSubscription> = Vec.with_capacity(rows.rows.len())
+    for row in rows.rows { out.push(subscription_from_row(row)) }
+    out
+}
+
+/// Removes a podcast subscription by feed URL.
+pub fn LarkDb.delete_podcast_subscription(
+    mut ldb: LarkDb,
+    feed_url: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    let url = feed_url.trim()
+    if url.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(url)]
+    let n = db_exec_params(mut ldb, "DELETE FROM podcast_subscriptions WHERE feed_url = ?", params.view_of())?
+    n > 0i64
+}

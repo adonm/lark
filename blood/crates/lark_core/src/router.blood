@@ -7,6 +7,7 @@ namespace lark_core
 @derive(std.Eq, std.Show)
 pub struct RouterConfig {
     pub data_dir: str = "",
+    pub audiobook_dir: str = "",
     pub http_port: u16 = 8765u16,
     pub opentunnel_bin: Option<str> = .None,
     pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
@@ -106,6 +107,7 @@ priv struct RouterState {
     next_stream: u32,
     tz_offset_secs: Option<i32>,
     tz_name: Option<str>,
+    audiobook_dir: str,
     closed: bool,
 }
 
@@ -178,6 +180,7 @@ pub fn Router.new(
         next_stream: 1u32,
         tz_offset_secs: config.tz_offset_secs,
         tz_name: config.tz_name.clone(),
+        audiobook_dir: resolve_audiobook_dir(config.audiobook_dir, config.data_dir),
         closed: false,
     }
     let bslot = BrainSlot {

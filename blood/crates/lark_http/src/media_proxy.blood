@@ -1953,6 +1953,45 @@ priv fn serve_bytes_with_range(
 
 // ---- Byte-Range Media Serving ----
 
+priv fn serve_proxy_local_file(
+    path: str,
+    fallback_ct: str,
+    method: http.Method,
+    range_hdr: Option<str>,
+    window_bytes: u64,
+) -> http.Response needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => s,
+        .Err(_) => return http.Response.text(404u16, "local media file not found"),
+    }
+    let total = st.len
+    let ct = if !fallback_ct.is_empty() { fallback_ct } else { "audio/mp4" }
+    if method == .Head {
+        let out = head_sized_response(200u16, ct, .Some(total))
+        return with_media_headers(move out, ct, true)
+    }
+    let parsed = parse_proxy_range(range_hdr, .Some(total), window_bytes)
+    let (req_start, req_end, is_partial) = match parsed {
+        .Unsatisfiable | .NeedTotalForSuffix { .. } => return unsatisfiable_response(.Some(total)),
+        .Window { start, end, is_partial } => (start, end, is_partial),
+    }
+    if total == 0u64 {
+        return with_media_headers(http.Response.bytes(200u16, []), ct, true)
+    }
+    let slice = match lark_media.media_file_range(path, req_start, req_end) {
+        .Ok(v) => v,
+        .Err(_) => return http.Response.text(500u16, "failed to read local media file"),
+    }
+    let len = slice.body.len()
+    if (is_partial || req_start > 0u64) && len > 0u64 {
+        let actual_end = req_start + len - 1u64
+        let out = http.Response.bytes(206u16, move slice.body)
+            .with_header("Content-Range", "bytes ${req_start}-${actual_end}/${total}")
+        return with_media_headers(move out, ct, true)
+    }
+    with_media_headers(http.Response.bytes(200u16, move slice.body), ct, true)
+}
+
 priv fn serve_proxy_media_cached(
     cache: MediaProxyCache,
     prefetch: Option<PrefetchQueue>,
@@ -1960,7 +1999,10 @@ priv fn serve_proxy_media_cached(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { lark_media.MediaFetcher } {
+) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
+    if lark_media.local_path_from_source(entry.upstream_url) is .Some(local_path) {
+        return serve_proxy_local_file(local_path, entry.content_type, method, range_hdr, cache.cfg.reply_window_bytes)
+    }
     if method == .Head {
         let meta = match ensure_media_meta(cache, entry) {
             .Ok(m) => m,
@@ -2650,7 +2692,7 @@ pub fn handle_media_proxy_entry(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { lark_media.MediaFetcher } {
+) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
     match route {
         .HlsSub { token, sub_id, .. } => {
             serve_hls_sub_cached(cache, prefetch, secret, token, sub_id, method, range_hdr, now_ns)
@@ -2690,7 +2732,7 @@ pub fn handle_media_proxy_cached(
     prefetch: Option<PrefetchQueue>,
     req: http.Request,
     now_ns: u64,
-) -> http.Response needs { lark_media.MediaFetcher } {
+) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
     cache.sync_evictions(router)
     let method = req.method()
     if method == .Options {
@@ -2749,7 +2791,7 @@ priv fn cors_preflight_response() -> http.Response {
 
 /// Stateless request handler used directly for zero-alloc CORS `OPTIONS` preflight on the
 /// reactor and by direct HTTP unit tests (`http_tests.blood`).
-pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { lark_media.MediaFetcher } {
+pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { lark_media.MediaFetcher, std.sys.Fs } {
     if req.method() == .Options {
         return cors_preflight_response()
     }

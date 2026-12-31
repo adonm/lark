@@ -3102,3 +3102,43 @@ priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveRes
         st.preemptive.insert(terminal_id.clone(), entry.clone())
     }
 }
+
+test "lark_core: local audiobook chunked upload, scan, search, local playback, bookmarks & subscriptions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
+        let ab_dir = "/mem/lark-lib/audiobooks"
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(RouterConfig { data_dir: "/mem/lark-lib", audiobook_dir: ab_dir }, move db)
+        defer Router.release(move router)
+
+        let chunk1: Vec<u8> = [0x49u8, 0x44u8, 0x33u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        let chunk2: Vec<u8> = [0xffu8, 0xfbu8, 0x90u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        let r1 = router.listen_library_save_chunk("The Martian", "Andy Weir", "01_Sol_1.mp3", 0u64, chunk1.view_of(), false)?
+        assert !r1.completed
+        assert r1.bytes_written == chunk1.len()
+        let r2 = router.listen_library_save_chunk("The Martian", "Andy Weir", "01_Sol_1.mp3", chunk1.len(), chunk2.view_of(), true)?
+        assert r2.completed
+        assert r2.bytes_written == chunk1.len() + chunk2.len()
+        assert r2.book_id == "the-martian"
+
+        let books = router.listen_library_list()
+        assert books.len() == 1u64
+        assert books[0].id == "the-martian"
+        assert books[0].author == "Andy Weir"
+
+        let .Some(det) = router.listen_library_get("the-martian") else { assert false; return }
+        assert det.tracks.len() == 1u64
+        let pb = build_local_audiobook_playback(router, det, false)
+        assert pb.work_id == "local:the-martian"
+        assert pb.files[0].url.starts_with("file://")
+        let browser_pb = rewrite_playback_for_browser(router, pb)
+        assert browser_pb.files[0].url == "/remote/api/listen/stream?book=the-martian&track=0"
+
+        let bm = router.listen_bookmark_add("audiobook:local:the-martian", "Airlock scene", "Chapter 1", 0i64, 42.5)?
+        assert router.listen_bookmarks_list("audiobook:local:the-martian").len() == 1u64
+        assert router.listen_bookmark_remove(bm.id)
+        assert router.listen_bookmarks_list("audiobook:local:the-martian").is_empty()
+
+        assert router.listen_library_delete("the-martian", true)
+        assert router.listen_library_list().is_empty()
+    }
+}

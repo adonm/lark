@@ -194,6 +194,17 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(147u32, .Get, "/remote/api/listen/episodes", .Listening, "List podcast feed episodes (RSS/Atom)"),
         make_spec(148u32, .Get, "/remote/api/listen/stream", .Listening, "Authenticated Range-capable browser audio stream proxy"),
         make_spec(149u32, .Get, "/remote/api/listen/cover", .Listening, "Authenticated podcast and audiobook cover art proxy"),
+        make_spec(150u32, .Get, "/remote/api/listen/library", .Listening, "List indexed local household audiobooks"),
+        make_spec(151u32, .Get, "/remote/api/listen/library/book", .Listening, "Get local audiobook tracks and chapters"),
+        make_spec(152u32, .Post, "/remote/api/listen/library/scan", .Listening, "Rescan local household audiobook folder"),
+        make_spec(153u32, .Post, "/remote/api/listen/library/remove", .Listening, "Remove a local audiobook from library"),
+        make_spec(154u32, .Post, "/remote/api/listen/upload", .Listening, "Upload local audiobook file chunks (application/octet-stream)"),
+        make_spec(155u32, .Get, "/remote/api/listen/bookmarks", .Listening, "List listening bookmarks"),
+        make_spec(156u32, .Post, "/remote/api/listen/bookmarks/add", .Listening, "Add a listening bookmark"),
+        make_spec(157u32, .Post, "/remote/api/listen/bookmarks/remove", .Listening, "Remove a listening bookmark"),
+        make_spec(158u32, .Get, "/remote/api/listen/subscriptions", .Listening, "List saved podcast subscriptions"),
+        make_spec(159u32, .Post, "/remote/api/listen/subscriptions/add", .Listening, "Subscribe to a podcast feed"),
+        make_spec(160u32, .Post, "/remote/api/listen/subscriptions/remove", .Listening, "Unsubscribe from a podcast feed"),
     ]
 }
 

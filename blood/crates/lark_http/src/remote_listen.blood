@@ -207,6 +207,95 @@ pub fn handle_remote_listen_mutation(
         return HttpResponse.json(200u16, w.finish())
     }
 
+    if subpath == "library/scan" {
+        let count = router.scan_local_audiobooks()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("count", count)
+        w.field("books", router.listen_library_list())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "library/remove" {
+        let body = parse_json_object(req, true)?
+        let id = json_required_text(body, "id", 120u64, "Book id is required")?
+        let delete_files = json_optional_bool(body, "delete_files")? ?? false
+        let removed = router.listen_library_delete(id, delete_files)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("removed", removed)
+        w.field("books", router.listen_library_list())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "bookmarks/add" {
+        let body = parse_json_object(req, true)?
+        let mk = json_required_text(body, "media_key", 240u64, "media_key is required")?
+        let title = (json_optional_text(body, "title", 120u64)? ?? "").trim()
+        let note = (json_optional_text(body, "note", 400u64)? ?? "").trim()
+        let file_index = json_optional_i64(body, "file_index")? ?? 0i64
+        let pos = json_optional_f64(body, "position_secs")? ?? 0.0
+        let bm = match (try router.listen_bookmark_add(mk, title, note, file_index, pos)) {
+            .Ok(v) => v,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("bookmark", bm)
+        w.field("bookmarks", router.listen_bookmarks_list(mk))
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "bookmarks/remove" {
+        let body = parse_json_object(req, true)?
+        let id = json_required_text(body, "id", 120u64, "Bookmark id is required")?
+        let removed = router.listen_bookmark_remove(id)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("removed", removed)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "subscriptions/add" {
+        let body = parse_json_object(req, true)?
+        let feed_url = json_required_text(body, "feed_url", 500u64, "feed_url is required")?
+        let title = (json_optional_text(body, "title", 200u64)? ?? "").trim()
+        let author = (json_optional_text(body, "author", 160u64)? ?? "").trim()
+        let artwork_url = (json_optional_text(body, "artwork_url", 500u64)? ?? "").trim()
+        let sub = match (try router.listen_subscribe(lark_core.SubscribePodcastReq { feed_url, title, author, artwork_url })) {
+            .Ok(v) => v,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field("subscription", sub)
+        w.field("subscriptions", router.listen_subscriptions_list())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "subscriptions/remove" {
+        let body = parse_json_object(req, true)?
+        let feed_url = json_required_text(body, "feed_url", 500u64, "feed_url is required")?
+        let removed = router.listen_unsubscribe(feed_url)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("removed", removed)
+        w.field("subscriptions", router.listen_subscriptions_list())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
     fail http_error(404u16, "Not found")
 }
 
@@ -287,21 +376,11 @@ priv fn guess_audio_content_type(url: str) -> str {
     "audio/mpeg"
 }
 
-/// Handles `GET /remote/api/listen/stream?url=<public_audio_url>` with RFC 9110 Range `206` / `200` support.
-/// Solves CORS/mixed-content failures for browser `<audio>` playback of third-party podcasts and audiobooks.
+/// Handles `GET /remote/api/listen/stream?book=<id>&track=<idx>` (local audiobook) or `?url=<public_audio_url>` with Range `206` / `200` support.
 pub fn handle_remote_listen_stream_get(
+    router: lark_core.Router,
     req: HttpRequest,
-) -> HttpResponse needs { http.Client } fails { HttpError } {
-    let url = (req.query_param("url") ?? "").trim()
-    if url.is_empty() {
-        fail http_error(400u16, "Audio URL is required")
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        fail http_error(400u16, "Only http(s) audio URLs are supported")
-    }
-    if lark_llm.is_private_or_local_url(url) {
-        fail http_error(403u16, "Refusing private or local audio URL")
-    }
+) -> HttpResponse needs { http.Client, std.sys.Fs } fails { HttpError } {
     let range_hdr = req.header("range")
     let parsed_range: Option<(u64, Option<u64>)> = match range_hdr {
         .Some(r) => parse_remote_byte_range(r),
@@ -318,6 +397,50 @@ pub fn handle_remote_listen_stream_get(
         }
         .Some((s, .None)) => (s, s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, true),
         .None => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
+    }
+
+    let book_id = (req.query_param("book") ?? "").trim()
+    if !book_id.is_empty() {
+        let .Some(detail) = router.listen_library_get(book_id) else {
+            fail http_error(404u16, "Local audiobook not found")
+        }
+        let track_opt: Option<i64> = match req.query_param("track") {
+            .Some(raw) => try std.num.parse_i64(raw.trim()),
+            .None => .Some(0i64),
+        }
+        let t_idx = track_opt ?? 0i64
+        if t_idx < 0i64 || t_idx.to_u64() >= detail.tracks.len() {
+            fail http_error(404u16, "Audiobook track not found")
+        }
+        let track = detail.tracks[t_idx.to_u64()]
+        let slice = match lark_media.media_file_range(track.file_path, start, end_req) {
+            .Ok(v) => v,
+            .Err(e) => fail http_error(404u16, e.message()),
+        }
+        let ct = if !track.mime.is_empty() { track.mime.clone() } else { guess_audio_content_type(track.file_path) }
+        let len = slice.body.len()
+        let total = slice.total
+        let hdrs: Vec<HttpHeader> = [
+            HttpHeader { name: "Accept-Ranges", value: "bytes" },
+            HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
+        ]
+        if (want_partial || start > 0u64 || len < total) && len > 0u64 {
+            let actual_end = start + len - 1u64
+            hdrs.push(HttpHeader { name: "Content-Range", value: "bytes ${start}-${actual_end}/${total}" })
+            return HttpResponse.bytes(206u16, ct, move slice.body, move hdrs)
+        }
+        return HttpResponse.bytes(200u16, ct, move slice.body, move hdrs)
+    }
+
+    let url = (req.query_param("url") ?? "").trim()
+    if url.is_empty() {
+        fail http_error(400u16, "Audio URL or book ID is required")
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail http_error(400u16, "Only http(s) audio URLs are supported")
+    }
+    if lark_llm.is_private_or_local_url(url) {
+        fail http_error(403u16, "Refusing private or local audio URL")
     }
     let slice = match lark_media.media_http_range(url, start, end_req) {
         .Ok(v) => v,
@@ -338,13 +461,31 @@ pub fn handle_remote_listen_stream_get(
     HttpResponse.bytes(200u16, ct, move slice.body, move hdrs)
 }
 
-/// Handles `GET /remote/api/listen/cover?url=<public_image_url>` (SSRF-guarded cover art proxy).
+/// Handles `GET /remote/api/listen/cover?book=<id>` or `?url=<public_image_url>`.
 pub fn handle_remote_listen_cover_get(
+    router: lark_core.Router,
     req: HttpRequest,
-) -> HttpResponse needs { http.Client } fails { HttpError } {
+) -> HttpResponse needs { http.Client, std.sys.Fs } fails { HttpError } {
+    let book_id = (req.query_param("book") ?? "").trim()
+    if !book_id.is_empty() {
+        let .Some(detail) = router.listen_library_get(book_id) else {
+            fail http_error(404u16, "Local audiobook not found")
+        }
+        let cp = detail.book.cover_path.trim()
+        if cp.is_empty() { fail http_error(404u16, "No cover art available") }
+        let raw = std.sys.Fs.read_regular_bounded(cp, REMOTE_LISTEN_COVER_MAX_BYTES) catch {
+            _ => fail http_error(404u16, "Cover art file unreadable"),
+        }
+        let ct = if std.text.ascii_lower_str(cp).ends_with(".png") { "image/png" } else { "image/jpeg" }
+        let hdrs: Vec<HttpHeader> = [
+            HttpHeader { name: "Cache-Control", value: "private, max-age=86400" },
+        ]
+        return HttpResponse.bytes(200u16, ct, std.bytes.Bytes.into_vec(move raw), move hdrs)
+    }
+
     let url = (req.query_param("url") ?? "").trim()
     if url.is_empty() {
-        fail http_error(400u16, "Cover URL is required")
+        fail http_error(400u16, "Cover URL or book ID is required")
     }
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         fail http_error(400u16, "Only http(s) cover URLs are supported")
@@ -372,4 +513,93 @@ pub fn handle_remote_listen_cover_get(
         HttpHeader { name: "Cache-Control", value: "private, max-age=86400" },
     ]
     HttpResponse.bytes(200u16, ct, move resp.body, move hdrs)
+}
+
+/// Handles `GET /remote/api/listen/library`.
+pub fn handle_remote_listen_library_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    let books = router.listen_library_list()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("audiobook_dir", router.audiobook_dir())
+    w.field("books", books)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `GET /remote/api/listen/library/book?id=<book_id>`.
+pub fn handle_remote_listen_library_book_get(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let id = (req.query_param("id") ?? "").trim()
+    if id.is_empty() { fail http_error(400u16, "Book id is required") }
+    let .Some(detail) = router.listen_library_get(id) else {
+        fail http_error(404u16, "Local audiobook not found")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("detail", detail)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `GET /remote/api/listen/bookmarks?media_key=<key>`.
+pub fn handle_remote_listen_bookmarks_get(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs } {
+    let mk = (req.query_param("media_key") ?? "").trim()
+    let bms = router.listen_bookmarks_list(mk)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("bookmarks", bms)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `GET /remote/api/listen/subscriptions`.
+pub fn handle_remote_listen_subscriptions_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    let subs = router.listen_subscriptions_list()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("subscriptions", subs)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `POST /remote/api/listen/upload?title=...&author=...&filename=...&offset=0&final=1`
+/// with raw `application/octet-stream` body and strict `X-Lark-Remote-Token` header auth.
+pub fn handle_remote_listen_upload(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
+    let title = (req.query_param("title") ?? "").trim()
+    let author = (req.query_param("author") ?? "").trim()
+    let filename = (req.query_param("filename") ?? "").trim()
+    let off_opt: Option<i64> = match req.query_param("offset") {
+        .Some(raw) => try std.num.parse_i64(raw.trim()),
+        .None => .Some(0i64),
+    }
+    let off_i = off_opt ?? 0i64
+    if off_i < 0i64 { fail http_error(400u16, "Invalid offset") }
+    let fin_raw = std.text.ascii_lower_str((req.query_param("final") ?? "1").trim())
+    let is_final = fin_raw != "0" && fin_raw != "false"
+    let res = match (try router.listen_library_save_chunk(title, author, filename, off_i.to_u64(), req.body.view_of(), is_final)) {
+        .Ok(v) => v,
+        .Err(e) => fail http_error(e.status(), e.message()),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("upload", res)
+    if is_final {
+        w.field("books", router.listen_library_list())
+    }
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
 }

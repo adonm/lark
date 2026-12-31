@@ -413,8 +413,12 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     let edge_port = edge.bound_port()
 
     let dc_enabled = !cfg.skip_dc
+    if !cfg.audiobook_dir.trim().is_empty() {
+        if (try std.sys.Fs.make_dir_all(cfg.audiobook_dir)) is .Err(_) { () }
+    }
     let router_cfg = lark_core.RouterConfig {
         data_dir: cfg.data_dir.clone(),
+        audiobook_dir: cfg.audiobook_dir.clone(),
         http_port: cfg.port,
         opentunnel_bin: cfg.opentunnel_bin.clone(),
         dc_relay: cfg.relay.clone(),
@@ -436,6 +440,10 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
         .Err(e) => log_daemon_warn("timer restore warning: ${e.msg}"),
     }
 
+    let scanned_books = router.scan_local_audiobooks()
+    if scanned_books > 0u64 {
+        log_daemon("indexed ${scanned_books} local audiobook(s) in ${cfg.audiobook_dir}")
+    }
     let initial_model_state = if cfg.skip_speech { "disabled" } else { "loading" }
     router.set_model_status("stt", initial_model_state)
     router.set_model_status("tts", initial_model_state)

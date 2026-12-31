@@ -350,9 +350,33 @@ pub fn Router.listen_search(
     r: Router,
     query: str,
     kind_filter: str = "",
-) -> ListenSearchResult needs { http.Client } {
-    let _ = r
-    search_listen_items(query, kind_filter)
+) -> ListenSearchResult needs { std.sys.Fs, http.Client } {
+    let res = search_listen_items(query, kind_filter)
+    let kf = std.text.ascii_lower_str(kind_filter.trim())
+    if kf == "podcast" || kf == "podcasts" { return res }
+    let ql = std.text.ascii_lower_str(query.trim())
+    if ql.is_empty() { return res }
+    let locals: Vec<ListenSearchItem> = []
+    for b in r.listen_library_list() {
+        let tl = std.text.ascii_lower_str(b.title)
+        let al = std.text.ascii_lower_str(b.author)
+        if tl.contains(ql) || al.contains(ql) {
+            locals.push(ListenSearchItem {
+                media_type: "audiobook",
+                id: "local:${b.id}",
+                title: b.title.clone(),
+                author: b.author.clone(),
+                year: 0u16,
+                cover_url: if b.cover_path.is_empty() { "" } else { "/remote/api/listen/cover?book=${b.id}" },
+                feed_url: "",
+                source: "local",
+            })
+        }
+    }
+    if locals.is_empty() { return res }
+    for item in res.items { locals.push(item.clone()) }
+    res.items = locals
+    res
 }
 
 priv fn parse_duration_secs(raw: str) -> f64 {
@@ -1063,6 +1087,8 @@ pub struct ListenPlayback {
     pub duration_secs: f64 = 0.0
     pub source_label: str = ""
     pub quality_label: str = ""
+    pub artwork_url: str = ""
+    pub chapters: Vec<lark_db.LocalAudiobookChapter> = []
 }
 
 priv fn listen_playback_to_queue(p: ListenPlayback) -> ListeningQueue {
@@ -1408,6 +1434,9 @@ pub fn Router.listen_resolve_audiobook(
     if (q.starts_with("http://") || q.starts_with("https://")) && lark_llm.is_private_or_local_url(q) {
         fail CoreError.BadRequest { msg: "Refusing local/private audio URL" }
     }
+    if find_local_audiobook_match(r, q, wid) is .Some(local_det) {
+        return build_local_audiobook_playback(r, local_det, restart)
+    }
     let meta = resolve_book_meta(q, wid)
     let saved = find_listening_saved(r, "audiobook", if q.is_empty() { meta.title.clone() } else { q.clone() }, if wid.is_empty() { meta.work_id.clone() } else { wid.clone() })
     let cfg = Shared.with_mutex(r.state) { mut st =>
@@ -1599,7 +1628,7 @@ pub fn Router.listen_browser_audiobook(
     let now_ms = wall_now_ms()
     let q = listen_playback_to_queue(resolved)
     let _ = persist_listening_queue_progress(r, q, resolved.position_secs, resolved.duration_secs, false, now_ms)
-    resolved
+    rewrite_playback_for_browser(r, resolved)
 }
 
 /// Updates persisted progress for a browser-played listening item by stable media key.
