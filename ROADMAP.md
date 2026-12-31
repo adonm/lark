@@ -85,7 +85,7 @@ High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while a
 - **Compile-time shared DTOs (`blood/crates/lark_api/`):** Introduce a zero-cap `lark_api` crate shared by `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`, eliminating manual JSON struct mirroring in `lark_wasm/src/types.blood` and `lark_cli/src/client.blood`.
 - **Drop parallel PRG form path & shrink RPC boilerplate:** Remove `lark_http/src/remote_actions.blood` (`POST /remote/action`) and redundant `hidden_fields` form wrappers in `lark_wasm`, and factor repetitive `handle_*_reply` handlers in `lark_wasm/src/state.blood`.
 
-### Phase R4 — Extract Generic Range/HLS/Remux Proxy Engine into `bloodstream`
+### Phase R4 — Extract Generic Range/HLS/Remux Proxy Engine into `bloodstream` (Complete)
 - **Upstream `bs_proxy` server/cache engine:** Move generic RFC 9110 Range caching, in-flight block dedup, seek-generation prefetching, HLS manifest rewriting, and MKV/MP4→fMP4 remux serving from `lark_http/src/media_proxy.blood` into `bloodstream/pkg/bs_proxy`.
 - **Thin `lark_http` adapter:** Shrink `lark_http/src/media_proxy.blood` to secret-prefix auth, token eviction sync, and OTel wiring, and share the Range helpers across local audiobooks and podcasts.
 

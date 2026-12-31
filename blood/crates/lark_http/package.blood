@@ -11,17 +11,14 @@ Package {
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lark_core", source: .Path { path: "../lark_core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
-        Dep { name: "bs_core", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_core" }, caps: [] }
-        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bs_remux", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_remux" }, caps: [] }
-        Dep { name: "cache", source: .Blood }
+        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood }
         Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "49f7dca595840836a4edbdd2894113de9f5e3cd0", path: "pkg/web" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "verify", source: .Blood, caps: [] }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

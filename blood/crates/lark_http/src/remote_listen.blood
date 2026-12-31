@@ -335,34 +335,6 @@ pub fn handle_remote_listen_episodes_get(
 priv const REMOTE_LISTEN_STREAM_MAX_SLICE: u64 = 4u64 * 1024u64 * 1024u64
 priv const REMOTE_LISTEN_COVER_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
-priv fn parse_remote_byte_range(raw: str) -> Option<(u64, Option<u64>)> {
-    let trimmed = raw.trim()
-    if !std.text.ascii_lower_str(trimmed).starts_with("bytes=") { return .None }
-    let spec = trimmed[6u64..trimmed.len()].trim()
-    if spec.is_empty() || spec.contains(",") { return .None }
-    let dash = match (try spec.find("-")) {
-        .Ok(i) => i,
-        .Err(_) => return .None,
-    }
-    let lhs = spec[0u64..dash].trim()
-    let rhs = if dash + 1u64 < spec.len() { spec[dash + 1u64..spec.len()].trim() } else { "" }
-    if lhs.is_empty() { return .None }
-    let start_opt: Option<i64> = try std.num.parse_i64(lhs)
-    let start = match start_opt {
-        .Some(v) if v >= 0i64 => v.to_u64(),
-        _ => return .None,
-    }
-    if rhs.is_empty() {
-        return .Some((start, .None))
-    }
-    let end_opt: Option<i64> = try std.num.parse_i64(rhs)
-    let .Some(v_end) = end_opt else { return .None }
-    if v_end < 0i64 { return .None }
-    let end = v_end.to_u64()
-    if end < start { return .None }
-    .Some((start, .Some(end)))
-}
-
 priv fn guess_audio_content_type(url: str) -> str {
     let clean = match (try std.text.split_once(url, "?")) {
         .Ok(p) => p.before,
@@ -382,21 +354,10 @@ pub fn handle_remote_listen_stream_get(
     req: HttpRequest,
 ) -> HttpResponse needs { http.Client, std.sys.Fs } fails { HttpError } {
     let range_hdr = req.header("range")
-    let parsed_range: Option<(u64, Option<u64>)> = match range_hdr {
-        .Some(r) => parse_remote_byte_range(r),
-        .None => .None,
-    }
-    let (start, end_req, want_partial): (u64, u64, bool) = match parsed_range {
-        .Some((s, .Some(e))) => {
-            let capped = if e > s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64 {
-                s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64
-            } else {
-                e
-            }
-            (s, capped, true)
-        }
-        .Some((s, .None)) => (s, s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, true),
-        .None => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
+    let (start, end_req, want_partial): (u64, u64, bool) = match bs_proxy.parse_proxy_range(range_hdr, .None, REMOTE_LISTEN_STREAM_MAX_SLICE) {
+        .Window { start, end, is_partial } => (start, end, is_partial),
+        .NeedTotalForSuffix { .. } => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
+        .Unsatisfiable => fail http_error(416u16, "Requested byte range not satisfiable"),
     }
 
     let book_id = (req.query_param("book") ?? "").trim()

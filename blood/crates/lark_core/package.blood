@@ -11,14 +11,14 @@ Package {
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
-        Dep { name: "bloodstream", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bloodstream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bs_airplay", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_airplay" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "bs_core", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_core" }, caps: [] }
-        Dep { name: "bs_debrid", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_debrid" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bs_discovery", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_discovery" }, caps: [.Clock, .Net] }
-        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bs_search", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_search" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bs_youtube", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "f322a26e0f7d8869371190af9bf21d4c39044d4f", path: "pkg/bs_youtube" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodstream", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bloodstream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_airplay", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_airplay" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bs_core", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_core" }, caps: [] }
+        Dep { name: "bs_debrid", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_debrid" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_discovery", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_discovery" }, caps: [.Clock, .Net] }
+        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_search", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_search" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_youtube", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_youtube" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "deltachat", source: .Git { url: "https://github.com/adonm/blood-mail.git", rev: "c27a5922c0ccc35230d1babba9eb3b472ca69da7", path: "pkg/deltachat" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "metrics", source: .Blood }
