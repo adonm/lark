@@ -13,7 +13,7 @@ pub struct PreemptiveResult {
     pub reply: str,
     pub llm_ms: u64,
     pub session_id: str = "",
-    pub turn_messages: Vec<lark_llm.ChatMessage> = [],
+    pub turn_messages: Vec<llm.ChatMessage> = [],
 }
 
 priv const PREEMPTIVE_READONLY_OPENERS: [str; 22] = [

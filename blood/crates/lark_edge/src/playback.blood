@@ -48,13 +48,13 @@ pub struct TtsPacer {
 
 /// Creates a `TtsPacer` at 16 kHz clamped to firmware `TTS_BUFFER_MS`.
 pub fn TtsPacer.new(max_lead_ms: u64) -> TtsPacer {
-    TtsPacer.with_sample_rate(max_lead_ms, lark_dsp.SAMPLE_RATE)
+    TtsPacer.with_sample_rate(max_lead_ms, audio_dsp.SAMPLE_RATE)
 }
 
 /// Creates a `TtsPacer` for a custom sample rate with lead clamped to `TTS_BUFFER_MS`.
 pub fn TtsPacer.with_sample_rate(max_lead_ms: u64, sample_rate: u32) -> TtsPacer {
     let clamped = if max_lead_ms > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_ms }
-    let sr = if sample_rate == 0 { lark_dsp.SAMPLE_RATE } else { sample_rate }
+    let sr = if sample_rate == 0 { audio_dsp.SAMPLE_RATE } else { sample_rate }
     TtsPacer {
         max_lead_ms: clamped,
         sample_rate: sr,
@@ -239,11 +239,11 @@ pub fn stream_paced_pcm16(
 // ---- Procedural audio synthesis helpers (16 kHz mono s16le) ----------------
 
 /// Synthesizes a musical note sequence (`hum`, `chime`, `pluck`, `whistle`) at 16 kHz.
-pub fn synth_tune_pcm16(notes: [lark_dsp.NoteEvent], tempo_bpm: f64, style: str) -> Vec<u8> {
-    lark_dsp.synth_tune(notes, tempo_bpm, style, lark_dsp.SAMPLE_RATE)
+pub fn synth_tune_pcm16(notes: [audio_dsp.NoteEvent], tempo_bpm: f64, style: str) -> Vec<u8> {
+    audio_dsp.synth_tune(notes, tempo_bpm, style, audio_dsp.SAMPLE_RATE)
 }
 
 /// Synthesizes a drift-free metronome click track at 16 kHz.
 pub fn synth_metronome_pcm16(bpm: u32, beats: u32, duration_s: f64) -> Vec<u8> {
-    lark_dsp.synth_metronome(bpm, beats, duration_s, lark_dsp.SAMPLE_RATE)
+    audio_dsp.synth_metronome(bpm, beats, duration_s, audio_dsp.SAMPLE_RATE)
 }

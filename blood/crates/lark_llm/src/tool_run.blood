@@ -52,11 +52,11 @@ pub fn execute_routine_steps_json(
     steps_json: str,
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut auth: AuthStore,
-    deep_model: ModelRef,
-    web_cache: WebCache,
-    wiki_base: str = WIKIPEDIA_BASE_URL,
-    exa_url: str = EXA_MCP_URL,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
+    wiki_base: str = web_lookup.DEFAULT_WIKIPEDIA_BASE_URL,
+    exa_url: str = web_lookup.DEFAULT_EXA_MCP_URL,
 ) -> (u64, str) needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let steps = parse_run_steps_array(steps_json)?
     let w = std.json.Writer.new()
@@ -114,9 +114,9 @@ priv fn run_routine_tool(
     args_json: str,
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut auth: AuthStore,
-    deep_model: ModelRef,
-    web_cache: WebCache,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
     wiki_base: str,
     exa_url: str,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {

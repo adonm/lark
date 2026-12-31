@@ -3,7 +3,10 @@
 /// Loads the verified Cohere Transcribe 2.0 Nano Q4_K_M GGUF model together with
 /// Lark's Silero VAD v6.3 model, with automatic runtime AVX-512 VNNI / ARM SDOT /
 /// AVX2 dispatch and opt-in SentencePiece hotword biasing.
-namespace lark_onnx
+namespace lark_edge
+
+pub const STT_MODEL: str = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+pub const STT_SHA256: str = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
 
 priv const STT_TRAILING_SILENCE_SAMPLES: u64 = 5600u64 // 0.35s @ 16 kHz
 priv const STT_MIN_THREADS: u64 = 4u64
@@ -17,17 +20,17 @@ pub struct SttEngine {
 
 /// Opens the verified default household STT model (`cohere-transcribe-2.0-nano-Q4_K_M.gguf`)
 /// and Silero VAD from `models_dir`.
-pub fn SttEngine.open(models_dir: str) -> SttEngine needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+pub fn SttEngine.open(models_dir: str) -> SttEngine needs { std.sys.Fs, std.tasks.Tasks } fails { vad.VadError } {
     let model_path = std.path.join(models_dir, STT_MODEL)
-    let vad_path = std.path.join(models_dir, SILERO_MODEL)
-    verify_file_sha256(model_path, STT_SHA256)?
-    verify_file_sha256(vad_path, SILERO_SHA256)?
+    let vad_path = std.path.join(models_dir, vad.SILERO_MODEL)
+    vad.verify_file_sha256(model_path, STT_SHA256)?
+    vad.verify_file_sha256(vad_path, vad.SILERO_SHA256)?
 
     let vad_bytes = try {
         std.sys.Fs.read(vad_path)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            fail OnnxError.IoFailed { path: vad_path, message: kind.message() }
+            fail vad.VadError.IoFailed { path: vad_path, message: kind.message() }
         }
     }
 
@@ -36,7 +39,7 @@ pub fn SttEngine.open(models_dir: str) -> SttEngine needs { std.sys.Fs, std.task
             ears.large.open(model_path, vad_bytes.view_of())?
         } catch {
             ears.tensors.Wrong { why } => {
-                fail OnnxError.SessionFailed { message: "blood-stt load failed: $why" }
+                fail vad.VadError.SessionFailed { message: "blood-stt load failed: $why" }
             }
         }
     }
@@ -57,17 +60,17 @@ pub fn SttEngine.transcribe_pcm16_biased(
     engine: SttEngine,
     pcm16: [u8],
     hotwords: [str],
-) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+) -> str needs { std.tasks.Tasks } fails { vad.VadError } {
     if pcm16.len() < 320u64 {
         return ""
     }
     if (pcm16.len() & 1u64) != 0u64 {
-        fail OnnxError.InvalidInput { message: "PCM16 byte length must be even" }
+        fail vad.VadError.InvalidInput { message: "PCM16 byte length must be even" }
     }
     let n_samples = pcm16.len() / 2u64
     let samples: Vec<f32> = Vec.with_capacity(n_samples + STT_TRAILING_SILENCE_SAMPLES)
     for i in 0u64..n_samples {
-        let s = read_i16_le(pcm16, i * 2u64)
+        let s = mel.read_i16_le(pcm16, i * 2u64)
         samples.push(s.to_f32() / 32768.0f32)
     }
     for _ in 0u64..STT_TRAILING_SILENCE_SAMPLES {

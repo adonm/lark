@@ -2,7 +2,7 @@
 namespace lark_edge
 
 priv fn predict_smart_turn_tail(
-    smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     tail: [u8],
 ) -> Option<f32> {
     Shared.with_mutex(smart_turn) { mut eng_opt =>
@@ -11,7 +11,7 @@ priv fn predict_smart_turn_tail(
             .Some(eng) => {
                 let res = (try eng.predict_pcm16(tail)).ok()
                 let extra = std.mem.replace(mut eng_opt, .Some(move eng))
-                if move extra is .Some(old) { lark_onnx.SmartTurnEngine.close(move old) }
+                if move extra is .Some(old) { vad.SmartTurnEngine.close(move old) }
                 res
             }
             .None => .None
@@ -20,12 +20,12 @@ priv fn predict_smart_turn_tail(
 }
 
 priv fn run_smart_turn_probe_task(
-    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     move pcm: Shared<Vec<u8>>,
     move out: Shared<Mutex<Option<f32>>>,
 ) {
     defer Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+        if move opt is .Some(eng) { vad.SmartTurnEngine.close(move eng) }
     }
     defer Shared.release(move pcm)
     defer Shared.release_mutex(move out)
@@ -49,7 +49,7 @@ priv fn transcribe_with_stt_backend(
     pcm16: [u8],
     hotwords: [str],
 ) -> str needs { std.tasks.Tasks } fails { EdgeError } {
-    let norm = lark_dsp.normalize_pcm16_for_stt(pcm16)
+    let norm = audio_dsp.normalize_pcm16_for_stt(pcm16)
     if norm.is_empty() {
         return ""
     }
@@ -104,7 +104,7 @@ priv fn run_capture_job(
     job: CaptureJob,
     reg: view Shared<Mutex<ServerRegistry>>,
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
-    smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
@@ -408,7 +408,7 @@ priv fn capture_worker_shared(
     move ch: Shared<std.sync.Channel<CaptureJob>>,
     move reg: Shared<Mutex<ServerRegistry>>,
     move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
-    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     move wakers: Shared<Mutex<WakerTable>>,
     move events: std.sync.Sink<EdgeEvent>,
     move cancel_src: std.tasks.CancelSource,
@@ -420,7 +420,7 @@ priv fn capture_worker_shared(
     defer Shared.release_mutex(move reg)
     defer release_stt_slot(move stt)
     defer Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+        if move opt is .Some(eng) { vad.SmartTurnEngine.close(move eng) }
     }
     defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     defer std.sync.Sink.release(move events)

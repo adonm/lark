@@ -1,4 +1,4 @@
-/// Pure zero-cap unit tests for `lark_parse` (RSS, ICS, LLM calendar JSON, dates, audio metadata).
+/// Pure zero-cap unit tests for `lark_parse` (RSS, LLM calendar JSON, audio filename helpers).
 namespace lark_parse
 
 test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" {
@@ -13,30 +13,19 @@ test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" 
     assert feed.episodes[0].url == "https://cdn.example/ep1.mp3"
     assert feed.episodes[0].size_bytes == 42000u64
     assert feed.episodes[0].duration_secs == 3723.0
-    assert feed.episodes[0].published_epoch == ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 9i64 * 3600i64 + 30i64 * 60i64
+    assert feed.episodes[0].published_epoch == date.ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 9i64 * 3600i64 + 30i64 * 60i64
     assert parse_rss_date_epoch("Tue, 02 Jan 2024 10:00:00 +0000") == 1704189600i64
     assert parse_rss_date_epoch("not a date") == 0i64
 }
 
-test "parse_ics_calendar and parse_llm_calendar_json normalize dates, times, and rrules" {
-    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Standup\r\nDTSTART:20260410T093000Z\r\nDTEND:20260410T100000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,FR\r\nLOCATION:Studio\\, 2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-    let evs = parse_ics_calendar(ics)
-    assert evs.len() == 1u64
-    assert evs[0].title == "Standup"
-    assert evs[0].start_date == "2026-04-10"
-    assert evs[0].start_time == "09:30"
-    assert evs[0].end_time == "10:00"
-    assert evs[0].r#recur == "weekly"
-    assert evs[0].recur_days == "mon,fri"
-    assert evs[0].location == "Studio, 2"
-
+test "parse_llm_calendar_json normalizes fenced dates, times, and rrules" {
     let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-05-01T14:15\",\"who\":[\"Sam\",\"Jo\"]}]\n```"
     let parsed = parse_llm_calendar_json(fenced)
     assert parsed is .Some(list) && list.len() == 1u64 && list[0].start_time == "14:15" && list[0].who == "Sam, Jo"
     assert parse_llm_calendar_json("not json").is_none()
 }
 
-test "audio_meta helpers and ID3v2 tag parsing work purely on slices" {
+test "audio_meta helpers work purely on strings" {
     assert is_audio_ext("chapter_01.m4b")
     assert mime_for_audio_ext("track.mp3") == "audio/mpeg"
     assert is_cover_filename("cover.jpg")
@@ -44,31 +33,13 @@ test "audio_meta helpers and ID3v2 tag parsing work purely on slices" {
     assert slugify_library_id("Dune: Messiah (1969)") == "dune-messiah-1969"
     assert sanitize_audio_filename("../books/My Book!.mp3") == .Some("My Book_.mp3")
     assert sanitize_audio_filename("readme.txt").is_none()
-
-    // Minimal ID3v2.3 header with a UTF-8 TIT2 frame ("Dune")
-    let raw: Vec<u8> = [
-        'I', 'D', '3', 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 15u8,
-        'T', 'I', 'T', '2', 0u8, 0u8, 0u8, 5u8, 0u8, 0u8,
-        3u8, 'D', 'u', 'n', 'e',
-    ]
-    let tags = parse_id3v2_tags(raw.view_of())
-    assert tags.header_len == 25u64
-    assert tags.title == "Dune"
 }
 
-test "adversarial: malformed RSS, truncated ICS, and corrupt ID3v2 headers never panic" {
+test "adversarial: malformed RSS never panics" {
     assert (try parse_podcast_rss([], "https://example.test/empty.xml")).is_err()
     let broken_xml = std.bytes.of_str("<rss><channel><item><title>Unclosed")
     let rss_res = try parse_podcast_rss(broken_xml.view_of(), "https://example.test/bad.xml")
     assert rss_res.is_err() || (rss_res is .Ok(f) && f.episodes.is_empty())
-
-    let bad_ics = parse_ics_calendar("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Truncated")
-    assert bad_ics.is_empty() || bad_ics.len() == 1u64
-
-    // Truncated ID3v2 header claiming 1 MiB body
-    let bad_id3: Vec<u8> = ['I', 'D', '3', 3u8, 0u8, 0u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 'T', 'I']
-    let tags = parse_id3v2_tags(bad_id3.view_of())
-    assert tags.title.is_empty()
     assert parse_duration_secs("not:a:time") == 0.0
     assert parse_duration_secs("") == 0.0
 }

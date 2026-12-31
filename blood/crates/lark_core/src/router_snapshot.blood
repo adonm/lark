@@ -26,7 +26,7 @@ pub struct RemoteHousehold {
     pub weather_location: str,
     pub weather_lat: str,
     pub weather_lon: str,
-    pub weather: Option<WeatherSnapshot> = .None,
+    pub weather: Option<open_meteo.WeatherSnapshot> = .None,
     pub dc_account_id: i64 = 0i64,
     pub dc_address: str = "",
 }
@@ -94,7 +94,7 @@ pub struct RemoteModelsSnapshot {
     pub primary: str,
     pub fallback: str,
     pub deep: str,
-    pub defaults: lark_llm.ModelSpecs,
+    pub defaults: llm_auth.ModelSpecs,
 }
 
 /// Full household `/remote` & SSE state snapshot.
@@ -156,7 +156,7 @@ pub struct DiagnosticsSnapshot {
     pub terminals: Vec<TerminalDiagnostic>,
     pub models: Map<str, str>,
     pub timers: u64,
-    pub weather: Option<WeatherSnapshot> = .None,
+    pub weather: Option<open_meteo.WeatherSnapshot> = .None,
 }
 
 /// Request payload for zero-LLM intercom delivery.
@@ -492,7 +492,7 @@ pub fn format_state_footer(
     mut db: lark_db.LarkDb,
     _station_opt: Option<lark_db.Station>,
     terminal: Option<view TerminalState>,
-    weather_opt: Option<WeatherSnapshot>,
+    weather_opt: Option<open_meteo.WeatherSnapshot>,
     now_ms: i64,
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
@@ -526,7 +526,7 @@ pub fn format_turn_prompt(
     mut db: lark_db.LarkDb,
     turn: TurnPromptInput,
     terminal: Option<view TerminalState>,
-    weather_opt: Option<WeatherSnapshot>,
+    weather_opt: Option<open_meteo.WeatherSnapshot>,
     now_ms: i64,
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
@@ -614,17 +614,17 @@ pub fn synth_ambient_pcm16(kind: str, duration_s: i64) -> Vec<u8> {
     }
     if kind == "lullaby" {
         let notes = [
-            lark_dsp.NoteEvent { note: "C4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "E4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "G4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "E4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "F4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "A4", beats: 1.0 },
-            lark_dsp.NoteEvent { note: "G4", beats: 2.0 },
+            audio_dsp.NoteEvent { note: "C4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "E4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "G4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "E4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "F4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "A4", beats: 1.0 },
+            audio_dsp.NoteEvent { note: "G4", beats: 2.0 },
         ]
-        return lark_dsp.synth_tune(notes, 72.0, "hum", lark_dsp.SAMPLE_RATE)
+        return audio_dsp.synth_tune(notes, 72.0, "hum", audio_dsp.SAMPLE_RATE)
     }
-    let total_samples = clamped_s * lark_dsp.SAMPLE_RATE.to_u64()
+    let total_samples = clamped_s * audio_dsp.SAMPLE_RATE.to_u64()
     let out = Vec.zeroed_u8(total_samples * 2u64)
     let state: u64 = 0x5eed_cafe_1234_5678u64
     let lp: f64 = 0.0

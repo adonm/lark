@@ -9,10 +9,10 @@ pub linear struct Edge {
     priv config: EdgeConfig
     priv reg: Shared<Mutex<ServerRegistry>>
     priv stt: Shared<Mutex<Option<Shared<SttBackend>>>>
-    priv tts_phonon: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>
+    priv tts_phonon: Shared<Mutex<Option<Shared<phonon.PhononEngine>>>>
     priv tts_synthetic: Shared<Mutex<Option<Vec<u8>>>>
-    priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
-    priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
+    priv silero: Shared<Mutex<Option<vad.SileroEngine>>>
+    priv smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
     priv cancels: Shared<Mutex<PlaybackCancelTable>>
     priv event_chan: Shared<std.sync.Channel<EdgeEvent>>
@@ -28,10 +28,10 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     let event_chan = Shared.new(move raw_chan)
     let reg = Shared.new_mutex(new_server_registry(config))
     let stt: Shared<Mutex<Option<Shared<SttBackend>>>> = Shared.new_mutex(.None)
-    let tts_phonon: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>> = Shared.new_mutex(.None)
+    let tts_phonon: Shared<Mutex<Option<Shared<phonon.PhononEngine>>>> = Shared.new_mutex(.None)
     let tts_synthetic: Shared<Mutex<Option<Vec<u8>>>> = Shared.new_mutex(.None)
-    let silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>> = Shared.new_mutex(.None)
-    let smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>> = Shared.new_mutex(.None)
+    let silero: Shared<Mutex<Option<vad.SileroEngine>>> = Shared.new_mutex(.None)
+    let smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>> = Shared.new_mutex(.None)
     let wakers = Shared.new_mutex(new_waker_table())
     let cancels = Shared.new_mutex(new_playback_cancel_table())
     let cancel_src = std.tasks.CancelSource.new()
@@ -179,7 +179,7 @@ pub fn Edge.debug_audio_wav(edge: Edge, clip_id: u64) -> Option<Vec<u8>> needs {
         .None
     }
     match move pcm_opt {
-        .Some(pcm) => .Some(lark_dsp.encode_wav16(pcm.view_of(), lark_dsp.SAMPLE_RATE))
+        .Some(pcm) => .Some(audio_dsp.encode_wav16(pcm.view_of(), audio_dsp.SAMPLE_RATE))
         .None => .None
     }
 }
@@ -232,7 +232,7 @@ pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
 pub fn Edge.configure_tts(edge: Edge, move backend: TtsBackend) {
     match move backend {
         .Phonon { engine } => {
-            let wrapped: Shared<lark_onnx.PhononEngine> = Shared.new(move engine)
+            let wrapped: Shared<phonon.PhononEngine> = Shared.new(move engine)
             Shared.with_mutex(edge.tts_phonon) { mut opt =>
                 let prev = std.mem.replace(mut opt, .Some(move wrapped))
                 if move prev is .Some(old) {
@@ -257,11 +257,11 @@ pub fn Edge.configure_tts(edge: Edge, move backend: TtsBackend) {
 }
 
 /// Attaches the pure-Blood Silero VAD v6.3 engine used to drive live voice capture endpointing.
-pub fn Edge.configure_silero(edge: Edge, move engine: lark_onnx.SileroEngine) {
+pub fn Edge.configure_silero(edge: Edge, move engine: vad.SileroEngine) {
     Shared.with_mutex(edge.silero) { mut opt =>
         let prev = std.mem.replace(mut opt, .Some(move engine))
         if move prev is .Some(old) {
-            lark_onnx.SileroEngine.close(move old)
+            vad.SileroEngine.close(move old)
         }
     }
     Shared.with_mutex(edge.reg) { mut r =>
@@ -270,11 +270,11 @@ pub fn Edge.configure_silero(edge: Edge, move engine: lark_onnx.SileroEngine) {
 }
 
 /// Attaches the pure-Blood Smart Turn v3.2 semantic end-of-turn engine used on quiet probes.
-pub fn Edge.configure_smart_turn(edge: Edge, move engine: lark_onnx.SmartTurnEngine) {
+pub fn Edge.configure_smart_turn(edge: Edge, move engine: vad.SmartTurnEngine) {
     Shared.with_mutex(edge.smart_turn) { mut opt =>
         let prev = std.mem.replace(mut opt, .Some(move engine))
         if move prev is .Some(old) {
-            lark_onnx.SmartTurnEngine.close(move old)
+            vad.SmartTurnEngine.close(move old)
         }
     }
     Shared.with_mutex(edge.reg) { mut r =>
@@ -421,7 +421,7 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
             .Err(e) => return .Err(e)
         }
         st.active_stream_id = sid
-        st.active_voice = if voice.trim().is_empty() { lark_dsp.DEFAULT_VOICE } else { voice.trim() }
+        st.active_voice = if voice.trim().is_empty() { lark_api.DEFAULT_VOICE } else { voice.trim() }
         let payload = lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg {
             op: lark_proto.TTS_OP_START,
             audio_id: sid,
@@ -440,7 +440,7 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
 }
 
 priv fn stream_tts_with_backend(
-    tts_phonon: view Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>,
+    tts_phonon: view Shared<Mutex<Option<Shared<phonon.PhononEngine>>>>,
     tts_synthetic: view Shared<Mutex<Option<Vec<u8>>>>,
     text: str,
     voice_id: str,
@@ -452,7 +452,7 @@ priv fn stream_tts_with_backend(
     if cancel.is_cancelled() {
         fail .Cancelled
     }
-    let handle_opt: Option<Shared<lark_onnx.PhononEngine>> = Shared.with_mutex(tts_phonon) { mut opt =>
+    let handle_opt: Option<Shared<phonon.PhononEngine>> = Shared.with_mutex(tts_phonon) { mut opt =>
         match opt {
             .Some(h) => .Some(h.share())
             .None => .None
@@ -732,11 +732,11 @@ pub fn Edge.play_pcm(
     ev
 }
 
-/// Synthesizes a tune via `lark_dsp.synth_tune` and streams it to `terminal_id`.
+/// Synthesizes a tune via `audio_dsp.synth_tune` and streams it to `terminal_id`.
 pub fn Edge.play_tune(
     edge: Edge,
     terminal_id: str,
-    notes: [lark_dsp.NoteEvent],
+    notes: [audio_dsp.NoteEvent],
     tempo_bpm: f64,
     style: str,
 ) -> PlaybackEvent
@@ -746,7 +746,7 @@ pub fn Edge.play_tune(
     edge.play_pcm(terminal_id, pcm.view_of())?
 }
 
-/// Synthesizes a metronome track via `lark_dsp.synth_metronome` and streams it to `terminal_id`.
+/// Synthesizes a metronome track via `audio_dsp.synth_metronome` and streams it to `terminal_id`.
 pub fn Edge.play_metronome(
     edge: Edge,
     terminal_id: str,
@@ -765,10 +765,10 @@ pub fn Edge.play_metronome(
 /// Trims leading and trailing non-speech using Silero VAD (keeping 250 ms pre-roll
 /// and 350 ms post-roll) so raw browser captures match the hardware CaptureSession span.
 priv fn trim_pcm16_with_silero(
-    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    silero: view Shared<Mutex<Option<vad.SileroEngine>>>,
     pcm16: [u8],
 ) -> Option<(u64, u64)> {
-    let win_bytes: u64 = lark_dsp.SILERO_WINDOW * 2u64 // 512 samples = 1024 bytes (32 ms)
+    let win_bytes: u64 = vad.SILERO_WINDOW * 2u64 // 512 samples = 1024 bytes (32 ms)
     if pcm16.len() < win_bytes * 8u64 {
         return .None
     }
@@ -776,13 +776,13 @@ priv fn trim_pcm16_with_silero(
         let taken = std.mem.replace(mut opt, .None)
         match move taken {
             .Some(eng) => {
-                let vad = lark_onnx.SileroVadState.with_config(lark_onnx.VadConfig { min_speech_windows: 2u64 })
+                let vad_st = vad.SileroVadState.with_config(vad.VadConfig { min_speech_windows: 2u64 })
                 let first_speech: Option<u64> = .None
                 let last_speech: u64 = 0u64
                 let off: u64 = 0u64
                 while off + win_bytes <= pcm16.len() {
                     let frame = pcm16[off..(off + win_bytes)]
-                    let is_speech = (try eng.detect_pcm16(mut vad, frame)).ok() ?? false
+                    let is_speech = (try eng.detect_pcm16(mut vad_st, frame)).ok() ?? false
                     if is_speech {
                         if first_speech.is_none() {
                             first_speech = .Some(off)
@@ -792,7 +792,7 @@ priv fn trim_pcm16_with_silero(
                     off += win_bytes
                 }
                 let extra = std.mem.replace(mut opt, .Some(move eng))
-                if move extra is .Some(old) { lark_onnx.SileroEngine.close(move old) }
+                if move extra is .Some(old) { vad.SileroEngine.close(move old) }
                 match first_speech {
                     .Some(s0) if last_speech > s0 => {
                         let pre: u64 = 8_000u64   // 250 ms @ 16 kHz s16le

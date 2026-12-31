@@ -462,7 +462,7 @@ priv fn run_patch_tool(
                     let .Some(start_date) = opt_str_field(eobj, "start_date", "calendar.event", 10u64, 10u64)? else {
                         fail LlmError.ToolInput { msg: "calendar.events[${i}].start_date (YYYY-MM-DD) is required" }
                     }
-                    if lark_parse.parse_ymd(start_date).is_none() {
+                    if date.parse_ymd(start_date).is_none() {
                         fail LlmError.ToolInput { msg: "invalid start_date \"${start_date}\"" }
                     }
                     let rec = opt_str_field(eobj, "recur", "calendar.event", 0u64, 16u64)? ?? ""
@@ -515,7 +515,7 @@ priv fn run_patch_tool(
                 fail LlmError.ToolInput { msg: "calendar.title is required" }
             }
             let start_date = opt_str_field(cal_obj, "start_date", "patch.calendar", 10u64, 10u64)? ?? base.start_date
-            if lark_parse.parse_ymd(start_date).is_none() {
+            if date.parse_ymd(start_date).is_none() {
                 fail LlmError.ToolInput { msg: "calendar.start_date (YYYY-MM-DD) is required" }
             }
             let rec = opt_str_field(cal_obj, "recur", "patch.calendar", 0u64, 16u64)? ?? base.r#recur

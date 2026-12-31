@@ -9,7 +9,7 @@ pub fn Router.today_ymd(r: Router) -> str needs { std.sys.Fs, std.sys.Clock } {
     let tz_s = Shared.with_mutex(r.state) { st =>
         resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name)
     }
-    lark_parse.local_ymd_from_ms(now_ms, tz_s)
+    date.local_ymd_from_ms(now_ms, tz_s)
 }
 
 /// Lists all raw household calendar event rules stored in `lark.db`.
@@ -78,7 +78,7 @@ priv fn llm_error_summary(err: lark_llm.LlmError) -> str {
     }
 }
 
-priv fn parsed_to_db_calendar_events(items: Vec<lark_parse.ParsedCalendarEvent>) -> Vec<lark_db.CalendarEvent> {
+priv fn parsed_to_db_calendar_events(items: Vec<ics.ParsedCalendarEvent>) -> Vec<lark_db.CalendarEvent> {
     let out: Vec<lark_db.CalendarEvent> = Vec.with_capacity(items.len())
     for ev in items {
         out.push(lark_db.CalendarEvent {
@@ -132,8 +132,8 @@ pub fn Router.parse_calendar_text(
         }
     }
     let now_ms = wall_now_ms()
-    let dow_s = match lark_parse.parse_ymd(today) {
-        .Some((y, m, d)) => lark_parse.dow_short(lark_parse.days_to_dow(lark_parse.ymd_to_days(y, m, d))),
+    let dow_s = match date.parse_ymd(today) {
+        .Some((y, m, d)) => date.dow_short(date.days_to_dow(date.ymd_to_days(y, m, d))),
         .None => "",
     }
     let sys_prompt = "Extract household calendar events from the user's pasted wall-calendar text. Today is ${today} (${dow_s}). Return ONLY a valid JSON array of objects (no prose, no markdown). Each object: {\"title\":string,\"start_date\":\"YYYY-MM-DD\",\"start_time\":\"HH:MM\" or \"\",\"end_time\":\"HH:MM\" or \"\",\"recur\":\"\"|\"daily\"|\"weekly\"|\"weekdays\"|\"weekends\"|\"monthly\"|\"yearly\",\"recur_days\":\"\" or comma-separated mon/tue/wed/thu/fri/sat/sun,\"until_date\":\"YYYY-MM-DD\" or \"\",\"who\":string,\"location\":string,\"notes\":string}. Resolve relative dates (e.g. next Tue, 14 May) from today. Max 64 events."
@@ -201,7 +201,7 @@ pub fn Router.parse_calendar_text(
 
 /// Parses RFC 5545 iCalendar (`.ics`) text into normalized `lark_db.CalendarEvent` entries.
 pub fn parse_ics_calendar(raw: str) -> Vec<lark_db.CalendarEvent> {
-    parsed_to_db_calendar_events(lark_parse.parse_ics_calendar(raw))
+    parsed_to_db_calendar_events(ics.parse_ics_calendar(raw))
 }
 /// Imports RFC 5545 `.ics` VEVENT entries directly into `lark.db` and notifies SSE listeners.
 pub fn Router.import_calendar_ics(

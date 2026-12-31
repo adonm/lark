@@ -2,29 +2,6 @@ namespace lark_llm
 
 // ---- Test helpers & mock ToolHost -------------------------------------------
 
-priv fn assert_tape_pbt(seed_base: u64, trials: u64, prop: |mut std.Tape| -> bool) needs { std.test.Asserts } {
-    for i in 0u64..trials {
-        let seed = seed_base + i
-        let t = if i % 2u64 == 0u64 { std.tape.fresh(seed) } else { std.tape.fresh_biased(seed) }
-        assert prop(mut t)
-    }
-}
-
-priv fn draw_token_str(mut t: std.Tape, max_len: u64, allow_slash: bool) -> str {
-    let alpha = if allow_slash {
-        "abcdefghijklmnopqrstuvwxyz0123456789-_./"
-    } else {
-        "abcdefghijklmnopqrstuvwxyz0123456789-_."
-    }
-    let n = t.uint_span(1u64, max_len)
-    let out = std.bytes.Bytes.with_capacity(n)
-    for _ in 0u64..n {
-        let idx = t.pick(alpha.len())
-        out.push_byte(alpha.byte(idx))
-    }
-    out.to_str() ?? "a"
-}
-
 priv struct TestToolLog {
     emits: Vec<EmitEvent>,
     phases: Vec<str>,
@@ -525,68 +502,18 @@ priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fai
 
 // ---- 1. model_spec unit & PBT tests -----------------------------------------
 
-test "model_spec parses formats and rejects invalid specs" {
-    let p = parse_model_spec(DEFAULT_PRIMARY)?
-    assert p.provider_id == "opencode-go"
-    assert p.id == "deepseek-v4.1-flash-fast"
-    assert p.variant == .Some("max")
-    assert format_model_spec(p) == DEFAULT_PRIMARY
-
-    let f = parse_model_spec(DEFAULT_FALLBACK)?
-    assert f.provider_id == "opencode-go"
-    assert f.id == "glm-5.3-fast"
-    assert f.variant is .None
-    assert format_model_spec(f) == DEFAULT_FALLBACK
-
-    let d = parse_model_spec(DEFAULT_DEEP)?
-    assert d.provider_id == "opencode"
-    assert d.id == "gemini-4-neon"
-    assert d.variant == .Some("high")
-    assert !same_model(p, f)
-    assert same_model(d, parse_model_spec(DEFAULT_DEEP)?)
-
-    let nested = parse_model_spec("openrouter/anthropic/claude-3.5#fast")?
-    assert nested.provider_id == "openrouter"
-    assert nested.id == "anthropic/claude-3.5"
-    assert nested.variant == .Some("fast")
-
-    let invalid: Vec<str> = [
-        "", "no-slash", "/leading-slash", "trailing/", "a/b#",
-        "a/b#c#d", "a#b/c", "a /b", "a/b c", "a/b#c d", "a/b\nc",
-    ]
-    for bad in invalid {
-        let res = try parse_model_spec(bad)
-        assert res.is_err()
-    }
-}
-
-test "model_spec round-trip property test with std.Tape" {
-    assert_tape_pbt(0x1a2b_3c4du64, 64u64) { mut t =>
-        let provider_id = draw_token_str(mut t, 14u64, false)
-        let id = draw_token_str(mut t, 20u64, true)
-        let has_var = t.bool()
-        let variant: Option<str> = if has_var { .Some(draw_token_str(mut t, 10u64, false)) } else { .None }
-        let orig = ModelRef { provider_id, id, variant }
-        let formatted = format_model_spec(orig)
-        match (try parse_model_spec(formatted)) {
-            .Ok(parsed) => same_model(orig, parsed) && format_model_spec(parsed) == formatted,
-            .Err(_) => false,
-        }
-    }
-}
-
 test "model_spec load save and reset on LarkDb" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
 
-        let v0 = load_model_config(mut db, ModelPatch {})?
+        let v0 = load_model_config(mut db, llm_auth.ModelPatch {})?
         assert v0.primary == DEFAULT_PRIMARY
         assert v0.fallback == DEFAULT_FALLBACK
         assert v0.deep == DEFAULT_DEEP
         assert v0.overrides.primary is .None
 
-        let v1 = save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch {
+        let v1 = save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch {
             primary: .Some("openai/gpt-5#high"),
             fallback: .Some("anthropic/claude-haiku-4"),
         })?
@@ -597,16 +524,16 @@ test "model_spec load save and reset on LarkDb" {
         assert v1.overrides.fallback == .Some("anthropic/claude-haiku-4")
 
         // Atomic validation: invalid fallback must leave primary untouched.
-        let bad = try save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch {
+        let bad = try save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch {
             primary: .Some("openai/gpt-6"),
             fallback: .Some("bad-no-slash"),
         })
         assert bad.is_err()
-        let v_after_bad = load_model_config(mut db, ModelPatch {})?
+        let v_after_bad = load_model_config(mut db, llm_auth.ModelPatch {})?
         assert v_after_bad.primary == "openai/gpt-5#high"
 
         // Reset restores defaults and clears overrides.
-        let v_reset = save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch { reset: true })?
+        let v_reset = save_model_patch_with_defaults(mut db, llm_auth.ModelPatch {}, llm_auth.ModelPatch { reset: true })?
         assert v_reset.primary == DEFAULT_PRIMARY
         assert v_reset.fallback == DEFAULT_FALLBACK
         assert v_reset.overrides.primary is .None
@@ -631,192 +558,6 @@ You're a Lark companion: playful, curious, child-led.
 Only final prose is spoken.
 """
 
-test "parse_agent_markdown parses frontmatter permissions and body" {
-    let def = parse_agent_markdown(SAMPLE_LARK_MD)?
-    assert def.description == "Playful voice and screen companion"
-    assert def.mode == AgentMode.Primary
-    assert def.permissions.len() == 4u64
-    assert def.permissions[0] == AgentPermission { action: "*", resource: "*", effect: .Deny }
-    assert def.permissions[1] == AgentPermission { action: "websearch", resource: "*", effect: .Allow }
-    assert def.permissions[2] == AgentPermission { action: "lark_*", resource: "*", effect: .Allow }
-    assert def.permissions[3] == AgentPermission { action: "subagent", resource: "deep", effect: .Allow }
-    assert def.system.starts_with("You're a Lark companion:")
-
-    // CRLF and default description
-    let def_crlf = parse_agent_markdown("---\r\nmode: subagent\r\n---\r\nHelper body.")?
-    assert def_crlf.description == DEFAULT_AGENT_DESCRIPTION
-    assert def_crlf.mode == AgentMode.Subagent
-    assert def_crlf.system == "Helper body."
-
-    // Unterminated frontmatter and empty body fail
-    assert (try parse_agent_markdown("---\ndescription: oops\nno end")).is_err()
-    assert (try parse_agent_markdown("---\ndescription: ok\n---\n   ")).is_err()
-
-    // Static system prompt stays invariant across rooms (KV-cache friendly).
-    let sys = static_system_prompt(def.system)
-    assert sys == def.system.trim()
-    assert !sys.contains("## Active Station Context")
-
-    // Minimal frontmatter without permissions (like agents/lark.md) parses cleanly.
-    let minimal = parse_agent_markdown("---\ndescription: Terse household instrument\nmode: primary\n---\n\nYou are Lark.")?
-    assert minimal.description == "Terse household instrument"
-    assert minimal.mode == AgentMode.Primary
-    assert minimal.permissions.is_empty()
-    assert minimal.system == "You are Lark."
-}
-
-test "strip_state removes state footers cleanly and is idempotent under std.Tape PBT" {
-    assert strip_state("Hello\n[state: now: Mon 9:00 AM · form: fox]") == "Hello"
-    assert strip_state("[state: a: 1]Hello\n[state: b: 2] world") == "Hello world"
-    assert strip_state("No state here.") == "No state here."
-    assert strip_state("Broken [state: unterminated") == "Broken [state: unterminated"
-
-    assert_tape_pbt(0x55aa_9911u64, 64u64) { mut t =>
-        let prefix = draw_token_str(mut t, 20u64, false)
-        let state_body = draw_token_str(mut t, 24u64, false)
-        let suffix = draw_token_str(mut t, 12u64, false)
-        let with_footer = "${prefix}\n[state: ${state_body}]"
-        let stripped = strip_state(with_footer)
-        let twice = strip_state(stripped)
-        let mid = strip_state("${prefix}\n[state: ${state_body}]${suffix}")
-        stripped == prefix && twice == stripped && mid == "${prefix}${suffix}" && !mid.contains("[state:")
-    }
-}
-
-// ---- 3. auth: bsqlite credential loading, auth.json, & endpoint resolution --
-
-test "auth loads credentials from bsqlite opencode.db and auth.json and resolves endpoints" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("lark-llm-auth")?
-        defer std.test.TempDir.close_quiet(move tmp)
-
-        let db_path = std.path.join(tmp.path(), "opencode.db")
-        {
-            let oc_db = bsqlite.Database.open_rw(db_path)?
-            defer bsqlite.Database.close(move oc_db)
-            let _ = oc_db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT NOT NULL, label TEXT, value TEXT NOT NULL, active INTEGER NOT NULL, time_created INTEGER NOT NULL)")?
-            let _ = oc_db.exec("INSERT INTO credential VALUES ('c1', 'opencode', 'Work', '{\"type\":\"oauth\",\"methodID\":\"device\",\"refresh\":\"ref-1\",\"access\":\"acc-oc-1\",\"expires\":9999999999999,\"metadata\":{\"orgID\":\"org-42\"}}', 1, 200)")?
-            let _ = oc_db.exec("INSERT INTO credential VALUES ('c2', 'opencode', 'Old', '{\"type\":\"key\",\"key\":\"stale-key\"}', 0, 300)")?
-            let _ = oc_db.exec("INSERT INTO credential VALUES ('c3', 'google-ai-plan', 'Google', '{\"type\":\"oauth\",\"methodID\":\"google\",\"refresh\":\"g-ref\",\"access\":\"g-acc\",\"expires\":9999999999999}', 1, 100)")?
-        }
-
-        let json_path = std.path.join(tmp.path(), "auth.json")
-        std.sys.write_text(json_path, "{\"openai\":{\"type\":\"api\",\"key\":\"sk-json-1\"},\"opencode\":{\"type\":\"key\",\"key\":\"should-not-override-db\"}}")?
-
-        let store = AuthStore.load_from_paths(.Some(db_path.clone()), .Some(json_path.clone()))
-        let oc_cred = store.get_credential("opencode-go")
-        assert oc_cred.is_some()
-        if oc_cred is .Some(c) {
-            assert c.value is .OAuth { access: "acc-oc-1", .. }
-        }
-        let oai_cred = store.get_credential("openai")
-        assert oai_cred.is_some()
-
-        // opencode-go DeepSeek -> OpenAI chat completions + x-opencode-org-id + session/client headers
-        let ep_go_ds = resolve_endpoint(parse_model_spec(DEFAULT_PRIMARY)?, oc_cred, .None, .None)?
-        assert ep_go_ds.url == "https://opencode.ai/zen/go/v1/chat/completions"
-        assert ep_go_ds.protocol == ProviderProtocol.OpenAiChat
-        assert ep_go_ds.bearer == .Some("acc-oc-1")
-        assert ep_go_ds.headers.contains(("x-opencode-org-id", "org-42"))
-        assert ep_go_ds.headers.contains(("x-opencode-session", "lark-household"))
-        assert ep_go_ds.headers.contains(("x-opencode-session-id", "lark-household"))
-        assert ep_go_ds.headers.contains(("x-opencode-client", "lark"))
-
-        // Custom session_id flows through to opencode routing headers
-        let ep_go_stateless = resolve_endpoint(parse_model_spec(DEFAULT_PRIMARY)?, oc_cred, .None, .None, "lark-stateless")?
-        assert ep_go_stateless.headers.contains(("x-opencode-session", "lark-stateless"))
-        assert ep_go_stateless.headers.contains(("x-opencode-session-id", "lark-stateless"))
-
-        // opencode-go Claude -> Anthropic messages + x-opencode-org-id
-        let ep_go_cl = resolve_endpoint(parse_model_spec("opencode-go/claude-haiku-5-5")?, oc_cred, .None, .None)?
-        assert ep_go_cl.url == "https://opencode.ai/zen/go/v1/messages"
-        assert ep_go_cl.protocol == ProviderProtocol.AnthropicMessages
-        assert ep_go_cl.headers.contains(("x-opencode-org-id", "org-42"))
-        assert ep_go_cl.headers.contains(("anthropic-version", "2023-06-01"))
-
-        // opencode-go open-weight fallback (GLM 5.3 Fast) -> OpenAI chat completions
-        let ep_go_fb = resolve_endpoint(parse_model_spec(DEFAULT_FALLBACK)?, oc_cred, .None, .None)?
-        assert ep_go_fb.url == "https://opencode.ai/zen/go/v1/chat/completions"
-        assert ep_go_fb.protocol == ProviderProtocol.OpenAiChat
-
-        // opencode Zen OpenAI
-        let ep_zen = resolve_endpoint(parse_model_spec("opencode/gpt-5")?, oc_cred, .None, .None)?
-        assert ep_zen.url == "https://opencode.ai/zen/v1/chat/completions"
-
-        // opencode Zen Gemini (DEFAULT_DEEP = opencode/gemini-4-neon#high) -> Gemini streamGenerateContent with x-goog-api-key
-        let ep_zen_gem = resolve_endpoint(parse_model_spec(DEFAULT_DEEP)?, oc_cred, .None, .None)?
-        assert ep_zen_gem.url == "https://opencode.ai/zen/v1/models/gemini-4-neon:streamGenerateContent?alt=sse"
-        assert ep_zen_gem.protocol == ProviderProtocol.GeminiStream
-        assert ep_zen_gem.bearer is .None
-        assert ep_zen_gem.headers.contains(("x-goog-api-key", "acc-oc-1"))
-        assert ep_zen_gem.headers.contains(("x-opencode-org-id", "org-42"))
-
-        // google-ai-plan OAuth -> Gemini streamGenerateContent?alt=sse with Bearer
-        let g_cred = store.get_credential("google-ai-plan")
-        let ep_gem = resolve_endpoint(parse_model_spec("google-ai-plan/gemini-4-hydrogen#high")?, g_cred, .None, .None)?
-        assert ep_gem.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
-        assert ep_gem.protocol == ProviderProtocol.GeminiStream
-        assert ep_gem.bearer == .Some("g-acc")
-
-        // Custom loopback override
-        let ov = ProviderOverride {
-            provider_id: "local",
-            base_url: "http://127.0.0.1:9999/v1/",
-            api_key: .Some("local-key"),
-        }
-        let ep_local = resolve_endpoint(parse_model_spec("local/test-model")?, .None, .Some(ov), .None)?
-        assert ep_local.url == "http://127.0.0.1:9999/v1/chat/completions"
-        assert ep_local.bearer == .Some("local-key")
-
-        // Hot-reload picks up updated opencode.db token + auth-cache persistence survives reload!
-        let cache_path = std.path.join(tmp.path(), "auth-cache.json")
-        let live_store = AuthStore.load_from_paths(.Some(db_path.clone()), .Some(json_path.clone()), .Some(cache_path.clone()))
-        {
-            let oc_db2 = bsqlite.Database.open_rw(db_path)?
-            defer bsqlite.Database.close(move oc_db2)
-            let _ = oc_db2.exec("UPDATE credential SET value = '{\"type\":\"oauth\",\"methodID\":\"device\",\"refresh\":\"ref-2\",\"access\":\"acc-reloaded-2\",\"expires\":99999999999999,\"metadata\":{\"orgID\":\"org-42\"}}' WHERE id = 'c1'")?
-        }
-        assert live_store.reload_from_disk(true)
-        if live_store.get_credential("opencode") is .Some(c2) {
-            assert c2.value is .OAuth { access: "acc-reloaded-2", .. }
-        } else {
-            assert false
-        }
-        live_store.persist_refreshed_cache()
-        let reloaded = AuthStore.load_from_paths(.None, .None, .Some(cache_path))
-        if reloaded.get_credential("opencode") is .Some(c3) {
-            assert c3.value is .OAuth { access: "acc-reloaded-2", refresh: "ref-2", .. }
-        } else {
-            assert false
-        }
-
-        // Auth health summary classifies ready, expired (non-refreshable DPoP), and missing cleanly (no secrets).
-        let health_store = AuthStore.new()
-        health_store.put_credential(StoredCredential {
-            integration_id: "opencode",
-            value: StoredCredentialValue.OAuth { method_id: "device", refresh: "r", access: "secret-tok", expires: 100_000_000i64 },
-        })
-        health_store.put_credential(StoredCredential {
-            integration_id: "google-ai-plan",
-            value: StoredCredentialValue.OAuth { method_id: "google", refresh: "r", access: "secret-g", expires: 1_000i64 },
-        })
-        let req_ok: Vec<str> = ["opencode-go", "opencode"]
-        let h_ok = health_store.health_summary(50_000i64, req_ok.view_of())
-        assert h_ok.ok && h_ok.providers.len() == 2u64
-        assert h_ok.providers[0].state == "ready" && h_ok.providers[0].can_refresh
-
-        let req_bad: Vec<str> = ["opencode", "google-ai-plan", "anthropic"]
-        let h_bad = health_store.health_summary(50_000i64, req_bad.view_of())
-        assert !h_bad.ok && h_bad.providers.len() == 3u64
-        assert h_bad.providers[1].state == "expired" && !h_bad.providers[1].can_refresh
-        assert h_bad.providers[2].state == "missing"
-        let h_json = std.json.encode(h_bad)
-        assert !h_json.contains("secret-tok") && !h_json.contains("secret-g")
-    }
-}
-
-// ---- 4. tools: resolve_memory_scope & all 7 native tools --------------------
-
 test "resolve_memory_scope defaults to shared household and supports station scope" {
     let shared_aliases: Vec<str> = ["", "shared", "family", "household", "house", "all", "board", " FAMILY "]
     assert resolve_memory_scope(.None, "Kitchen")? == "shared"
@@ -836,10 +577,10 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         let db = seed_test_db()?
         defer lark_db.LarkDb.close(move db)
 
-        let auth = AuthStore.new()
-        let deep = parse_model_spec(DEFAULT_DEEP)?
-        let web_cache = WebCache.new()
-        defer WebCache.release(move web_cache)
+        let auth = llm_auth.AuthStore.new()
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
+        let web_cache = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move web_cache)
 
         let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
@@ -967,9 +708,9 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         assert led_cnt == 1u64
         assert hh_cnt == 1u64
 
-        let oai_s = std.json.Value.parse(tool_schemas_openai_json())?
-        let ant_s = std.json.Value.parse(tool_schemas_anthropic_json())?
-        let gem_s = std.json.Value.parse(tool_schemas_gemini_json())?
+        let oai_s = std.json.Value.parse(llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of()))?
+        let ant_s = std.json.Value.parse(llm.tool_schemas_anthropic_json(lark_tool_schemas().view_of()))?
+        let gem_s = std.json.Value.parse(llm.tool_schemas_gemini_json(lark_tool_schemas().view_of()))?
         assert oai_s.is_array() && oai_s.len() == 11u64
         assert ant_s.is_array() && ant_s.len() == 11u64
         assert gem_s.is_array() && gem_s.len() == 1u64
@@ -996,12 +737,12 @@ test "lark_calc, lark_run routines, calendar tools, and interactive lark_display
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
         let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let auth = AuthStore.new()
-        let wc = WebCache.new()
-        defer WebCache.release(move wc)
+        let auth = llm_auth.AuthStore.new()
+        let wc = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move wc)
         let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
-        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
         // 2026-05-01 00:00:00 UTC
         let ctx = ToolContext {
             session_id: "kitchen",
@@ -1099,50 +840,6 @@ test "lark_calc, lark_run routines, calendar tools, and interactive lark_display
 }
 
 // ---- 5. SSE accumulator unit tests (OpenAI, Anthropic, Gemini) --------------
-
-test "SSE accumulators parse streaming text and fragmented tool calls across all 3 protocols" {
-    // OpenAI
-    let oai = OpenAiSseAcc.new()
-    let oai_deltas: Vec<str> = []
-    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}" }) { d => oai_deltas.push(d.clone()) }
-    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"content\":\"there!\"}}]}" }) { d => oai_deltas.push(d.clone()) }
-    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"function\":{\"name\":\"lark_state\",\"arguments\":\"{\\\"incl\"}}]}}]}" }) { d => oai_deltas.push(d.clone()) }
-    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ude\\\":[\\\"me\\\"]}\"}}]}}]}" }) { d => oai_deltas.push(d.clone()) }
-    oai.feed_event(http.SseEvent { data: "[DONE]" }) { d => oai_deltas.push(d.clone()) }
-    assert oai.done && oai.text == "Hi there!" && oai_deltas.len() == 2u64
-    assert oai.tool_calls.len() == 1u64
-    assert oai.tool_calls[0].id == "call_abc"
-    assert oai.tool_calls[0].name == "lark_state"
-    assert oai.tool_calls[0].arguments_json == "{\"include\":[\"me\"]}"
-
-    // Anthropic
-    let ant = AnthropicSseAcc.new()
-    let ant_deltas: Vec<str> = []
-    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me check.\"}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lark_emit\",\"input\":{}}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"say\\\":\"}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"boo\\\"}\"}}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "content_block_stop", data: "{\"type\":\"content_block_stop\"}" }) { d => ant_deltas.push(d.clone()) }
-    ant.feed_event(http.SseEvent { event: "message_stop", data: "{\"type\":\"message_stop\"}" }) { d => ant_deltas.push(d.clone()) }
-    assert ant.done && ant.text == "Let me check." && ant_deltas.len() == 1u64
-    assert ant.tool_calls.len() == 1u64
-    assert ant.tool_calls[0].id == "toolu_1"
-    assert ant.tool_calls[0].name == "lark_emit"
-    assert ant.tool_calls[0].arguments_json == "{\"say\":\"boo\"}"
-
-    // Gemini
-    let gem = GeminiSseAcc.new()
-    let gem_deltas: Vec<str> = []
-    gem.feed_event(http.SseEvent { data: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"},{\"functionCall\":{\"name\":\"lark_state\",\"args\":{\"include\":[\"memory\"]}}}]}}]}" }) { d => gem_deltas.push(d.clone()) }
-    gem.feed_event(http.SseEvent { data: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Pip!\"}]}}]}" }) { d => gem_deltas.push(d.clone()) }
-    assert gem.text == "Hello Pip!" && gem_deltas.len() == 2u64
-    assert gem.tool_calls.len() == 1u64
-    assert gem.tool_calls[0].name == "lark_state"
-    assert gem.tool_calls[0].arguments_json.contains("memory")
-}
-
-// ---- 7. Real loopback mock HTTP/SSE server & Brain end-to-end tests ---------
 
 priv fn read_http_request_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let rx = std.bytes.Bytes.new()
@@ -1415,8 +1112,8 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                 }
                 defer lark_db.LarkDb.close(move db)
 
-                let auth = AuthStore.new()
-                auth.add_override(ProviderOverride {
+                let auth = llm_auth.AuthStore.new()
+                auth.add_override(llm_auth.ProviderOverride {
                     provider_id: "mock",
                     base_url: base_url.clone(),
                     api_key: .Some("test-token"),
@@ -1426,7 +1123,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                 let brain = Brain.from_agent_markdown(
                     SAMPLE_LARK_MD,
                     auth,
-                    ModelPatch {
+                    llm_auth.ModelPatch {
                         primary: .Some("mock/tool-model"),
                         fallback: .Some("mock/fast-fallback"),
                     },
@@ -1462,7 +1159,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                         TurnInput {
                             station_id: "kitchen",
                             text: "Tell me a joke",
-                            model_override: .Some(parse_model_spec("mock/slow-primary")?),
+                            model_override: .Some(parse_model_or_err("mock/slow-primary")?),
                         },
                         mut db,
                         .None,
@@ -1493,12 +1190,12 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     ) { _ => () }?
 
                     // --- Scenario 4: OAuth token refresh over http.ClientFetch ---
-                    let oauth_store = AuthStore.new()
+                    let oauth_store = llm_auth.AuthStore.new()
                     oauth_store.allow_http_private = true
-                    oauth_store.put_credential(StoredCredential {
+                    oauth_store.put_credential(llm_auth.StoredCredential {
                         integration_id: "opencode",
                         label: "TestOAuth",
-                        value: StoredCredentialValue.OAuth {
+                        value: llm_auth.StoredCredentialValue.OAuth {
                             method_id: "device",
                             refresh: "old-ref",
                             access: "expired-tok",
@@ -1508,7 +1205,10 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     })
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
                     let fresh = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-                        oauth_store.resolve_fresh_credential("opencode-go", 5000i64)?
+                        match (try oauth_store.resolve_fresh_credential("opencode-go", 5000i64)) {
+                            .Ok(v) => v,
+                            .Err(e) => fail map_auth_err(e),
+                        }
                     }
                     assert fresh.is_some()
                     if fresh is .Some(c) {
@@ -1516,16 +1216,16 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     }
 
                     // --- Scenario 5: lark_web wiki, fetch + cache hit, and Gemini googleSearch ---
-                    let web_auth = AuthStore.new()
-                    web_auth.add_override(ProviderOverride {
+                    let web_auth = llm_auth.AuthStore.new()
+                    web_auth.add_override(llm_auth.ProviderOverride {
                         provider_id: "opencode",
                         base_url: "http://127.0.0.1:${port}/gemini",
                         api_key: .Some("gem-key"),
                         protocol: .GeminiStream,
                     })
-                    let deep_m = parse_model_spec(DEFAULT_DEEP)?
-                    let wc = WebCache.new()
-                    defer WebCache.release(move wc)
+                    let deep_m = parse_model_or_err(DEFAULT_DEEP)?
+                    let wc = web_lookup.WebCache.new()
+                    defer web_lookup.WebCache.release(move wc)
                     let wiki_base = "http://127.0.0.1:${port}"
                     provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
                         let w_ctx = ToolContext { session_id: "web-1", station_id: .Some("kitchen") }
@@ -1565,7 +1265,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                             "{\"action\":\"search\",\"query\":\"anomalyco blood language\"}",
                             w_ctx, mut db, mut web_auth, deep_m, wc, wiki_base, exa_mock,
                         )?
-                        assert re1.json.contains("web_search")
+                        assert re1.json.contains("\"source\":\"exa\"")
                         assert re1.json.contains("anomalyco/blood")
                         // Second identical Exa search hits pkg/cache!
                         let re2 = execute_tool(
@@ -1618,76 +1318,8 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
     }
 }
 
-test "web html stripping, SSRF guard, Exa MCP parser, and Gemini googleSearch request builder" {
-    let (title, body) = strip_html_to_text(
-        "<html><head><title>A &amp; B</title><style>body{}</style></head><body><!-- secret --><nav>Skip</nav><p>Hello&nbsp;world&#33;</p><script>x=1</script><footer>End</footer></body></html>",
-        100u64,
-    )
-    assert title == "A & B"
-    assert body == "Hello world!"
-
-    assert is_private_or_local_url("http://127.0.0.1/a")
-    assert is_private_or_local_url("http://localhost:8080")
-    assert is_private_or_local_url("https://192.168.1.5/admin")
-    assert is_private_or_local_url("https://172.16.0.1/")
-    assert is_private_or_local_url("http://[::1]/x")
-    assert !is_private_or_local_url("https://en.wikipedia.org/wiki/Fox")
-    assert !is_private_or_local_url("https://172.32.0.1/ok")
-
-    let gem_msgs: Vec<ChatMessage> = [ChatMessage.User { text: "latest news" }]
-    let gem_json = build_gemini_request_json(
-        parse_model_spec(DEFAULT_DEEP)?,
-        gem_msgs.view_of(),
-        GeminiToolsMode.GoogleSearch,
-    )
-    assert gem_json.contains("\"tools\":[{\"googleSearch\":{}}]")
-    assert gem_json.contains("\"thinkingLevel\":\"HIGH\"")
-
-    let exa_parsed = parse_exa_mcp_response("event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Blood language\"}]}}\n\n")
-    assert exa_parsed == .Some("Blood language")
-    assert parse_exa_mcp_response("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Plain JSON\"}]}}") == .Some("Plain JSON")
-}
-
-test "pbt: strip_html_to_text respects bounds, strips scripts/tags, and never leaks secrets" {
-    let atoms: [str; 12] = [
-        "<p>", "</p>", "<div>", "</div>", "<script>SECRET_JS_99</script>",
-        "<style>body{color:red}</style>", "<!-- SECRET_COMMENT -->", "<nav>menu</nav>",
-        "Hello &amp; world", "café &#33; &nbsp;", "<b>bold</b>", "plain text ",
-    ]
-    verify.property(verify.TrialOptions { seed: 314u64, trials: 120u64 }) { mut t =>
-        let n = t.uint_span(1u64, 14u64)
-        let html: str = "<html><head><title>Doc &amp; Title</title></head><body>"
-        for _ in 0u64..n {
-            let idx = t.pick(12u64)
-            html.push(atoms[idx])
-        }
-        html.push("</body></html>")
-        let cap = t.uint_span(8u64, 120u64)
-        let (title, body) = strip_html_to_text(html, cap)
-        let ok_title = title == "Doc & Title"
-        let n_chars: u64 = 0u64
-        for _ in body.chars() { n_chars += 1u64 }
-        let ok_len = n_chars <= cap + 3u64
-        let no_secret = !body.contains("SECRET_JS_99") && !body.contains("SECRET_COMMENT") && !body.contains("<script")
-        ok_title && ok_len && no_secret
-    }
-}
-
-test "pbt: SSRF guard blocks all private IPv4 ranges and allows public hosts" {
-    verify.property(verify.TrialOptions { seed: 271u64, trials: 120u64 }) { mut t =>
-        let a = t.uint_span(0u64, 255u64)
-        let b = t.uint_span(0u64, 255u64)
-        let c = t.uint_span(0u64, 255u64)
-        let priv_10 = is_private_or_local_url("http://10.${a}.${b}.${c}/x")
-        let priv_127 = is_private_or_local_url("http://127.${a}.${b}.${c}/x")
-        let priv_192 = is_private_or_local_url("https://192.168.${b}.${c}/x")
-        let priv_169 = is_private_or_local_url("http://169.254.${b}.${c}/latest/meta-data")
-        let pub_ok = !is_private_or_local_url("https://example.org/item/${a}")
-        priv_10 && priv_127 && priv_192 && priv_169 && pub_ok
-    }
-}
 test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emission" {
-    let openai_schemas = tool_schemas_openai_json()
+    let openai_schemas = llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of())
     assert openai_schemas.contains("\"name\":\"lark_media\"")
     assert openai_schemas.contains("\"media\"")
 
@@ -1709,10 +1341,10 @@ test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emi
 
         let log = std.sync.Shared.new_mutex(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
-        let auth = AuthStore.new()
-        let deep = parse_model_spec(DEFAULT_DEEP)?
-        let cache = WebCache.new()
-        defer WebCache.release(move cache)
+        let auth = llm_auth.AuthStore.new()
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
+        let cache = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move cache)
         let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_700_000_000_000i64) }
 
         provide { RecordingToolHost(log.share()) } {
@@ -1746,34 +1378,34 @@ test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emi
 }
 
 test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broadening, and tool phase labels" {
-    let msgs: Vec<ChatMessage> = [
-        ChatMessage.System { text: "You are Lark." },
-        ChatMessage.User { text: "Hello" },
+    let msgs: Vec<llm.ChatMessage> = [
+        llm.ChatMessage.System { text: "You are Lark." },
+        llm.ChatMessage.User { text: "Hello" },
     ]
-    let oai_req = build_openai_request_json(ModelRef { provider_id: "opencode", id: "gpt-5" }, msgs.view_of(), true)
+    let oai_req = llm.build_openai_request_json(llm_auth.ModelRef { provider_id: "opencode", id: "gpt-5" }, msgs.view_of(), lark_tool_schemas().view_of(), DEFAULT_PROMPT_CACHE_KEY)
     assert oai_req.contains("\"prompt_cache_key\":\"lark-household\"")
     assert oai_req.contains("\"max_tokens\":768")
 
-    let ant_req = build_anthropic_request_json(ModelRef { provider_id: "anthropic", id: "claude-sonnet-4" }, msgs.view_of(), true)
+    let ant_req = llm.build_anthropic_request_json(llm_auth.ModelRef { provider_id: "anthropic", id: "claude-sonnet-4" }, msgs.view_of(), lark_tool_schemas().view_of())
     assert ant_req.contains("\"system\":[{\"type\":\"text\",\"text\":\"You are Lark.\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
     assert ant_req.contains("\"cache_control\":{\"type\":\"ephemeral\"}}]")
     assert ant_req.contains("\"max_tokens\":768")
 
     // OpenAI reasoning_content / reasoning marks saw_token without speaking reasoning text.
-    let oai = OpenAiSseAcc.new()
+    let oai = llm.OpenAiSseAcc.new()
     let oai_deltas: Vec<str> = []
     oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}" }) { d => oai_deltas.push(d.clone()) }
     assert oai.saw_token
     assert oai.text.is_empty()
     assert oai_deltas.is_empty()
-    let oai2 = OpenAiSseAcc.new()
+    let oai2 = llm.OpenAiSseAcc.new()
     oai2.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning\":\"step 1\"}}]}" }) { d => oai_deltas.push(d.clone()) }
     assert oai2.saw_token
     assert oai2.text.is_empty()
     assert oai_deltas.is_empty()
 
     // Anthropic thinking block / thinking_delta marks saw_token without appending to spoken text.
-    let ant = AnthropicSseAcc.new()
+    let ant = llm.AnthropicSseAcc.new()
     let ant_deltas: Vec<str> = []
     ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}}" }) { d => ant_deltas.push(d.clone()) }
     ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me figure this out\"}}" }) { d => ant_deltas.push(d.clone()) }
@@ -1782,13 +1414,13 @@ test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broade
     assert ant_deltas.is_empty()
 
     // Broadened failover error predicate.
-    assert should_failover_error(LlmError.Http { status: 500u16, msg: "err" })
-    assert should_failover_error(LlmError.Http { status: 502u16, msg: "err" })
-    assert should_failover_error(LlmError.Http { status: 504u16, msg: "err" })
-    assert should_failover_error(LlmError.Http { status: 529u16, msg: "overloaded" })
-    assert should_failover_error(LlmError.Http { status: 0u16, msg: "connection reset" })
-    assert should_failover_error(LlmError.Stream { msg: "eof" })
-    assert !should_failover_error(LlmError.Http { status: 400u16, msg: "bad request" })
+    assert llm.should_failover_error(llm.LlmError.Http { status: 500u16, msg: "err" })
+    assert llm.should_failover_error(llm.LlmError.Http { status: 502u16, msg: "err" })
+    assert llm.should_failover_error(llm.LlmError.Http { status: 504u16, msg: "err" })
+    assert llm.should_failover_error(llm.LlmError.Http { status: 529u16, msg: "overloaded" })
+    assert llm.should_failover_error(llm.LlmError.Http { status: 0u16, msg: "connection reset" })
+    assert llm.should_failover_error(llm.LlmError.Stream { msg: "eof" })
+    assert !llm.should_failover_error(llm.LlmError.Http { status: 400u16, msg: "bad request" })
 
     // Improved tool phase labels.
     assert tool_phase_label("lark_media", "{}") == "MEDIA"
@@ -1802,27 +1434,27 @@ test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broade
 
 test "llm: trim_session_messages leading-assistant fix, old ToolResult compaction, and non-clobbering merge_turn_state" {
     // Leading ToolResult and Assistant are trimmed so index 0 is always User.
-    let msgs: Vec<ChatMessage> = [
-        ChatMessage.ToolResult { tool_call_id: "c0", name: "lark_state", content: "old" },
-        ChatMessage.Assistant { text: "orphaned assistant", tool_calls: [] },
-        ChatMessage.User { text: "first real user" },
-        ChatMessage.Assistant { text: "reply", tool_calls: [] },
+    let msgs: Vec<llm.ChatMessage> = [
+        llm.ChatMessage.ToolResult { tool_call_id: "c0", name: "lark_state", content: "old" },
+        llm.ChatMessage.Assistant { text: "orphaned assistant", tool_calls: [] },
+        llm.ChatMessage.User { text: "first real user" },
+        llm.ChatMessage.Assistant { text: "reply", tool_calls: [] },
     ]
-    trim_session_messages(mut msgs)
+    llm.trim_session_messages(mut msgs)
     assert msgs.len() == 2u64
-    assert msgs[0u64] == ChatMessage.User { text: "first real user" }
+    assert msgs[0u64] == llm.ChatMessage.User { text: "first real user" }
 
     // Old ToolResult (>8 messages back) compacted to <=280 bytes + "...[compacted]"; recent ToolResult kept intact.
     let big_body = std.text.repeat("x", 600u64)
-    let hist: Vec<ChatMessage> = [
-        ChatMessage.User { text: "u0" },
-        ChatMessage.ToolResult { tool_call_id: "old", name: "lark_web", content: big_body.clone() },
+    let hist: Vec<llm.ChatMessage> = [
+        llm.ChatMessage.User { text: "u0" },
+        llm.ChatMessage.ToolResult { tool_call_id: "old", name: "lark_web", content: big_body.clone() },
     ]
     for i in 1u64..=8u64 {
-        hist.push(ChatMessage.User { text: "u${i}" })
+        hist.push(llm.ChatMessage.User { text: "u${i}" })
     }
-    hist.push(ChatMessage.ToolResult { tool_call_id: "recent", name: "lark_web", content: big_body.clone() })
-    trim_session_messages(mut hist)
+    hist.push(llm.ChatMessage.ToolResult { tool_call_id: "recent", name: "lark_web", content: big_body.clone() })
+    llm.trim_session_messages(mut hist)
     match hist[1u64] {
         .ToolResult { content, .. } => {
             assert content.ends_with("...[compacted]")
@@ -1836,12 +1468,12 @@ test "llm: trim_session_messages leading-assistant fix, old ToolResult compactio
     }
 
     // Concurrent fork_for_turn + merge_turn_state appends both rooms' turns without clobbering.
-    let auth = AuthStore.new()
+    let auth = llm_auth.AuthStore.new()
     let main_brain = Brain.new(BrainConfig { system_prompt: "Static." }, auth)
     defer Brain.close(move main_brain)
     main_brain.append_session_messages("sid-hh", [
-        ChatMessage.User { text: "seed" },
-        ChatMessage.Assistant { text: "ok", tool_calls: [] },
+        llm.ChatMessage.User { text: "seed" },
+        llm.ChatMessage.Assistant { text: "ok", tool_calls: [] },
     ])
     let fork_a = main_brain.fork_for_turn()
     defer Brain.close(move fork_a)
@@ -1850,23 +1482,23 @@ test "llm: trim_session_messages leading-assistant fix, old ToolResult compactio
 
     fork_a.sessions.insert("sid-hh", SessionState {
         scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: [ChatMessage.User { text: "seed" }, ChatMessage.Assistant { text: "ok", tool_calls: [] }, ChatMessage.User { text: "kitchen" }, ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
-        appended: [ChatMessage.User { text: "kitchen" }, ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
+        messages: [llm.ChatMessage.User { text: "seed" }, llm.ChatMessage.Assistant { text: "ok", tool_calls: [] }, llm.ChatMessage.User { text: "kitchen" }, llm.ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
+        appended: [llm.ChatMessage.User { text: "kitchen" }, llm.ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
     })
     fork_b.sessions.insert("sid-hh", SessionState {
         scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: [ChatMessage.User { text: "seed" }, ChatMessage.Assistant { text: "ok", tool_calls: [] }, ChatMessage.User { text: "office" }, ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
-        appended: [ChatMessage.User { text: "office" }, ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
+        messages: [llm.ChatMessage.User { text: "seed" }, llm.ChatMessage.Assistant { text: "ok", tool_calls: [] }, llm.ChatMessage.User { text: "office" }, llm.ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
+        appended: [llm.ChatMessage.User { text: "office" }, llm.ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
     })
     main_brain.merge_turn_state(fork_a)
     main_brain.merge_turn_state(fork_b)
-    let merged: Vec<ChatMessage> = match main_brain.sessions.get_view("sid-hh") {
+    let merged: Vec<llm.ChatMessage> = match main_brain.sessions.get_view("sid-hh") {
         .Some(st) => st.messages.clone(),
         .None => [],
     }
     assert merged.len() == 6u64
-    assert merged[2u64] == ChatMessage.User { text: "kitchen" }
-    assert merged[4u64] == ChatMessage.User { text: "office" }
+    assert merged[2u64] == llm.ChatMessage.User { text: "kitchen" }
+    assert merged[4u64] == llm.ChatMessage.User { text: "office" }
 }
 
 test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by label, private blocks emit, media strips image URLs" {
@@ -1891,10 +1523,10 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
 
         let log = std.sync.Shared.new_mutex(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
-        let auth = AuthStore.new()
-        let deep = parse_model_spec(DEFAULT_DEEP)?
-        let wc = WebCache.new()
-        defer WebCache.release(move wc)
+        let auth = llm_auth.AuthStore.new()
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
+        let wc = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move wc)
         let ctx = ToolContext {
             session_id: "s1",
             station_id: .Some("kitchen"),
@@ -1948,14 +1580,13 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
 
 test "llm: execute_tool_batch runs multiple parallel tools concurrently and preserves exact tool_calls order" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
         let db = lark_db.LarkDb.open("/mem/llm_par.db")?
-        defer lark_db.LarkDb.close(move db)
         let log = std.sync.Shared.new_mutex(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
-        let auth = AuthStore.new()
-        let deep = parse_model_spec(DEFAULT_DEEP)?
-        let wc = WebCache.new()
-        defer WebCache.release(move wc)
+        let auth = llm_auth.AuthStore.new()
+        let wc = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move wc)
         let ctx = ToolContext {
             session_id: "s-par",
             station_id: .Some("kitchen"),
@@ -1963,14 +1594,36 @@ test "llm: execute_tool_batch runs multiple parallel tools concurrently and pres
             tz_offset_secs: .Some(0i32),
             tz_name: .Some("UTC"),
         }
-        let tcs: Vec<ToolCall> = [
-            ToolCall { id: "c1", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"6 * 7"}"# },
-            ToolCall { id: "c2", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"100 + 23"}"# },
-            ToolCall { id: "c3", name: "lark_media", arguments_json: r#"{"action":"control","control":"pause"}"# },
+        let tcs: Vec<llm.ToolCall> = [
+            llm.ToolCall { id: "c1", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"6 * 7"}"# },
+            llm.ToolCall { id: "c2", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"100 + 23"}"# },
+            llm.ToolCall { id: "c3", name: "lark_media", arguments_json: r#"{"action":"control","control":"pause"}"# },
         ]
-        let msgs: Vec<ChatMessage> = []
+        let msgs: Vec<llm.ChatMessage> = []
+        let db_path = db.path.clone()
+        let db_slot: Shared<Mutex<Option<lark_db.LarkDb>>> = Shared.new_mutex(.Some(move db))
+        let rt = LarkToolRuntime {
+            db_slot: db_slot.share(),
+            db_path,
+            auth_snap: auth,
+            deep_model: deep,
+            web_cache: wc.share(),
+            ctx,
+        }
+        defer {
+            let LarkToolRuntime { db_slot: ds, db_path: _, auth_snap: _, deep_model: _, web_cache: wc2, ctx: _ } = move rt
+            Shared.release_mutex_with(move ds) { move opt =>
+                if move opt is .Some(d) { lark_db.LarkDb.close(move d) }
+            }
+            web_lookup.WebCache.release(move wc2)
+        }
+        defer Shared.release_mutex_with(move db_slot) { move opt =>
+            if move opt is .Some(d) { lark_db.LarkDb.close(move d) }
+        }
         provide { RecordingToolHost(log.share()) } {
-            execute_tool_batch(tcs.view_of(), ctx, mut db, mut auth, deep, wc, mut msgs)?
+            provide { LarkToolExecutor(rt) } {
+                llm.execute_tool_batch(tcs.view_of(), mut msgs)?
+            }
         }
         assert msgs.len() == 3u64
         match msgs[0u64] {
@@ -1989,7 +1642,7 @@ test "llm: execute_tool_batch runs multiple parallel tools concurrently and pres
 }
 
 test "llm: lark_listen tool schema, dispatch, collision results, and validation" {
-    let openai = tool_schemas_openai_json()
+    let openai = llm.tool_schemas_openai_chat_json(lark_tool_schemas().view_of())
     assert openai.contains("\"name\":\"lark_listen\"")
     assert openai.contains("collision=true")
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
@@ -1997,10 +1650,10 @@ test "llm: lark_listen tool schema, dispatch, collision results, and validation"
         defer lark_db.LarkDb.close(move db)
         let log = std.sync.Shared.new_mutex(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
-        let auth = lark_llm.AuthStore.new()
-        let deep = parse_model_spec(DEFAULT_DEEP)?
-        let cache = lark_llm.WebCache.new()
-        defer lark_llm.WebCache.release(move cache)
+        let auth = llm_auth.AuthStore.new()
+        let deep = llm_auth.parse_model_spec(DEFAULT_DEEP)?
+        let cache = web_lookup.WebCache.new()
+        defer web_lookup.WebCache.release(move cache)
         let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1700000000000i64) }
         provide { RecordingToolHost(log.share()) } {
             let sr = execute_tool("lark_listen", "{\"action\":\"search\",\"query\":\"Dune\"}", ctx, mut db, mut auth, deep, cache)?
@@ -2040,85 +1693,3 @@ test "llm: lark_listen tool schema, dispatch, collision results, and validation"
     assert tool_phase_label("lark_listen", "{}") == "LISTENING"
 }
 
-@derive(Copy, Eq, Hash, Show)
-priv struct AuthRefreshModelState {
-    pub has_refresh_token: bool,
-    pub cache_expires: u8,
-    pub db_expires: u8,
-    pub now_tick: u8,
-    pub refreshing: bool,
-}
-
-@derive(Copy, Eq, Show)
-priv enum AuthRefreshAction {
-    Tick,
-    StartRefresh,
-    RefreshOk,
-    RefreshFail,
-    HotReloadDbNewer,
-    HotReloadDbOlder,
-}
-
-@derive(Copy)
-priv struct AuthRefreshModel {}
-
-impl verify.Model<AuthRefreshModelState, AuthRefreshAction> for AuthRefreshModel {
-    fn init(_m: AuthRefreshModel, mut out: Vec<AuthRefreshModelState>) {
-        out.push(AuthRefreshModelState {
-            has_refresh_token: true,
-            cache_expires: 2u8,
-            db_expires: 2u8,
-            now_tick: 0u8,
-            refreshing: false,
-        })
-    }
-
-    fn actions(_m: AuthRefreshModel, s: AuthRefreshModelState, mut out: Vec<AuthRefreshAction>) {
-        if s.now_tick < 4u8 { out.push(.Tick) }
-        if !s.refreshing && s.has_refresh_token && s.now_tick + 1u8 >= s.cache_expires {
-            out.push(.StartRefresh)
-        }
-        if s.refreshing {
-            out.push(.RefreshOk)
-            out.push(.RefreshFail)
-        }
-        if s.db_expires < 5u8 { out.push(.HotReloadDbNewer) }
-        out.push(.HotReloadDbOlder)
-    }
-
-    fn step(_m: AuthRefreshModel, s: AuthRefreshModelState, a: AuthRefreshAction) -> Option<AuthRefreshModelState> {
-        let next = s
-        match a {
-            .Tick => { if next.now_tick < 4u8 { next.now_tick += 1u8 } }
-            .StartRefresh => { next.refreshing = true }
-            .RefreshOk => {
-                next.refreshing = false
-                let renewed = if next.now_tick + 2u8 > 5u8 { 5u8 } else { next.now_tick + 2u8 }
-                if renewed > next.cache_expires { next.cache_expires = renewed }
-            }
-            .RefreshFail => { next.refreshing = false }
-            .HotReloadDbNewer => {
-                if next.db_expires < 5u8 { next.db_expires += 1u8 }
-                if next.db_expires > next.cache_expires { next.cache_expires = next.db_expires }
-            }
-            .HotReloadDbOlder => {
-                if next.db_expires > next.cache_expires { next.cache_expires = next.db_expires }
-            }
-        }
-        .Some(next)
-    }
-
-    fn check(_m: AuthRefreshModel, s: AuthRefreshModelState, mut broken: Vec<verify.FailureId>) {
-        if s.cache_expires < s.db_expires {
-            broken.push(verify.FailureId.invariant("auth_refresh", .Custom("cache-never-regresses-below-db")))
-        }
-        if s.refreshing && !s.has_refresh_token {
-            broken.push(verify.FailureId.invariant("auth_refresh", .Custom("refresh-requires-token")))
-        }
-    }
-}
-
-test "auth: verify.Model proves OAuth refresh and hot-reload never regress fresher cached tokens" {
-    let sp = verify.spec<AuthRefreshModel, AuthRefreshModelState, AuthRefreshAction>(AuthRefreshModel {})
-    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(512u64), max_depth: .Some(16u64), deadlock: true })
-}

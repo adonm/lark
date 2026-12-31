@@ -405,7 +405,7 @@ pub fn handle_admin(
 
     // --- /api/auth ---
     if path == "/api/auth" && method == "GET" {
-        let summary = router.auth_health() ?? lark_llm.AuthHealthSummary {
+        let summary = router.auth_health() ?? llm_auth.AuthHealthSummary {
             ok: config.opencode,
             providers: [],
         }
@@ -1049,12 +1049,12 @@ priv fn handle_terminal_item(
         let .Some(sid) = resolve_terminal_station(router, tid) else {
             fail http_error(409u16, "Terminal is offline")
         }
-        let notes: [lark_dsp.NoteEvent; 2] = if eff_kind == "celebrate" {
-            [lark_dsp.NoteEvent { note: "C5", beats: 0.5 }, lark_dsp.NoteEvent { note: "G5", beats: 0.75 }]
+        let notes: [audio_dsp.NoteEvent; 2] = if eff_kind == "celebrate" {
+            [audio_dsp.NoteEvent { note: "C5", beats: 0.5 }, audio_dsp.NoteEvent { note: "G5", beats: 0.75 }]
         } else if eff_kind == "intercom" {
-            [lark_dsp.NoteEvent { note: "E5", beats: 0.4 }, lark_dsp.NoteEvent { note: "C5", beats: 0.6 }]
+            [audio_dsp.NoteEvent { note: "E5", beats: 0.4 }, audio_dsp.NoteEvent { note: "C5", beats: 0.6 }]
         } else {
-            [lark_dsp.NoteEvent { note: "A4", beats: 0.35 }, lark_dsp.NoteEvent { note: "E5", beats: 0.35 }]
+            [audio_dsp.NoteEvent { note: "A4", beats: 0.35 }, audio_dsp.NoteEvent { note: "E5", beats: 0.35 }]
         }
         let _ = match (try router.audio_tune(sid, 140i64, "chime", notes, .Some(eff_kind.clone()))) {
             .Ok(j) => j,

@@ -9,7 +9,8 @@ Package {
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
-        Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
+        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/audio_dsp" }, caps: [] }
+        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "xml", source: .Blood }

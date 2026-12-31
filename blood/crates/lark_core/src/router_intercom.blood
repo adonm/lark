@@ -57,7 +57,7 @@ pub fn Router.deliver_intercom(
     now_ms_opt: Option<i64> = .None,
 ) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let clean = lark_dsp.sanitize_speech(req.message)
+    let clean = audio_dsp.sanitize_speech(req.message)
     let raw_target = req.target.trim()
     let lower_target = std.text.lower(raw_target)
     let is_all = lower_target == "all" || lower_target == "everyone" || lower_target == "all rooms"
@@ -295,11 +295,11 @@ priv fn speak_phrase_inner(
     caption_override: Option<str> = .None,
 ) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let clean = lark_dsp.sanitize_speech(text)
+    let clean = audio_dsp.sanitize_speech(text)
     if clean.is_empty() { return .None }
     let raw_cap = match caption_override {
         .Some(c) if !c.trim().is_empty() => c.trim(),
-        _ => lark_dsp.sanitize_caption(text),
+        _ => audio_dsp.sanitize_caption(text),
     }
     let caption = truncate_chars(if raw_cap.is_empty() { clean.clone() } else { raw_cap }, 280u64)
     let effects: Vec<UiEffect> = []

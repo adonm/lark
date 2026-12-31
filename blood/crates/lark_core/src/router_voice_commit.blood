@@ -13,7 +13,7 @@ priv struct CommitPrep {
     prev_bright: u8,
     tz_off: Option<i32>,
     tz_name: Option<str>,
-    wx_opt: Option<WeatherSnapshot>,
+    wx_opt: Option<open_meteo.WeatherSnapshot>,
 }
 
 priv fn edge_end_tts_stream(r: Router, terminal_id: str, stream_id: u32) {
@@ -467,13 +467,13 @@ priv fn commit_apply_preemptive_hit(
         let _ = r.record_voice_turn_trace(station.id, terminal_id, VoiceTurnTrace { start_unix_ns: (now_ms * 1_000_000i64).to_u64(), llm_ttft_ms: hit.llm_ms.to_f64(), playback_ms: e2e_ms, ok: true })
         return .Some(conf_text.clone())
     }
-    let spoken = lark_dsp.sanitize_speech(hit.reply)
+    let spoken = audio_dsp.sanitize_speech(hit.reply)
     if std.text.lower(hit.reply).contains("[silent]") || spoken.is_empty() {
         let _ = commit_settle_idle(r, terminal_id, now_ms, "rec_ended", true)
         return .None
     }
     let follow_up_eligible = !is_closing_reply(hit.reply, spoken)
-    let display_cap = truncate_chars(lark_dsp.sanitize_caption(hit.reply), 280u64)
+    let display_cap = truncate_chars(audio_dsp.sanitize_caption(hit.reply), 280u64)
     let _ = speak_phrase_inner(r, terminal_id, spoken, .Some(now_ms), follow_up_eligible, .None, .Some(display_cap))
     persist_voice_exchange(r, VoiceExchange { terminal_id: terminal_id.clone(), station_id: station.id.clone(), sender, user_text: transcript.clone(), reply_text: hit.reply.clone(), now_ms })
     r.metrics.turn_e2e_ms.observe((std.perf.now_ns().saturating_sub(hit_t0)).to_f64() / 1_000_000.0)
@@ -488,7 +488,7 @@ priv fn commit_publish_live_caption(
     speaking_gen_atomic: Shared<std.sync.Atomic<u64>>,
     speak_start_ns_atomic: Shared<std.sync.Atomic<u64>>,
 ) {
-    let live_cap = truncate_chars(lark_dsp.sanitize_caption(full_reply), 280u64)
+    let live_cap = truncate_chars(audio_dsp.sanitize_caption(full_reply), 280u64)
     if live_cap.is_empty() { return () }
     Shared.with_mutex(full_cap_box) { mut slot => slot = .Some(live_cap.clone()) }
     let sp_gen_live = Shared.with(speaking_gen_atomic) { a => a.load(.Acquire) }
@@ -808,7 +808,7 @@ priv fn commit_finalize_spoken_reply(
     inp: SpokenReplyInput,
     tts_out: StreamTtsOutcome,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } {
-    let spoken = lark_dsp.sanitize_speech(inp.full)
+    let spoken = audio_dsp.sanitize_speech(inp.full)
     let is_explicit_silent = std.text.lower(inp.full).contains("[silent]")
         || std.text.lower(inp.final_step_text.trim()).starts_with("[silent]")
     let final_spoken = if is_explicit_silent {
@@ -840,7 +840,7 @@ priv fn commit_finalize_spoken_reply(
         return .None
     }
     let follow_up_eligible = final_spoken != NOT_CAUGHT_LINE && !inp.has_pending_custom && !is_closing_reply(inp.full, final_spoken)
-    let display_cap = truncate_chars(lark_dsp.sanitize_caption(final_text), 280u64)
+    let display_cap = truncate_chars(audio_dsp.sanitize_caption(final_text), 280u64)
     if tts_out.started {
         commit_finish_streamed_tts(r, inp.terminal_id, inp.expected_gen, tts_out, display_cap, follow_up_eligible)
     } else {

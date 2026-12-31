@@ -97,7 +97,7 @@ pub fn Router.audio_tune(
     station_id: str,
     tempo: i64,
     style: str,
-    notes: [lark_dsp.NoteEvent],
+    notes: [audio_dsp.NoteEvent],
     title: Option<str> = .None,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CoreError } {
     let .Some(tid) = r.terminal_for_station(station_id) else {
@@ -440,7 +440,7 @@ pub fn Router.run_saved_routine(
     }
     let .Some(row) = row_opt else { return .None }
     let (auth, tz_off, tz_name, db_path) = Shared.with_mutex(r.state) { mut st =>
-        let a = st.auth_store.clone() ?? lark_llm.AuthStore.new()
+        let a = st.auth_store.clone() ?? llm_auth.AuthStore.new()
         (a, st.tz_offset_secs, st.tz_name.clone(), "")
     }
     let real_path = Shared.with_mutex(r.brain_slot) { mut bs => bs.db_path.clone() }
@@ -457,8 +457,8 @@ pub fn Router.run_saved_routine(
         }
     }
     defer lark_db.LarkDb.close(move db)
-    let wc = lark_llm.WebCache.new()
-    defer lark_llm.WebCache.release(move wc)
+    let wc = web_lookup.WebCache.new()
+    defer web_lookup.WebCache.release(move wc)
     let ctx = lark_llm.ToolContext {
         session_id: "routine:${row.name}",
         station_id: .Some(station_id.clone()),
@@ -466,7 +466,7 @@ pub fn Router.run_saved_routine(
         tz_offset_secs: tz_off,
         tz_name,
     }
-    let deep = lark_llm.ModelRef { provider_id: "opencode-go", id: "default" }
+    let deep = llm_auth.ModelRef { provider_id: "opencode-go", id: "default" }
     match (try lark_llm.execute_routine_steps_json(row.steps_json, ctx, mut db, mut auth, deep, wc)) {
         .Ok((ran, _)) => .Some(ran),
         .Err(_) => .None,

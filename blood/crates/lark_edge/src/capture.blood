@@ -59,7 +59,7 @@ pub struct CaptureConfig {
     pub monologue_ms: u64 = ENDPOINT_MONOLOGUE_MS
     pub energy_vad_threshold: f64 = ENERGY_VAD_THRESHOLD
     pub follow_up: bool = false
-    pub min_speech_windows: u64 = lark_onnx.SILERO_MIN_SPEECH_WINDOWS
+    pub min_speech_windows: u64 = vad.SILERO_MIN_SPEECH_WINDOWS
     pub min_voiced_frames: u64 = 0
     pub min_speech_rms_floor: f64 = 0.0
     pub initial_room_floor: Option<f64> = .None
@@ -298,7 +298,7 @@ pub struct CaptureSession {
     pub terminal_id: str
     pub session: u16
     priv config: CaptureConfig
-    priv vad_state: lark_onnx.SileroVadState
+    priv vad_state: vad.SileroVadState
     priv gate: EnergyGate
     priv pcm_buf: std.bytes.Bytes
     priv max_bytes: u64
@@ -328,10 +328,10 @@ pub struct CaptureSession {
 
 /// Creates a fresh voice capture session bounded by `config.max_utterance_ms`.
 pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig) -> CaptureSession {
-    let raw_max = (lark_dsp.SAMPLE_RATE.to_u64() * 2 * config.max_utterance_ms) / 1000
+    let raw_max = (audio_dsp.SAMPLE_RATE.to_u64() * 2 * config.max_utterance_ms) / 1000
     let max_bytes = if raw_max < ENDPOINT_FRAME_BYTES { ENDPOINT_FRAME_BYTES } else { raw_max }
     let min_win = if config.min_speech_windows == 0 {
-        lark_onnx.SILERO_MIN_SPEECH_WINDOWS
+        vad.SILERO_MIN_SPEECH_WINDOWS
     } else {
         config.min_speech_windows
     }
@@ -343,7 +343,7 @@ pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig)
         terminal_id: terminal_id.clone(),
         session,
         config: config.clone(),
-        vad_state: lark_onnx.SileroVadState.with_config(lark_onnx.VadConfig { min_speech_windows: min_win }),
+        vad_state: vad.SileroVadState.with_config(vad.VadConfig { min_speech_windows: min_win }),
         gate,
         pcm_buf: std.bytes.Bytes.with_capacity(if max_bytes < 65536 { max_bytes } else { 65536 }),
         max_bytes,
@@ -387,7 +387,7 @@ pub fn CaptureSession.spec_seq(s: CaptureSession) -> u64 { s.spec_seq }
 pub fn CaptureSession.spec_transcript(s: CaptureSession) -> str { s.spec_transcript.clone() }
 pub fn CaptureSession.pcm_bytes(s: CaptureSession) -> [u8] from { s } { s.pcm_buf.view_of() }
 pub fn CaptureSession.audio_ms(s: CaptureSession) -> u64 {
-    pcm16_duration_ms(s.pcm_buf.len(), lark_dsp.SAMPLE_RATE)
+    pcm16_duration_ms(s.pcm_buf.len(), audio_dsp.SAMPLE_RATE)
 }
 
 /// Returns the cached quiet-probe transcript when no newer voiced frames arrived after the probe.
@@ -546,12 +546,12 @@ priv fn build_step(s: CaptureSession, at_ms: u64) -> CaptureStep {
 }
 
 /// Ingests raw 16 kHz mono s16le PCM using a custom VAD step callback (for deterministic testing
-/// or custom VAD models wrapping `lark_onnx.SileroVadState`).
+/// or custom VAD models wrapping `vad.SileroVadState`).
 pub fn CaptureSession.ingest_pcm_with_vad(
     mut s: CaptureSession,
     pcm: [u8],
     now_ms: u64,
-    vad_step: (mut lark_onnx.SileroVadState, [u8]) -> bool,
+    vad_step: (mut vad.SileroVadState, [u8]) -> bool,
 ) -> CaptureStep {
     if s.closed {
         return CaptureStep {
@@ -570,8 +570,8 @@ pub fn CaptureSession.ingest_pcm_with_vad(
         s.scan_offset = frame_end
         let frame = s.pcm_buf.view_range(frame_start, frame_end)
         let speech = vad_step(mut s.vad_state, frame)
-        let rms = lark_dsp.rms_pcm16(frame)
-        let frame_at_ms = pcm16_duration_ms(s.scan_offset, lark_dsp.SAMPLE_RATE)
+        let rms = audio_dsp.rms_pcm16(frame)
+        let frame_at_ms = pcm16_duration_ms(s.scan_offset, audio_dsp.SAMPLE_RATE)
         observe_energy_frame(mut s, frame_at_ms, speech, rms)
     }
     if s.speech_at_ms == 0 && s.in_voice {
@@ -585,16 +585,16 @@ pub fn CaptureSession.ingest_pcm_with_vad(
 pub fn CaptureSession.ingest_pcm_energy(mut s: CaptureSession, pcm: [u8], now_ms: u64) -> CaptureStep {
     let thresh = s.config.energy_vad_threshold
     s.ingest_pcm_with_vad(pcm, now_ms) { mut _vad, frame =>
-        lark_dsp.rms_pcm16(frame) >= thresh
+        audio_dsp.rms_pcm16(frame) >= thresh
     }
 }
 
-/// Ingests raw 16 kHz mono s16le PCM driving `lark_onnx.SileroEngine` on every 512-sample window.
+/// Ingests raw 16 kHz mono s16le PCM driving `vad.SileroEngine` on every 512-sample window.
 pub fn CaptureSession.ingest_pcm_with_silero(
     mut s: CaptureSession,
     pcm: [u8],
     now_ms: u64,
-    engine: lark_onnx.SileroEngine,
+    engine: vad.SileroEngine,
 ) -> CaptureStep fails { EdgeError } {
     if s.closed {
         return CaptureStep {
@@ -616,8 +616,8 @@ pub fn CaptureSession.ingest_pcm_with_silero(
             .Ok(v) => v
             .Err(e) => fail .Onnx { msg: std.text.show(e) }
         }
-        let rms = lark_dsp.rms_pcm16(frame)
-        let frame_at_ms = pcm16_duration_ms(s.scan_offset, lark_dsp.SAMPLE_RATE)
+        let rms = audio_dsp.rms_pcm16(frame)
+        let frame_at_ms = pcm16_duration_ms(s.scan_offset, audio_dsp.SAMPLE_RATE)
         observe_energy_frame(mut s, frame_at_ms, speech, rms)
     }
     if s.speech_at_ms == 0 && s.in_voice {

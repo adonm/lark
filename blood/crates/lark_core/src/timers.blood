@@ -255,9 +255,9 @@ pub fn parse_timer_notes_str(raw: str) -> Vec<str> fails { TimerError } {
     parse_timer_notes(parts.view_of())?
 }
 
-/// Converts stored timer notes (`NOTE:MS` or `NOTE`) into `lark_dsp.NoteEvent` entries at 120 BPM.
-pub fn timer_notes_to_tune(notes: [str]) -> Vec<lark_dsp.NoteEvent> {
-    let out: Vec<lark_dsp.NoteEvent> = []
+/// Converts stored timer notes (`NOTE:MS` or `NOTE`) into `audio_dsp.NoteEvent` entries at 120 BPM.
+pub fn timer_notes_to_tune(notes: [str]) -> Vec<audio_dsp.NoteEvent> {
+    let out: Vec<audio_dsp.NoteEvent> = []
     let total_beats: f64 = 0.0
     for i in 0u64..notes.len() {
         if out.len() >= 64u64 { break }
@@ -272,7 +272,7 @@ pub fn timer_notes_to_tune(notes: [str]) -> Vec<lark_dsp.NoteEvent> {
         }
         if total_beats + clamped > 60.0 { break }
         total_beats += clamped
-        out.push(lark_dsp.NoteEvent { note, beats: clamped })
+        out.push(audio_dsp.NoteEvent { note, beats: clamped })
     }
     out
 }

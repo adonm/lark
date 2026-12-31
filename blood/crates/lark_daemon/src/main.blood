@@ -164,29 +164,30 @@ pub fn main() -> u8 {
                 std.tasks.Tasks = std.tasks.PoolTasks,
                 http.DnsLookup,
             } {
-                // Confine `std.os.Libc` strictly to `FsWatchService.Live` and `std.Unsafe` strictly to `lark_vk`.
+                // Confine `std.os.Libc` strictly to `FsWatchService.Live` (`onnx_vk` uses C11 trampolines; zero `std.Unsafe`).
                 provide { std.os.Libc } {
                     provide { FsWatchService.Live, lark_core.TunnelRunner.Live } {
-                        let vk_opt: Option<lark_vk.VulkanAccel> = provide { std.Unsafe } {
-                            provide { lark_vk.VkDriver } {
-                                lark_vk.VulkanAccel.try_open()
-                            }
+                        let vk_disabled = (std.sys.Env.var("LARK_ONNX_VULKAN") ?? "") == "0"
+                            || (std.sys.Env.var("ONNX_VULKAN") ?? "") == "0"
+                        let vk_igpu = (std.sys.Env.var("LARK_VULKAN_IGPU") ?? "") == "1"
+                            || (std.sys.Env.var("ONNX_VULKAN_IGPU") ?? "") == "1"
+                        let vk_opts = onnx_vk.VkOptions { enabled: !vk_disabled, allow_igpu: vk_igpu }
+                        let vk_opt: Option<onnx_vk.VulkanAccel> = provide { onnx_vk.VkDriver } {
+                            onnx_vk.VulkanAccel.try_open_with(vk_opts)
                         }
                         match move vk_opt {
                             .Some(vk) => {
-                                provide { std.Unsafe } {
-                                    provide { lark_vk.VkDriver } {
-                                        defer lark_vk.VulkanAccel.close(move vk)
-                                        if vk.self_probe() {
-                                            std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()}, self-probe OK)")
-                                            provide { lark_vk.VkGpuAccel(vk.share()) } {
-                                                run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
-                                            }
-                                        } else {
-                                            std.Log.warn("larkd: Vulkan self-probe failed on ${vk.device_name()}; falling back to CPU")
-                                            provide { onnx.NoGpuAccel } {
-                                                run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
-                                            }
+                                provide { onnx_vk.VkDriver } {
+                                    defer onnx_vk.VulkanAccel.close(move vk)
+                                    if vk.self_probe() {
+                                        std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()}, self-probe OK)")
+                                        provide { onnx_vk.VkGpuAccel(vk.share()) } {
+                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                        }
+                                    } else {
+                                        std.Log.warn("larkd: Vulkan self-probe failed on ${vk.device_name()}; falling back to CPU")
+                                        provide { onnx.NoGpuAccel } {
+                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
                                         }
                                     }
                                 }

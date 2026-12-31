@@ -90,7 +90,7 @@ priv fn parse_rss_date_epoch(raw: str) -> i64 {
             let hour: i64 = if s.len() >= 13u64 { (try std.num.parse_i64(s[11u64..13u64])).ok() ?? 0i64 } else { 0i64 }
             let minute: i64 = if s.len() >= 16u64 { (try std.num.parse_i64(s[14u64..16u64])).ok() ?? 0i64 } else { 0i64 }
             let sec: i64 = if s.len() >= 19u64 { (try std.num.parse_i64(s[17u64..19u64])).ok() ?? 0i64 } else { 0i64 }
-            return ymd_to_days(year, mon, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + sec
+            return date.ymd_to_days(year, mon, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + sec
         }
     }
     let words = s.replace(",", " ").split(" ")
@@ -121,7 +121,7 @@ priv fn parse_rss_date_epoch(raw: str) -> i64 {
             offset = sign * (hh * 3600i64 + mm * 60i64)
         }
     }
-    let days = ymd_to_days(year, mon, day)
+    let days = date.ymd_to_days(year, mon, day)
     days * 86400i64 + hour * 3600i64 + minute * 60i64 + sec - offset
 }
 

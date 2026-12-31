@@ -368,7 +368,7 @@ pub fn handle_remote_listen_stream_get(
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         fail http_error(400u16, "Only http(s) audio URLs are supported")
     }
-    if lark_llm.is_private_or_local_url(url) {
+    if web_lookup.is_private_or_local_url(url) {
         fail http_error(403u16, "Refusing private or local audio URL")
     }
     let slice = match lark_media.media_http_range(url, start, end_req) {
@@ -419,7 +419,7 @@ pub fn handle_remote_listen_cover_get(
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         fail http_error(400u16, "Only http(s) cover URLs are supported")
     }
-    if lark_llm.is_private_or_local_url(url) {
+    if web_lookup.is_private_or_local_url(url) {
         fail http_error(403u16, "Refusing private or local cover URL")
     }
     let req0 = http.ClientRequest.get(url)

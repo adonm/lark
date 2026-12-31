@@ -182,7 +182,7 @@ priv fn handle_handshake_envelope(
             room_floor_ready: false,
             last_tap_speech_rms: 0.0,
             active_stream_id: 0,
-            active_voice: lark_dsp.DEFAULT_VOICE,
+            active_voice: lark_api.DEFAULT_VOICE,
             await_ack_id: 0,
             last_meter_ms: 0,
             last_telemetry: .None,
@@ -217,7 +217,7 @@ priv fn handle_handshake_envelope(
 }
 
 priv fn step_capture_with_silero(
-    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    silero: view Shared<Mutex<Option<vad.SileroEngine>>>,
     mut cap: CaptureSession,
     pcm: [u8],
     now_ms: u64,
@@ -239,7 +239,7 @@ priv fn handle_device_envelope(
     env: lark_proto.WireEnvelope,
     now_ms: u64,
     reg: view Shared<Mutex<ServerRegistry>>,
-    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    silero: view Shared<Mutex<Option<vad.SileroEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     cancels: view Shared<Mutex<PlaybackCancelTable>>,
     events: view std.sync.Sink<EdgeEvent>,
@@ -379,7 +379,7 @@ priv fn handle_device_envelope(
                 let now_wall_ms = std.time.wall_ns() / 1_000_000i64
                 // Phase 1: briefly lock `reg` to check out `active_capture` and a pooled PCM
                 // frame buffer so Silero VAD runs with ZERO global `ServerRegistry` lock held.
-                let checked_out: Option<(CaptureSession, Option<PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
+                let checked_out: Option<(CaptureSession, Option<audio_dsp.PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
                     let .Some(st) = r.terminals.remove(terminal_id) else {
                         return .None
                     }
@@ -397,7 +397,7 @@ priv fn handle_device_envelope(
                         r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
-                    let lease_opt: Option<PcmFrameLease> = (try r.pcm_pool.acquire_copy(m.pcm.view_of(), now_ms)).ok()
+                    let lease_opt: Option<audio_dsp.PcmFrameLease> = (try r.pcm_pool.acquire_copy(m.pcm.view_of(), now_ms)).ok()
                     r.terminals.insert(terminal_id.clone(), move st)
                     .Some((move cap, move lease_opt))
                 }

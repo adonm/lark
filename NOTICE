@@ -52,8 +52,22 @@ Fonts & Runtime:
   workspace (`mime`, `mail_tls`, `imap`, `smtp`, `deltachat`).
   https://github.com/adonm/blood-mail
 * blood-onnx (`adonm/blood-onnx`) — pure-Blood ONNX protobuf decoder, graph
-  compiler, and `pkg/blas`-backed inference engine (`FastBlas`).
+  compiler, `pkg/blas`-backed inference engine (`onnx`), and optional Vulkan 1.3
+  compute accelerator (`onnx_vk`).
   https://github.com/adonm/blood-onnx
+* blood-voice (`adonm/blood-voice`) — pure-Blood voice pipeline packages
+  (`audio_dsp`, `mel`, `vad`, `phonon`).
+  https://github.com/adonm/blood-voice
+* blood-llm (`adonm/blood-llm`) — pure-Blood multi-provider streaming LLM
+  client, OAuth/API-key auth store, safe web lookup, and math/unit evaluator
+  (`llm`, `llm_auth`, `web_lookup`, `calc`).
+  https://github.com/adonm/blood-llm
+* blood-cal (`adonm/blood-cal`) — pure-Blood zero-capability civil date math
+  and RFC 5545 iCalendar parser & recurrence engine (`date`, `ics`).
+  https://github.com/adonm/blood-cal
+* blood-net (`adonm/blood-net`) — pure-Blood networking clients and services
+  (`mdns`, `open_meteo`, `mqtt`, `mqtt_broker`, `docker`).
+  https://github.com/adonm/blood-net
 * blood-web (`anomalyco/blood-web`) — Blood web framework; vendored browser
   runtime files `assets/remote/blood-dom.js` and
   `assets/remote/blood-canvas2d.js` are MIT licensed.

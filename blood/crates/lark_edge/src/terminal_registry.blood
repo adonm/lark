@@ -225,13 +225,13 @@ priv struct TerminalState {
 
 /// In-process STT backend attached to `Edge`.
 pub enum SttBackend {
-    Ears { engine: lark_onnx.SttEngine }
+    Ears { engine: SttEngine }
     Synthetic { transcript: str }
 }
 
 priv fn close_stt_backend(move backend: SttBackend) {
     match move backend {
-        .Ears { engine } => lark_onnx.SttEngine.close(move engine)
+        .Ears { engine } => SttEngine.close(move engine)
         .Synthetic { .. } => ()
     }
 }
@@ -248,15 +248,15 @@ priv fn release_stt_slot(move slot: Shared<Mutex<Option<Shared<SttBackend>>>>) {
 
 /// In-process TTS backend attached to `Edge`.
 pub enum TtsBackend {
-    Phonon { engine: lark_onnx.PhononEngine }
+    Phonon { engine: phonon.PhononEngine }
     Synthetic { pcm16: Vec<u8> }
 }
 
-priv fn release_phonon_handle(move handle: Shared<lark_onnx.PhononEngine>) {
-    Shared.release_with(move handle) { move eng => lark_onnx.PhononEngine.close(move eng) }
+priv fn release_phonon_handle(move handle: Shared<phonon.PhononEngine>) {
+    Shared.release_with(move handle) { move eng => phonon.PhononEngine.close(move eng) }
 }
 
-priv fn release_phonon_slot(move slot: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>) {
+priv fn release_phonon_slot(move slot: Shared<Mutex<Option<Shared<phonon.PhononEngine>>>>) {
     Shared.release_mutex_with(move slot) { move opt =>
         if move opt is .Some(h) { release_phonon_handle(move h) }
     }
@@ -307,7 +307,7 @@ priv struct FallbackTranscribeData {
 
 priv linear struct ConnDeps {
     pub reg: Shared<Mutex<ServerRegistry>>
-    pub silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
+    pub silero: Shared<Mutex<Option<vad.SileroEngine>>>
     pub wakers: Shared<Mutex<WakerTable>>
     pub cancels: Shared<Mutex<PlaybackCancelTable>>
     pub events: std.sync.Sink<EdgeEvent>
@@ -318,7 +318,7 @@ priv fn release_conn_deps(move deps: ConnDeps) {
     let ConnDeps { reg, silero, wakers, cancels, events, jobs } = deps
     Shared.release_mutex(move reg)
     Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+        if move opt is .Some(eng) { vad.SileroEngine.close(move eng) }
     }
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
@@ -328,16 +328,16 @@ priv fn release_conn_deps(move deps: ConnDeps) {
 
 priv fn release_edge_shared_handles(
     move reg: Shared<Mutex<ServerRegistry>>,
-    move silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
-    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move silero: Shared<Mutex<Option<vad.SileroEngine>>>,
+    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
     move wakers: Shared<Mutex<WakerTable>>,
     move cancels: Shared<Mutex<PlaybackCancelTable>>,
 ) {
     Shared.release_mutex_with(move silero) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+        if move opt is .Some(eng) { vad.SileroEngine.close(move eng) }
     }
     Shared.release_mutex_with(move smart_turn) { move opt =>
-        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+        if move opt is .Some(eng) { vad.SmartTurnEngine.close(move eng) }
     }
     Shared.release_mutex(move reg)
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
@@ -358,10 +358,10 @@ priv fn snapshot_capture(cap: CaptureSession) -> CaptureSnapshot {
     // For long monologue captures (>20 s), align the end boundary to the quietest 200 ms valley
     // within the final second so STT never truncates mid-word.
     let pcm = if raw.len() > 640_000u64 {
-        let total_frames = (raw.len() / lark_dsp.FRAME_10MS_BYTES).to_u32()
+        let total_frames = (raw.len() / audio_dsp.FRAME_10MS_BYTES).to_u32()
         let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }
-        let cut = lark_dsp.find_quietest_cut_frame(raw, target, 50u32)
-        let cut_bytes = cut.to_u64() * lark_dsp.FRAME_10MS_BYTES
+        let cut = audio_dsp.find_quietest_cut_frame(raw, target, 50u32)
+        let cut_bytes = cut.to_u64() * audio_dsp.FRAME_10MS_BYTES
         if cut_bytes > 0u64 && cut_bytes <= raw.len() {
             lark_proto.copy_bytes(raw[0u64..cut_bytes])
         } else {
@@ -505,7 +505,7 @@ priv struct ServerRegistry {
     pub known_ids: Set<str>
     pub reconnects: Map<str, u64>
     pub terminals: TerminalTable
-    pub pcm_pool: PcmFramePool
+    pub pcm_pool: audio_dsp.PcmFramePool
     pub stt_model: str
     pub stt_lang: str
     pub stt_status: ModelStatus
@@ -540,7 +540,7 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         known_ids: Set.new(),
         reconnects: Map.new(),
         terminals: TerminalTable.new(),
-        pcm_pool: PcmFramePool.new_default(),
+        pcm_pool: audio_dsp.PcmFramePool.new_default(),
         stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_STT_MODEL } else { cfg.stt_model.trim() },
         stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_STT_LANG } else { cfg.stt_lang.trim() },
         stt_status: model_state.clone(),

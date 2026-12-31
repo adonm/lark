@@ -110,8 +110,8 @@ priv struct BrainSlot {
 
 priv struct RouterState {
     db: lark_db.LarkDb,
-    env_models: lark_llm.ModelPatch,
-    auth_store: Option<lark_llm.AuthStore>,
+    env_models: llm_auth.ModelPatch,
+    auth_store: Option<llm_auth.AuthStore>,
     timers: TimerScheduler,
     remote: RemoteManager,
     dc: Option<DcService>,
@@ -120,7 +120,7 @@ priv struct RouterState {
     last_screens: Map<str, lark_edge.ScreenSpec>,
     preemptive: Map<str, PreemptiveResult>,
     models: Map<str, str>,
-    weather: Option<WeatherSnapshot>,
+    weather: Option<open_meteo.WeatherSnapshot>,
     next_stream: u32,
     tz_offset_secs: Option<i32>,
     tz_name: Option<str>,
@@ -172,14 +172,14 @@ pub fn Router.new(
         .None
     }
 
-    let (env_models, auth_store, brain_opt): (lark_llm.ModelPatch, Option<lark_llm.AuthStore>, Option<lark_llm.Brain>) =
+    let (env_models, auth_store, brain_opt): (llm_auth.ModelPatch, Option<llm_auth.AuthStore>, Option<lark_llm.Brain>) =
         match move brain {
             .Some(b) => {
                 let em = b.config.env_models.clone()
                 let a = b.auth.clone()
                 (em, .Some(a), .Some(move b))
             }
-            .None => (lark_llm.ModelPatch {}, .None, .None),
+            .None => (llm_auth.ModelPatch {}, .None, .None),
         }
 
     let st = RouterState {
@@ -555,7 +555,7 @@ priv fn effective_voice_locked(mut st: RouterState, station_id: str) -> str need
         }
     }
     let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
-    if !hh.voice.trim().is_empty() { hh.voice.trim() } else { lark_dsp.DEFAULT_VOICE }
+    if !hh.voice.trim().is_empty() { hh.voice.trim() } else { lark_api.DEFAULT_VOICE }
 }
 
 priv fn occupied_stations_locked(mut st: RouterState, exclude_terminal_id: str) -> Set<str> needs { std.sys.Fs } {
@@ -703,7 +703,7 @@ priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> 
 }
 
 priv fn voice_options_all() -> Vec<VoiceOption> {
-    let catalog = lark_dsp.voice_catalog()
+    let catalog = phonon.voice_catalog()
     let out: Vec<VoiceOption> = Vec.with_capacity(catalog.len())
     for v in catalog {
         out.push(VoiceOption { id: v.id.clone(), name: v.name.clone() })
@@ -1011,7 +1011,7 @@ pub fn Router.patch_household_settings(r: Router, patch: lark_db.HouseholdPatch)
 /// Updates the cached Open-Meteo weather snapshot, redraws all Idle station faces, and notifies SSE.
 pub fn Router.set_weather(
     r: Router,
-    weather: Option<WeatherSnapshot>,
+    weather: Option<open_meteo.WeatherSnapshot>,
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
@@ -1523,10 +1523,10 @@ pub fn Router.set_volume(r: Router, terminal_id: str, level: i64) needs { std.sy
     let _ = r.notifier.notify()
 }
 
-/// Updates the shared household default TTS voice (validating against `lark_dsp.voice_by_id`)
+/// Updates the shared household default TTS voice (validating against `phonon.voice_by_id`)
 /// and clears any legacy per-station overrides so the whole household speaks consistently.
 pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
-    if lark_dsp.voice_by_id(voice_id).is_none() {
+    if phonon.voice_by_id(voice_id).is_none() {
         fail CoreError.BadRequest { msg: "Unknown voice" }
     }
     Shared.with_mutex(r.state) { mut st =>
@@ -1544,7 +1544,7 @@ pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, 
 /// Updates a station's optional TTS voice override (`""` clears override to use household voice).
 pub fn Router.set_station_voice(r: Router, station_id: str, voice_id: str) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let clean = voice_id.trim()
-    if !clean.is_empty() && lark_dsp.voice_by_id(clean).is_none() {
+    if !clean.is_empty() && phonon.voice_by_id(clean).is_none() {
         fail CoreError.BadRequest { msg: "Unknown voice" }
     }
     Shared.with_mutex(r.state) { mut st =>

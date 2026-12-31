@@ -154,11 +154,11 @@ priv enum PrefixGateState {
 }
 
 /// Guards streamed LLM deltas against leading `[confirm]` / `[silent]` markers while
-/// forwarding normal conversational speech immediately into `lark_dsp.SpeechStream`.
+/// forwarding normal conversational speech immediately into `audio_dsp.SpeechStream`.
 pub struct StreamingSpeechGate {
     priv state: PrefixGateState,
     priv pending: str,
-    priv stream: lark_dsp.SpeechStream,
+    priv stream: audio_dsp.SpeechStream,
 }
 
 /// Creates a fresh `StreamingSpeechGate`.
@@ -166,7 +166,7 @@ pub fn StreamingSpeechGate.new() -> StreamingSpeechGate {
     StreamingSpeechGate {
         state: PrefixGateState.Undecided,
         pending: "",
-        stream: lark_dsp.SpeechStream.new(),
+        stream: audio_dsp.SpeechStream.new(),
     }
 }
 

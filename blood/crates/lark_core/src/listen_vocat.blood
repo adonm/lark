@@ -188,7 +188,7 @@ priv fn vocat_fetch_audio(file: lark_api.ListenAudioFile) -> Result<Vec<u8>, Cor
         }
         return .Ok(std.bytes.Bytes.into_vec(move raw))
     }
-    if lark_llm.is_private_or_local_url(url) {
+    if web_lookup.is_private_or_local_url(url) {
         return .Err(CoreError.BadRequest { msg: "Refusing local/private audio URL for VoCat playback" })
     }
     let bytes = match (try listen_http_get_limited(url, "*/*", VOCAT_MAX_AUDIO_BYTES)) {
@@ -263,7 +263,7 @@ priv fn vocat_load_file(
     let sp = if start_pos < 0.0 { 0.0 } else { start_pos }
     let url = file.url.trim()
     if url.is_empty() { return .Err(CoreError.BadRequest { msg: "No audio URL for VoCat playback" }) }
-    if lark_media.local_path_from_source(url).is_none() && lark_llm.is_private_or_local_url(url) {
+    if lark_media.local_path_from_source(url).is_none() && web_lookup.is_private_or_local_url(url) {
         return .Err(CoreError.BadRequest { msg: "Refusing local/private audio URL for VoCat playback" })
     }
     let clean_url = strip_url_query_fragment(url)

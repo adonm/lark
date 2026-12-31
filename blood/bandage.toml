@@ -28,28 +28,48 @@ threshold = 1.0
 
 [[boundary]]
 to = "bsqlite"
-only_from = ["lark_db", "lark_llm"]
-reason = "SQLite access belongs in lark_db (and read-only external OpenCode auth lookup in lark_llm)"
+only_from = ["lark_db"]
+reason = "SQLite access belongs strictly in lark_db (external OpenCode DB lookup is encapsulated inside blood-llm/pkg/llm_auth)"
 
 [[boundary]]
 to = "ears"
-only_from = ["lark_onnx"]
-reason = "Pure-Blood STT inference via blood-stt (ears) belongs in lark_onnx"
+only_from = ["lark_edge"]
+reason = "Pure-Blood STT inference via blood-stt (ears) belongs in lark_edge"
 
 [[boundary]]
 to = "onnx"
-only_from = ["lark_onnx", "lark_vk", "lark_edge", "lark_core", "lark_http", "lark_daemon"]
-reason = "ONNX inference belongs in lark_onnx; lark_vk implements onnx.GpuAccel and daemon/core/edge/http thread the service"
+only_from = ["lark_edge", "lark_core", "lark_http", "lark_daemon"]
+reason = "ONNX GpuAccel service is provided by lark_daemon and threaded through lark_edge/lark_core/lark_http"
 
 [[boundary]]
-to = "bnaga"
-only_from = ["lark_vk"]
-reason = "WGSL-to-SPIR-V shader compilation belongs in lark_vk"
-
-[[boundary]]
-to = "lark_vk"
+to = "onnx_vk"
 only_from = ["lark_daemon"]
-reason = "Vulkan compute device lifecycle belongs in lark_daemon startup"
+reason = "Vulkan compute device lifecycle belongs strictly in lark_daemon startup"
+
+[[boundary]]
+to = "mel"
+only_from = ["lark_edge"]
+reason = "Whisper mel / PCM16 helpers belong in lark_edge"
+
+[[boundary]]
+to = "vad"
+only_from = ["lark_edge", "lark_daemon"]
+reason = "Silero VAD and Smart Turn belong in lark_edge (and startup model loading in lark_daemon)"
+
+[[boundary]]
+to = "mdns"
+only_from = ["lark_daemon"]
+reason = "LAN mDNS-SD advertisement belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "open_meteo"
+only_from = ["lark_core", "lark_http", "lark_daemon"]
+reason = "Open-Meteo weather client belongs in lark_core, lark_http, and lark_daemon"
+
+[[boundary]]
+to = "calc"
+only_from = ["lark_llm"]
+reason = "Deterministic math and unit conversion belong in lark_llm's lark_calc tool"
 
 [[boundary]]
 to = "watch"
@@ -79,7 +99,7 @@ reason = "LAN media proxy state and serving belong in lark_core / lark_http / la
 [[boundary]]
 to = "korotkoff"
 only_from = ["lark_media"]
-reason = "Audio codec decoding belongs in lark_media"
+reason = "Audio codec decoding and ID3v2 tag reading belong in lark_media"
 
 [[boundary]]
 to = "tls12"
@@ -93,22 +113,22 @@ reason = "lark_api is a zero-cap pure-std shared wire DTO crate compiled for hos
 
 [[boundary]]
 from = "lark_parse"
-allow = ["std", "xml"]
-reason = "lark_parse is a zero-cap pure parser crate (RSS, ICS, calendar JSON, civil dates, audio metadata) that cannot touch Fs, Net, Clock, or Process"
+allow = ["std", "xml", "date", "ics"]
+reason = "lark_parse is a zero-cap pure parser crate (RSS, LLM calendar JSON, audio filename helpers) that cannot touch Fs, Net, Clock, or Process"
 
 [[boundary]]
 from = "lark_edge"
-deny = ["lark_db", "lark_llm", "lark_media", "lark_core", "lark_http", "lark_daemon", "lark_vk"]
+deny = ["lark_db", "lark_llm", "lark_media", "lark_core", "lark_http", "lark_daemon"]
 reason = "lark_edge is a capability-fenced TCP/speech leaf crate"
 
 [[boundary]]
 from = "lark_llm"
-deny = ["lark_edge", "lark_media", "lark_core", "lark_http", "lark_daemon", "lark_vk", "lark_onnx"]
+deny = ["lark_edge", "lark_media", "lark_core", "lark_http", "lark_daemon"]
 reason = "lark_llm only touches lark_db and external LLM/search APIs"
 
 [[boundary]]
 from = "lark_media"
-deny = ["lark_db", "lark_edge", "lark_llm", "lark_core", "lark_http", "lark_daemon", "lark_vk"]
+deny = ["lark_db", "lark_edge", "lark_llm", "lark_core", "lark_http", "lark_daemon"]
 reason = "lark_media is an isolated codec/fetch leaf crate"
 
 [[boundary]]
@@ -123,5 +143,5 @@ reason = "lark_ui is shared with Xtensa ESP32-S3 firmware and must stay std-only
 
 [[boundary]]
 from = "lark_cli"
-deny = ["lark_daemon", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_media", "lark_db", "lark_onnx", "lark_vk"]
+deny = ["lark_daemon", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_media", "lark_db"]
 reason = "lark CLI talks to larkd over HTTP rather than linking server internals"

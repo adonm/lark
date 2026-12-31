@@ -253,12 +253,12 @@ priv fn decode_f32_to_wav16(
         raw_pcm.push_u16_le(v.to_u16())
     }
     let pcm_vec = std.bytes.Bytes.into_vec(move raw_pcm)
-    let pcm_16k = if src_rate == lark_dsp.SAMPLE_RATE {
+    let pcm_16k = if src_rate == audio_dsp.SAMPLE_RATE {
         move pcm_vec
     } else {
-        lark_dsp.resample_pcm16(pcm_vec.view_of(), src_rate, lark_dsp.SAMPLE_RATE)
+        audio_dsp.resample_pcm16(pcm_vec.view_of(), src_rate, audio_dsp.SAMPLE_RATE)
     }
-    lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE)
+    audio_dsp.encode_wav16(pcm_16k.view_of(), audio_dsp.SAMPLE_RATE)
 }
 
 priv fn downmix_interleaved_to_mono(buf: [f32], n: u64, ch: u64, max_mono: u64, mut mono: Vec<f32>) {
@@ -320,7 +320,7 @@ priv fn try_decode_wav_pure_blood(raw: [u8]) -> Option<Vec<u8>> {
     if raw[8u64] != 'W' || raw[9u64] != 'A' || raw[10u64] != 'V' || raw[11u64] != 'E' {
         return .None
     }
-    let decoded = match (try lark_dsp.decode_wav16(raw)) {
+    let decoded = match (try audio_dsp.decode_wav16(raw)) {
         .Ok(d) => d,
         .Err(_) => return .None,
     }
@@ -346,12 +346,12 @@ priv fn try_decode_wav_pure_blood(raw: [u8]) -> Option<Vec<u8>> {
     } else {
         return .None
     }
-    let pcm_16k = if decoded.sample_rate == lark_dsp.SAMPLE_RATE {
+    let pcm_16k = if decoded.sample_rate == audio_dsp.SAMPLE_RATE {
         move mono_pcm
     } else {
-        lark_dsp.resample_pcm16(mono_pcm.view_of(), decoded.sample_rate, lark_dsp.SAMPLE_RATE)
+        audio_dsp.resample_pcm16(mono_pcm.view_of(), decoded.sample_rate, audio_dsp.SAMPLE_RATE)
     }
-    .Some(lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE))
+    .Some(audio_dsp.encode_wav16(pcm_16k.view_of(), audio_dsp.SAMPLE_RATE))
 }
 
 /// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV buffer in 100% pure Blood

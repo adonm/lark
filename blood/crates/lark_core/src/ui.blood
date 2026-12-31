@@ -469,7 +469,7 @@ pub fn build_stats_items(
         .Some(s) if !s.voice.trim().is_empty() => s.voice.trim(),
         _ => hh.voice.clone(),
     }
-    let voice_name = match lark_dsp.voice_by_id(voice_id) {
+    let voice_name = match phonon.voice_by_id(voice_id) {
         .Some(v) => v.name,
         .None => voice_id,
     }

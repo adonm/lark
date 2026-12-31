@@ -202,27 +202,27 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
 // ---- 2. Open-Meteo weather parser tests -------------------------------------
 
 test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatters" {
-    assert wmo_code_summary(0i32) == "CLEAR"
-    assert wmo_code_summary(2i32) == "PTLY CLDY"
-    assert wmo_code_summary(3i32) == "CLOUDY"
-    assert wmo_code_summary(61i32) == "RAIN"
-    assert wmo_code_summary(95i32) == "STORM"
+    assert open_meteo.wmo_code_summary(0i32) == "CLEAR"
+    assert open_meteo.wmo_code_summary(2i32) == "PTLY CLDY"
+    assert open_meteo.wmo_code_summary(3i32) == "CLOUDY"
+    assert open_meteo.wmo_code_summary(61i32) == "RAIN"
+    assert open_meteo.wmo_code_summary(95i32) == "STORM"
 
     let body = "{\"current\":{\"temperature_2m\":22.6,\"weather_code\":0}}"
-    let .Some(snap) = parse_open_meteo_current(body, "Perth", 1_795_651_200_000i64) else {
+    let .Some(snap) = open_meteo.parse_current(body, "Perth", 1_795_651_200_000i64) else {
         assert false
         return
     }
     assert snap.temp_c == 23i32
     assert snap.summary == "CLEAR"
-    assert wmo_code_emoji(0i32) == "☀️"
-    assert wmo_code_emoji(61i32) == "🌧️"
-    assert wmo_code_emoji(95i32) == "⛈️"
+    assert open_meteo.wmo_code_emoji(0i32) == "☀️"
+    assert open_meteo.wmo_code_emoji(61i32) == "🌧️"
+    assert open_meteo.wmo_code_emoji(95i32) == "⛈️"
     assert snap.to_display_line() == "☀️ 23° CLEAR"
     assert snap.to_spoken() == "23 degrees and clear in Perth."
 
     let geo_body = "{\"results\":[{\"name\":\"Melbourne\",\"latitude\":-37.8136,\"longitude\":144.9631}]}"
-    let .Some((name, lat, lon)) = parse_open_meteo_geocode(geo_body) else {
+    let .Some((name, lat, lon)) = open_meteo.parse_geocode(geo_body) else {
         assert false
         return
     }
@@ -473,7 +473,7 @@ test "prompt: [state: ...] includes weather, station, timers, notes keys with +N
             owner_name: "Leo",
         })?
         let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
-        let wx = WeatherSnapshot { location: "Perth", temp_c: 24i32, code: 0i32, summary: "CLEAR", updated_ms: now_ms }
+        let wx = open_meteo.WeatherSnapshot { location: "Perth", temp_c: 24i32, code: 0i32, summary: "CLEAR", updated_ms: now_ms }
 
         let empty_prompt = format_turn_prompt(
             mut db,
@@ -719,7 +719,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
         assert v1 > v0
 
         // Weather update + telemetry + shared memory + timer.
-        router.set_weather(.Some(WeatherSnapshot {
+        router.set_weather(.Some(open_meteo.WeatherSnapshot {
             location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64,
         }), .Some(1_795_651_200_000i64))
         router.on_telemetry("term-kitchen", lark_edge.TerminalTelemetry { wifi_rssi: -48i8, battery_pct: 91i8, charging: false })
@@ -776,10 +776,10 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
             let tool_db = lark_db.LarkDb.open_memory()?
             defer lark_db.LarkDb.close(move tool_db)
             let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?
-            let auth = lark_llm.AuthStore.new()
-            let deep = lark_llm.parse_model_spec(lark_llm.DEFAULT_DEEP)?
-            let wc = lark_llm.WebCache.new()
-            defer lark_llm.WebCache.release(move wc)
+            let auth = llm_auth.AuthStore.new()
+            let deep = llm_auth.parse_model_spec(lark_llm.DEFAULT_DEEP)?
+            let wc = web_lookup.WebCache.new()
+            defer web_lookup.WebCache.release(move wc)
             let tool_ctx = lark_llm.ToolContext {
                 session_id: lark_db.HOUSEHOLD_SCOPE,
                 station_id: .Some("kitchen"),
@@ -1159,12 +1159,12 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
         defer std.r#test.TempDir.close_quiet(move tmp)
         // Build a 24 kHz mono WAV clip and verify pure-Blood resample -> 16 kHz WAV.
         let pcm24 = Vec.filled(960u64, 0x18u8)
-        let wav24 = lark_dsp.encode_wav16(pcm24.view_of(), 24_000u32)
+        let wav24 = audio_dsp.encode_wav16(pcm24.view_of(), 24_000u32)
         let in_path = tmp.join("note.wav")?
         std.sys.Fs.write(in_path, wav24)?
         let out_wav = decode_voice_note_wav(in_path)?
-        let dec = lark_dsp.decode_wav16(out_wav.view_of())?
-        assert dec.sample_rate == lark_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
+        let dec = audio_dsp.decode_wav16(out_wav.view_of())?
+        assert dec.sample_rate == audio_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
     }
 }
 
@@ -1388,9 +1388,9 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
             if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) }
         }
 
-        let auth = lark_llm.AuthStore.new()
+        let auth = llm_auth.AuthStore.new()
         auth.allow_http_private = true
-        auth.add_override(lark_llm.ProviderOverride {
+        auth.add_override(llm_auth.ProviderOverride {
             provider_id: "opencode",
             base_url: "http://127.0.0.1:${llm_port}",
             api_key: .Some("test-key"),
@@ -1399,7 +1399,7 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
         let db = lark_db.LarkDb.open_memory()?
         let brain = lark_llm.Brain.new(lark_llm.BrainConfig {
             system_prompt: "Concise test assistant.",
-            env_models: lark_llm.ModelPatch { primary: .Some("opencode/test-fast") },
+            env_models: llm_auth.ModelPatch { primary: .Some("opencode/test-fast") },
             include_tools: false,
         }, auth)
 
@@ -1718,9 +1718,9 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
         let req_box: Shared<Mutex<str>> = Shared.new_mutex("")
         defer Shared.release_mutex(move req_box)
 
-        let auth = lark_llm.AuthStore.new()
+        let auth = llm_auth.AuthStore.new()
         auth.allow_http_private = true
-        auth.add_override(lark_llm.ProviderOverride {
+        auth.add_override(llm_auth.ProviderOverride {
             provider_id: "opencode",
             base_url: "http://127.0.0.1:${llm_port}",
             api_key: .Some("test-key"),
@@ -1729,7 +1729,7 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
         let db = lark_db.LarkDb.open_memory()?
         let brain = lark_llm.Brain.new(lark_llm.BrainConfig {
             system_prompt: "Concise test assistant.",
-            env_models: lark_llm.ModelPatch { primary: .Some("opencode/test-fast") },
+            env_models: llm_auth.ModelPatch { primary: .Some("opencode/test-fast") },
             include_tools: false,
         }, auth)
         let router = Router.new(RouterConfig {}, move db, .None, .Some(move brain))

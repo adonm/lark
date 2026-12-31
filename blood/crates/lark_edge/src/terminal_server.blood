@@ -245,8 +245,8 @@ pub linear struct EdgeRunner {
     priv listener: std.os.Fd
     priv reg: Shared<Mutex<ServerRegistry>>
     priv stt: Shared<Mutex<Option<Shared<SttBackend>>>>
-    priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
-    priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
+    priv silero: Shared<Mutex<Option<vad.SileroEngine>>>
+    priv smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
     priv cancels: Shared<Mutex<PlaybackCancelTable>>
     priv events: std.sync.Sink<EdgeEvent>

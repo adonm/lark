@@ -338,7 +338,7 @@ pub fn Router.wake_timer(
     }
     let spoken = match (try r.run_brain_prompt(timer.station_id, prompt, .Some(now_ms))) {
         .Ok(raw) => {
-            let clean = lark_dsp.sanitize_speech(raw)
+            let clean = audio_dsp.sanitize_speech(raw)
             if clean.is_empty() { fallback } else { clean }
         }
         .Err(_) => fallback,
@@ -348,7 +348,7 @@ pub fn Router.wake_timer(
 }
 
 /// Returns active LLM model configuration view without contending with active LLM turns.
-pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+pub fn Router.get_models(r: Router) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
     Shared.with_mutex(r.state) { mut st =>
         lark_llm.load_model_config(mut st.db, st.env_models)?
     }
@@ -356,23 +356,23 @@ pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.
 
 /// Evaluates non-secret LLM provider authentication health for the attached `Brain`
 /// (hot-reloading `opencode.db` / `auth.json` if modified on disk, never blocked by active turns).
-pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.auth_health(r: Router) -> Option<llm_auth.AuthHealthSummary> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     Shared.with_mutex(r.state) { mut st =>
         let auth_opt = std.mem.replace(mut st.auth_store, .None)
         match move auth_opt {
             .Some(auth) => {
-                let mv = (try lark_llm.load_model_config(mut st.db, st.env_models)).ok() ?? lark_llm.ModelConfigView {
+                let mv = (try lark_llm.load_model_config(mut st.db, st.env_models)).ok() ?? llm_auth.ModelConfigView {
                     primary: lark_llm.DEFAULT_PRIMARY,
                     fallback: lark_llm.DEFAULT_FALLBACK,
                     deep: lark_llm.DEFAULT_DEEP,
                     defaults: lark_llm.default_model_specs(),
-                    overrides: lark_llm.ModelOverrides {},
+                    overrides: llm_auth.ModelOverrides {},
                 }
                 let providers: Vec<str> = []
-                if (try lark_llm.parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
-                if (try lark_llm.parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
-                if (try lark_llm.parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try llm_auth.parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try llm_auth.parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try llm_auth.parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
                 let summary = auth.health_summary(now_ms, providers.view_of())
                 st.auth_store = .Some(move auth)
                 .Some(summary)
@@ -383,7 +383,7 @@ pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs
 }
 
 /// Updates persisted LLM model overrides and notifies SSE listeners.
-pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+pub fn Router.set_models(r: Router, patch: llm_auth.ModelPatch) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
     let view = Shared.with_mutex(r.state) { mut st =>
         lark_llm.save_model_patch_with_defaults(mut st.db, st.env_models, patch)?
     }
@@ -517,7 +517,7 @@ pub fn Router.run_brain_prompt_streaming_result(
     }
 
     // In-memory DB fallback (unit tests): keep serialized execution over `bs.turn_db`.
-    let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<lark_llm.AuthStore>) =
+    let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<llm_auth.AuthStore>) =
         Shared.with_mutex(r.brain_slot) { mut bs =>
             if cancel is .Some(ctok) && ctok.is_cancelled() {
                 return (.Err(lark_llm.LlmError.Cancelled), .None)
@@ -603,7 +603,7 @@ pub fn Router.run_brain_prompt(
 pub fn Router.commit_preemptive_session(
     r: Router,
     session_id: str,
-    messages: Vec<lark_llm.ChatMessage>,
+    messages: Vec<llm.ChatMessage>,
 ) {
     if session_id.trim().is_empty() || messages.is_empty() {
         return
@@ -785,9 +785,9 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
             fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
         }
         defer Router.release(move router)
-        let dsp_notes: Vec<lark_dsp.NoteEvent> = Vec.with_capacity(notes.len())
+        let dsp_notes: Vec<audio_dsp.NoteEvent> = Vec.with_capacity(notes.len())
         for i in 0u64..notes.len() {
-            dsp_notes.push(lark_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
+            dsp_notes.push(audio_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
         }
         match (try router.audio_tune(station_id, tempo, style, dsp_notes.view_of(), title)) {
             .Ok(j) => j,

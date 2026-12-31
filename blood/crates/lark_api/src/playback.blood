@@ -1,6 +1,9 @@
 /// Shared unified playback, Up Next queue, and cross-device handoff DTOs.
 namespace lark_api
 
+/// Default Gradium Phonon TTS voice ID (British English, crisp articulation for small speakers).
+pub const DEFAULT_VOICE: str = "edwin"
+
 /// Unstructured target hint decoded from HTTP/voice payloads.
 @derive(std.Eq, std.Show, std.Json)
 pub struct PlaybackTargetHint {

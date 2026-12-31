@@ -464,7 +464,7 @@ pub fn RemoteManager.plan_issue(
                 contact_name: contact_name.clone(),
             }, raw)?
             .Ready {
-                url: "${lark_llm.trim_trailing_slash(existing.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}",
+                url: "${llm_auth.trim_trailing_slash(existing.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}",
             }
         }
         .Some(existing) => {
@@ -537,7 +537,7 @@ pub fn RemoteManager.complete_issue(
         contact: contact.clone(),
         contact_name: contact_name.clone(),
     }, raw)?
-    "${lark_llm.trim_trailing_slash(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
+    "${llm_auth.trim_trailing_slash(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
 }
 
 /// Revokes a single contact's token, tearing down the scope's OpenTunnel route if no

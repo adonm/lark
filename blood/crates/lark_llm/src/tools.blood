@@ -651,12 +651,121 @@ priv fn write_timer_row_state_json(
 priv const WEB_KEYS: [str; 3] = ["action", "query", "url"]
 priv const WEB_ACTIONS: [str; 3] = ["search", "wiki", "fetch"]
 
+priv fn lark_web_config(
+    wiki_base: str,
+    exa_url: str,
+    allow_private: bool,
+) -> web_lookup.WebConfig {
+    web_lookup.WebConfig {
+        user_agent: "Lark/0.41 (+https://github.com/adonm/lark)",
+        exa_mcp_url: exa_url.clone(),
+        wikipedia_base_url: wiki_base.clone(),
+        allow_private_urls: allow_private,
+    }
+}
+
+priv fn run_lark_web_search(
+    query: str,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
+    now_ms: i64,
+    wiki_base: str,
+    exa_url: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail LlmError.ToolInput { msg: "web.query is required for search" }
+    }
+    let now_ns = std.sys.Clock.now()
+    let cache_key = "lark_search:${exa_url}:${std.text.lower(trimmed)}"
+    if web_cache.get(cache_key, now_ns) is .Some(hit) {
+        return hit
+    }
+
+    if !exa_url.trim().is_empty() {
+        let exa_cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
+        if (try web_lookup.search_exa(trimmed, web_cache, exa_cfg)).ok() is .Some(out) {
+            if !out.is_empty() {
+                web_cache.put(cache_key, out, now_ns)
+                return out
+            }
+        }
+    }
+
+    let candidate_models: Vec<llm_auth.ModelRef> = []
+    let dp = std.text.lower(deep_model.provider_id)
+    if dp == "google-ai-plan" || dp == "google" || deep_model.id.starts_with("gemini-") {
+        candidate_models.push(deep_model.clone())
+    }
+    if dp != "google-ai-plan" {
+        candidate_models.push(llm_auth.ModelRef { provider_id: "google-ai-plan", id: "gemini-2.5-flash" })
+    }
+    if dp != "google" {
+        candidate_models.push(llm_auth.ModelRef { provider_id: "google", id: "gemini-2.5-flash" })
+    }
+
+    for cand in candidate_models {
+        let ov = auth.find_override(cand.provider_id)
+        let cred = (try auth.resolve_fresh_credential(cand.provider_id, now_ms)).ok() ?? .None
+        if cred.is_none() && ov.is_none() { continue }
+        let ep = match (try llm_auth.resolve_endpoint(
+            cand,
+            cred,
+            ov,
+            auth.env_base_url,
+            auth.default_session_id,
+            auth.client_name,
+            auth.user_agent,
+        )) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        if ep.protocol != llm_auth.ProviderProtocol.GeminiStream { continue }
+        if (try llm.gemini_grounded_search(ep, cand, trimmed)).ok() is .Some((answer, sources)) {
+            if !answer.is_empty() {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("source", "google_search")
+                w.field_str("query", trimmed)
+                w.field_str("answer", web_lookup.clamp_text_chars(answer, 2_500u64))
+                if !sources.is_empty() {
+                    w.key("sources")
+                    w.begin_array()
+                    for src in sources {
+                        w.begin_object()
+                        if !src.title.is_empty() {
+                            w.field_str("title", src.title)
+                        }
+                        w.field_str("url", src.url)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+                let out = w.finish()
+                web_cache.put(cache_key, out, now_ns)
+                return out
+            }
+        }
+    }
+
+    let cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
+    let wiki_out = match (try web_lookup.wiki(trimmed, web_cache, cfg)) {
+        .Ok(s) => s,
+        .Err(e) => fail map_web_err(e),
+    }
+    web_cache.put(cache_key, wiki_out, now_ns)
+    wiki_out
+}
+
 priv fn run_web_tool(
     args_json: str,
     ctx: ToolContext,
-    mut auth: AuthStore,
-    deep_model: ModelRef,
-    web_cache: WebCache,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
     wiki_base: str,
     exa_url: str,
 ) -> ToolResult needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
@@ -668,23 +777,29 @@ priv fn run_web_tool(
     check_one_of(action, WEB_ACTIONS, "web.action")?
     let query = opt_str_field(obj, "query", "web", 0u64, 500u64)?
     let url = opt_str_field(obj, "url", "web", 0u64, 2000u64)?
+    let cfg = lark_web_config(wiki_base, exa_url, auth.allow_http_private)
 
     if action == "wiki" {
         let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for wiki" } }
-        let json = web_wiki(q, web_cache, wiki_base)?
+        let json = match (try web_lookup.wiki(q, web_cache, cfg)) {
+            .Ok(s) => s,
+            .Err(e) => fail map_web_err(e),
+        }
         return ToolResult { ok: true, json }
     }
     if action == "fetch" {
         let .Some(u) = url else { fail LlmError.ToolInput { msg: "web.url is required for fetch" } }
-        let json = web_fetch(u, web_cache, auth.allow_http_private)?
+        let json = match (try web_lookup.fetch(u, web_cache, cfg)) {
+            .Ok(s) => s,
+            .Err(e) => fail map_web_err(e),
+        }
         return ToolResult { ok: true, json }
     }
     let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for search" } }
     let now_ms = current_now_ms(ctx)
-    let json = web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base, exa_url)?
+    let json = run_lark_web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base, exa_url)?
     ToolResult { ok: true, json }
 }
-
 // ---- Tool 4: emit (mutating) ------------------------------------------------
 
 priv const EMIT_KEYS: [str; 2] = ["to", "say"]
@@ -992,9 +1107,9 @@ priv fn execute_tool_inner(
     args_json: str,
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut auth: AuthStore,
-    deep_model: ModelRef,
-    web_cache: WebCache,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
     wiki_base: str,
     exa_url: str,
     allow_run: bool,
@@ -1046,11 +1161,11 @@ pub fn execute_tool(
     args_json: str,
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut auth: AuthStore,
-    deep_model: ModelRef,
-    web_cache: WebCache,
-    wiki_base: str = WIKIPEDIA_BASE_URL,
-    exa_url: str = EXA_MCP_URL,
+    mut auth: llm_auth.AuthStore,
+    deep_model: llm_auth.ModelRef,
+    web_cache: web_lookup.WebCache,
+    wiki_base: str = web_lookup.DEFAULT_WIKIPEDIA_BASE_URL,
+    exa_url: str = web_lookup.DEFAULT_EXA_MCP_URL,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     execute_tool_inner(name, args_json, ctx, mut db, mut auth, deep_model, web_cache, wiki_base, exa_url, true)?
 }

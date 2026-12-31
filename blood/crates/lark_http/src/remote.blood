@@ -548,14 +548,14 @@ priv fn handle_remote_api_get(
 priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) -> lark_db.CalendarEvent fails { HttpError } {
     let title = json_required_text(obj, "title", 120u64, "Event title is required")?
     let start_date = json_required_text(obj, "start_date", 16u64, "Event date (YYYY-MM-DD) is required")?
-    if lark_parse.parse_ymd(start_date).is_none() {
+    if date.parse_ymd(start_date).is_none() {
         fail http_error(400u16, "Invalid start_date (expected YYYY-MM-DD)")
     }
     let raw_time = (json_optional_text(obj, "start_time", 16u64)? ?? "").trim()
     let start_time = if raw_time.is_empty() {
         ""
     } else {
-        match lark_parse.normalize_hhmm(raw_time) {
+        match date.normalize_hhmm(raw_time) {
             .Some(t) => t,
             .None => fail http_error(400u16, "Invalid start_time (expected HH:MM)"),
         }
@@ -564,7 +564,7 @@ priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) 
     let end_time = if raw_end.is_empty() {
         ""
     } else {
-        match lark_parse.normalize_hhmm(raw_end) {
+        match date.normalize_hhmm(raw_end) {
             .Some(t) => t,
             .None => fail http_error(400u16, "Invalid end_time (expected HH:MM)"),
         }
@@ -578,7 +578,7 @@ priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) 
         fail http_error(400u16, "Unsupported recurrence value")
     }
     let until_raw = (json_optional_text(obj, "until_date", 16u64)? ?? "").trim()
-    if !until_raw.is_empty() && lark_parse.parse_ymd(until_raw).is_none() {
+    if !until_raw.is_empty() && date.parse_ymd(until_raw).is_none() {
         fail http_error(400u16, "Invalid until_date (expected YYYY-MM-DD)")
     }
     lark_db.CalendarEvent {
@@ -598,7 +598,7 @@ priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) 
 }
 
 priv fn calendar_dup_key(start_date: str, start_time: str, title: str) -> str {
-    let norm_t = lark_parse.normalize_hhmm(start_time) ?? start_time.trim()
+    let norm_t = date.normalize_hhmm(start_time) ?? start_time.trim()
     "${start_date.trim()}|${norm_t}|${std.text.lower(title.trim())}"
 }
 

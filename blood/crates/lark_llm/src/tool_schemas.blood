@@ -67,64 +67,21 @@ priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 11] = [
     },
 ]
 
-/// Emits the OpenAI Chat Completions `tools` JSON array.
-pub fn tool_schemas_openai_json() -> str {
-    let w = std.json.Writer.new()
-    w.begin_array()
+/// Returns Lark's native tool definitions as `llm.ToolSchema` entries.
+pub fn lark_tool_schemas() -> Vec<llm.ToolSchema> {
+    let out: Vec<llm.ToolSchema> = Vec.with_capacity(TOOL_SCHEMA_SPECS.len())
     for spec in TOOL_SCHEMA_SPECS {
-        w.begin_object()
-        w.field_str("type", "function")
-        w.key("function")
-        w.begin_object()
-        w.field_str("name", spec.name)
-        w.field_str("description", spec.description)
-        write_raw_field(mut w, "parameters", spec.params_json)
-        w.end_object()
-        w.end_object()
+        out.push(llm.ToolSchema {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            parameters_json: spec.params_json.clone(),
+            parallel_safe: spec.name == "lark_web"
+                || spec.name == "lark_calc"
+                || spec.name == "lark_media"
+                || spec.name == "lark_audio"
+                || spec.name == "lark_display"
+                || spec.name == "lark_led",
+        })
     }
-    w.end_array()
-    w.finish()
-}
-
-/// Emits the Anthropic Messages `tools` JSON array with `cache_control: ephemeral` on the last tool.
-pub fn tool_schemas_anthropic_json() -> str {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    let last_idx = TOOL_SCHEMA_SPECS.len() - 1u64
-    for i in 0u64..TOOL_SCHEMA_SPECS.len() {
-        let spec = TOOL_SCHEMA_SPECS[i]
-        w.begin_object()
-        w.field_str("name", spec.name)
-        w.field_str("description", spec.description)
-        write_raw_field(mut w, "input_schema", spec.params_json)
-        if i == last_idx {
-            w.key("cache_control")
-            w.begin_object()
-            w.field_str("type", "ephemeral")
-            w.end_object()
-        }
-        w.end_object()
-    }
-    w.end_array()
-    w.finish()
-}
-
-/// Emits the Gemini `tools` JSON array (`[{ functionDeclarations: [...] }]`).
-pub fn tool_schemas_gemini_json() -> str {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    w.begin_object()
-    w.key("functionDeclarations")
-    w.begin_array()
-    for spec in TOOL_SCHEMA_SPECS {
-        w.begin_object()
-        w.field_str("name", spec.name)
-        w.field_str("description", spec.description)
-        write_raw_field(mut w, "parameters", spec.params_json)
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    w.end_array()
-    w.finish()
+    out
 }

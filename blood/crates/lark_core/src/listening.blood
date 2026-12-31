@@ -470,7 +470,7 @@ priv fn fetch_rss_feed(feed_url: str) -> lark_parse.PodcastFeed needs { http.Cli
     if url.is_empty() {
         fail CoreError.BadRequest { msg: "Podcast feed URL is required" }
     }
-    if lark_llm.is_private_or_local_url(url) {
+    if web_lookup.is_private_or_local_url(url) {
         fail CoreError.BadRequest { msg: "Refusing local/private podcast feed URL" }
     }
     let body = listen_http_get(url, "application/rss+xml, application/xml, text/xml, */*")?
@@ -1031,7 +1031,7 @@ pub fn Router.listen_resolve_audiobook(
     if q.is_empty() && wid.is_empty() {
         fail CoreError.BadRequest { msg: "Book title, URL, or work id is required" }
     }
-    if (q.starts_with("http://") || q.starts_with("https://")) && lark_llm.is_private_or_local_url(q) {
+    if (q.starts_with("http://") || q.starts_with("https://")) && web_lookup.is_private_or_local_url(q) {
         fail CoreError.BadRequest { msg: "Refusing local/private audio URL" }
     }
     if find_local_audiobook_match(r, q, wid) is .Some(local_det) {

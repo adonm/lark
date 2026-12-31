@@ -5,13 +5,20 @@ Package {
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
-        Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
+        Dep { name: "audio_dsp", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/audio_dsp" }, caps: [] }
+        Dep { name: "phonon", source: .Git { url: "https://github.com/adonm/blood-voice.git", tag: "v0.1.0", path: "pkg/phonon" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "date", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/date" }, caps: [] }
+        Dep { name: "ics", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/ics" }, caps: [] }
+        Dep { name: "open_meteo", source: .Git { url: "https://github.com/adonm/blood-net.git", tag: "v0.6.1", path: "pkg/open_meteo" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "web_lookup", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/web_lookup" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "llm_auth", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/llm_auth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "llm", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
         Dep { name: "bloodstream", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bloodstream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bs_airplay", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_airplay" }, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "bs_core", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_core" }, caps: [] }
@@ -24,10 +31,10 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "metrics", source: .Blood }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
-        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.2.1" }, caps: [.Random] }
         Dep { name: "verify", source: .Blood, caps: [] }
     ]

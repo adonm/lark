@@ -237,7 +237,7 @@ priv fn check_library_capability_confinement(rel: str, text: str) -> Option<str>
 
 /// Verifies manifest capability ceilings (inspired by `whisper.blood`'s zero-`.Net` proof):
 /// - Pure zero-cap crates (`lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`) must declare `caps: []`.
-/// - Offline compute/storage crates (`lark_onnx`, `lark_vk`, `lark_dsp`, `lark_db`) must never declare `.Net`.
+/// - Offline compute/storage crates (`lark_db`) must never declare `.Net`.
 priv fn read_crate_manifest(repo_dir: str, crate_name: str) -> str needs { std.sys.Fs } fails { CliError } {
     let p = std.path.join(repo_dir, "blood/crates/${crate_name}/package.blood")
     try {
@@ -256,7 +256,7 @@ priv fn check_manifest_capability_ceilings(repo_dir: str) needs { std.sys.Fs } f
             fail CliError.Io { msg: "capability ceiling violated: ${c}/package.blood must declare caps: []" }
         }
     }
-    let no_net_crates: [str; 4] = ["lark_onnx", "lark_vk", "lark_dsp", "lark_db"]
+    let no_net_crates: [str; 1] = ["lark_db"]
     for c in no_net_crates {
         let txt = read_crate_manifest(repo_dir, c)?
         for line in txt.lines() {

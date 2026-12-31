@@ -567,11 +567,11 @@ pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
     }
 }
 
-/// Parses a `PATCH /api/models` JSON payload into `lark_llm.ModelPatch`.
-pub fn parse_model_patch(obj: view std.json.Value, ignore_empty: bool = false) -> lark_llm.ModelPatch fails { HttpError } {
+/// Parses a `PATCH /api/models` JSON payload into `llm_auth.ModelPatch`.
+pub fn parse_model_patch(obj: view std.json.Value, ignore_empty: bool = false) -> llm_auth.ModelPatch fails { HttpError } {
     let reset = json_optional_bool(obj, "reset")? ?? false
     if reset {
-        return lark_llm.ModelPatch { reset: true }
+        return llm_auth.ModelPatch { reset: true }
     }
     let primary: Option<str> = match json_optional_text(obj, "primary", 160u64)? {
         .Some(v) if !(ignore_empty && v.is_empty()) => .Some(v),
@@ -588,11 +588,11 @@ pub fn parse_model_patch(obj: view std.json.Value, ignore_empty: bool = false) -
     if primary.is_none() && fallback.is_none() && deep.is_none() {
         fail http_error(400u16, "Provide primary, fallback, deep, or reset: true")
     }
-    lark_llm.ModelPatch { primary, fallback, deep, reset: false }
+    llm_auth.ModelPatch { primary, fallback, deep, reset: false }
 }
 
-/// Serializes `lark_llm.ModelConfigView` matching `lark_cli` and `brain/src/http.ts`.
-pub fn write_model_config_json(mut w: std.json.Writer, mv: lark_llm.ModelConfigView) {
+/// Serializes `llm_auth.ModelConfigView` matching `lark_cli` and `brain/src/http.ts`.
+pub fn write_model_config_json(mut w: std.json.Writer, mv: llm_auth.ModelConfigView) {
     w.begin_object()
     w.field_str("primary", mv.primary)
     w.field_str("fallback", mv.fallback)
@@ -713,13 +713,13 @@ priv fn update_household_weather(
     loc: Option<str>,
     lat: Option<str>,
     lon: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+) needs { http.Client, std.sys.Fs, std.sys.Clock }
   fails { HttpError } {
     let eff_loc = loc.clone()
     let eff_lat = lat.clone()
     let eff_lon = lon.clone()
     if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
-        if lark_core.geocode_weather_location(q) is .Some((g_name, g_lat, g_lon)) {
+        if open_meteo.geocode_location(q) is .Some((g_name, g_lat, g_lon)) {
             eff_loc = .Some(if !g_name.is_empty() { g_name } else { q.trim() })
             eff_lat = .Some(g_lat)
             eff_lon = .Some(g_lon)
@@ -735,7 +735,8 @@ priv fn update_household_weather(
         .Err(e) => fail map_db_error(e),
     }
     if loc.is_some() || lat.is_some() || lon.is_some() {
-        if lark_core.fetch_open_meteo_current(updated.weather_location, updated.weather_lat, updated.weather_lon) is .Some(wx) {
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        if open_meteo.fetch_current(updated.weather_lat, updated.weather_lon, updated.weather_location, now_ms) is .Some(wx) {
             router.set_weather(.Some(wx))
         }
     }

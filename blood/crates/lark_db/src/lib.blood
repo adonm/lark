@@ -12,7 +12,7 @@ pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
         DEFAULT_TERMINAL_VOLUME
     }
 }
-pub const DEFAULT_VOICE: str = "edwin"
+pub const DEFAULT_VOICE: str = lark_api.DEFAULT_VOICE
 pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"

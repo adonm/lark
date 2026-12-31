@@ -11,6 +11,16 @@ priv struct Mp3FrameInfo {
     pub kbps: u32 = 0u32,
 }
 
+priv fn mp3_id3v2_total_len(d: [u8]) -> u64 {
+    if d.len() < 10u64 || !d[0u64..3u64].eq(b"ID3") || d[3u64] == 0xffu8 || d[4u64] == 0xffu8 { return 0u64 }
+    let sz = ((d[6u64] & 0x7fu8).to_u64() << 21u64)
+        | ((d[7u64] & 0x7fu8).to_u64() << 14u64)
+        | ((d[8u64] & 0x7fu8).to_u64() << 7u64)
+        | (d[9u64] & 0x7fu8).to_u64()
+    let foot: u64 = if d[3u64] >= 4u8 && (d[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    10u64 + sz + foot
+}
+
 priv fn mp3_parse_frame(d: [u8], at: u64) -> Option<Mp3FrameInfo> {
     if at + 4u64 > d.len() { return .None }
     if d[at] != 0xffu8 { return .None }
@@ -171,10 +181,7 @@ pub fn Mp3Stream.open(
     }
     if probe.body.is_empty() { return .Err(MediaCodecError.BadGateway { msg: "Empty MP3 audio response" }) }
     let total: u64 = if probe.total > 0u64 { probe.total } else { probe.body.len() }
-    let id3_len: u64 = match lark_parse.id3_header_sizes(probe.body.view_of()) {
-        .Some((_, total_len)) => total_len
-        .None => 0u64
-    }
+    let id3_len: u64 = mp3_id3v2_total_len(probe.body.view_of())
     let (buf_start, buf_body) = if id3_len >= probe.body.len() && id3_len < total {
         match media_source_range(trimmed, id3_len, id3_len + 262_143u64) {
             .Ok(r2) if !r2.body.is_empty() => (id3_len, r2.body),
@@ -314,11 +321,12 @@ pub fn probe_mp3_file(path: str) -> Result<Mp3Metadata, MediaCodecError> needs {
         .Err(e) => return .Err(e),
     }
     let total = probe.total
-    let tags = lark_parse.parse_id3v2_tags(probe.body.view_of())
-    let id3_len: u64 = tags.header_len
-    meta.title = tags.title
-    meta.author = tags.author
-    meta.album = tags.album
+    let id3_len: u64 = mp3_id3v2_total_len(probe.body.view_of())
+    let tags = korotkoff.tags.read(probe.body.view_of())
+    meta.title = tags.get("TITLE")
+    let artist = tags.get("ARTIST")
+    meta.author = if !artist.is_empty() { artist } else { tags.get("ALBUMARTIST") }
+    meta.album = tags.get("ALBUM")
     let (buf_start, buf_body) = if id3_len >= probe.body.len() && id3_len < total {
         match media_file_range(path, id3_len, id3_len + 262_143u64) {
             .Ok(r2) if !r2.body.is_empty() => (id3_len, r2.body),

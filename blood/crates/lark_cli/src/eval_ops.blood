@@ -18,7 +18,7 @@ pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std
     ]
     let stream_ok = true
     for (txt, expected_min) in stream_cases {
-        let ss = lark_dsp.SpeechStream.new()
+        let ss = audio_dsp.SpeechStream.new()
         let chunks = ss.push_delta(txt)
         if ss.flush() is .Some(tail) {
             chunks.push(tail)
@@ -27,7 +27,7 @@ pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std
             stream_ok = false
         }
     }
-    let clean_md = lark_dsp.sanitize_speech("**Bold** note: check `kitchen` timer.")
+    let clean_md = audio_dsp.sanitize_speech("**Bold** note: check `kitchen` timer.")
     if clean_md.contains("*") || clean_md.contains("`") || clean_md.is_empty() {
         stream_ok = false
     }
@@ -40,16 +40,16 @@ pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std
     }
 
     // 2. Audio DSP pipeline: 24 kHz -> 16 kHz resampling, STT normalization, WAV round-trip, ducking
-    let chime24 = lark_dsp.synth_chime("intercom", lark_dsp.PHONON_TTS_RATE)
-    let pcm16 = lark_dsp.resample_pcm16(chime24.view_of(), lark_dsp.PHONON_TTS_RATE, lark_dsp.SAMPLE_RATE)
-    let norm = lark_dsp.normalize_pcm16_for_stt(pcm16.view_of())
-    let wav = lark_dsp.encode_wav16(norm.view_of(), lark_dsp.SAMPLE_RATE)
-    let wav_ok = match (try lark_dsp.decode_wav16(wav.view_of())) {
-        .Ok(d) => d.sample_rate == lark_dsp.SAMPLE_RATE && d.pcm.len() == norm.len(),
+    let chime24 = audio_dsp.synth_chime("intercom", phonon.PHONON_TTS_RATE)
+    let pcm16 = audio_dsp.resample_pcm16(chime24.view_of(), phonon.PHONON_TTS_RATE, audio_dsp.SAMPLE_RATE)
+    let norm = audio_dsp.normalize_pcm16_for_stt(pcm16.view_of())
+    let wav = audio_dsp.encode_wav16(norm.view_of(), audio_dsp.SAMPLE_RATE)
+    let wav_ok = match (try audio_dsp.decode_wav16(wav.view_of())) {
+        .Ok(d) => d.sample_rate == audio_dsp.SAMPLE_RATE && d.pcm.len() == norm.len(),
         .Err(_) => false,
     }
-    let ducked = lark_dsp.mix_ducked_pcm16(pcm16.view_of(), norm.view_of(), 0.22, 320u64)
-    let dsp_ok = !pcm16.is_empty() && wav_ok && ducked.len() == norm.len() && lark_dsp.rms_pcm16(norm.view_of()) > 500.0
+    let ducked = audio_dsp.mix_ducked_pcm16(pcm16.view_of(), norm.view_of(), 0.22, 320u64)
+    let dsp_ok = !pcm16.is_empty() && wav_ok && ducked.len() == norm.len() && audio_dsp.rms_pcm16(norm.view_of()) > 500.0
     if dsp_ok {
         passed += 1u64
         lines.push("PASS audio_dsp (24->16 kHz resample, STT norm, WAV16 round-trip, ducking)")
