@@ -574,6 +574,70 @@ priv fn render_stats_screen(
     draw_nav_row(mut fb, mut hits, pressed_idx, paint, page, total_pages)
 }
 
+priv fn render_listening_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let is_playing = state.status != "paused"
+    let acc = if is_playing { col_mint() } else { col_warn() }
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let hdr = if state.title.trim().is_empty() {
+            if is_playing { "NOW PLAYING" } else { "PAUSED" }
+        } else {
+            std.text.upper(state.title.trim())
+        }
+        draw_text_centered(mut fb, 52i32, 256i32, 34i32, hdr, 2u32, acc)
+        draw_text_centered(mut fb, 52i32, 256i32, 56i32, "VOL ${state.volume}%", 1u32, col_muted())
+
+        fill_panel(mut fb, 52i32, 74i32, 256i32, 118i32, col_surface(), acc, 2i32)
+        let title_lines = wrap_lines(state.heading.trim(), 232u32, 2u32, 2u64)
+        let ty = 86i32
+        for li in 0u64..title_lines.len() {
+            draw_text_clipped(mut fb, 64i32, 296i32, 64i32, ty + li.to_i32() * 24i32, title_lines[li], 2u32, col_ink())
+        }
+        let sub_y = ty + (if title_lines.len() > 1u64 { 50i32 } else { 28i32 })
+        if !state.body.trim().is_empty() {
+            draw_text_clipped(mut fb, 64i32, 296i32, 64i32, sub_y, state.body.trim(), 1u32, col_muted())
+        }
+        let pct = if state.progress < 0i32 { 0i32 } else if state.progress > 100i32 { 100i32 } else { state.progress }
+        fill_panel(mut fb, 64i32, 170i32, 232i32, 12i32, col_bg(), col_border(), 1i32)
+        let pw = (228i32 * pct) / 100i32
+        if pw > 0i32 {
+            fill_rect(mut fb, 66i32, 172i32, pw, 8i32, acc)
+        }
+    }
+
+    // Touch transport row: -15S | PAUSE/PLAY | +15S
+    let b_back = add_hit(mut hits, "listen-back", "listen-back", "", 52i32, 204i32, 74i32, 50i32)
+    let b_tog = add_hit(mut hits, "listen-toggle", "listen-toggle", "", 132i32, 204i32, 96i32, 50i32)
+    let b_fwd = add_hit(mut hits, "listen-fwd", "listen-fwd", "", 234i32, 204i32, 74i32, 50i32)
+    let b_stop = add_hit(mut hits, "listen-stop", "listen-stop", "", 116i32, 266i32, 128i32, 38i32)
+
+    if paint {
+        let back_bg = if pressed_idx == b_back { col_surface_hi() } else { col_surface() }
+        fill_panel(mut fb, 52i32, 204i32, 74i32, 50i32, back_bg, col_border(), 2i32)
+        draw_text_centered(mut fb, 52i32, 74i32, 222i32, "-15S", 1u32, col_ink())
+
+        let tog_bg = if pressed_idx == b_tog { col_ink() } else { acc }
+        let tog_fg = col_black()
+        fill_panel(mut fb, 132i32, 204i32, 96i32, 50i32, tog_bg, acc, 2i32)
+        draw_text_centered(mut fb, 132i32, 96i32, 220i32, if is_playing { "PAUSE" } else { "PLAY" }, 2u32, tog_fg)
+
+        let fwd_bg = if pressed_idx == b_fwd { col_surface_hi() } else { col_surface() }
+        fill_panel(mut fb, 234i32, 204i32, 74i32, 50i32, fwd_bg, col_border(), 2i32)
+        draw_text_centered(mut fb, 234i32, 74i32, 222i32, "+15S", 1u32, col_ink())
+
+        let stop_bg = if pressed_idx == b_stop { col_danger() } else { col_surface() }
+        let stop_fg = if pressed_idx == b_stop { col_black() } else { col_danger() }
+        fill_panel(mut fb, 116i32, 266i32, 128i32, 38i32, stop_bg, col_danger(), 2i32)
+        draw_text_centered(mut fb, 116i32, 128i32, 279i32, "STOP", 1u32, stop_fg)
+    }
+}
+
 priv fn render_card_screen(
     state: UiState,
     pressed_idx: i32,
@@ -840,6 +904,8 @@ pub fn render_ui(
         render_checklist_screen(state, pressed_idx, true, mut fb, mut hits)
     } else if state.screen == "canvas" && linked {
         render_canvas_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "listening" && linked {
+        render_listening_screen(state, pressed_idx, true, mut fb, mut hits)
     } else if state.screen == "pair" && linked {
         render_pair_screen(state, pressed_idx, true, mut fb, mut hits)
     } else {
@@ -957,6 +1023,8 @@ pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16
         render_checklist_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else if state.screen == "canvas" && linked {
         render_canvas_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "listening" && linked {
+        render_listening_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else if state.screen == "pair" && linked {
         render_pair_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else {

@@ -449,11 +449,45 @@ pub fn Router.remote_vocat_voice(
                 }
                 used_fast = true
             }
-            .MediaControl { action, target, value } => {
+            .MediaControl { action, target, value, .. } => {
                 let ctrl_sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
                 reply_text = match (try lark_llm.ToolHost.media_control(target, ctrl_sid, action, value)) {
-                    .Ok(_) => "TV ${action}.",
-                    .Err(e) => "TV control failed: ${std.text.show(e)}",
+                    .Ok(pb_json) => if pb_json.contains("\"protocol\":\"vocat\"") { "Audio ${action}." } else { "TV ${action}." },
+                    .Err(e) => "Playback control failed: ${std.text.show(e)}",
+                }
+                used_fast = true
+            }
+            .ListenResume { kind } => {
+                let match_key: Option<str> = Shared.with_mutex(r.state) { mut st =>
+                    let hist = (try st.db.list_listening_progress(25u64)).ok() ?? []
+                    for row in hist {
+                        if !row.finished && (kind.is_empty() || row.kind == kind) {
+                            break .Some(row.media_key.clone())
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                reply_text = match match_key {
+                    .Some(mk) => match (try r.listen_handoff_vocat(mk, eff_station_id)) {
+                        .Ok(pb) => "Resuming ${pb.title}.",
+                        .Err(e) => "Couldn't resume playback: ${e.message()}",
+                    }
+                    .None => if kind.is_empty() { "Nothing in listening history to resume." } else { "No unfinished ${kind} to resume." },
+                }
+                used_fast = true
+            }
+            .ListenSleep { minutes } => {
+                reply_text = match (try r.vocat_set_sleep_timer("", eff_station_id, minutes)) {
+                    .Ok(m) => m,
+                    .Err(e) => e.message(),
+                }
+                used_fast = true
+            }
+            .ListenTransfer { target } => {
+                reply_text = match (try r.listen_handoff_vocat("", "", target)) {
+                    .Ok(pb) => "Moved ${pb.title} to ${target}.",
+                    .Err(e) => "Couldn't transfer playback: ${e.message()}",
                 }
                 used_fast = true
             }

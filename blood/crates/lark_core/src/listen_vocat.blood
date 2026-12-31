@@ -31,6 +31,8 @@ priv struct VocatListenSession {
     pub position_secs: f64 = 0.0
     pub last_persist_ms: i64 = 0i64
     pub last_tick_ms: i64 = 0i64
+    pub sleep_until_ms: i64 = 0i64
+    pub pending_action: str = ""
 }
 
 @derive(Eq, Show)
@@ -352,7 +354,7 @@ priv fn vocat_update_pb(
     now_ms: i64,
     persist: bool,
     notify: bool,
-) -> ActiveMediaPlayback needs { std.sys.Fs } {
+) -> ActiveMediaPlayback needs { std.sys.Fs, std.sys.Clock } {
     let target_id = sess.target_id.clone()
     let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(target_id.clone()) }
     let (vol, muted) = match prev_opt {
@@ -386,9 +388,73 @@ priv fn vocat_update_pb(
         let _ = persist_listening_queue_progress(r, sess.queue, sess.position_secs, dur, false, now_ms)
     }
     if notify {
+        vocat_push_listening_screen(r, sess, state, now_ms)
         let _ = r.notifier.notify()
     }
     pb
+}
+
+priv fn vocat_format_mmss(secs: f64) -> str {
+    let total = if secs < 0.0 { 0i64 } else { secs.to_i64() }
+    let h = total / 3600i64
+    let m = (total % 3600i64) / 60i64
+    let s = total % 60i64
+    let ms = if m < 10i64 { "0${m}" } else { "${m}" }
+    let ss = if s < 10i64 { "0${s}" } else { "${s}" }
+    if h > 0i64 { "${h}:${ms}:${ss}" } else { "${ms}:${ss}" }
+}
+
+priv fn vocat_push_listening_screen(
+    r: Router,
+    sess: VocatListenSession,
+    state: str,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let tid = sess.terminal_id.clone()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(tid.clone()) else { return }
+        if t.mode is .Idle {
+            if state == "stopped" {
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            } else {
+                let vol_i = (try st.db.get_terminal_volume(tid.clone())).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+                let vol: u8 = if vol_i < 0i64 { 0u8 } else if vol_i > 100i64 { 100u8 } else { vol_i.to_u8() }
+                let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
+                let pct: i32 = if dur > 0.0 {
+                    let p = ((sess.position_secs / dur) * 100.0).to_i32()
+                    if p < 0i32 { 0i32 } else if p > 100i32 { 100i32 } else { p }
+                } else {
+                    0i32
+                }
+                let time_bit = if dur > 0.0 {
+                    "${vocat_format_mmss(sess.position_secs)} / ${vocat_format_mmss(dur)}"
+                } else {
+                    vocat_format_mmss(sess.position_secs)
+                }
+                let part_bit = if sess.queue.files.len() > 1u64 {
+                    "Part ${sess.queue.index + 1u64}/${sess.queue.files.len()} · "
+                } else {
+                    ""
+                }
+                effects.push(UiEffect.Render {
+                    terminal_id: tid.clone(),
+                    screen: lark_edge.ScreenSpec.Listening {
+                        title: if sess.queue.title.is_empty() { "Listening" } else { sess.queue.title.clone() },
+                        subtitle: "${part_bit}${time_bit}",
+                        playing: state == "playing",
+                        progress: pct,
+                        volume: vol,
+                    },
+                })
+            }
+        }
+        st.terminals.insert(tid, move t)
+    }
+    if !effects.is_empty() {
+        apply_ui_effects(r, effects)
+    }
 }
 
 priv fn vocat_push_input(mut sess: VocatListenSession, input: [f32]) {
@@ -532,6 +598,48 @@ pub fn Router.tick_vocat_listening(
                 .None => (),
                 .Some(sess) => {
                     let keep: bool = true
+                    let now_tick_ms = wall_now_ms()
+                    if !sess.pending_action.is_empty() {
+                        let pact = sess.pending_action.clone()
+                        sess.pending_action = ""
+                        if pact == "toggle" {
+                            if sess.state == "playing" {
+                                vocat_stop_edge_audio(r, tid)
+                                vocat_reset_samples(mut sess)
+                                sess.state = "paused"
+                                sess.paused_for_voice = false
+                                let _ = vocat_update_pb(r, sess, "paused", now_tick_ms, true, true)
+                            } else {
+                                let pos = if sess.position_secs > 0.0 { sess.position_secs } else { 0.0 }
+                                if vocat_load_file(r, mut sess, pos, true) is .Ok(_) {
+                                    sess.state = "playing"
+                                    sess.paused_for_voice = false
+                                    sess.last_tick_ms = now_tick_ms
+                                    let _ = vocat_update_pb(r, sess, "playing", now_tick_ms, false, true)
+                                }
+                            }
+                        } else if pact == "back" || pact == "fwd" {
+                            let delta = if pact == "back" { -15.0 } else { 15.0 }
+                            let next_p = if sess.position_secs + delta < 0.0 { 0.0 } else { sess.position_secs + delta }
+                            if sess.state == "playing" {
+                                vocat_stop_edge_audio(r, tid)
+                                sess.position_secs = next_p
+                                if vocat_load_file(r, mut sess, next_p, true) is .Ok(_) {
+                                    sess.last_tick_ms = now_tick_ms
+                                }
+                            } else {
+                                sess.position_secs = next_p
+                            }
+                            let _ = vocat_update_pb(r, sess, sess.state.clone(), now_tick_ms, true, true)
+                        }
+                    }
+                    if sess.state == "playing" && sess.sleep_until_ms > 0i64 && now_tick_ms >= sess.sleep_until_ms {
+                        sess.sleep_until_ms = 0i64
+                        vocat_stop_edge_audio(r, tid)
+                        vocat_reset_samples(mut sess)
+                        sess.state = "paused"
+                        let _ = vocat_update_pb(r, sess, "paused", now_tick_ms, true, true)
+                    }
                     if sess.state == "playing" {
                         pumped += 1u64
                         let now_ms = wall_now_ms()
@@ -759,6 +867,37 @@ pub fn Router.vocat_listen_control(
         }
         return pb
     }
+    if act == "next_track" || act == "prev_track" {
+        let delta: i64 = if act == "next_track" { 1i64 } else { -1i64 }
+        if sess.queue.files.len() > 1u64 {
+            let cur_i = sess.queue.index.to_i64()
+            let next_i = cur_i + delta
+            if next_i >= 0i64 && next_i.to_u64() < sess.queue.files.len() {
+                vocat_stop_edge_audio(r, info.terminal_id)
+                sess.queue.index = next_i.to_u64()
+                sess.position_secs = 0.0
+                if sess.state == "playing" {
+                    let _ = vocat_load_file(r, mut sess, 0.0, true)
+                }
+            }
+        } else {
+            // Single-file audiobook/podcast: jump ±5 minutes
+            let jump = if delta > 0i64 { 300.0 } else { -300.0 }
+            let next_p = if sess.position_secs + jump < 0.0 { 0.0 } else { sess.position_secs + jump }
+            if sess.state == "playing" {
+                vocat_stop_edge_audio(r, info.terminal_id)
+                sess.position_secs = next_p
+                let _ = vocat_load_file(r, mut sess, next_p, true)
+            } else {
+                sess.position_secs = next_p
+            }
+        }
+        let pb = vocat_update_pb(r, sess, sess.state.clone(), now_ms, true, true)
+        Shared.with_mutex(r.vocat_listening) { mut m =>
+            m.insert(info.terminal_id.clone(), sess)
+        }
+        return pb
+    }
     if act == "volume" || act == "volume_delta" || act == "mute" || act == "unmute" {
         let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(sess.target_id.clone()) }
         let cur_vol: i64 = match prev_opt {
@@ -829,3 +968,71 @@ pub fn Router.vocat_stop_for_terminal(r: Router, terminal_id: str) -> bool needs
     true
 }
 
+/// Returns `true` if `terminal_id` currently has an active VoCat listening session (playing or paused).
+pub fn Router.vocat_has_active_session(r: Router, terminal_id: str) -> bool {
+    Shared.with_mutex(r.vocat_listening) { mut m =>
+        m.lookup(terminal_id.clone()).is_some()
+    }
+}
+
+/// Refreshes the on-device Listening Now Playing screen (e.g. after a KALLSUP rotary volume twist).
+pub fn Router.vocat_refresh_screen(r: Router, terminal_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let sess_opt: Option<VocatListenSession> = Shared.with_mutex(r.vocat_listening) { mut m =>
+        m.lookup(terminal_id.clone())
+    }
+    if sess_opt is .Some(sess) {
+        vocat_push_listening_screen(r, sess, sess.state.clone(), wall_now_ms())
+    }
+}
+
+/// Handles an on-device Now Playing touch/button action (`listen-toggle`, `listen-back`, `listen-fwd`, `listen-stop`).
+pub fn Router.vocat_queue_touch_action(r: Router, terminal_id: str, action: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if action == "listen-stop" {
+        return r.vocat_stop_for_terminal(terminal_id)
+    }
+    let mapped = if action == "listen-toggle" {
+        "toggle"
+    } else if action == "listen-back" {
+        "back"
+    } else if action == "listen-fwd" {
+        "fwd"
+    } else {
+        return false
+    }
+    Shared.with_mutex(r.vocat_listening) { mut m =>
+        if m.remove(terminal_id.clone()) is .Some(sess) {
+            sess.pending_action = mapped
+            m.insert(terminal_id.clone(), sess)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Sets or cancels a sleep timer (`minutes == 0` cancels) on the active VoCat listening session.
+pub fn Router.vocat_set_sleep_timer(
+    r: Router,
+    terminal_id: str,
+    station_id: str,
+    minutes: u32,
+) -> str needs { std.sys.Clock } fails { CoreError } {
+    let wanted = r.vocat_listen_target(terminal_id, station_id)
+    let .Some(info) = wanted else {
+        fail CoreError.NotFound { msg: "Nothing is currently playing on this speaker." }
+    }
+    let now_ms = wall_now_ms()
+    let ok = Shared.with_mutex(r.vocat_listening) { mut m =>
+        if m.remove(info.terminal_id.clone()) is .Some(sess) {
+            sess.sleep_until_ms = if minutes == 0u32 { 0i64 } else { now_ms + minutes.to_i64() * 60_000i64 }
+            m.insert(info.terminal_id.clone(), sess)
+            true
+        } else {
+            false
+        }
+    }
+    if !ok {
+        fail CoreError.NotFound { msg: "Nothing is currently playing on this speaker." }
+    }
+    if minutes == 0u32 { "Sleep timer cancelled." } else { "Sleep timer set for ${minutes} minutes." }
+}

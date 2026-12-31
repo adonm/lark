@@ -278,3 +278,28 @@ test "lark_ui: hot-path UI_STATE encoding performs zero heap allocations into re
     assert redraw_ms > 0u16
     assert buf.view_of().eq(encode_ui_state(state).view_of())
 }
+
+test "lark_ui: listening Now Playing screen renders progress and exposes all 4 touch controls" {
+    let st = UiState {
+        screen: "listening",
+        status: "playing",
+        title: "NOW PLAYING",
+        heading: "Dune — Chapter 4",
+        body: "12:34 / 45:00",
+        progress: 28i32,
+        volume: 65u8,
+    }
+    let fb: Vec<u16> = Vec.with_capacity(SCREEN_PIXELS)
+    for _ in 0u64..SCREEN_PIXELS { fb.push(0u16) }
+    let vu: Vec<u8> = []
+    let res = render_ui(st, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert res.hits.len() == 4u64
+    let h_back = hit_test_ui(st, 0u64, true, 80u16, 225u16)
+    let h_tog = hit_test_ui(st, 0u64, true, 180u16, 225u16)
+    let h_fwd = hit_test_ui(st, 0u64, true, 260u16, 225u16)
+    let h_stop = hit_test_ui(st, 0u64, true, 180u16, 280u16)
+    assert h_back is .Some((_, b)) && b.action == "listen-back"
+    assert h_tog is .Some((_, t)) && t.action == "listen-toggle"
+    assert h_fwd is .Some((_, f)) && f.action == "listen-fwd"
+    assert h_stop is .Some((_, s)) && s.action == "listen-stop"
+}

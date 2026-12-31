@@ -3142,3 +3142,13 @@ test "lark_core: local audiobook chunked upload, scan, search, local playback, b
         assert router.listen_library_list().is_empty()
     }
 }
+
+test "lark_core: Phase M4 fast-paths match sleep timer, room transfer, and chapter navigation" {
+    assert match_fast_path("set sleep timer for 30 minutes") == .Some(.ListenSleep { minutes: 30u32 })
+    assert match_fast_path("sleep timer for an hour") == .Some(.ListenSleep { minutes: 60u32 })
+    assert match_fast_path("cancel sleep timer") == .Some(.ListenSleep { minutes: 0u32 })
+    assert match_fast_path("move playback to the kitchen") == .Some(.ListenTransfer { target: "kitchen" })
+    assert match_fast_path("transfer to living room") == .Some(.ListenTransfer { target: "living room" })
+    assert match_fast_path("next chapter") == .Some(.MediaControl { action: "next_track", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("previous chapter") == .Some(.MediaControl { action: "prev_track", target: "", value: 0.0, require_active: true })
+}

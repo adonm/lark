@@ -907,6 +907,23 @@ pub fn Router.on_commit(
                     }
                     return .Some(msg)
                 }
+                .ListenSleep { minutes } => {
+                    let msg = match (try r.vocat_set_sleep_timer(terminal_id, station.id, minutes)) {
+                        .Ok(m) => m,
+                        .Err(e) => e.message(),
+                    }
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "SLEEP TIMER", heading: truncate_chars(msg, 48u64), body: "", duration_s: 3.5 }, now_ms)
+                    return .Some(msg)
+                }
+                .ListenTransfer { target } => {
+                    let (msg, ok) = match (try r.listen_handoff_vocat("", "", target)) {
+                        .Ok(pb) => ("Moved ${pb.title} to ${target}.", true),
+                        .Err(e) => ("Couldn't transfer playback: ${e.message()}", false),
+                    }
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TRANSFER", heading: truncate_chars(msg, 48u64), body: "", duration_s: 3.5 }, now_ms)
+                    if !ok { let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms)) }
+                    return .Some(msg)
+                }
                 .RunRoutine { name } => {
                     let ran_opt = r.run_saved_routine(station.id, name, now_ms)
                     let msg = match ran_opt {
@@ -1719,6 +1736,10 @@ pub fn Router.handle_fast_edge_event(
             FastEventWork {}
         }
         .Tap { terminal_id, action, arg, .. } => {
+            if action.starts_with("listen-") {
+                let _ = r.vocat_queue_touch_action(terminal_id, action)
+                return FastEventWork {}
+            }
             let now_ms = wall_now_ms()
             let effects: Vec<UiEffect> = []
             Shared.with_mutex(r.state) { mut st =>
@@ -1731,6 +1752,19 @@ pub fn Router.handle_fast_edge_event(
             FastEventWork { delayed_recs, follow_up: .None }
         }
         .Input { terminal_id, kind, id, value } => {
+            let has_listen = r.vocat_has_active_session(terminal_id)
+            if has_listen && kind == lark_proto.INPUT_KIND_BUTTON_CLICK && id == 0u8 {
+                let is_idle = Shared.with_mutex(r.state) { mut st =>
+                    match st.terminals.lookup(terminal_id.clone()) {
+                        .Some(t) => t.mode is .Idle,
+                        .None => false,
+                    }
+                }
+                if is_idle {
+                    let _ = r.vocat_queue_touch_action(terminal_id, "listen-toggle")
+                    return FastEventWork {}
+                }
+            }
             let now_ms = wall_now_ms()
             let effects: Vec<UiEffect> = []
             Shared.with_mutex(r.state) { mut st =>
@@ -1740,6 +1774,9 @@ pub fn Router.handle_fast_edge_event(
                 st.terminals.insert(terminal_id.clone(), move t)
             }
             let delayed_recs = apply_ui_effects_detailed(r, effects, true)
+            if has_listen && kind == lark_proto.INPUT_KIND_ROTARY_DELTA {
+                r.vocat_refresh_screen(terminal_id)
+            }
             FastEventWork { delayed_recs, follow_up: .None }
         }
         .PlaybackDone { terminal_id, stream_id, aborted } => {

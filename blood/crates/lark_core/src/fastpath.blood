@@ -32,6 +32,8 @@ pub enum FastPathCommand {
     Calendar { days_offset: i64 },
     MediaControl { action: str, target: str, value: f64, require_active: bool = false },
     ListenResume { kind: str },
+    ListenSleep { minutes: u32 },
+    ListenTransfer { target: str },
     RunRoutine { name: str },
     Intercom { target: str, message: str },
 }
@@ -1116,6 +1118,12 @@ priv fn parse_media_control_command(norm: str) -> Option<FastPathCommand> {
             }
         }
     }
+    if base == "next chapter" || base == "skip chapter" || base == "next episode" || base == "skip episode" {
+        return .Some(FastPathCommand.MediaControl { action: "next_track", target: "", value: 0.0, require_active: true })
+    }
+    if base == "previous chapter" || base == "last chapter" || base == "previous episode" || base == "last episode" {
+        return .Some(FastPathCommand.MediaControl { action: "prev_track", target: "", value: 0.0, require_active: true })
+    }
     let fwd_prefs: [str; 3] = ["skip ahead ", "skip forward ", "fast forward "]
     for pref in fwd_prefs {
         if base.starts_with(pref) {
@@ -1143,6 +1151,53 @@ priv fn parse_media_control_command(norm: str) -> Option<FastPathCommand> {
     .None
 }
 
+priv fn parse_listen_sleep_command(norm: str) -> Option<u32> {
+    if norm == "cancel sleep timer" || norm == "stop sleep timer" || norm == "turn off sleep timer" || norm == "clear sleep timer" {
+        return .Some(0u32)
+    }
+    let prefs: [str; 4] = ["set sleep timer for ", "set a sleep timer for ", "sleep timer for ", "sleep timer "]
+    for p in prefs {
+        if norm.starts_with(p) {
+            let tail = norm[p.len()..norm.len()].trim()
+            if tail == "off" || tail == "cancel" { return .Some(0u32) }
+            if tail == "an hour" || tail == "one hour" || tail == "1 hour" { return .Some(60u32) }
+            if tail == "half an hour" || tail == "half hour" { return .Some(30u32) }
+            let words = std.text.split_whitespace(tail)
+            if !words.is_empty() {
+                let n_opt: Option<i64> = try std.num.parse_i64(words[0u64])
+                if n_opt is .Some(n) && n > 0i64 && n <= 240i64 {
+                    let is_hr = words.len() >= 2u64 && (words[1u64] == "hour" || words[1u64] == "hours" || words[1u64] == "hr")
+                    let mins = if is_hr { n * 60i64 } else { n }
+                    if mins <= 480i64 { return .Some(mins.to_u32()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_listen_transfer_command(norm: str) -> Option<str> {
+    let prefs: [str; 7] = [
+        "move playback to ",
+        "move audio to ",
+        "move this to ",
+        "move to ",
+        "transfer to ",
+        "play this in ",
+        "continue in ",
+    ]
+    for p in prefs {
+        if norm.starts_with(p) && norm.len() > p.len() {
+            let raw_t = norm[p.len()..norm.len()].trim()
+            let t = if raw_t.starts_with("the ") && raw_t.len() > 4u64 { raw_t[4u64..raw_t.len()].trim() } else { raw_t }
+            if !t.is_empty() && t.len() <= 40u64 && !t.contains(" and ") {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
 /// Matches unambiguous device, clock, weather, timer, calendar, ambient, brightness, TV control, routine, and intercom voice commands locally with zero LLM calls.
 pub fn match_fast_path(
     transcript: str,
@@ -1162,6 +1217,9 @@ pub fn match_fast_path(
             return .Some(FastPathCommand.Calendar { days_offset: off })
         }
         if is_timers_command(normalized) { return .Some(FastPathCommand.Timers) }
+        if parse_listen_sleep_command(normalized) is .Some(mins) {
+            return .Some(FastPathCommand.ListenSleep { minutes: mins })
+        }
         if parse_timer_cancel(normalized) is .Some(tcmd) { return .Some(tcmd) }
         if parse_timer_set(normalized) is .Some(tcmd) { return .Some(tcmd) }
         if parse_ambient_command(normalized) is .Some(kind) {
@@ -1169,6 +1227,9 @@ pub fn match_fast_path(
         }
         if parse_brightness_set(normalized) is .Some(level) {
             return .Some(FastPathCommand.BrightnessSet { level })
+        }
+        if parse_listen_transfer_command(normalized) is .Some(tgt) {
+            return .Some(FastPathCommand.ListenTransfer { target: tgt })
         }
         if parse_listen_resume_command(normalized) is .Some(lkind) {
             return .Some(FastPathCommand.ListenResume { kind: lkind })

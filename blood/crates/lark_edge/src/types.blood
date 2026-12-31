@@ -311,6 +311,7 @@ pub enum ScreenSpec {
     Choice { title: str, prompt: str, options: Vec<str> }
     Checklist { title: str, scope: str, key: str, items: Vec<lark_pixel.ListItem>, page: u32 = 0 }
     Canvas { title: str, ops_text: str }
+    Listening { title: str, subtitle: str = "", playing: bool = true, progress: i32 = 0i32, volume: u8 = 55u8 }
 }
 
 /// Converts a `ScreenSpec` into a `lark_pixel.BoardScreen`.
@@ -368,6 +369,15 @@ pub fn screen_spec_to_board(screen: ScreenSpec) -> lark_pixel.BoardScreen {
             items: items.clone(),
             empty_text: "Empty list",
             page,
+        }
+        .Listening { title, subtitle, playing, progress, .. } => .CustomCard {
+            params: lark_pixel.CustomCardParams {
+                title: if playing { "NOW PLAYING" } else { "PAUSED" },
+                heading: title.clone(),
+                body: subtitle.clone(),
+                accent: if playing { lark_pixel.CardAccent.Mint } else { lark_pixel.CardAccent.Warn },
+                progress: if progress >= 0i32 && progress <= 100i32 { .Some(progress.to_u8()) } else { .None },
+            },
         }
         .Canvas { title, ops_text } => .CustomCard {
             params: lark_pixel.CustomCardParams { title: title.clone(), heading: title.clone(), body: ops_text.clone() },
@@ -532,6 +542,17 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             screen: "volume",
             rev,
             volume: level,
+        }
+        .Listening { title, subtitle, playing, progress, volume } => lark_ui.UiState {
+            screen: "listening",
+            rev,
+            status: if playing { "playing" } else { "paused" },
+            title: if playing { "NOW PLAYING" } else { "PAUSED" },
+            heading: title.clone(),
+            body: subtitle.clone(),
+            accent: if playing { "mint" } else { "warn" },
+            progress,
+            volume,
         }
         .Pair { label, invite } => {
             let (qr_size, qr_bits_hex) = pack_qr_bits_hex(invite)

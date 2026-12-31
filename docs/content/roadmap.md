@@ -62,6 +62,6 @@ All five phases of Lark's Blood-native architectural alignment roadmap are **com
 - **Local Audiobook Folder & Pure-Blood Scanner (`LARK_AUDIOBOOK_DIR`):** Store unencumbered `.m4b`/`.mp3`/`.m4a` audiobooks in a local household folder (default `~/.local/share/lark/audiobooks`), automatically indexed via `pkg/watch` with pure-Blood chapter/tag/duration/cover extraction and HTTP Range 206 streaming to Browser, VoCat, and TV Cast.
 - **Web Upload UI:** Drag-and-drop and multi-file upload inside the `Listen` tab (`POST /remote/api/listen/upload`) with title/author grouping, progress feedback, and zero external servers to maintain.
 
-### Phase M4 — VoCat / KALLSUP On-Device Now Playing & Complete Voice Parity
+### Phase M4 — VoCat / KALLSUP On-Device Now Playing & Complete Voice Parity (Complete)
 - **On-device Now Playing screen (`lark_ui`, `lark_pixel`, `lark_core`):** Add `TerminalMode.Listening` and a dedicated Now Playing screen showing title, chapter, progress ring/bar, and touch Play/Pause/`±15s`/Stop controls.
 - **Physical hardware controls & voice parity:** Map KALLSUP rotary crown (twist = volume + overlay, click = Play/Pause) and VoCat buttons during listening; add zero-LLM voice fast-paths for audiobook/podcast pause/resume/stop, chapter skip, sleep timer, speed, and room handoff; align Virtual VoCat fast-paths and `lark_listen` LLM tools.
