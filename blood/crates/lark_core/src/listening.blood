@@ -69,6 +69,7 @@ priv struct ListenFeed {
     pub episodes: Vec<ListenEpisode> = []
 }
 
+@derive(Eq, Show, std.Json)
 priv struct ListeningQueue {
     pub media_key: str = ""
     pub kind: str = ""

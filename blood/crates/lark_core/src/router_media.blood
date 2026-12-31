@@ -210,7 +210,10 @@ pub fn Router.media_proxy_lookup(r: Router, secret: str, token: str) -> Option<b
         if st.secret.is_empty() || st.secret != secret {
             return .None
         }
-        st.registry.lookup(token)
+        match st.registry.lookup(token) {
+            .Some(entry) => .Some(entry),
+            .None => st.restored_entries.lookup(token),
+        }
     }
 }
 

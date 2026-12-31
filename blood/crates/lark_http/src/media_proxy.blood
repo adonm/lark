@@ -510,11 +510,14 @@ priv fn bind_proxy_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { st
     (move listener, bound_port)
 }
 
-/// Binds the dedicated LAN media proxy listener and registers its port + random secret on `router`.
+/// Binds the dedicated LAN media proxy listener and registers its port + secret on `router`.
+/// When `secret_override` is provided (restored from a graceful restart snapshot), it is reused
+/// so active TV streams continue serving without interruption.
 pub fn MediaProxyServer.start(
     host: str,
     port: u16,
     move router: lark_core.Router,
+    secret_override: Option<str> = .None,
 ) -> MediaProxyServer needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let (listener, bound_port) = match (try bind_proxy_listener(host, port)) {
         .Ok(pair) => (move pair.0, pair.1),
@@ -523,7 +526,10 @@ pub fn MediaProxyServer.start(
             fail e
         }
     }
-    let secret = generate_proxy_secret()
+    let secret = match secret_override {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => generate_proxy_secret(),
+    }
     router.configure_media_proxy(bound_port, secret)
 
     let srv_cfg = http.ServerConfig {

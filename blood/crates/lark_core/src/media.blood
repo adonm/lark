@@ -128,6 +128,7 @@ priv const CAST_STATUS_FRESH_MS: i64 = 5_000i64
 
 priv linear struct MediaProxyState {
     registry: bs_proxy.ProxyRegistry,
+    restored_entries: Map<str, bs_proxy.ProxyEntry>,
     port: u16,
     secret: str,
     target_tokens: Map<str, Vec<str>>,
@@ -189,6 +190,7 @@ priv fn put_live_cast_session(
 priv fn new_media_proxy_state() -> MediaProxyState {
     MediaProxyState {
         registry: bs_proxy.ProxyRegistry.new(),
+        restored_entries: Map.new(),
         port: 0u16,
         secret: "",
         target_tokens: Map.new(),
@@ -1344,6 +1346,7 @@ priv fn clear_target_proxy_tokens(mut st: MediaProxyState, target_id: str) {
         let had_any = !old_tokens.is_empty()
         for tok in old_tokens {
             st.registry.remove(tok)
+            let _ = st.restored_entries.remove(tok)
             if st.evicted_tokens.len() >= MAX_PENDING_EVICTED_TOKENS {
                 let kept: Vec<str> = []
                 let start_idx = MAX_PENDING_EVICTED_TOKENS / 2u64

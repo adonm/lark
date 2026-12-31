@@ -1,0 +1,330 @@
+/// Graceful deploy continuity: persists active LAN media proxy secrets/tokens,
+/// live TV playback snapshots, and active VoCat listening sessions across restarts
+/// so deploys minimally interrupt and auto-resume playing media.
+namespace lark_core
+
+priv const DEPLOY_RESUME_FILE: str = "runtime-resume.json"
+priv const DEPLOY_RESUME_PROXY_TTL_MS: i64 = 600_000i64
+priv const DEPLOY_RESUME_VOCAT_TTL_MS: i64 = 300_000i64
+priv const DEPLOY_RESUME_CONNECT_WAIT_MS: i64 = 60_000i64
+
+@derive(Eq, Show, std.Json)
+priv struct PersistedProxySubtitle {
+    pub url: str = ""
+    pub language: str = ""
+    pub label: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PersistedProxyEntry {
+    pub target_id: str = ""
+    pub token: str = ""
+    pub upstream_url: str = ""
+    pub filename: str = ""
+    pub content_type: str = ""
+    pub size_bytes: u64 = 0u64
+    pub is_subtitle: bool = false
+    pub convert_srt_to_vtt: bool = false
+    pub filter_hls_h264: bool = false
+    pub hls_min_height: u64 = 0u64
+    pub hls_max_height: u64 = 0u64
+    pub hls_sort_highest_first: bool = false
+    pub remux_hls: bool = false
+    pub remux_subtitles: Vec<PersistedProxySubtitle> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PersistedVocatResume {
+    pub terminal_id: str = ""
+    pub station_id: str = ""
+    pub target_name: str = ""
+    pub queue: ListeningQueue = ListeningQueue {}
+    pub position_secs: f64 = 0.0
+    pub was_playing: bool = true
+    pub sleep_until_ms: i64 = 0i64
+    pub queued_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DeployResumeSnapshot {
+    pub version: u32 = 1u32
+    pub saved_at_ms: i64 = 0i64
+    pub proxy_secret: str = ""
+    pub proxy_entries: Vec<PersistedProxyEntry> = []
+    pub media_playback: Vec<ActiveMediaPlayback> = []
+    pub vocat_sessions: Vec<PersistedVocatResume> = []
+}
+
+priv fn proxy_entry_to_persisted(target_id: str, entry: bs_proxy.ProxyEntry) -> PersistedProxyEntry {
+    let subs: Vec<PersistedProxySubtitle> = Vec.with_capacity(entry.remux_subtitles.len())
+    for s in entry.remux_subtitles {
+        subs.push(PersistedProxySubtitle {
+            url: s.url.clone(),
+            language: s.language.clone(),
+            label: s.label.clone(),
+        })
+    }
+    PersistedProxyEntry {
+        target_id: target_id.clone(),
+        token: entry.token.clone(),
+        upstream_url: entry.upstream_url.clone(),
+        filename: entry.filename.clone(),
+        content_type: entry.content_type.clone(),
+        size_bytes: entry.size_bytes,
+        is_subtitle: entry.is_subtitle,
+        convert_srt_to_vtt: entry.convert_srt_to_vtt,
+        filter_hls_h264: entry.filter_hls_h264,
+        hls_min_height: entry.hls_min_height,
+        hls_max_height: entry.hls_max_height,
+        hls_sort_highest_first: entry.hls_sort_highest_first,
+        remux_hls: entry.remux_hls,
+        remux_subtitles: subs,
+    }
+}
+
+priv fn persisted_to_proxy_entry(p: PersistedProxyEntry) -> bs_proxy.ProxyEntry {
+    let subs: Vec<bs_proxy.ProxySubtitleRef> = Vec.with_capacity(p.remux_subtitles.len())
+    for s in p.remux_subtitles {
+        subs.push(bs_proxy.ProxySubtitleRef {
+            url: s.url.clone(),
+            language: s.language.clone(),
+            label: s.label.clone(),
+        })
+    }
+    bs_proxy.ProxyEntry {
+        token: p.token.clone(),
+        upstream_url: p.upstream_url.clone(),
+        filename: p.filename.clone(),
+        content_type: p.content_type.clone(),
+        size_bytes: p.size_bytes,
+        is_subtitle: p.is_subtitle,
+        convert_srt_to_vtt: p.convert_srt_to_vtt,
+        filter_hls_h264: p.filter_hls_h264,
+        hls_min_height: p.hls_min_height,
+        hls_max_height: p.hls_max_height,
+        hls_sort_highest_first: p.hls_sort_highest_first,
+        remux_hls: p.remux_hls,
+        remux_subtitles: subs,
+    }
+}
+
+priv fn deploy_resume_path(data_dir: str) -> str {
+    std.path.join(data_dir, DEPLOY_RESUME_FILE)
+}
+
+priv fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Ok(_) { true } else { false }
+}
+
+priv fn restore_proxy_entries(r: Router, entries: [PersistedProxyEntry]) {
+    if entries.is_empty() { return }
+    Shared.with_mutex(r.media_proxy) { mut st =>
+        for item in entries {
+            if item.token.is_empty() || item.upstream_url.is_empty() { continue }
+            st.restored_entries.insert(item.token.clone(), persisted_to_proxy_entry(item))
+            if !item.target_id.is_empty() {
+                let toks = st.target_tokens.lookup(item.target_id) ?? []
+                if !toks.contains(item.token) {
+                    toks.push(item.token.clone())
+                }
+                st.target_tokens.insert(item.target_id.clone(), toks)
+            }
+        }
+    }
+}
+
+priv fn restore_media_playbacks(r: Router, playbacks: [ActiveMediaPlayback]) {
+    if playbacks.is_empty() { return }
+    Shared.with_mutex(r.media_playback) { mut m =>
+        for pb in playbacks {
+            if !pb.target_id.is_empty() {
+                m.insert(pb.target_id.clone(), pb.clone())
+            }
+        }
+    }
+    let _ = r.notifier.notify()
+}
+
+priv fn queue_vocat_resumes(r: Router, sessions: [PersistedVocatResume], now_ms: i64) {
+    if sessions.is_empty() { return }
+    Shared.with_mutex(r.pending_vocat_resumes) { mut m =>
+        for vs in sessions {
+            if !vs.terminal_id.is_empty() && !vs.queue.files.is_empty() {
+                let owned = vs.clone()
+                m.insert(vs.terminal_id.clone(), PersistedVocatResume {
+                    queued_at_ms: now_ms,
+                    ..owned
+                })
+            }
+        }
+    }
+}
+
+/// Atomically persists active media proxy tokens/secret, live TV playback snapshots,
+/// and active VoCat listening sessions so a graceful restart resumes playback seamlessly.
+/// Returns the total number of active items saved (0 when nothing is playing).
+pub fn Router.save_deploy_resume_snapshot(
+    r: Router,
+    data_dir: str,
+    now_ms_opt: Option<i64> = .None,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if data_dir.trim().is_empty() { return 0u64 }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let path = deploy_resume_path(data_dir)
+
+    let (proxy_secret, proxy_entries): (str, Vec<PersistedProxyEntry>) = Shared.with_mutex(r.media_proxy) { mut st =>
+        let entries: Vec<PersistedProxyEntry> = []
+        st.target_tokens.for_each { target_id, toks =>
+            for tok in toks {
+                let entry_opt: Option<bs_proxy.ProxyEntry> = match st.registry.lookup(tok) {
+                    .Some(e) => .Some(e),
+                    .None => st.restored_entries.lookup(tok),
+                }
+                if entry_opt is .Some(e) {
+                    entries.push(proxy_entry_to_persisted(target_id, e))
+                }
+            }
+        }
+        (st.secret.clone(), entries)
+    }
+
+    let media_playback: Vec<ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
+        let out: Vec<ActiveMediaPlayback> = []
+        m.for_each { _k, pb =>
+            if pb.state != "idle" && pb.state != "stopped" && !pb.target_id.is_empty() {
+                out.push(pb.clone())
+            }
+        }
+        out
+    }
+
+    let vocat_sessions: Vec<PersistedVocatResume> = Shared.with_mutex(r.vocat_listening) { mut m =>
+        let out: Vec<PersistedVocatResume> = []
+        m.for_each { _tid, sess =>
+            if !sess.queue.files.is_empty() && !sess.terminal_id.is_empty() {
+                out.push(PersistedVocatResume {
+                    terminal_id: sess.terminal_id.clone(),
+                    station_id: sess.station_id.clone(),
+                    target_name: sess.target_name.clone(),
+                    queue: sess.queue.clone(),
+                    position_secs: sess.position_secs,
+                    was_playing: sess.state == "playing" || sess.paused_for_voice,
+                    sleep_until_ms: sess.sleep_until_ms,
+                    queued_at_ms: now_ms,
+                })
+            }
+        }
+        out
+    }
+
+    let total = proxy_entries.len() + media_playback.len() + vocat_sessions.len()
+    if total == 0u64 {
+        let _ = remove_file_quiet(path)
+        return 0u64
+    }
+
+    let snap = DeployResumeSnapshot {
+        version: 1u32,
+        saved_at_ms: now_ms,
+        proxy_secret,
+        proxy_entries,
+        media_playback,
+        vocat_sessions,
+    }
+    let json_text = std.json.encode(snap)
+    let wrote = try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json_text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote { total } else { 0u64 }
+}
+
+/// Loads and deletes the one-shot deploy resume snapshot (if present and fresh).
+/// Restores LAN media proxy tokens, active TV playback entries, and pending VoCat resumes.
+/// Returns the persisted media proxy secret if one should be reused by `MediaProxyServer.start`.
+pub fn Router.restore_deploy_resume_snapshot(
+    r: Router,
+    data_dir: str,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if data_dir.trim().is_empty() { return .None }
+    let path = deploy_resume_path(data_dir)
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let _ = remove_file_quiet(path)
+    let snap = match (try std.json.decode<DeployResumeSnapshot>(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let age_ms = now_ms - snap.saved_at_ms
+    if age_ms < -60_000i64 || age_ms > DEPLOY_RESUME_PROXY_TTL_MS {
+        return .None
+    }
+
+    restore_proxy_entries(r, snap.proxy_entries.view_of())
+    restore_media_playbacks(r, snap.media_playback.view_of())
+    if age_ms <= DEPLOY_RESUME_VOCAT_TTL_MS {
+        queue_vocat_resumes(r, snap.vocat_sessions.view_of(), now_ms)
+    }
+
+    let sec = snap.proxy_secret.trim()
+    if !sec.is_empty() { .Some(sec) } else { .None }
+}
+
+/// Resumes any pending post-deploy VoCat listening sessions whose terminal has reconnected.
+/// Fast-path O(1) when no post-deploy resumes are pending.
+priv fn tick_pending_vocat_resumes(
+    r: Router,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let now_ms = wall_now_ms()
+    let ready: Vec<PersistedVocatResume> = Shared.with_mutex(r.pending_vocat_resumes) { mut m =>
+        if m.is_empty() { return [] }
+        let tids: Vec<str> = Vec.with_capacity(m.len())
+        m.for_each { tid, _v => tids.push(tid.clone()) }
+        let out: Vec<PersistedVocatResume> = []
+        for tid in tids {
+            let .Some(item) = m.lookup(tid) else { continue }
+            if now_ms - item.queued_at_ms > DEPLOY_RESUME_CONNECT_WAIT_MS {
+                let _ = m.remove(tid)
+                continue
+            }
+            let online = Shared.with_mutex(r.state) { mut st =>
+                st.terminals.lookup(tid).is_some()
+            }
+            if online {
+                if m.remove(tid) is .Some(popped) {
+                    out.push(popped)
+                }
+            }
+        }
+        out
+    }
+
+    let resumed: u64 = 0u64
+    for item in ready {
+        let info = VocatTargetInfo {
+            terminal_id: item.terminal_id.clone(),
+            station_id: item.station_id.clone(),
+            label: item.target_name.clone(),
+        }
+        if (try r.start_vocat_listening(info, item.queue.clone(), item.position_secs)) is .Ok(_) {
+            if item.sleep_until_ms > now_ms {
+                Shared.with_mutex(r.vocat_listening) { mut vm =>
+                    if vm.lookup(item.terminal_id) is .Some(sess) {
+                        sess.sleep_until_ms = item.sleep_until_ms
+                        vm.insert(item.terminal_id.clone(), sess)
+                    }
+                }
+            }
+            if !item.was_playing {
+                if (try r.vocat_listen_control(info, "pause", 0.0)) is .Err(_) { () }
+            }
+            resumed += 1u64
+        }
+    }
+    resumed
+}

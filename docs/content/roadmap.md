@@ -65,3 +65,33 @@ All five phases of Lark's Blood-native architectural alignment roadmap are **com
 ### Phase M4 — VoCat / KALLSUP On-Device Now Playing & Complete Voice Parity (Complete)
 - **On-device Now Playing screen (`lark_ui`, `lark_pixel`, `lark_core`):** Add `TerminalMode.Listening` and a dedicated Now Playing screen showing title, chapter, progress ring/bar, and touch Play/Pause/`±15s`/Stop controls.
 - **Physical hardware controls & voice parity:** Map KALLSUP rotary crown (twist = volume + overlay, click = Play/Pause) and VoCat buttons during listening; add zero-LLM voice fast-paths for audiobook/podcast pause/resume/stop, chapter skip, sleep timer, speed, and room handoff; align Virtual VoCat fast-paths and `lark_listen` LLM tools.
+
+---
+
+## Architecture Streamlining & Unified Media Engine (Phases R0–R5)
+
+High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while adding zero-interruption deploys, universal media queues & handoff, compile-time API contracts, and thinner firmware HALs.
+
+### Phase R0 — Zero-Interruption Deploy & Media Auto-Resume (Complete)
+- **Graceful deploy snapshot (`lark_core/src/deploy_resume.blood`, `lark_http`, `lark_daemon`):** Atomically persists the active LAN media proxy secret, registered proxy tokens, live TV playback state, and active VoCat listening sessions (`runtime-resume.json`, one-shot with TTL) on graceful shutdown.
+- **Seamless restart continuity:** `MediaProxyServer.start` reuses the persisted proxy secret and restores active token entries before accepting traffic so TV Range/HLS/remux streams continue across ~1s restarts without dropping; VoCat listening sessions auto-resume from their saved position as soon as the terminal reconnects.
+
+### Phase R1 — Retire Legacy Server-Side RGB565 Renderer (`lark_pixel` & legacy wire frames)
+- **Single UI stack (`lark_ui`):** Delete `blood/crates/lark_pixel/` (~8,100 LOC), `lark_edge/src/fonts.blood`, and server-side RGB565/LZ4 strip/ticker/VU rendering branches now that all hardware runs native `lark_ui` over `MSG_UI_STATE` (`v0.32.0+`, deployed `v0.38.0`).
+- **Keep QR encoding minimal:** Move `pack_qr_bits_hex` (`blood-qr`) directly into `lark_edge`, dropping `blood-woff`, `fibrin`, and frame `lz4` dependencies from `larkd`.
+- **Firmware cleanup:** Remove obsolete `MSG_FRAME`/`MSG_TICKER`/`MSG_VU` handlers and strip-decoder C/Blood paths from `firmware/main/` and `firmware/blood_fw/`.
+
+### Phase R2 — Unified Playback Session, Queue & Cross-Device Handoff Engine
+- **Unified media core (`lark_core`):** Consolidate Movies/TV (`media.blood`, `router_media.blood`), YouTube (`router_youtube.blood`), and Podcasts/Audiobooks (`listening.blood`, `listen_vocat.blood`) onto a shared `PlaybackItem` + `PlaybackQueue` + `PlaybackTarget` (`Browser` | `Vocat` | `Tv`) + unified `PlaybackHistory` facade.
+- **Up Next queues & universal handoff:** Add persistent Up Next queue management and 1-tap / voice cross-device transfer across Browser, VoCat/KALLSUP rooms, and household TVs for all media types.
+
+### Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC Layer
+- **Compile-time shared DTOs (`blood/crates/lark_api/`):** Introduce a zero-cap `lark_api` crate shared by `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`, eliminating manual JSON struct mirroring in `lark_wasm/src/types.blood` and `lark_cli/src/client.blood`.
+- **Drop parallel PRG form path & shrink RPC boilerplate:** Remove `lark_http/src/remote_actions.blood` (`POST /remote/action`) and redundant `hidden_fields` form wrappers in `lark_wasm`, and factor repetitive `handle_*_reply` handlers in `lark_wasm/src/state.blood`.
+
+### Phase R4 — Extract Generic Range/HLS/Remux Proxy Engine into `bloodstream`
+- **Upstream `bs_proxy` server/cache engine:** Move generic RFC 9110 Range caching, in-flight block dedup, seek-generation prefetching, HLS manifest rewriting, and MKV/MP4→fMP4 remux serving from `lark_http/src/media_proxy.blood` into `bloodstream/pkg/bs_proxy`.
+- **Thin `lark_http` adapter:** Shrink `lark_http/src/media_proxy.blood` to secret-prefix auth, token eviction sync, and OTel wiring, and share the Range helpers across local audiobooks and podcasts.
+
+### Phase R5 — Complete Firmware Display & Media Policy Migration into `firmware/blood_fw`
+- **Pure Xtensa Blood policy (`firmware/blood_fw`):** Move remaining display overlay/backlight/dirty-rect policy and media playback/jitter pacing state out of `firmware/main/display.c` and `firmware/main/media.c` into `firmware/blood_fw` with host PBT, `@budget(max_heap_allocs: 0)` checks, and regenerated `pkg/abi` C11 headers.

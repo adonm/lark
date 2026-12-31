@@ -3152,3 +3152,68 @@ test "lark_core: Phase M4 fast-paths match sleep timer, room transfer, and chapt
     assert match_fast_path("next chapter") == .Some(.MediaControl { action: "next_track", target: "", value: 0.0, require_active: true })
     assert match_fast_path("previous chapter") == .Some(.MediaControl { action: "prev_track", target: "", value: 0.0, require_active: true })
 }
+
+test "lark_core: deploy resume snapshot preserves proxy tokens, secret, TV playback, and discards stale snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let db1 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
+        let r1 = Router.new(RouterConfig { data_dir: dir.clone() }, move db1)
+        defer Router.release(move r1)
+
+        r1.configure_media_proxy(8767u16, "sec-keep-123")
+        Shared.with_mutex(r1.media_proxy) { mut st =>
+            let _u = st.registry.register_media(
+                "https://cdn.example.test/movie.mkv",
+                "movie.mkv",
+                "video/x-matroska",
+                123456u64,
+                "http://192.168.1.5:8767/s/sec-keep-123",
+            )
+            st.target_tokens.insert("tv-living", ["m1"])
+        }
+        Shared.with_mutex(r1.media_playback) { mut m =>
+            m.insert("tv-living", ActiveMediaPlayback {
+                target_id: "tv-living",
+                target_name: "Living Room TV",
+                protocol: "airplay",
+                title: "Dune",
+                kind: "movie",
+                state: "playing",
+                position_secs: 420.0,
+                duration_secs: 9000.0,
+            })
+        }
+
+        let now_ms = 1_700_000_000_000i64
+        let saved = r1.save_deploy_resume_snapshot(dir, .Some(now_ms))
+        assert saved == 2u64
+
+        // Fresh restart restores secret, token lookup, and TV playback state.
+        let db2 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
+        let r2 = Router.new(RouterConfig { data_dir: dir.clone() }, move db2)
+        defer Router.release(move r2)
+
+        let sec_opt = r2.restore_deploy_resume_snapshot(dir, .Some(now_ms + 2_000i64))
+        assert sec_opt == .Some("sec-keep-123")
+        r2.configure_media_proxy(8767u16, sec_opt ?? "")
+        let .Some(entry) = r2.media_proxy_lookup("sec-keep-123", "m1") else { assert false; return }
+        assert entry.upstream_url == "https://cdn.example.test/movie.mkv"
+        assert entry.filename == "movie.mkv"
+        let snap = r2.media_playback_snapshot()
+        assert snap.len() == 1u64
+        assert snap[0].title == "Dune"
+
+        // One-shot: a second restore returns None.
+        assert r2.restore_deploy_resume_snapshot(dir, .Some(now_ms + 3_000i64)).is_none()
+
+        // Stale snapshot (>10 minutes old) is discarded cleanly.
+        let _ = r2.save_deploy_resume_snapshot(dir, .Some(now_ms))
+        let db3 = lark_db.LarkDb.open(std.path.join(dir, "lark.db"))?
+        let r3 = Router.new(RouterConfig { data_dir: dir.clone() }, move db3)
+        defer Router.release(move r3)
+        assert r3.restore_deploy_resume_snapshot(dir, .Some(now_ms + 700_000i64)).is_none()
+        assert r3.media_playback_snapshot().is_empty()
+    }
+}

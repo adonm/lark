@@ -477,7 +477,11 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     } else {
         cfg.media_proxy_port
     }
-    let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share())) {
+    let restored_proxy_secret = router.restore_deploy_resume_snapshot(cfg.data_dir)
+    if restored_proxy_secret.is_some() {
+        log_daemon("restored active media continuity snapshot across restart")
+    }
+    let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), restored_proxy_secret)) {
         .Ok(p) => move p,
         .Err(std.sys.IoError { kind, .. }) => {
             http_handle.shutdown()
@@ -1454,6 +1458,10 @@ pub fn Daemon.run(move d: Daemon)
             }
         }
         let _ = router.flush_media_checkpoints()
+        let saved_resume = router.save_deploy_resume_snapshot(config.data_dir)
+        if saved_resume > 0u64 {
+            log_daemon("saved ${saved_resume} active media continuity item(s) for restart auto-resume")
+        }
         let _ = router.flush_vocat_listening()
 
         signal_daemon_stop(flags, http_handle, proxy_handle, router, edge)

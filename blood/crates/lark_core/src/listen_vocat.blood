@@ -588,6 +588,7 @@ priv fn vocat_decode_chunk(mut sess: VocatListenSession, mut out: Vec<f32>) -> u
 pub fn Router.tick_vocat_listening(
     r: Router,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let _ = tick_pending_vocat_resumes(r)
     Shared.with_mutex(r.vocat_listening) { mut m =>
         let tids: Vec<str> = Vec.with_capacity(m.len())
         m.for_each { tid, _sess => tids.push(tid.clone()) }
