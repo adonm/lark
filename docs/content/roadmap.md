@@ -76,7 +76,7 @@ High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while a
 - **Graceful deploy snapshot (`lark_core/src/deploy_resume.blood`, `lark_http`, `lark_daemon`):** Atomically persists the active LAN media proxy secret, registered proxy tokens, live TV playback state, and active VoCat listening sessions (`runtime-resume.json`, one-shot with TTL) on graceful shutdown.
 - **Seamless restart continuity:** `MediaProxyServer.start` reuses the persisted proxy secret and restores active token entries before accepting traffic so TV Range/HLS/remux streams continue across ~1s restarts without dropping; VoCat listening sessions auto-resume from their saved position as soon as the terminal reconnects.
 
-### Phase R1 — Retire Legacy Server-Side RGB565 Renderer (`lark_pixel` & legacy wire frames)
+### Phase R1 — Retire Legacy Server-Side RGB565 Renderer (`lark_pixel` & legacy wire frames) (Complete)
 - **Single UI stack (`lark_ui`):** Delete `blood/crates/lark_pixel/` (~8,100 LOC), `lark_edge/src/fonts.blood`, and server-side RGB565/LZ4 strip/ticker/VU rendering branches now that all hardware runs native `lark_ui` over `MSG_UI_STATE` (`v0.32.0+`, deployed `v0.38.0`).
 - **Keep QR encoding minimal:** Move `pack_qr_bits_hex` (`blood-qr`) directly into `lark_edge`, dropping `blood-woff`, `fibrin`, and frame `lz4` dependencies from `larkd`.
 - **Firmware cleanup:** Remove obsolete `MSG_FRAME`/`MSG_TICKER`/`MSG_VU` handlers and strip-decoder C/Blood paths from `firmware/main/` and `firmware/blood_fw/`.

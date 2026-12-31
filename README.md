@@ -69,7 +69,6 @@ Rebuild and restart anytime with:
 | `LARK_WEATHER_LOCATION` | `Perth` | Household weather city or `"lat,lon"`. |
 | `LARK_STT_MODEL` / `LARK_STT_LANG` | `parakeet_unified_en` / `en` | In-process Parakeet STT configuration. |
 | `LARK_TTS_MODEL` / `LARK_TTS_LANG` | `phonon-31m-en` / `en` | In-process Phonon TTS configuration (default voice `edwin`). |
-| `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` | `DepartureMono-Regular.woff2` | Board font override (`dogica` for 8×8 bitmap fallback). |
 | `LARK_MODEL_PRIMARY` / `FALLBACK` / `DEEP` | See [Models](#models) | Override LLM model roles (also hot-swappable via `lark models set`). |
 | `LARK_REPO_DIR` | Set by `lark.service` | Locates `agents/lark.md` and bundled assets. |
 
@@ -125,7 +124,7 @@ link.
 ./blood/bin/lark hooks install
 ```
 
-Runs `bandage`, the full **15-crate** Blood check/lint/test/build suite (zero lint advice),
+Runs `bandage`, the full **14-crate** Blood check/lint/test/build suite (zero lint advice),
 firmware tests + C ABI smoke, repo hygiene & doc-sync, SVG diagram validation,
 in-repo Bloody docs validation (`bloody check --strict` when installed), and
 `arbitre` workflow lint when installed. See
@@ -229,13 +228,13 @@ bloody check --strict # validate links, images, components, and config
 bloody build          # write static site + search + llms.txt to docs/out/
 ```
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 15-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 14-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
 - [ROADMAP.md](ROADMAP.md) — prioritized Blood-alignment roadmap (Phases 1–4).
 - [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — Blood `0.0.28` package map, FFI fences, lint discipline, and verification patterns.
 - [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — `bloodstream` casting, HLS remuxing, pure-Blood listening, and history retention.
 - [docs/content/reference/operations.md](docs/content/reference/operations.md) — onboarding, push OTA, `pkg/metrics`, debug audio ring, and triage.
 - [docs/content/reference/endpointing.md](docs/content/reference/endpointing.md) — VAD, Smart Turn policy, and tap-to-talk flow.
-- [docs/content/reference/protocol.md](docs/content/reference/protocol.md) — terminal wire protocol v2 specification (23 messages).
+- [docs/content/reference/protocol.md](docs/content/reference/protocol.md) — terminal wire protocol v2 specification (20 messages).
 - [docs/content/reference/testing.md](docs/content/reference/testing.md) — check gate, `--fast`, benchmarks, and Blood test suites.
 - [docs/content/reference/hardware.md](docs/content/reference/hardware.md) — ESP-VoCat v1.2 and experimental Lark KALLSUP Rev K hardware.
 

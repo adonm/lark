@@ -120,15 +120,15 @@ priv fn confirm_action_card(
     card: ConfirmCardSpec,
     now_ms: i64,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let params = lark_pixel.CustomCardParams {
+    let params = lark_edge.CustomCardParams {
         title: card.title.clone(),
         heading: card.heading.clone(),
         body: card.body.clone(),
-        accent: lark_pixel.CardAccent.Mint,
+        accent: lark_edge.CardAccent.Mint,
         progress: card.progress,
     }
     let effects: Vec<UiEffect> = []
-    let card_slot: Option<lark_pixel.CustomCardParams> = .Some(move params)
+    let card_slot: Option<lark_edge.CustomCardParams> = .Some(move params)
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(terminal_id) is .Some(t) {
             transition_mode(mut t, TerminalMode.Custom { title: card.title.clone() }, "", mut effects)

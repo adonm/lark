@@ -3,8 +3,6 @@
 namespace lark_fw
 
 pub const PROTO_VERSION: u8 = 2u8
-pub const CODEC_RAW: u8 = 0u8
-pub const CODEC_LZ4: u8 = 1u8
 
 pub const REC_STOP: u8 = 0u8
 pub const REC_START: u8 = 1u8
@@ -17,7 +15,6 @@ pub const TTS_END: u8 = 2u8
 pub const MSG_PING: u8 = 0x0fu8
 pub const MSG_WELCOME: u8 = 0x81u8
 pub const MSG_REJECT: u8 = 0x82u8
-pub const MSG_FRAME: u8 = 0x83u8
 pub const MSG_REC_CTRL: u8 = 0x86u8
 pub const MSG_TTS_CTRL: u8 = 0x87u8
 pub const MSG_TTS_PCM: u8 = 0x88u8
@@ -25,8 +22,6 @@ pub const MSG_CHIME: u8 = 0x8au8
 pub const MSG_POWER: u8 = 0x8bu8
 pub const MSG_VOLUME: u8 = 0x8cu8
 pub const MSG_LED: u8 = 0x8du8
-pub const MSG_TICKER: u8 = 0x8eu8
-pub const MSG_VU: u8 = 0x8fu8
 pub const MSG_UI_STATE: u8 = 0x90u8
 
 pub const TELEMETRY_FLAG_SLEEPING: u8 = 1u8
@@ -272,18 +267,6 @@ pub fn lark_fw_net_handle_msg(
                 EspHal.net_on_reject(payload[0u64], payload[2u64..(2u64 + mlen)])
             }
         }
-        return
-    }
-    if msg_type == MSG_FRAME {
-        EspHal.net_display_frame(payload)
-        return
-    }
-    if msg_type == MSG_TICKER {
-        EspHal.net_display_ticker(payload)
-        return
-    }
-    if msg_type == MSG_VU {
-        EspHal.net_display_vu(payload)
         return
     }
     if msg_type == MSG_UI_STATE {

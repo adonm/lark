@@ -21,13 +21,13 @@ pub fn LiveStatus.as_str(s: LiveStatus) -> str {
     }
 }
 
-/// Maps `LiveStatus` to `lark_pixel.HomeStatus`.
-pub fn LiveStatus.to_home_status(s: LiveStatus) -> lark_pixel.HomeStatus {
+/// Maps `LiveStatus` to `lark_edge.HomeStatus`.
+pub fn LiveStatus.to_home_status(s: LiveStatus) -> lark_edge.HomeStatus {
     match s {
-        .Idle => lark_pixel.HomeStatus.Idle,
-        .Recording => lark_pixel.HomeStatus.Recording,
-        .Thinking => lark_pixel.HomeStatus.Thinking,
-        .Speaking => lark_pixel.HomeStatus.Speaking,
+        .Idle => lark_edge.HomeStatus.Idle,
+        .Recording => lark_edge.HomeStatus.Recording,
+        .Thinking => lark_edge.HomeStatus.Thinking,
+        .Speaking => lark_edge.HomeStatus.Speaking,
     }
 }
 
@@ -118,19 +118,11 @@ pub struct TerminalState {
     pub sensors: Option<TerminalSensorsSnapshot> = .None,
     pub mode: TerminalMode = TerminalMode.Idle,
     pub idle_caption: str = "",
-    pub live_bars: Vec<u8> = [],
-    pub displayed_bars: Vec<u8> = [],
-    pub anim_frame_seq: u32 = 0u32,
-    pub speak_ticks: u32 = 0u32,
     pub speak_started_ms: i64 = 0i64,
-    pub last_anim_ms: i64 = 0i64,
-    pub last_bars_ms: i64 = 0i64,
     pub local_ticker_caption: str = "",
-    pub local_vu_mode: u8 = 0u8,
     pub cached_station_name: str = "",
     pub cached_auto_listen: bool = true,
     pub work_phase: str = "",
-    pub last_clock_min: i64 = 0i64,
     pub reply: Option<ReplyContext> = .None,
     pub previous_brightness: u8 = DEFAULT_BRIGHTNESS,
     pub spec_seq: u64 = 0u64,
@@ -138,11 +130,11 @@ pub struct TerminalState {
     pub active_rec_session: Option<u16> = .None,
     pub follow_up_streak: u32 = 0u32,
     pub follow_up_led_active: bool = false,
-    pub active_card: Option<lark_pixel.CustomCardParams> = .None,
+    pub active_card: Option<lark_edge.CustomCardParams> = .None,
     pub has_pending_custom: bool = false,
     pub pending_custom_title: str = "",
     pub pending_custom_duration_s: f64 = 0.0,
-    pub pending_card: Option<lark_pixel.CustomCardParams> = .None,
+    pub pending_card: Option<lark_edge.CustomCardParams> = .None,
     pub custom_expires_ms: Option<i64> = .None,
     pub led_expires_ms: Option<i64> = .None,
 }
@@ -155,8 +147,6 @@ pub enum UiEffect {
     Chime { terminal_id: str, kind: lark_edge.ChimeKind },
     Led { terminal_id: str, cmd: lark_edge.LedCommand },
     StartTicker { terminal_id: str, caption: str, hold_ms: u16 = 200u16, elapsed_ms: u64 = 0u64 },
-    ClearTicker { terminal_id: str },
-    SetVu { terminal_id: str, mode: u8 },
     StartRec { terminal_id: str, follow_up: bool = false, tap_chime: bool = false, listen_gen: u64 = 0u64 },
     CancelRec { terminal_id: str },
     StopAudio { terminal_id: str },
@@ -245,39 +235,13 @@ pub fn transition_mode(
     if !(next is .Recording { .. }) || (prev is .Recording { .. }) {
         state.active_rec_session = .None
     }
-    if !(next is .Recording { .. }) && !(next is .Speaking { .. }) {
-        state.live_bars = []
-        state.displayed_bars = []
-    }
     let same_speaking_stream = match (prev, next) {
         (.Speaking { stream_id: a, .. }, .Speaking { stream_id: b, .. }) => a == b,
         _ => false,
     }
     if !same_speaking_stream {
-        state.speak_ticks = 0u32
-        state.anim_frame_seq = 0u32
         state.speak_started_ms = 0i64
-        state.last_anim_ms = 0i64
-        state.last_bars_ms = 0i64
-        if state.capabilities.local_anim && !state.local_ticker_caption.is_empty() {
-            state.local_ticker_caption = ""
-            if reason != "disconnect" {
-                effects.push(UiEffect.ClearTicker { terminal_id: state.id.clone() })
-            }
-        }
-    }
-    let next_vu_mode: u8 = if next is .Speaking { .. } {
-        lark_proto.VU_MODE_SPEAKER
-    } else if (next is .Recording { .. }) && !is_subtle_follow_up(next) {
-        lark_proto.VU_MODE_MIC
-    } else {
-        lark_proto.VU_MODE_OFF
-    }
-    if state.capabilities.local_anim && state.local_vu_mode != lark_proto.VU_MODE_OFF && next_vu_mode != state.local_vu_mode {
-        state.local_vu_mode = lark_proto.VU_MODE_OFF
-        if reason != "disconnect" {
-            effects.push(UiEffect.SetVu { terminal_id: state.id.clone(), mode: lark_proto.VU_MODE_OFF })
-        }
+        state.local_ticker_caption = ""
     }
 
     if state.follow_up_led_active && !(next is .Recording { follow_up: true, .. }) {
@@ -301,15 +265,8 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.active_card = .None
     state.has_pending_custom = false
     state.pending_card = .None
-    state.live_bars = []
-    state.displayed_bars = []
-    state.anim_frame_seq = 0u32
-    state.speak_ticks = 0u32
     state.speak_started_ms = 0i64
-    state.last_anim_ms = 0i64
-    state.last_bars_ms = 0i64
     state.local_ticker_caption = ""
-    state.local_vu_mode = 0u8
     state.work_phase = ""
     state.spec_seq += 1u64
     state.listen_gen += 1u64
@@ -320,78 +277,9 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.reply = .None
 }
 
-/// Computes horizontal Speaking ticker scroll offset directly from wall-clock elapsed milliseconds:
-/// holds at 0px for a 450 ms lead-in pause, then glides at 60 px/s snapped to 2 px grid steps
-/// (matching Departure Mono's 2x pixel grid so glyphs move cleanly with zero shimmer).
-pub fn ticker_offset_px_ms(elapsed_ms: i64) -> i32 {
-    if elapsed_ms <= 450i64 { return 0i32 }
-    let raw = (((elapsed_ms - 450i64) * 60i64) / 1000i64).to_i32()
-    raw & ~1i32
-}
-
-/// Quantizes VU equalizer bars into 5 crisp LED steps (`0, 25, 50, 75, 100`) so low-level
-/// noise doesn't bloat dirty rectangles over weak Wi-Fi links.
-pub fn quantize_vu_bars(raw: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    for b in raw {
-        let q: u8 = if b >= 86u8 {
-            100u8
-        } else if b >= 62u8 {
-            75u8
-        } else if b >= 38u8 {
-            50u8
-        } else if b >= 14u8 {
-            25u8
-        } else {
-            0u8
-        }
-        out.push(q)
-    }
-    out
-}
-
 /// Returns `true` when `mode` is waiting silently in hands-free follow-up before speech is detected.
 pub fn is_subtle_follow_up(mode: TerminalMode) -> bool {
     mode is .Recording { follow_up: true, speech_detected: false, .. }
-}
-
-/// Emits `MSG_VU` and `MSG_TICKER` overlay sync effects for `0.30.0+` boards (`local_anim == true`).
-priv fn emit_local_anim_sync(
-    mut state: TerminalState,
-    status: LiveStatus,
-    subtle: bool,
-    caption: str,
-    mut effects: Vec<UiEffect>,
-) {
-    if !state.capabilities.local_anim || state.capabilities.native_ui {
-        return
-    }
-    let want_vu: u8 = if status is .Speaking {
-        lark_proto.VU_MODE_SPEAKER
-    } else if (status is .Recording) && !subtle {
-        lark_proto.VU_MODE_MIC
-    } else {
-        lark_proto.VU_MODE_OFF
-    }
-    if state.local_vu_mode != want_vu {
-        state.local_vu_mode = want_vu
-        effects.push(UiEffect.SetVu { terminal_id: state.id.clone(), mode: want_vu })
-    }
-    let want_cap = if status is .Speaking { caption.trim() } else { "" }
-    if want_cap.is_empty() {
-        if !state.local_ticker_caption.is_empty() {
-            state.local_ticker_caption = ""
-            effects.push(UiEffect.ClearTicker { terminal_id: state.id.clone() })
-        }
-    } else if state.local_ticker_caption != want_cap {
-        state.local_ticker_caption = want_cap.clone()
-        effects.push(UiEffect.StartTicker {
-            terminal_id: state.id.clone(),
-            caption: want_cap,
-            hold_ms: 200u16,
-            elapsed_ms: 0u64,
-        })
-    }
 }
 
 /// Zero-SQLite Home frame emitter for high-frequency Listening/Speaking animation ticks.
@@ -414,24 +302,7 @@ pub fn emit_render_home_cached(
     if status is .Speaking && state.speak_started_ms == 0i64 {
         state.speak_started_ms = env.now_ms
     }
-    let ticker_px: i32 = if status is .Speaking {
-        let elapsed = if state.speak_started_ms > 0i64 && env.now_ms >= state.speak_started_ms {
-            env.now_ms - state.speak_started_ms
-        } else {
-            0i64
-        }
-        ticker_offset_px_ms(elapsed)
-    } else {
-        0i32
-    }
-    state.last_anim_ms = env.now_ms
-    state.last_clock_min = env.now_ms / 60_000i64
     let subtle = is_subtle_follow_up(state.mode)
-    let bars = if status is .Speaking {
-        state.displayed_bars.clone()
-    } else {
-        state.live_bars.clone()
-    }
 
     let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
         .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
@@ -441,7 +312,7 @@ pub fn emit_render_home_cached(
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
         screen: lark_edge.ScreenSpec.Home {
-            state: lark_pixel.HomeState {
+            state: lark_edge.HomeState {
                 status: status.to_home_status(),
                 station_name,
                 clock_text: env.clock_text.clone(),
@@ -450,10 +321,7 @@ pub fn emit_render_home_cached(
                 timer_text: "",
                 status_label: state.work_phase.clone(),
                 caption: caption.clone(),
-                audio_bars: bars,
-                ticker_px,
                 subtle_listen: subtle,
-                local_anim: state.capabilities.local_anim,
                 banner: .None,
                 show_intercom: subtle,
                 auto_listen: state.cached_auto_listen,
@@ -464,18 +332,17 @@ pub fn emit_render_home_cached(
             },
         },
     })
-    emit_local_anim_sync(mut state, status, subtle, caption, mut effects)
 }
 
 // ---- Ultra-minimal 4-item Menu, Intercom, Timers, Stats builders ------------
 
 /// Returns the ultra-minimal 4-item Braun/TE instrument menu (fits on 1 screen, zero pagination).
-pub fn menu_drawer_items() -> Vec<lark_pixel.ListItem> {
+pub fn menu_drawer_items() -> Vec<lark_edge.ListItem> {
     [
-        lark_pixel.ListItem { id: "menu-intercom", label: "Intercom", action: "menu-intercom", arg: "intercom", tag: "01" },
-        lark_pixel.ListItem { id: "menu-timers", label: "Timers", action: "menu-timers", arg: "timers", tag: "02" },
-        lark_pixel.ListItem { id: "menu-volume", label: "Volume", action: "menu-volume", arg: "volume", tag: "03" },
-        lark_pixel.ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", tag: "04" },
+        lark_edge.ListItem { id: "menu-intercom", label: "Intercom", action: "menu-intercom", arg: "intercom", tag: "01" },
+        lark_edge.ListItem { id: "menu-timers", label: "Timers", action: "menu-timers", arg: "timers", tag: "02" },
+        lark_edge.ListItem { id: "menu-volume", label: "Volume", action: "menu-volume", arg: "volume", tag: "03" },
+        lark_edge.ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", tag: "04" },
     ]
 }
 
@@ -514,29 +381,12 @@ pub fn sorted_active_timer_list(
     out
 }
 
-/// Computes the idle Home screen countdown strip for the next active household timer (`"04:32 · PASTA"`).
-pub fn timer_countdown_pill(
-    mut db: lark_db.LarkDb,
-    now_ms: i64,
-) -> str needs { std.sys.Fs } {
-    let timers = sorted_active_timer_rows(mut db, .Some(now_ms))
-    if timers.is_empty() { return "" }
-    let (_, raw_label, fire_ms) = timers[0u64]
-    let rem = format_timer_mmss(fire_ms - now_ms)
-    let name = raw_label.trim()
-    if name.is_empty() || std.text.lower(name) == "timer" {
-        "${rem} · TIMER"
-    } else {
-        "${rem} · ${name}"
-    }
-}
-
 /// Builds the on-device Intercom drawer item list (`All Rooms` + other room stations).
 pub fn build_intercom_items(
     mut db: lark_db.LarkDb,
     sender_station_id: str,
     online_station_ids: [str],
-) -> Vec<lark_pixel.ListItem> needs { std.sys.Fs } {
+) -> Vec<lark_edge.ListItem> needs { std.sys.Fs } {
     let all = (try db.list_stations()).ok() ?? []
     let sender_low = std.text.lower(sender_station_id)
     let others: Vec<lark_db.Station> = []
@@ -547,8 +397,8 @@ pub fn build_intercom_items(
         if is_on { online_others += 1u64 }
         others.push(s.clone())
     }
-    let items: Vec<lark_pixel.ListItem> = [
-        lark_pixel.ListItem {
+    let items: Vec<lark_edge.ListItem> = [
+        lark_edge.ListItem {
             id: "intercom-all",
             label: "All Rooms",
             detail: if online_others > 0u64 { "${online_others} online" } else { "Offline" },
@@ -565,7 +415,7 @@ pub fn build_intercom_items(
         } else {
             "Offline"
         }
-        items.push(lark_pixel.ListItem {
+        items.push(lark_edge.ListItem {
             id: "intercom-${s.id}",
             label: s.name.clone(),
             detail,
@@ -581,14 +431,14 @@ pub fn build_intercom_items(
 pub fn build_timers_items(
     mut db: lark_db.LarkDb,
     now_ms: i64,
-) -> Vec<lark_pixel.ListItem> needs { std.sys.Fs } {
+) -> Vec<lark_edge.ListItem> needs { std.sys.Fs } {
     let active = sorted_active_timer_rows(mut db, .Some(now_ms))
-    let items: Vec<lark_pixel.ListItem> = Vec.with_capacity(active.len())
+    let items: Vec<lark_edge.ListItem> = Vec.with_capacity(active.len())
     for (tid, lbl, fire_ms) in active {
         let rem = format_timer_mmss(fire_ms - now_ms)
         let clean_lbl = if lbl.trim().is_empty() { "Timer" } else { lbl.trim() }
         let act = "timer-cancel-${tid}"
-        items.push(lark_pixel.ListItem {
+        items.push(lark_edge.ListItem {
             id: act.clone(),
             label: clean_lbl,
             detail: "${rem} · CANCEL",
@@ -605,18 +455,18 @@ pub fn build_stats_items(
     mut db: lark_db.LarkDb,
     state: TerminalState,
     weather_text: str = "",
-) -> Vec<lark_pixel.StatItem> needs { std.sys.Fs } {
+) -> Vec<lark_edge.StatItem> needs { std.sys.Fs } {
     let st_opt = (try db.get_station(state.station_id)).ok() ?? .None
     let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
     let st_name = match st_opt {
         .Some(s) => s.name.clone(),
         .None => state.station_id.clone(),
     }
-    let items: Vec<lark_pixel.StatItem> = [
-        lark_pixel.StatItem { label: "Station", value: st_name },
+    let items: Vec<lark_edge.StatItem> = [
+        lark_edge.StatItem { label: "Station", value: st_name },
     ]
     if st_opt is .Some(s) && !s.owner_name.trim().is_empty() {
-        items.push(lark_pixel.StatItem { label: "User", value: s.owner_name.trim() })
+        items.push(lark_edge.StatItem { label: "User", value: s.owner_name.trim() })
     }
     let voice_id = match st_opt {
         .Some(s) if !s.voice.trim().is_empty() => s.voice.trim(),
@@ -632,19 +482,19 @@ pub fn build_stats_items(
         .Some(s) => s.auto_listen,
         .None => true,
     }
-    items.push(lark_pixel.StatItem { label: "Voice", value: voice_name })
-    items.push(lark_pixel.StatItem { label: "Volume", value: "${vol}%" })
-    items.push(lark_pixel.StatItem { label: "Timers", value: "${timer_cnt}" })
-    items.push(lark_pixel.StatItem { label: "Auto-mic", value: if auto_on { "On" } else { "Off" } })
+    items.push(lark_edge.StatItem { label: "Voice", value: voice_name })
+    items.push(lark_edge.StatItem { label: "Volume", value: "${vol}%" })
+    items.push(lark_edge.StatItem { label: "Timers", value: "${timer_cnt}" })
+    items.push(lark_edge.StatItem { label: "Auto-mic", value: if auto_on { "On" } else { "Off" } })
     if !weather_text.is_empty() {
-        items.push(lark_pixel.StatItem { label: "Weather", value: weather_text.clone() })
+        items.push(lark_edge.StatItem { label: "Weather", value: weather_text.clone() })
     }
     if state.telemetry is .Some(tel) {
         if tel.battery_pct >= 0i8 {
             let bat = if tel.charging { "${tel.battery_pct}% chg" } else { "${tel.battery_pct}%" }
-            items.push(lark_pixel.StatItem { label: "Battery", value: bat })
+            items.push(lark_edge.StatItem { label: "Battery", value: bat })
         }
-        items.push(lark_pixel.StatItem { label: "Wi-Fi", value: "${tel.wifi_rssi} dBm" })
+        items.push(lark_edge.StatItem { label: "Wi-Fi", value: "${tel.wifi_rssi} dBm" })
     }
     if state.sensors is .Some(sens) {
         if sens.env_valid {
@@ -652,11 +502,11 @@ pub fn build_stats_items(
             if sens.temp_c is .Some(tc) { env_parts.push("${format_f64_tenths(tc)}C") }
             if sens.humidity_pct is .Some(rh) { env_parts.push("${round_f64_i64(rh)}%") }
             if !env_parts.is_empty() {
-                items.push(lark_pixel.StatItem { label: "Room", value: std.text.join(env_parts, " · ") })
+                items.push(lark_edge.StatItem { label: "Room", value: std.text.join(env_parts, " · ") })
             }
         }
         if sens.muted {
-            items.push(lark_pixel.StatItem { label: "Mic", value: "Muted" })
+            items.push(lark_edge.StatItem { label: "Mic", value: "Muted" })
         }
     }
     items
@@ -718,7 +568,6 @@ pub fn emit_render_home(
     if status is .Speaking && state.speak_started_ms == 0i64 {
         state.speak_started_ms = env.now_ms
     }
-    state.last_anim_ms = env.now_ms
     let speaking_caption = match state.mode {
         .Speaking { caption, .. } => caption.clone(),
         _ => "",
@@ -745,7 +594,6 @@ pub fn emit_render_home(
         },
     }
     state.idle_caption = if status is .Idle { timer_pill.clone() } else { "" }
-    state.last_clock_min = env.now_ms / 60_000i64
 
     let phase_label = if !state.work_phase.is_empty() {
         state.work_phase.clone()
@@ -755,16 +603,6 @@ pub fn emit_render_home(
         "THINKING"
     }
 
-    let ticker_px: i32 = if status is .Speaking {
-        let elapsed = if state.speak_started_ms > 0i64 && env.now_ms >= state.speak_started_ms {
-            env.now_ms - state.speak_started_ms
-        } else {
-            0i64
-        }
-        ticker_offset_px_ms(elapsed)
-    } else {
-        0i32
-    }
 
     let subtle = is_subtle_follow_up(state.mode)
     let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
@@ -775,7 +613,7 @@ pub fn emit_render_home(
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
         screen: lark_edge.ScreenSpec.Home {
-            state: lark_pixel.HomeState {
+            state: lark_edge.HomeState {
                 status: status.to_home_status(),
                 station_name,
                 clock_text: env.clock_text.clone(),
@@ -784,10 +622,7 @@ pub fn emit_render_home(
                 timer_text: timer_pill,
                 status_label: phase_label,
                 caption: caption.clone(),
-                audio_bars: if status is .Speaking { state.displayed_bars.clone() } else { state.live_bars.clone() },
-                ticker_px,
                 subtle_listen: subtle,
-                local_anim: state.capabilities.local_anim,
                 banner: if status is .Idle { state.active_card.clone() } else { .None },
                 show_intercom: (status is .Idle) || subtle,
                 auto_listen,
@@ -800,7 +635,6 @@ pub fn emit_render_home(
             },
         },
     })
-    emit_local_anim_sync(mut state, status, subtle, caption, mut effects)
 }
 
 /// Emits a `UiEffect.Render` for the full-face Braun/TE TimerAlert screen.
@@ -1001,7 +835,6 @@ pub fn handle_pointer(
         }
         let was_recording = state.mode is .Recording { .. }
         state.follow_up_streak = 0u32
-        state.live_bars = []
         transition_mode(mut state, TerminalMode.Recording { intercom_target: .None, follow_up: false }, "rec_ended", mut effects)
         if was_recording {
             // Cancel any in-flight subtle follow-up capture on firmware before starting a manual-tap session.
@@ -1082,7 +915,7 @@ pub fn handle_pointer(
                     if (try std.json.decode<std.json.Value>(row.value_json)).ok() is .Some(val) && val.is_array() {
                         let arr_len = val.len()
                         let next_items: Vec<str> = []
-                        let list_items: Vec<lark_pixel.ListItem> = []
+                        let list_items: Vec<lark_edge.ListItem> = []
                         for i in 0u64..arr_len {
                             let raw_s = match val.at_view(i) {
                                 .Some(v) => v.as_str() ?? v.encode(),
@@ -1102,7 +935,7 @@ pub fn handle_pointer(
                             let next_done = if i == idx { !is_done } else { is_done }
                             let stored = if next_done { "[x] ${clean}" } else { clean.clone() }
                             next_items.push(stored)
-                            list_items.push(lark_pixel.ListItem {
+                            list_items.push(lark_edge.ListItem {
                                 id: "${i}",
                                 label: clean,
                                 action: "checklist-toggle",
@@ -1193,8 +1026,7 @@ pub fn handle_pointer(
             }
             let was_speaking = state.mode is .Speaking { .. }
             state.follow_up_streak = 0u32
-            state.live_bars = []
-            transition_mode(mut state, TerminalMode.Recording { intercom_target: .Some(target), follow_up: false }, "", mut effects)
+                transition_mode(mut state, TerminalMode.Recording { intercom_target: .Some(target), follow_up: false }, "", mut effects)
             if !was_speaking {
                 effects.push(UiEffect.StopAudio { terminal_id: state.id.clone() })
             }

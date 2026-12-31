@@ -95,14 +95,9 @@ deny = ["lark_db", "lark_edge", "lark_llm", "lark_core", "lark_http", "lark_daem
 reason = "lark_media is an isolated codec/fetch leaf crate"
 
 [[boundary]]
-to = "woff"
-only_from = ["lark_pixel"]
-reason = "WOFF2 font decoding belongs in lark_pixel"
-
-[[boundary]]
 to = "qr"
-only_from = ["lark_pixel", "lark_cli"]
-reason = "QR encoding belongs in lark_pixel (VoCat display) and lark_cli (lark pair)"
+only_from = ["lark_edge", "lark_cli"]
+reason = "QR encoding belongs in lark_edge (VoCat Pair screen) and lark_cli (lark pair)"
 
 [[boundary]]
 from = "lark_ui"

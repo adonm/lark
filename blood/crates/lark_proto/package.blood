@@ -1,7 +1,4 @@
 Package {
     name: "lark_proto"
     caps: []
-    deps: [
-        Dep { name: "lz4", source: .Blood, caps: [] }
-    ]
 }

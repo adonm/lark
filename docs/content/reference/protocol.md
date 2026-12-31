@@ -2,7 +2,7 @@
 title: Wire Protocol v2
 description: Shared 23-message binary TCP wire contract between lark_proto (Blood host) and ESP32-S3 firmware.
 tags: [reference]
-keywords: [protocol, tcp, 8766, wire, envelope, ui_state, lz4, vocat]
+keywords: [protocol, tcp, 8766, wire, envelope, ui_state, vocat]
 ---
 
 Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blood host) and `firmware/main/proto.h` (ESP32-S3 firmware), verified with Blood `pkg/abi` (`lark abi-gen` C11 `_Static_assert` layout headers), `lark_proto` unit/property tests, and firmware C ABI smoke checks.
@@ -111,19 +111,6 @@ Fixed size: 1 byte (`proto_version` u8 = `2`).
 
 `reason` u8 (`1`: bad token, `2`: bad version, `3`: bad hello) followed by `msg_len` u8 and UTF-8 message bytes.
 
-### `0x83` FRAME
-
-Fixed prefix: 11 bytes followed by encoded RGB565-BE pixels (`0`: RAW, `1`: raw LZ4 block).
-
-| Offset | Field | Type | Notes |
-| --- | --- | --- | --- |
-| 0 | `x` | u16 | Dirty-rect X (even-aligned) |
-| 2 | `y` | u16 | Dirty-rect Y |
-| 4 | `w` | u16 | Dirty-rect width (even-aligned) |
-| 6 | `h` | u16 | Dirty-rect height |
-| 8 | `rev_lo` | u16 | Low 16 bits of screen revision |
-| 10 | `codec` | u8 | `0`: Raw RGB565-BE, `1`: LZ4 block |
-
 ### `0x86` REC_CTRL
 
 Fixed size: 3 bytes (`op` u8: `0`=Stop, `1`=Start, `2`=Cancel; `session` u16).
@@ -160,39 +147,6 @@ Fixed size: 6 bytes. Controls an onboard RGB/status LED when `HELLO.flags` adver
 | 3 | `b` | u8 | Blue channel (`0..255`) |
 | 4 | `period_ms` | u16 | Blink/pulse period in milliseconds (`0` = device default) |
 
-### `0x8E` TICKER
-
-Fixed prefix: 19 bytes followed by encoded RGB565-BE pixels (`0`: RAW, `1`: raw LZ4 block) for a local 60 FPS scrolling text strip when `HELLO.flags` advertises `bit7` (`local_anim`). Setting `strip_w == 0` or `h == 0` stops and clears the active ticker overlay.
-
-| Offset | Field | Type | Notes |
-| --- | --- | --- | --- |
-| 0 | `x` | u16 | Viewport X on LCD (even-aligned) |
-| 2 | `y` | u16 | Viewport Y on LCD |
-| 4 | `view_w` | u16 | Visible viewport width (even-aligned) |
-| 6 | `h` | u16 | Strip and viewport height (`0` = stop/clear) |
-| 8 | `strip_w` | u16 | Full rendered strip width in pixels (`0` = stop/clear) |
-| 10 | `speed_px_s` | u16 | Scroll velocity in pixels/second |
-| 12 | `hold_ms` | u16 | Initial hold pause before scrolling (ms) |
-| 14 | `gap_px` | u16 | Wrap gap in pixels before looping |
-| 16 | `bg_rgb565` | u16 | Logical RGB565 fill color for wrap gap / centering |
-| 18 | `codec` | u8 | `0`: Raw RGB565-BE, `1`: LZ4 block |
-
-### `0x8F` VU
-
-Fixed size: 17 bytes. Enables or disables a local 60 FPS 12-bar sparkline VU meter driven directly by firmware mic or speaker I2S audio when `HELLO.flags` advertises `bit7` (`local_anim`).
-
-| Offset | Field | Type | Notes |
-| --- | --- | --- | --- |
-| 0 | `mode` | u8 | `0`: off, `1`: mic, `2`: speaker |
-| 1 | `x` | u16 | VU box X on LCD (even-aligned) |
-| 3 | `y` | u16 | VU box Y on LCD |
-| 5 | `w` | u16 | VU box width (even-aligned) |
-| 7 | `h` | u16 | VU box height |
-| 9 | `bg_rgb565` | u16 | Logical RGB565 background color |
-| 11 | `dim_rgb565` | u16 | Logical RGB565 inactive bar color |
-| 13 | `active_rgb565` | u16 | Logical RGB565 active bar color |
-| 15 | `peak_rgb565` | u16 | Logical RGB565 peak bar color |
-
 ### `0x90` UI_STATE
 
-Variable compact binary payload (`0x55` magic, version `1`, length-prefixed UTF-8 fields + scalars, ~120–350 B) encoding `lark_ui.UiState`. Sent to `v0.32.0+` native-UI terminals (`HELLO.flags` `local_anim` + firmware `>= 0.32.0`) instead of `MSG_FRAME` pixel bitmaps, `MSG_TICKER` strips, and `MSG_VU` packets. The terminal renders all Braun/TE screens, local 1 Hz clock & timer countdowns, 60 FPS UTF-8 ticker scrolling, 100 Hz VU bars, and 0 ms touch press feedback directly on-device using the shared `lark_ui` Blood crate.
+Variable compact binary payload (`0x55` magic, version `1`, length-prefixed UTF-8 fields + scalars, ~120–350 B) encoding `lark_ui.UiState`. Sent to all native-UI terminals (`v0.32.0+`). The terminal renders all Braun/TE screens, local 1 Hz clock & timer countdowns, 60 FPS UTF-8 ticker scrolling, 100 Hz VU bars, and 0 ms touch press feedback directly on-device using the shared `lark_ui` Blood crate.

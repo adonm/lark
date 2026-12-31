@@ -3,13 +3,13 @@ namespace lark_core
 
 // ---- Procedural audio, custom display, brightness, LED ----------------------
 
-priv fn parse_accent(raw: Option<str>) -> lark_pixel.CardAccent {
+priv fn parse_accent(raw: Option<str>) -> lark_edge.CardAccent {
     match raw {
-        .Some("peach") | .Some("signal") | .Some("orange") => lark_pixel.CardAccent.Peach,
-        .Some("sky") => lark_pixel.CardAccent.Sky,
-        .Some("warn") => lark_pixel.CardAccent.Warn,
-        .Some("danger") => lark_pixel.CardAccent.Danger,
-        _ => lark_pixel.CardAccent.Mint,
+        .Some("peach") | .Some("signal") | .Some("orange") => lark_edge.CardAccent.Peach,
+        .Some("sky") => lark_edge.CardAccent.Sky,
+        .Some("warn") => lark_edge.CardAccent.Warn,
+        .Some("danger") => lark_edge.CardAccent.Danger,
+        _ => lark_edge.CardAccent.Mint,
     }
 }
 
@@ -255,7 +255,7 @@ pub fn Router.display_card(
         }
         .None => .None,
     }
-    let params = lark_pixel.CustomCardParams {
+    let params = lark_edge.CustomCardParams {
         title: title.clone(),
         heading: card.heading.clone(),
         body: match card.body { .Some(b) => b.clone(), .None => "" },
@@ -269,7 +269,7 @@ priv fn show_custom_banner_inner(
     r: Router,
     station_id: str,
     title: str,
-    move params: lark_pixel.CustomCardParams,
+    move params: lark_edge.CustomCardParams,
     duration_s: f64,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Some(tid) = r.terminal_for_station(station_id) else {
@@ -277,7 +277,7 @@ priv fn show_custom_banner_inner(
     }
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
-    let card_slot: Option<lark_pixel.CustomCardParams> = .Some(move params)
+    let card_slot: Option<lark_edge.CustomCardParams> = .Some(move params)
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(tid) is .Some(t) {
             let active_turn = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
@@ -383,8 +383,8 @@ pub fn Router.display_checklist(
     list: lark_llm.DisplayChecklist,
     duration_s: f64 = 90.0,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let items: Vec<lark_pixel.ListItem> = Shared.with_mutex(r.state) { mut st =>
-        let out: Vec<lark_pixel.ListItem> = []
+    let items: Vec<lark_edge.ListItem> = Shared.with_mutex(r.state) { mut st =>
+        let out: Vec<lark_edge.ListItem> = []
         if (try st.db.get_memory(list.scope, list.memory_key)).ok() is .Some(Some(row)) {
             if (try std.json.decode<std.json.Value>(row.value_json)).ok() is .Some(val) && val.is_array() {
                 for i in 0u64..val.len() {
@@ -400,7 +400,7 @@ pub fn Router.display_checklist(
                     } else {
                         cur_s
                     }
-                    out.push(lark_pixel.ListItem {
+                    out.push(lark_edge.ListItem {
                         id: "${i}",
                         label: clean,
                         action: "checklist-toggle",

@@ -398,8 +398,6 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     if cfg.debug_audio_ring {
         log_daemon("debug audio ring enabled (15 min / 28 MB in memory)")
     }
-    let font_desc = edge.load_fonts()
-    log_daemon("fonts ready (${font_desc})")
 
     let edge_runner = match (try edge.start()) {
         .Ok(r) => move r,
@@ -838,7 +836,6 @@ priv fn run_edge_event_pump(
                     }
                 }
             }
-            speaking_active = router.tick_speaking_frames()
         }
 
         std.sync.Sink.close(turn_sink)

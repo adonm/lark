@@ -8,9 +8,6 @@
 
 esp_err_t display_init(void);
 void display_set_link(bool connected);
-bool display_apply_frame(const uint8_t *data, size_t len);
-bool display_apply_ticker(const uint8_t *data, size_t len);
-bool display_apply_vu(const uint8_t *data, size_t len);
 bool display_apply_ui_state(const uint8_t *data, size_t len);
 void display_wake(void);
 void display_on_power_source_change(bool plugged_in);

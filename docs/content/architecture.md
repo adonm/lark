@@ -1,6 +1,6 @@
 ---
 title: Architecture
-description: System map, 15-crate Blood workspace, capability fences, voice pipeline, media/listening, wire protocol v2, data model, and 11 LLM tools.
+description: System map, 14-crate Blood workspace, capability fences, voice pipeline, media/listening, wire protocol v2, data model, and 11 LLM tools.
 keywords: [architecture, crates, capabilities, bandage, sqlite, llm, wasm, vocat, otel]
 ---
 
@@ -10,7 +10,7 @@ Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
 
 ## Workspace and capability fences
 
-`blood/workspace.blood` pins `toolchain: "0.0.28"` across **15 capability-fenced crates** (~97k LOC of Blood), with **zero `blood lint` advice findings** and static boundary enforcement via `blood/bandage.toml` and `blood/blood-lint.json`.
+`blood/workspace.blood` pins `toolchain: "0.0.28"` across **14 capability-fenced crates** (~88k LOC of Blood), with **zero `blood lint` advice findings** and static boundary enforcement via `blood/bandage.toml` and `blood/blood-lint.json`.
 
 ```mermaid
 graph TD
@@ -27,7 +27,6 @@ graph TD
   EDGE --> PROTO[lark_proto · pure]
   EDGE --> DSP[lark_dsp · Fs]
   EDGE --> UI[lark_ui · std-only]
-  EDGE --> PIXEL[lark_pixel · pure]
   EDGE --> ONNX[lark_onnx · blood-onnx]
   WASM[lark_wasm · wasm32] --> UI
   FW[firmware/blood_fw · Xtensa LX7] --> UI
@@ -35,9 +34,8 @@ graph TD
 
 | Crate | Declared `caps` | FFI | Role & enforced boundary |
 | --- | --- | --- | --- |
-| `lark_proto` | `[]` | None | Wire protocol v2 codec (`0x4C` envelope, 23 messages, `pkg/lz4`). |
+| `lark_proto` | `[]` | None | Zero-dep wire protocol v2 codec (`0x4C` envelope, 20 messages). |
 | `lark_ui` | `[]` | None | `allow = ["std"]`: shared Braun/TE 360 × 360 instrument UI for host, Xtensa LX7, and WASM. |
-| `lark_pixel` | `[]` | None | WOFF2 (`blood-woff`), `fibrin` shaping, `pkg/image`, `blood-qr`, RGB565-BE + `pkg/lz4`. |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` | Freestanding `wasm32-unknown-unknown` `blood-web` `/remote` island (`vocat.wasm`). |
 | `lark_dsp` | `[.Fs]` | None | `pkg/audio` WAV/resampler, adaptive room floor, speech chunking, synth, Phonon catalog. |
 | `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet 0.6B INT8 STT, Phonon 31M TTS. |

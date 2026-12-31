@@ -1,14 +1,12 @@
 #pragma once
 
 #include "board.h"
-#include "proto.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 enum { FRAME_PIXELS = FRAME_WIDTH * FRAME_HEIGHT };
-enum { FRAME_HEADER_SIZE = sizeof(lark_frame_t), FRAME_PACKET_CAP = FRAME_HEADER_SIZE + FRAME_PIXELS * 2 };
 
 typedef struct {
     uint16_t x, y, w, h, rev_lo;
@@ -18,20 +16,7 @@ typedef struct {
     int x0, y0, x1, y1; // Half-open LCD bounds. Zero initialized means empty.
 } frame_bounds_t;
 
-typedef struct {
-    frame_rect_t rect;
-    const uint8_t *pixels; // Raw payload or internal scratch; valid until next frame_decode.
-} frame_decoded_t;
-
 void frame_union(frame_bounds_t *dirty, frame_rect_t rect);
 
 // Packs rows [y, y+rows) of the dirty area into a strip for SPI DMA.
 bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, int y, int rows);
-
-// Pixels are stored in LCD wire byte order. Invalid packets leave fb and dirty untouched.
-// Host tests compile a local LZ4 block decoder instead of espressif/lz4, which is
-// fetched as a managed component at device build time. The host double checks
-// framing and malformed input; codec changes also need a device build.
-bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out);
-void frame_commit(uint16_t *fb, const frame_decoded_t *decoded);
-bool frame_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected);

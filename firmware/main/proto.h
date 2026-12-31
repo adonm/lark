@@ -60,10 +60,6 @@ enum {
     LARK_SHAPE_ROUND = 0,
     LARK_SHAPE_RECT = 1,
 
-    // Frame codecs
-    LARK_CODEC_RAW = 0,
-    LARK_CODEC_LZ4 = 1,
-
     // Recording ops
     LARK_REC_STOP = 0,
     LARK_REC_START = 1,
@@ -106,7 +102,6 @@ enum {
 
     LARK_MSG_WELCOME = 0x81,
     LARK_MSG_REJECT = 0x82,
-    LARK_MSG_FRAME = 0x83,
     LARK_MSG_REC_CTRL = 0x86,
     LARK_MSG_TTS_CTRL = 0x87,
     LARK_MSG_TTS_PCM = 0x88,
@@ -114,8 +109,6 @@ enum {
     LARK_MSG_POWER = 0x8B,
     LARK_MSG_VOLUME = 0x8C,
     LARK_MSG_LED = 0x8D,
-    LARK_MSG_TICKER = 0x8E,
-    LARK_MSG_VU = 0x8F,
     LARK_MSG_UI_STATE = 0x90,
 };
 
@@ -199,15 +192,6 @@ typedef struct __attribute__((packed)) {
 } lark_reject_t;
 
 typedef struct __attribute__((packed)) {
-    uint16_t x;
-    uint16_t y;
-    uint16_t w;
-    uint16_t h;
-    uint16_t rev_lo;
-    uint8_t codec;
-} lark_frame_t;
-
-typedef struct __attribute__((packed)) {
     uint8_t op;
     uint16_t session;
 } lark_rec_ctrl_t;
@@ -237,31 +221,6 @@ typedef struct __attribute__((packed)) {
     uint16_t period_ms;
 } lark_led_t;
 
-typedef struct __attribute__((packed)) {
-    uint16_t x;
-    uint16_t y;
-    uint16_t view_w;
-    uint16_t h;
-    uint16_t strip_w;
-    uint16_t speed_px_s;
-    uint16_t hold_ms;
-    uint16_t gap_px;
-    uint16_t bg_rgb565;
-    uint8_t codec;
-} lark_ticker_t;
-
-typedef struct __attribute__((packed)) {
-    uint8_t mode;
-    uint16_t x;
-    uint16_t y;
-    uint16_t w;
-    uint16_t h;
-    uint16_t bg_rgb565;
-    uint16_t dim_rgb565;
-    uint16_t active_rgb565;
-    uint16_t peak_rgb565;
-} lark_vu_t;
-
 _Static_assert(sizeof(lark_hdr_t) == 8, "lark_hdr_t must be 8 bytes");
 _Static_assert(sizeof(lark_hello_t) == 11, "lark_hello_t must be 11 bytes");
 _Static_assert(sizeof(lark_telemetry_t) == 12, "lark_telemetry_t must be 12 bytes");
@@ -275,33 +234,22 @@ _Static_assert(sizeof(lark_ping_t) == 4, "lark_ping_t must be 4 bytes");
 _Static_assert(sizeof(lark_pong_t) == 4, "lark_pong_t must be 4 bytes");
 _Static_assert(sizeof(lark_welcome_t) == 1, "lark_welcome_t must be 1 byte");
 _Static_assert(sizeof(lark_reject_t) == 2, "lark_reject_t must be 2 bytes");
-_Static_assert(sizeof(lark_frame_t) == 11, "lark_frame_t must be 11 bytes");
 _Static_assert(sizeof(lark_rec_ctrl_t) == 3, "lark_rec_ctrl_t must be 3 bytes");
 _Static_assert(sizeof(lark_tts_ctrl_t) == 5, "lark_tts_ctrl_t must be 5 bytes");
 _Static_assert(sizeof(lark_chime_t) == 1, "lark_chime_t must be 1 byte");
 _Static_assert(sizeof(lark_power_t) == 1, "lark_power_t must be 1 byte");
 _Static_assert(sizeof(lark_volume_t) == 1, "lark_volume_t must be 1 byte");
 _Static_assert(sizeof(lark_led_t) == 6, "lark_led_t must be 6 bytes");
-_Static_assert(sizeof(lark_ticker_t) == 19, "lark_ticker_t must be 19 bytes");
-_Static_assert(sizeof(lark_vu_t) == 17, "lark_vu_t must be 17 bytes");
 
 _Static_assert(offsetof(lark_hello_t, width) == 2 && offsetof(lark_hello_t, shape) == 6 &&
                    offsetof(lark_hello_t, tok_len) == 10,
                "lark_hello_t layout mismatch");
 _Static_assert(offsetof(lark_telemetry_t, free_heap) == 4 && offsetof(lark_telemetry_t, uptime_s) == 8,
                "lark_telemetry_t layout mismatch");
-_Static_assert(offsetof(lark_frame_t, rev_lo) == 8 && offsetof(lark_frame_t, codec) == 10,
-               "lark_frame_t layout mismatch");
 _Static_assert(offsetof(lark_sensors_t, humidity_x100) == 2 && offsetof(lark_sensors_t, battery_mv) == 4 &&
                    offsetof(lark_sensors_t, flags) == 6,
                "lark_sensors_t layout mismatch");
 _Static_assert(offsetof(lark_led_t, period_ms) == 4, "lark_led_t layout mismatch");
-_Static_assert(offsetof(lark_ticker_t, strip_w) == 8 && offsetof(lark_ticker_t, bg_rgb565) == 16 &&
-                   offsetof(lark_ticker_t, codec) == 18,
-               "lark_ticker_t layout mismatch");
-_Static_assert(offsetof(lark_vu_t, x) == 1 && offsetof(lark_vu_t, bg_rgb565) == 9 &&
-                   offsetof(lark_vu_t, peak_rgb565) == 15,
-               "lark_vu_t layout mismatch");
 
 static inline size_t lark_encode_hello(uint8_t *dst, size_t cap, const lark_hello_t *m,
                                        const char *terminal_id, const char *board,
@@ -321,20 +269,6 @@ static inline size_t lark_encode_rec_pcm(uint8_t *dst, size_t cap, uint16_t sess
 {
     if (!dst || (pcm_bytes && !pcm)) return 0;
     return (size_t)lark_fw_proto_encode_rec_pcm(dst, cap, session, (const uint8_t *)pcm, pcm_bytes);
-}
-
-static inline bool lark_decode_ticker(const uint8_t *src, size_t len, lark_ticker_t *out)
-{
-    if (!src || !out || len < sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
-}
-
-static inline bool lark_decode_vu(const uint8_t *src, size_t len, lark_vu_t *out)
-{
-    if (!src || !out || len != sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
 }
 
 #include "proto_util.h"

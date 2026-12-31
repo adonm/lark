@@ -1,6 +1,5 @@
 #include "display.h"
 #include "display_logic.h"
-#include "anim_logic.h"
 #include "lark_fw_blood.h"
 #include "audio.h"
 
@@ -43,34 +42,8 @@ static SemaphoreHandle_t drawn, fb_lock;
 static TaskHandle_t painter;
 static _Atomic(TaskHandle_t) touch_handle;
 static atomic_uint inject_tap;
-typedef struct {
-    int64_t rx_us;
-    size_t len;
-    uint32_t link_gen;
-    uint16_t w;
-    uint16_t h;
-    uint16_t rev_lo;
-    uint8_t data[];
-} frame_pkt_t;
-
 static uint16_t *fb, *strip[2];
-static display_pkt_queue_t pkt_queue;
 static display_state_t disp_state;
-static struct {
-    bool active;
-    lark_ticker_t cfg;
-    uint16_t *strip_px;
-    size_t strip_cap;
-    uint16_t *scratch_px;
-    size_t scratch_cap;
-    int64_t started_us;
-    int last_scroll_px;
-} ticker_state;
-static struct {
-    lark_vu_t cfg;
-    uint8_t last_bars[ANIM_VU_BARS];
-    bool dirty;
-} vu_state;
 enum { NATIVE_UI_JSON_CAP = 4096 };
 static struct {
     bool active;
@@ -157,15 +130,12 @@ void lark_esp_hal_display_poll_flags(uint8_t *out, size_t len)
 {
     if (!out || len < 3) return;
     xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool has_queued = disp_state.linked && pkt_queue.count > 0;
-    bool has_anim = disp_state.linked &&
-                    (ticker_state.active || vu_state.cfg.mode != LARK_VU_OFF);
     bool ui_dirty_now = native_ui.active && native_ui.dirty;
     bool ui_anim_now = native_ui.active && disp_state.linked && native_ui.anim_kind != 0;
     bool ui_active_now = native_ui.active;
     xSemaphoreGive(fb_lock);
-    out[0] = (has_queued || ui_dirty_now) ? 1 : 0;
-    out[1] = (has_anim || ui_anim_now) ? 1 : 0;
+    out[0] = ui_dirty_now ? 1 : 0;
+    out[1] = ui_anim_now ? 1 : 0;
     out[2] = ui_active_now ? 1 : 0;
 }
 
@@ -176,45 +146,7 @@ void lark_esp_hal_display_wait_notify(uint32_t wait_ms)
 
 bool lark_esp_hal_display_drain_pkt(void)
 {
-    xSemaphoreTake(fb_lock, portMAX_DELAY);
-    frame_pkt_t *pkt = disp_state.linked ? (frame_pkt_t *)display_pkt_queue_pop(&pkt_queue) : NULL;
-    xSemaphoreGive(fb_lock);
-    if (!pkt) return false;
-    frame_decoded_t decoded;
-    if (frame_decode(pkt->data, pkt->len, &decoded)) {
-        taskYIELD();
-        xSemaphoreTake(fb_lock, portMAX_DELAY);
-        if (display_state_note_frame(&disp_state, pkt->link_gen, decoded.rect.rev_lo)) {
-            frame_commit(fb, &decoded);
-            frame_union(&disp_state.dirty_bounds, decoded.rect);
-            if (ticker_state.active) {
-                frame_rect_t tr = { ticker_state.cfg.x, ticker_state.cfg.y,
-                                    ticker_state.cfg.view_w, ticker_state.cfg.h, 0 };
-                if (anim_bounds_intersect(disp_state.dirty_bounds, tr)) {
-                    ticker_state.last_scroll_px = -1;
-                }
-            }
-            if (vu_state.cfg.mode != LARK_VU_OFF) {
-                frame_rect_t vr = { vu_state.cfg.x, vu_state.cfg.y,
-                                    vu_state.cfg.w, vu_state.cfg.h, 0 };
-                if (anim_bounds_intersect(disp_state.dirty_bounds, vr)) {
-                    vu_state.dirty = true;
-                }
-            }
-            work_rx_us = pkt->rx_us;
-            atomic_store_explicit(&telemetry_io.last_frame_rev, decoded.rect.rev_lo, memory_order_relaxed);
-            if (first_frame) {
-                first_frame = false;
-                ESP_LOGI(TAG, "Applied edge frame %ux%u (codec %u)", decoded.rect.w, decoded.rect.h, pkt->data[10]);
-            }
-        }
-        xSemaphoreGive(fb_lock);
-    } else {
-        ESP_LOGD(TAG, "Ignored invalid display frame");
-    }
-    free(pkt);
-    taskYIELD();
-    return true;
+    return false;
 }
 
 void lark_esp_hal_display_step_frame(int32_t *state, size_t len)
@@ -244,53 +176,6 @@ void lark_esp_hal_display_step_frame(int32_t *state, size_t len)
         state[1] = panel_on ? 1 : 0;
         state[2] = low_latency ? 1 : 0;
         return;
-    }
-    if (disp_state.linked) {
-        if (ticker_state.active && ticker_state.strip_px) {
-            int64_t dt_us = esp_timer_get_time() - ticker_state.started_us;
-            uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
-            uint16_t scroll_px = lark_fw_anim_ticker_scroll_px(
-                elapsed_ms, ticker_state.cfg.strip_w, ticker_state.cfg.view_w,
-                ticker_state.cfg.speed_px_s, ticker_state.cfg.hold_ms, ticker_state.cfg.gap_px);
-            if ((int)scroll_px != ticker_state.last_scroll_px) {
-                size_t strip_pixels = (size_t)ticker_state.cfg.strip_w * (size_t)ticker_state.cfg.h;
-                if (lark_fw_anim_ticker_render(
-                        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
-                        ticker_state.strip_px, strip_pixels,
-                        ticker_state.cfg.x, ticker_state.cfg.y,
-                        ticker_state.cfg.view_w, ticker_state.cfg.h,
-                        ticker_state.cfg.strip_w, ticker_state.cfg.gap_px,
-                        ticker_state.cfg.bg_rgb565, scroll_px)) {
-                    ticker_state.last_scroll_px = (int)scroll_px;
-                    frame_union(&disp_state.dirty_bounds, (frame_rect_t){
-                        .x = ticker_state.cfg.x, .y = ticker_state.cfg.y,
-                        .w = ticker_state.cfg.view_w, .h = ticker_state.cfg.h,
-                    });
-                }
-            }
-        }
-        if (vu_state.cfg.mode != LARK_VU_OFF) {
-            uint8_t cur_bars[ANIM_VU_BARS];
-            audio_vu_get(vu_state.cfg.mode, cur_bars);
-            if (vu_state.dirty || memcmp(cur_bars, vu_state.last_bars, sizeof(cur_bars)) != 0) {
-                bool rendered = lark_fw_anim_vu_render(
-                    fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
-                    cur_bars, ANIM_VU_BARS,
-                    vu_state.cfg.x, vu_state.cfg.y,
-                    vu_state.cfg.w, vu_state.cfg.h,
-                    vu_state.cfg.mode, vu_state.cfg.bg_rgb565,
-                    vu_state.cfg.dim_rgb565, vu_state.cfg.active_rgb565,
-                    vu_state.cfg.peak_rgb565);
-                if (rendered) {
-                    memcpy(vu_state.last_bars, cur_bars, sizeof(cur_bars));
-                    vu_state.dirty = false;
-                    frame_union(&disp_state.dirty_bounds, (frame_rect_t){
-                        .x = vu_state.cfg.x, .y = vu_state.cfg.y,
-                        .w = vu_state.cfg.w, .h = vu_state.cfg.h,
-                    });
-                }
-            }
-        }
     }
     if (native_ui.active) {
         int64_t now_us = esp_timer_get_time();
@@ -407,12 +292,6 @@ void display_set_link(bool connected)
     xSemaphoreTake(fb_lock, portMAX_DELAY);
     display_state_set_link(&disp_state, connected);
     first_frame = connected;
-    display_pkt_queue_clear(&pkt_queue, free);
-    ticker_state.active = false;
-    ticker_state.last_scroll_px = -1;
-    vu_state.cfg.mode = LARK_VU_OFF;
-    vu_state.dirty = false;
-    memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
     work_rx_us = 0;
     atomic_store(&shown_rev, 0);
     atomic_store(&last_activity, now_ms());
@@ -429,141 +308,6 @@ void display_set_link(bool connected)
     if (!connected) xTaskNotifyGive(painter);
 }
 
-static frame_pkt_t *alloc_frame_pkt(const uint8_t *data, size_t len, uint16_t w, uint16_t h,
-                                    uint16_t rev_lo, int64_t rx_us)
-{
-    frame_pkt_t *pkt = heap_caps_malloc(sizeof(*pkt) + len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pkt) {
-        pkt = heap_caps_malloc(sizeof(*pkt) + len, MALLOC_CAP_8BIT);
-    }
-    if (!pkt) return NULL;
-    pkt->rx_us = rx_us;
-    pkt->len = len;
-    pkt->link_gen = 0;
-    pkt->w = w;
-    pkt->h = h;
-    pkt->rev_lo = rev_lo;
-    memcpy(pkt->data, data, len);
-    return pkt;
-}
-
-bool display_apply_frame(const uint8_t *data, size_t len)
-{
-    uint16_t hdr[6] = { 0 };
-    if (!data || !lark_fw_display_validate_frame_hdr(data, len, FRAME_PACKET_CAP, hdr, 6)) {
-        return false;
-    }
-    uint16_t w = hdr[2], h = hdr[3], rev_lo = hdr[4];
-    bool full_screen = hdr[5] != 0;
-    frame_pkt_t *pkt = alloc_frame_pkt(data, len, w, h, rev_lo, esp_timer_get_time());
-    if (!pkt) return false;
-
-    xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool applied = false;
-    if (disp_state.linked) {
-        pkt->link_gen = disp_state.link_gen;
-        applied = display_pkt_queue_push(&pkt_queue, pkt, full_screen, free);
-    } else {
-        free(pkt);
-    }
-    xSemaphoreGive(fb_lock);
-    if (applied) {
-        atomic_store(&last_activity, now_ms());
-        if (display_is_sleeping()) atomic_store(&brightness, BRIGHT);
-        xTaskNotifyGive(painter);
-    }
-    return applied;
-}
-
-bool display_apply_ticker(const uint8_t *data, size_t len)
-{
-    lark_ticker_t cfg;
-    if (!lark_decode_ticker(data, len, &cfg)) return false;
-    if (!cfg.strip_w || !cfg.h || !cfg.view_w) {
-        xSemaphoreTake(fb_lock, portMAX_DELAY);
-        ticker_state.active = false;
-        ticker_state.last_scroll_px = -1;
-        xSemaphoreGive(fb_lock);
-        return true;
-    }
-    if (!anim_ticker_cfg_valid(&cfg)) return false;
-
-    const uint8_t *payload = data + sizeof(cfg);
-    size_t payload_len = len - sizeof(cfg);
-    size_t expected_bytes = (size_t)cfg.strip_w * (size_t)cfg.h * sizeof(uint16_t);
-
-    // Reuse a persistent PSRAM scratch buffer (swapped atomically with strip_px under fb_lock)
-    // so repeated ticker updates cause zero steady-state PSRAM heap fragmentation.
-    if (expected_bytes > ticker_state.scratch_cap) {
-        size_t alloc_bytes = expected_bytes < 65536 ? 65536 : expected_bytes;
-        uint16_t *grown = heap_caps_malloc(alloc_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!grown) grown = heap_caps_malloc(alloc_bytes, MALLOC_CAP_8BIT);
-        if (!grown) return false;
-        free(ticker_state.scratch_px);
-        ticker_state.scratch_px = grown;
-        ticker_state.scratch_cap = alloc_bytes;
-    }
-    uint16_t *buf = ticker_state.scratch_px;
-
-    bool ok = false;
-    if (cfg.codec == LARK_CODEC_RAW) {
-        if (payload_len == expected_bytes) {
-            memcpy(buf, payload, expected_bytes);
-            ok = true;
-        }
-    } else if (cfg.codec == LARK_CODEC_LZ4) {
-        ok = frame_lz4_decompress(payload, payload_len, (uint8_t *)buf, expected_bytes);
-    }
-    if (!ok) return false;
-
-    xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool applied = false;
-    if (disp_state.linked) {
-        uint16_t *old_px = ticker_state.strip_px;
-        size_t old_cap = ticker_state.strip_cap;
-        ticker_state.strip_px = ticker_state.scratch_px;
-        ticker_state.strip_cap = ticker_state.scratch_cap;
-        ticker_state.scratch_px = old_px;
-        ticker_state.scratch_cap = old_cap;
-        ticker_state.cfg = cfg;
-        ticker_state.active = true;
-        ticker_state.started_us = esp_timer_get_time();
-        ticker_state.last_scroll_px = -1;
-        applied = true;
-    }
-    xSemaphoreGive(fb_lock);
-    if (applied) {
-        atomic_store(&last_activity, now_ms());
-        if (display_is_sleeping()) atomic_store(&brightness, BRIGHT);
-        if (painter) xTaskNotifyGive(painter);
-    }
-    return applied;
-}
-
-bool display_apply_vu(const uint8_t *data, size_t len)
-{
-    lark_vu_t cfg;
-    if (!lark_decode_vu(data, len, &cfg) || !anim_vu_cfg_valid(&cfg)) return false;
-    xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool wake = false;
-    if (cfg.mode == LARK_VU_OFF || !disp_state.linked) {
-        vu_state.cfg.mode = LARK_VU_OFF;
-        vu_state.dirty = false;
-        memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
-    } else {
-        vu_state.cfg = cfg;
-        vu_state.dirty = true;
-        memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
-        wake = true;
-    }
-    xSemaphoreGive(fb_lock);
-    if (wake) {
-        atomic_store(&last_activity, now_ms());
-        if (painter) xTaskNotifyGive(painter);
-    }
-    return true;
-}
-
 bool display_apply_ui_state(const uint8_t *data, size_t len)
 {
     if (!data || !len || len > NATIVE_UI_JSON_CAP) return false;
@@ -577,8 +321,6 @@ bool display_apply_ui_state(const uint8_t *data, size_t len)
         native_ui.active = true;
         native_ui.dirty = true;
         native_ui.pressed_idx = -1;
-        ticker_state.active = false;
-        vu_state.cfg.mode = LARK_VU_OFF;
         work_rx_us = rx_us;
         if (first_frame) {
             first_frame = false;

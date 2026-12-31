@@ -15,7 +15,7 @@ pub const DEFAULT_DEVICE_PORT: u16 = 8766
 pub const REC_PCM_SAMPLES: u64 = 320
 pub const REC_PCM_BYTES: u64 = 640
 
-// ---- Message type bytes (23 messages, TCP-only) ----------------------------
+// ---- Message type bytes (20 messages, TCP-only) ----------------------------
 
 // Terminal -> Edge
 pub const MSG_HELLO: u8 = 0x01
@@ -32,7 +32,6 @@ pub const MSG_PONG: u8 = 0x10
 // Edge -> Terminal
 pub const MSG_WELCOME: u8 = 0x81
 pub const MSG_REJECT: u8 = 0x82
-pub const MSG_FRAME: u8 = 0x83
 pub const MSG_REC_CTRL: u8 = 0x86
 pub const MSG_TTS_CTRL: u8 = 0x87
 pub const MSG_TTS_PCM: u8 = 0x88
@@ -40,8 +39,6 @@ pub const MSG_CHIME: u8 = 0x8a
 pub const MSG_POWER: u8 = 0x8b
 pub const MSG_VOLUME: u8 = 0x8c
 pub const MSG_LED: u8 = 0x8d
-pub const MSG_TICKER: u8 = 0x8e
-pub const MSG_VU: u8 = 0x8f
 pub const MSG_UI_STATE: u8 = 0x90
 
 // ---- Capability & telemetry flag bits --------------------------------------
@@ -90,13 +87,10 @@ pub const LED_MODE_BLINK_SLOW: u8 = 2
 pub const LED_MODE_BLINK_FAST: u8 = 3
 pub const LED_MODE_PULSE: u8 = 4
 
-// ---- Display shapes & frame codecs -----------------------------------------
+// ---- Display shapes --------------------------------------------------------
 
 pub const SHAPE_ROUND: u8 = 0
 pub const SHAPE_RECT: u8 = 1
-
-pub const FRAME_CODEC_RAW: u8 = 0
-pub const FRAME_CODEC_LZ4: u8 = 1
 
 // ---- Audio & rejection & chime codes ---------------------------------------
 
@@ -136,7 +130,6 @@ pub enum ProtoError {
     Truncated,
     InvalidUtf8,
     BadField { msg: str },
-    Lz4Failed,
 }
 
 /// Encodes one 8-byte `'L'` wire envelope + `REC_PCM` payload (`session` + raw PCM16 slice)

@@ -1,9 +1,6 @@
 /// Terminal <-> Edge message payloads and codecs for Lark wire protocol v2.
 namespace lark_proto
 
-/// Hard upper bound on decoded RGB565 frame buffers (16 MiB) to defend against LZ4 bombs.
-priv const MAX_DECODED_FRAME_BYTES: u64 = 16_777_216
-
 // ---- UTF-8 str8 helpers ----------------------------------------------------
 
 /// Returns the largest valid UTF-8 prefix length of `s` that is at most 255 bytes.
@@ -101,17 +98,6 @@ pub struct RejectMsg {
     pub msg: str,
 }
 
-@derive(Eq, Show)
-pub struct FrameMsg {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16,
-    pub rev_lo: u16,
-    pub codec: u8,
-    pub data: Vec<u8>,
-}
-
 @derive(Copy, Eq, Show)
 pub struct RecCtrlMsg {
     pub op: u8,
@@ -151,38 +137,6 @@ pub struct LedMsg {
     pub g: u8,
     pub b: u8,
     pub period_ms: u16,
-}
-
-/// Hardware-accelerated local 60 FPS scrolling ticker strip (`MSG_TICKER`, 19-byte header + pixels).
-/// Setting `strip_w == 0` or `h == 0` stops and clears the active local ticker overlay.
-@derive(Eq, Show)
-pub struct TickerMsg {
-    pub x: u16,
-    pub y: u16,
-    pub view_w: u16,
-    pub h: u16,
-    pub strip_w: u16,
-    pub speed_px_s: u16,
-    pub hold_ms: u16,
-    pub gap_px: u16,
-    pub bg_rgb565: u16,
-    pub codec: u8,
-    pub data: Vec<u8>,
-}
-
-/// Hardware-accelerated local 60 FPS audio-synced VU sparkline (`MSG_VU`, 17 bytes fixed).
-/// `mode`: `VU_MODE_OFF` (0), `VU_MODE_MIC` (1), `VU_MODE_SPEAKER` (2).
-@derive(Copy, Eq, Show)
-pub struct VuMsg {
-    pub mode: u8,
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16,
-    pub bg_rgb565: u16,
-    pub dim_rgb565: u16,
-    pub active_rgb565: u16,
-    pub peak_rgb565: u16,
 }
 
 // ---- Terminal -> Edge codecs -----------------------------------------------
@@ -426,108 +380,6 @@ pub fn decode_reject(buf: [u8]) -> RejectMsg fails { ProtoError } {
     }
 }
 
-pub fn encode_frame(m: FrameMsg) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(11 + m.data.len())
-    out.push_u16_le(m.x)
-    out.push_u16_le(m.y)
-    out.push_u16_le(m.w)
-    out.push_u16_le(m.h)
-    out.push_u16_le(m.rev_lo)
-    out.push_byte(m.codec)
-    out.push_bytes(m.data.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn decode_frame(buf: [u8]) -> FrameMsg fails { ProtoError } {
-    if buf.len() < 11 {
-        fail .Truncated
-    }
-    FrameMsg {
-        x: std.bytes.load_u16_le(buf, 0),
-        y: std.bytes.load_u16_le(buf, 2),
-        w: std.bytes.load_u16_le(buf, 4),
-        h: std.bytes.load_u16_le(buf, 6),
-        rev_lo: std.bytes.load_u16_le(buf, 8),
-        codec: buf[10],
-        data: copy_bytes(buf[11..buf.len()]),
-    }
-}
-
-/// Builds a `FrameMsg` for an RGB565 rectangle, selecting `FRAME_CODEC_LZ4` when
-/// raw LZ4 block compression is strictly smaller than `raw_rgb565`, else `FRAME_CODEC_RAW`.
-pub fn encode_frame_best(
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    rev_lo: u16,
-    raw_rgb565: [u8],
-) -> FrameMsg {
-    let compressed_res = try lz4.compress_block(raw_rgb565)
-    match move compressed_res {
-        .Ok(comp) if comp.len() < raw_rgb565.len() => FrameMsg {
-            x,
-            y,
-            w,
-            h,
-            rev_lo,
-            codec: FRAME_CODEC_LZ4,
-            data: move comp,
-        },
-        _ => FrameMsg {
-            x,
-            y,
-            w,
-            h,
-            rev_lo,
-            codec: FRAME_CODEC_RAW,
-            data: copy_bytes(raw_rgb565),
-        },
-    }
-}
-
-/// Decodes a `FrameMsg`'s pixel payload (RAW or LZ4 block) into `w * h * 2` RGB565 bytes.
-pub fn decode_frame_pixels(frame: FrameMsg) -> Vec<u8> fails { ProtoError } {
-    let expected: u64 = frame.w.to_u64() * frame.h.to_u64() * 2
-    if expected > MAX_DECODED_FRAME_BYTES {
-        fail .PayloadTooLarge { len: expected }
-    }
-    match frame.codec {
-        FRAME_CODEC_RAW => {
-            if frame.data.len() < expected {
-                fail .Truncated
-            }
-            if frame.data.len() > expected {
-                fail .BadField { msg: "raw frame data exceeds w * h * 2" }
-            }
-            copy_bytes(frame.data.view_of())
-        },
-        FRAME_CODEC_LZ4 => {
-            if expected == 0 {
-                if frame.data.len() == 0 {
-                    return []
-                }
-                fail .Lz4Failed
-            }
-            let pixels = lz4.decompress_block(frame.data.view_of(), expected) catch {
-                lz4.Error.Truncated
-                | lz4.Error.Corrupt
-                | lz4.Error.OutputTooLarge
-                | lz4.Error.BadMagic
-                | lz4.Error.UnsupportedVersion
-                | lz4.Error.UnsupportedFeature
-                | lz4.Error.HeaderChecksumMismatch
-                | lz4.Error.ChecksumMismatch => fail .Lz4Failed
-            }
-            if pixels.len() != expected {
-                fail .Lz4Failed
-            }
-            pixels
-        },
-        _ => fail .BadField { msg: "unknown frame codec" },
-    }
-}
-
 pub fn encode_rec_ctrl(m: RecCtrlMsg) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(3)
     out.push_byte(m.op)
@@ -634,112 +486,3 @@ pub fn decode_led(buf: [u8]) -> LedMsg fails { ProtoError } {
     }
 }
 
-pub fn encode_ticker(m: TickerMsg) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(19 + m.data.len())
-    out.push_u16_le(m.x)
-    out.push_u16_le(m.y)
-    out.push_u16_le(m.view_w)
-    out.push_u16_le(m.h)
-    out.push_u16_le(m.strip_w)
-    out.push_u16_le(m.speed_px_s)
-    out.push_u16_le(m.hold_ms)
-    out.push_u16_le(m.gap_px)
-    out.push_u16_le(m.bg_rgb565)
-    out.push_byte(m.codec)
-    out.push_bytes(m.data.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn decode_ticker(buf: [u8]) -> TickerMsg fails { ProtoError } {
-    if buf.len() < 19 {
-        fail .Truncated
-    }
-    TickerMsg {
-        x: std.bytes.load_u16_le(buf, 0),
-        y: std.bytes.load_u16_le(buf, 2),
-        view_w: std.bytes.load_u16_le(buf, 4),
-        h: std.bytes.load_u16_le(buf, 6),
-        strip_w: std.bytes.load_u16_le(buf, 8),
-        speed_px_s: std.bytes.load_u16_le(buf, 10),
-        hold_ms: std.bytes.load_u16_le(buf, 12),
-        gap_px: std.bytes.load_u16_le(buf, 14),
-        bg_rgb565: std.bytes.load_u16_le(buf, 16),
-        codec: buf[18],
-        data: copy_bytes(buf[19..buf.len()]),
-    }
-}
-
-/// Builds a `TickerMsg` selecting `FRAME_CODEC_LZ4` when smaller than `raw_rgb565`, else `FRAME_CODEC_RAW`.
-pub fn encode_ticker_best(
-    x: u16,
-    y: u16,
-    view_w: u16,
-    h: u16,
-    strip_w: u16,
-    speed_px_s: u16,
-    hold_ms: u16,
-    gap_px: u16,
-    bg_rgb565: u16,
-    raw_rgb565: [u8],
-) -> TickerMsg {
-    let compressed_res = try lz4.compress_block(raw_rgb565)
-    match move compressed_res {
-        .Ok(comp) if comp.len() < raw_rgb565.len() => TickerMsg {
-            x,
-            y,
-            view_w,
-            h,
-            strip_w,
-            speed_px_s,
-            hold_ms,
-            gap_px,
-            bg_rgb565,
-            codec: FRAME_CODEC_LZ4,
-            data: move comp,
-        },
-        _ => TickerMsg {
-            x,
-            y,
-            view_w,
-            h,
-            strip_w,
-            speed_px_s,
-            hold_ms,
-            gap_px,
-            bg_rgb565,
-            codec: FRAME_CODEC_RAW,
-            data: copy_bytes(raw_rgb565),
-        },
-    }
-}
-
-pub fn encode_vu(m: VuMsg) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(17)
-    out.push_byte(m.mode)
-    out.push_u16_le(m.x)
-    out.push_u16_le(m.y)
-    out.push_u16_le(m.w)
-    out.push_u16_le(m.h)
-    out.push_u16_le(m.bg_rgb565)
-    out.push_u16_le(m.dim_rgb565)
-    out.push_u16_le(m.active_rgb565)
-    out.push_u16_le(m.peak_rgb565)
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn decode_vu(buf: [u8]) -> VuMsg fails { ProtoError } {
-    if buf.len() < 17 {
-        fail .Truncated
-    }
-    VuMsg {
-        mode: buf[0],
-        x: std.bytes.load_u16_le(buf, 1),
-        y: std.bytes.load_u16_le(buf, 3),
-        w: std.bytes.load_u16_le(buf, 5),
-        h: std.bytes.load_u16_le(buf, 7),
-        bg_rgb565: std.bytes.load_u16_le(buf, 9),
-        dim_rgb565: std.bytes.load_u16_le(buf, 11),
-        active_rgb565: std.bytes.load_u16_le(buf, 13),
-        peak_rgb565: std.bytes.load_u16_le(buf, 15),
-    }
-}

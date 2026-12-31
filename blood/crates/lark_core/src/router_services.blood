@@ -152,7 +152,6 @@ pub fn Router.tick_clock_and_timers(
     let fired: Vec<Timer> = (try r.tick_timers(.Some(now_ms))).ok() ?? []
 
     let effects: Vec<UiEffect> = []
-    let cur_min = now_ms / 60_000i64
     Shared.with_mutex(r.state) { mut st =>
         if st.closed { return }
         let env = build_ui_env(st, now_ms)
@@ -176,8 +175,6 @@ pub fn Router.tick_clock_and_timers(
                     transition_mode(mut t, TerminalMode.Idle, "custom_expired", mut effects)
                     emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
                     effects.push(UiEffect.Notify)
-                } else if !t.capabilities.native_ui && cur_min != t.last_clock_min {
-                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
                 }
                 st.terminals.insert(tid.clone(), move t)
                 continue
@@ -191,12 +188,6 @@ pub fn Router.tick_clock_and_timers(
                 if sleeping {
                     st.terminals.insert(tid.clone(), move t)
                     continue
-                }
-            }
-            if !t.capabilities.native_ui {
-                let next_cap = timer_countdown_pill(mut st.db, now_ms)
-                if next_cap != t.idle_caption || cur_min != t.last_clock_min {
-                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
                 }
             }
             st.terminals.insert(tid.clone(), move t)

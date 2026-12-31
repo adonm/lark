@@ -132,24 +132,6 @@ test "fixture: welcome, reject, frame, ctrl, chime, power, volume, led wire byte
     assert rej_wire == want_rej
     assert decode_reject(rej_wire.view_of())? == rej
 
-    let frame = FrameMsg {
-        x: 10,
-        y: 20,
-        w: 2,
-        h: 1,
-        rev_lo: 0xab3e,
-        codec: FRAME_CODEC_RAW,
-        data: [0xf8, 0x00, 0x00, 0x1f],
-    }
-    let frame_wire = encode_frame(frame)
-    let want_frame: Vec<u8> = [
-        0x0a, 0x00, 0x14, 0x00, 0x02, 0x00, 0x01, 0x00,
-        0x3e, 0xab, 0x00, 0xf8, 0x00, 0x00, 0x1f,
-    ]
-    assert frame_wire == want_frame
-    assert decode_frame(frame_wire.view_of())? == frame
-    assert decode_frame_pixels(frame)? == frame.data
-
     let rc = RecCtrlMsg { op: REC_OP_START, session: 7 }
     let rc_wire = encode_rec_ctrl(rc)
     let want_rc: Vec<u8> = [0x01, 0x07, 0x00]
@@ -186,46 +168,6 @@ test "fixture: welcome, reject, frame, ctrl, chime, power, volume, led wire byte
     assert led_wire == want_led
     assert decode_led(led_wire.view_of())? == led
 
-    let tk = TickerMsg {
-        x: 64,
-        y: 212,
-        view_w: 232,
-        h: 30,
-        strip_w: 512,
-        speed_px_s: 145,
-        hold_ms: 350,
-        gap_px: 48,
-        bg_rgb565: 0x1923,
-        codec: FRAME_CODEC_RAW,
-        data: [0x19, 0x23, 0xff, 0xff],
-    }
-    let tk_wire = encode_ticker(tk)
-    let want_tk: Vec<u8> = [
-        0x40, 0x00, 0xd4, 0x00, 0xe8, 0x00, 0x1e, 0x00,
-        0x00, 0x02, 0x91, 0x00, 0x5e, 0x01, 0x30, 0x00,
-        0x23, 0x19, 0x00, 0x19, 0x23, 0xff, 0xff,
-    ]
-    assert tk_wire == want_tk
-    assert decode_ticker(tk_wire.view_of())? == tk
-
-    let vu = VuMsg {
-        mode: VU_MODE_SPEAKER,
-        x: 88,
-        y: 188,
-        w: 208,
-        h: 12,
-        bg_rgb565: 0x1102,
-        dim_rgb565: 0x3a47,
-        active_rgb565: 0x5614,
-        peak_rgb565: 0xf77b,
-    }
-    let vu_wire = encode_vu(vu)
-    let want_vu: Vec<u8> = [
-        0x02, 0x58, 0x00, 0xbc, 0x00, 0xd0, 0x00, 0x0c, 0x00,
-        0x02, 0x11, 0x47, 0x3a, 0x14, 0x56, 0x7b, 0xf7,
-    ]
-    assert vu_wire == want_vu
-    assert decode_vu(vu_wire.view_of())? == vu
 }
 
 // ---- Round-trips, clamping, sentinels, and TTS_PCM -------------------------
@@ -343,14 +285,14 @@ test "errors: envelope bad magic and oversized payload" {
     let dec3 = EnvelopeDecoder.new()
     let over_hdr = std.bytes.Bytes.with_capacity(8)
     over_hdr.push_byte(PROTO_MAGIC)
-    over_hdr.push_byte(MSG_FRAME)
+    over_hdr.push_byte(MSG_UI_STATE)
     over_hdr.push_u16_le(1)
     over_hdr.push_u32_le((PROTO_MAX_PAYLOAD + 1).to_u32())
     assert (try dec3.push(over_hdr.view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
 
     // encode_envelope rejects > PROTO_MAX_PAYLOAD, accepts exact PROTO_MAX_PAYLOAD
     let exact_max = Vec.zeroed_u8(PROTO_MAX_PAYLOAD)
-    let ok_env = encode_envelope(MSG_FRAME, 9, exact_max.view_of())?
+    let ok_env = encode_envelope(MSG_UI_STATE, 9, exact_max.view_of())?
     assert ok_env.len() == PROTO_HDR_LEN + PROTO_MAX_PAYLOAD
     let dec4 = EnvelopeDecoder.new()
     let max_msgs = dec4.push(ok_env.view_of())?
@@ -358,7 +300,7 @@ test "errors: envelope bad magic and oversized payload" {
     assert max_msgs[0].payload.len() == PROTO_MAX_PAYLOAD
 
     let too_big = Vec.zeroed_u8(PROTO_MAX_PAYLOAD + 1)
-    assert (try encode_envelope(MSG_FRAME, 9, too_big.view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
+    assert (try encode_envelope(MSG_UI_STATE, 9, too_big.view_of())) == .Err(.PayloadTooLarge { len: PROTO_MAX_PAYLOAD + 1 })
 }
 
 test "envelope decoder: incremental buffered_len, empty chunks, clear, and error recovery" {
@@ -445,7 +387,6 @@ test "errors: truncated payloads and invalid utf8" {
     let bad_utf8_rej: Vec<u8> = [1, 2, 0xfe, 0xff]
     assert (try decode_reject(bad_utf8_rej.view_of())) == .Err(.InvalidUtf8)
 
-    assert (try decode_frame(ten.view_of())) == .Err(.Truncated)
     assert (try decode_rec_ctrl(two.view_of())) == .Err(.Truncated)
     assert (try decode_tts_ctrl(four.view_of())) == .Err(.Truncated)
     assert (try decode_chime(empty.view_of())) == .Err(.Truncated)
@@ -453,153 +394,6 @@ test "errors: truncated payloads and invalid utf8" {
     assert (try decode_volume(empty.view_of())) == .Err(.Truncated)
     assert (try decode_led(five.view_of())) == .Err(.Truncated)
 }
-
-test "frame lz4: solid fill compresses, incompressible falls back to raw, errors rejected" {
-    // 32x32 solid RGB565 (2048 bytes) compresses well under LZ4
-    let solid = std.bytes.Bytes.with_capacity(2048)
-    for _ in 0u64..1024 {
-        solid.push_byte(0xf8)
-        solid.push_byte(0x00)
-    }
-    let solid_vec = std.bytes.Bytes.into_vec(move solid)
-    let f_lz4 = encode_frame_best(0, 0, 32, 32, 42, solid_vec.view_of())
-    assert f_lz4.codec == FRAME_CODEC_LZ4
-    assert f_lz4.data.len() < solid_vec.len()
-    let wire = encode_frame(f_lz4)
-    let dec_frame = decode_frame(wire.view_of())?
-    assert dec_frame == f_lz4
-    let pixels = decode_frame_pixels(dec_frame)?
-    assert pixels == solid_vec
-
-    // Tiny 2x1 (4 bytes) buffer is incompressible -> must pick FRAME_CODEC_RAW
-    let tiny: Vec<u8> = [0x12, 0x34, 0x56, 0x78]
-    let f_raw = encode_frame_best(10, 20, 2, 1, 7, tiny.view_of())
-    assert f_raw.codec == FRAME_CODEC_RAW
-    assert f_raw.data == tiny
-    assert decode_frame_pixels(f_raw)? == tiny
-
-    // Error paths on decode_frame_pixels
-    let bad_codec = FrameMsg { x: 0, y: 0, w: 1, h: 1, rev_lo: 0, codec: 99, data: [0, 0] }
-    assert (try decode_frame_pixels(bad_codec)) == .Err(.BadField { msg: "unknown frame codec" })
-
-    let short_raw = FrameMsg { x: 0, y: 0, w: 2, h: 1, rev_lo: 0, codec: FRAME_CODEC_RAW, data: [0, 0] }
-    assert (try decode_frame_pixels(short_raw)) == .Err(.Truncated)
-
-    let long_raw = FrameMsg { x: 0, y: 0, w: 1, h: 1, rev_lo: 0, codec: FRAME_CODEC_RAW, data: [0, 0, 0, 0] }
-    assert (try decode_frame_pixels(long_raw)) == .Err(.BadField { msg: "raw frame data exceeds w * h * 2" })
-
-    let bad_lz4 = FrameMsg { x: 0, y: 0, w: 4, h: 4, rev_lo: 0, codec: FRAME_CODEC_LZ4, data: [0xff, 0xff] }
-    assert (try decode_frame_pixels(bad_lz4)) == .Err(.Lz4Failed)
-
-    // Valid LZ4 block that decompresses to fewer bytes than w * h * 2 must fail Lz4Failed
-    let wrong_dims = FrameMsg {
-        x: 0,
-        y: 0,
-        w: 64,
-        h: 32,
-        rev_lo: 0,
-        codec: FRAME_CODEC_LZ4,
-        data: f_lz4.data.clone(),
-    }
-    assert (try decode_frame_pixels(wrong_dims)) == .Err(.Lz4Failed)
-}
-
-// ---- Reference C firmware raw LZ4 block decoder (mirrors firmware/main/frame.c) ----
-
-/// Mirrors `lz4_block_decode` in `firmware/main/frame.c` to verify wire-level LZ4 block
-/// compatibility between Blood's `encode_frame_best` and the ESP32 C firmware.
-priv fn ref_c_lz4_block_decode(src: [u8], expected: u64) -> Vec<u8> fails { ProtoError } {
-    let out = std.bytes.Bytes.with_capacity(expected)
-    let ip: u64 = 0
-    while ip < src.len() {
-        let token = src[ip]
-        ip += 1
-        let lit_len: u64 = (token >> 4).to_u64()
-        if lit_len == 15 {
-            loop {
-                if ip >= src.len() {
-                    fail .Lz4Failed
-                }
-                let s = src[ip]
-                ip += 1
-                lit_len += s.to_u64()
-                if s != 255 {
-                    break
-                }
-            }
-        }
-        if lit_len > src.len() - ip || lit_len > expected - out.len() {
-            fail .Lz4Failed
-        }
-        if lit_len > 0 {
-            out.push_bytes(src[ip..ip + lit_len])
-            ip += lit_len
-        }
-        if ip == src.len() {
-            if (token & 0x0f) != 0 {
-                fail .Lz4Failed
-            }
-            break
-        }
-        if src.len() - ip < 2 {
-            fail .Lz4Failed
-        }
-        let offset = std.bytes.load_u16_le(src, ip).to_u64()
-        ip += 2
-        if offset == 0 || offset > out.len() {
-            fail .Lz4Failed
-        }
-        let match_len: u64 = (token & 0x0f).to_u64() + 4
-        if (token & 0x0f) == 15 {
-            loop {
-                if ip >= src.len() {
-                    fail .Lz4Failed
-                }
-                let s = src[ip]
-                ip += 1
-                match_len += s.to_u64()
-                if s != 255 {
-                    break
-                }
-            }
-        }
-        if match_len > expected - out.len() {
-            fail .Lz4Failed
-        }
-        let match_start = out.len() - offset
-        for i in 0u64..match_len {
-            let b = out.byte(match_start + i)
-            out.push_byte(b)
-        }
-    }
-    if out.len() != expected {
-        fail .Lz4Failed
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
-test "frame lz4: wire bytes decode identically with C firmware lz4_block_decode" {
-    // 64x32 striped UI tile (4096 bytes)
-    let tile = std.bytes.Bytes.with_capacity(4096)
-    for row in 0u64..32 {
-        let hi: u8 = if row < 16 { 0x12 } else { 0xe5 }
-        let lo: u8 = if row % 2 == 0 { 0x34 } else { 0xab }
-        for _ in 0u64..64 {
-            tile.push_byte(hi)
-            tile.push_byte(lo)
-        }
-    }
-    let raw_vec = std.bytes.Bytes.into_vec(move tile)
-    let frame = encode_frame_best(16, 24, 64, 32, 0x0102, raw_vec.view_of())
-    assert frame.codec == FRAME_CODEC_LZ4
-    assert frame.data.len() < raw_vec.len()
-    let by_blood = decode_frame_pixels(frame)?
-    let by_c_ref = ref_c_lz4_block_decode(frame.data.view_of(), raw_vec.len())?
-    assert by_blood == raw_vec
-    assert by_c_ref == raw_vec
-}
-
-// ---- Property-based tests using std.Tape -----------------------------------
 
 test "property: random chunk splits across concatenated envelopes match single-shot" (seed: u64) {
     for trial in 0u64..20 {
@@ -649,80 +443,6 @@ test "property: random chunk splits across concatenated envelopes match single-s
         }
         assert byte_streamed == expected
         assert byte_dec.buffered_len() == 0
-    }
-}
-
-test "property: lz4/raw frame round-trip on random and structured RGB565 buffers" (seed: u64) {
-    for trial in 0u64..20 {
-        let t = std.tape.fresh(seed * 2027 + trial + 1)
-        let x = t.uint_span(0, 359).to_u16()
-        let y = t.uint_span(0, 359).to_u16()
-        let w = t.uint_span(1, 48).to_u16()
-        let h = t.uint_span(1, 32).to_u16()
-        let rev_lo = t.draw<u16>()
-        let byte_len: u64 = w.to_u64() * h.to_u64() * 2
-
-        // Mix compressible (solid/banded) and incompressible (random) RGB565 patterns
-        let raw = std.bytes.Bytes.with_capacity(byte_len)
-        let mode = t.pick(3)
-        if mode == 0 {
-            let hi = t.draw<u8>()
-            let lo = t.draw<u8>()
-            for _ in 0u64..(byte_len / 2) {
-                raw.push_byte(hi)
-                raw.push_byte(lo)
-            }
-        } else if mode == 1 {
-            let palette_len = t.uint_span(2, 6)
-            let pal = std.bytes.Bytes.with_capacity(palette_len * 2)
-            for _ in 0u64..(palette_len * 2) {
-                pal.push_byte(t.draw<u8>())
-            }
-            let px_count = byte_len / 2
-            let px: u64 = 0
-            while px < px_count {
-                let run = t.uint_span(1, 32)
-                let idx = t.pick(palette_len) * 2
-                let hi = pal.byte(idx)
-                let lo = pal.byte(idx + 1)
-                let stop = if px + run < px_count { px + run } else { px_count }
-                while px < stop {
-                    raw.push_byte(hi)
-                    raw.push_byte(lo)
-                    px += 1
-                }
-            }
-        } else {
-            for _ in 0u64..byte_len {
-                raw.push_byte(t.draw<u8>())
-            }
-        }
-
-        let raw_vec = std.bytes.Bytes.into_vec(move raw)
-        let frame = encode_frame_best(x, y, w, h, rev_lo, raw_vec.view_of())
-
-        // Invariant: LZ4 is chosen iff strictly smaller than raw
-        if frame.codec == FRAME_CODEC_LZ4 {
-            assert frame.data.len() < raw_vec.len()
-            // Verify C firmware raw LZ4 block compatibility on every LZ4 trial too
-            assert ref_c_lz4_block_decode(frame.data.view_of(), raw_vec.len())? == raw_vec
-        } else {
-            assert frame.codec == FRAME_CODEC_RAW
-            assert frame.data.len() == raw_vec.len()
-        }
-
-        // Full wire round-trip (envelope -> stream decode -> frame decode -> pixel decode)
-        let wire_payload = encode_frame(frame)
-        let wire_env = encode_envelope(MSG_FRAME, rev_lo, wire_payload.view_of())?
-        let dec = EnvelopeDecoder.new()
-        let envs = dec.push(wire_env.view_of())?
-        assert envs.len() == 1
-        assert envs[0].msg_type == MSG_FRAME
-        assert envs[0].seq == rev_lo
-        let decoded_frame = decode_frame(envs[0].payload.view_of())?
-        assert decoded_frame == frame
-        let decoded_pixels = decode_frame_pixels(decoded_frame)?
-        assert decoded_pixels == raw_vec
     }
 }
 

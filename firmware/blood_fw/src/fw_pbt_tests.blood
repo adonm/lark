@@ -153,7 +153,6 @@ test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offl
         for i in 0u64..n {
             fuzz_in[i] = (xorshift64(mut rng) & 0xffu64).to_u8()
         }
-        let _ = lark_fw_lz4_decompress(fuzz_in.slice(0u64, n), mut fuzz_out.items.slice_mut(0u64, 128u64), 64u64)
     }
 
     // Offline screen background matches #1E1A2B -> big-endian RGB565 0x18C5 (LE u16 = 0xC518)

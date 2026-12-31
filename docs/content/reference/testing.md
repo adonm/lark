@@ -15,7 +15,6 @@ Install native git hooks once per clone with `./blood/bin/lark hooks install`: `
 - **`lark_dsp`** — `pkg/audio` WAV/resampling, room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog, `@budget(max_heap_allocs: 0)` PCM RMS checks, and benchmarks.
 - **`lark_ui`** — shared Braun/TE 360 × 360 round instrument engine, baked 11 px `Departure Mono` atlas, local clock/countdown formatting, compact binary `UI_STATE` (`0x90`) codec, 60 FPS partial ticker/VU rendering, and host/device hit-testing.
 - **`lark_wasm`** — freestanding `blood-web` SSR + in-place hydration tests across all 6 `/remote` tabs (Stations, Calendar bulk paste, Notes, Log, Media casting/YouTube/history, System) and `vocat.wasm` build verification.
-- **`lark_pixel`** — pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU, `pkg/image`), `adonm/blood-qr`, `pkg/lz4`, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect checks, and `BoardUiSession` layout contracts.
 - **`lark_onnx`** — pure-Blood `blood-onnx` inference parity for Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN TTS (including 32-tap Blackman-sinc >40 dB anti-aliasing and live TTS → STT round-trip), plus `@budget(max_heap_allocs: 0)` hot-path checks.
 - **`lark_vk`** — `bnaga` WGSL → SPIR-V compilation, tiled GEMM kernel packing, and silent CPU fallback when Vulkan or a discrete GPU is absent.
 - **`lark_db`** — 12-table `pkg/bsqlite` WAL v2 schema, stateful `pkg/verify` optimistic-versioning simulation, and 2,000-row finished-first retention/pruning tests for `playback_checkpoints` and `listening_progress`.
@@ -30,7 +29,7 @@ Firmware source is `v0.38.0` for ESP-VoCat v1.2 (linking native Xtensa LX7 Blood
 | --- | --- |
 | any Blood crate | `cd blood && unset CC && blood load . && blood check && blood lint crates/ && blood test` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_onnx/` |
-| microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
+| microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_onnx/` |
 | `/remote` WASM & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_wasm/ crates/lark_http/` |
 | firmware host & Blood tests | `./blood/bin/lark check --fw` |
 | firmware image | `lark fw build` (`--force` rebuilds unconditionally) |

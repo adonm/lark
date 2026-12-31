@@ -90,20 +90,7 @@ priv fn drain_outbound_into(
             }
         }
 
-        // Priority 3: drain coalesced display dirty-rect ONLY when socket write buffer has
-        // headroom (`<= 4 KiB`) and audio PCM queue is nearly drained, keeping audio first on weak Wi-Fi.
-        if !st.pending_frames.is_empty() && tx_buffered <= 4096u64 && st.pcm_out.len() <= 2u64 {
-            let frames = std.mem.take(mut st.pending_frames)
-            for pkt in frames {
-                tx_buf.push_bytes(pkt.view_of())
-            }
-            if move (std.mem.replace(mut st.pending_fb, .None)) is .Some(fb) {
-                st.last_fb = .Some(move fb)
-                st.sent_rev += 1u32
-            }
-        }
-
-        let has_more = !st.ctrl_out.is_empty() || !st.pcm_out.is_empty() || !st.pending_frames.is_empty()
+        let has_more = !st.ctrl_out.is_empty() || !st.pcm_out.is_empty()
         r.terminals.insert(terminal_id.clone(), move st)
         (true, has_more)
     }
@@ -180,19 +167,11 @@ priv fn handle_handshake_envelope(
             rev: 0,
             action_rev: 0,
             has_action_rev: false,
-            ui_session: .None,
-            last_fb: .None,
-            pending_fb: .None,
-            last_ticker_rect: .None,
-            last_vu_rect: .None,
             active_ui_state: .None,
             sent_rev: 0,
-            targets: [],
             tx_seq: 0,
             ctrl_out: [],
             pcm_out: [],
-            pending_frames: [],
-            interleave_frame: false,
             rec_seq: 0,
             active_capture: .None,
             room_floor: 0.0,
@@ -343,7 +322,7 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_TAP => {
             if (try lark_proto.decode_tap(env.payload.view_of())) is .Ok(tap) {
-                let hit_opt: Option<lark_pixel.HitTarget> = Shared.with_mutex(reg) { mut r =>
+                let hit_opt: Option<lark_ui.HitBox> = Shared.with_mutex(reg) { mut r =>
                     let .Some(st) = r.terminals.remove(terminal_id) else {
                         return .None
                     }
@@ -355,31 +334,12 @@ priv fn handle_device_envelope(
                         r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
-                    let res: Option<lark_pixel.HitTarget> = if st.info.capabilities.native_ui {
-                        match st.active_ui_state {
-                            .Some(ui_st) => match lark_ui.hit_test_ui(ui_st, 0u64, true, tap.x, tap.y) {
-                                .Some((_, h)) => .Some(lark_pixel.HitTarget {
-                                    id: h.id,
-                                    action: h.action,
-                                    arg: h.arg,
-                                    x: h.x.to_u32(),
-                                    y: h.y.to_u32(),
-                                    w: h.w.to_u32(),
-                                    h: h.h.to_u32(),
-                                })
-                                .None => .None
-                            }
+                    let res: Option<lark_ui.HitBox> = match st.active_ui_state {
+                        .Some(ui_st) => match lark_ui.hit_test_ui(ui_st, 0u64, true, tap.x, tap.y) {
+                            .Some((_, h)) => .Some(h)
                             .None => .None
                         }
-                    } else {
-                        match std.mem.replace(mut st.ui_session, .None) {
-                            .Some(sess) => {
-                                let h = sess.tap(tap.x.to_u32(), tap.y.to_u32())
-                                st.ui_session = .Some(move sess)
-                                move h
-                            }
-                            .None => lark_pixel.hit_test(st.targets.view_of(), tap.x.to_u32(), tap.y.to_u32())
-                        }
+                        .None => .None
                     }
                     r.terminals.insert(terminal_id.clone(), move st)
                     res

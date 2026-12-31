@@ -1,5 +1,7 @@
 #pragma once
 
+enum { ANIM_VU_BARS = 12 };
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

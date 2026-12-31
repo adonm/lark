@@ -33,10 +33,8 @@
 enum {
     INPUT_CAP = 24,
     HW_INPUT_CAP = 8,
+    NET_RX_BUF_CAP = 16384,
 };
-
-_Static_assert(FRAME_PACKET_CAP >= FRAME_HEADER_SIZE + FRAME_PIXELS * sizeof(uint16_t),
-               "Receive buffer must fit full raw frames");
 _Static_assert((int)AUDIO_RECORD_CHUNK_SAMPLES == (int)LARK_REC_PCM_SAMPLES,
                "Record cadence must be 20 ms (320 samples)");
 
@@ -405,21 +403,6 @@ void lark_esp_hal_net_on_reject(uint8_t reason, const uint8_t *msg_ptr, size_t m
     ESP_LOGW(TAG, "Edge rejected connection (reason=%u: %s)", reason, msg);
 }
 
-void lark_esp_hal_net_display_frame(const uint8_t *payload_ptr, size_t payload_len)
-{
-    if (!display_apply_frame(payload_ptr, payload_len)) ESP_LOGD(TAG, "Ignored display frame");
-}
-
-void lark_esp_hal_net_display_ticker(const uint8_t *payload_ptr, size_t payload_len)
-{
-    if (!display_apply_ticker(payload_ptr, payload_len)) ESP_LOGD(TAG, "Ignored ticker overlay");
-}
-
-void lark_esp_hal_net_display_vu(const uint8_t *payload_ptr, size_t payload_len)
-{
-    if (!display_apply_vu(payload_ptr, payload_len)) ESP_LOGD(TAG, "Ignored VU overlay");
-}
-
 void lark_esp_hal_net_display_ui_state(const uint8_t *payload_ptr, size_t payload_len)
 {
     if (!display_apply_ui_state(payload_ptr, payload_len)) ESP_LOGD(TAG, "Ignored UI state");
@@ -676,13 +659,13 @@ int32_t lark_esp_hal_net_select_and_recv(uint32_t session, int64_t timeout_ms)
         ESP_LOGW(TAG, "Invalid TCP frame header");
         return -1;
     }
-    if (hdr.length <= FRAME_PACKET_CAP) {
+    if (hdr.length <= NET_RX_BUF_CAP) {
         if (hdr.length && !net_transport_recv_exact(rx_buffer, hdr.length, &wifi_online)) return -1;
         handle_tcp_message(session, hdr.type, rx_buffer, hdr.length);
     } else {
         uint32_t rem = hdr.length;
         while (rem > 0) {
-            uint32_t chunk = rem > FRAME_PACKET_CAP ? FRAME_PACKET_CAP : rem;
+            uint32_t chunk = rem > NET_RX_BUF_CAP ? NET_RX_BUF_CAP : rem;
             if (!net_transport_recv_exact(rx_buffer, chunk, &wifi_online)) return -1;
             if (hdr.type == LARK_MSG_TTS_PCM) receive_tts_pcm(rx_buffer, chunk);
             rem -= chunk;
@@ -708,7 +691,7 @@ esp_err_t net_client_init(void)
     if (!lark_parse_edge_url(CONFIG_LARK_URL, edge_host, sizeof(edge_host), &edge_port)) {
         return ESP_ERR_INVALID_ARG;
     }
-    rx_buffer = heap_caps_malloc(FRAME_PACKET_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    rx_buffer = heap_caps_malloc(NET_RX_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     rec_tx_slots = heap_caps_malloc(NET_REC_RING_CAP * sizeof(*rec_tx_slots), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!rec_tx_slots) {
         rec_tx_slots = heap_caps_malloc(NET_REC_RING_CAP * sizeof(*rec_tx_slots), MALLOC_CAP_8BIT);

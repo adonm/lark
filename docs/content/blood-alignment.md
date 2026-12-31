@@ -4,13 +4,13 @@ description: How Lark aligns with Blood 0.0.28 capabilities, first-party package
 keywords: [blood, capabilities, bandage, lint, budget, verify, pkg, abi, otel, semver, ffi]
 ---
 
-Lark is a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete patterns enforced across the 15-crate workspace and `firmware/blood_fw/`, plus the next alignment frontiers.
+Lark is a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete patterns enforced across the 14-crate workspace and `firmware/blood_fw/`, plus the next alignment frontiers.
 
 ## 1. Capability least-privilege & FFI containment
 
 Every Blood crate declares its exact capabilities in `package.blood`, and transitive capabilities from git/first-party packages must be granted explicitly in `blood/workspace.blood`.
 
-- **Pure / zero-cap cores (`caps: []`):** `lark_proto`, `lark_ui`, `lark_pixel`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
+- **Pure / zero-cap cores (`caps: []`):** `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
 - **15 capability-fenced crates:** The former `lark_server` monolith is decomposed into `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon`, isolating `lark_vk` FFI strictly in `lark_daemon`, `korotkoff` + `tls12` in `lark_media`, and `bs_remux` in `lark_http`, while stripping `.Process`/`.Stdio` from `lark_edge`.
 - **Isolated FFI:** only two workspace crates opt into native FFI:
   - `lark_vk` dynamically loads `libvulkan.so.1` via `dlopen`/`dlsym` and compiles WGSL shaders in pure Blood via `bnaga`, with silent CPU fallback.
@@ -25,7 +25,7 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 | Filesystem watching | `pkg/watch` (`inotify`/`epoll` in `lark_daemon/src/fs_watch.blood`, 0 C/libs) | Adopted |
 | Scheduling, config & cache | `pkg/schedule`, `pkg/cache`, `pkg/config`, `pkg/time` | Adopted |
 | SemVer & auto-OTA | `pkg/semver` (`Version.parse` + `cmp_precedence` in `lark_daemon`) | Adopted |
-| Compression, XML & audio | `pkg/lz4`, `std.compress.gzip`, `pkg/xml`, `pkg/audio`, `pkg/image` | Adopted |
+| Compression, XML & audio | `std.compress.gzip`, `pkg/xml`, `pkg/audio`, `pkg/image` | Adopted |
 | Observability | `pkg/log`, `pkg/metrics`, linear `LarkTracer` (`pkg/otel` + `otel.http`) | Adopted |
 | Verification | `pkg/verify` PBT + BFS FSM proofs, `@budget(max_heap_allocs: 0)`, `ensures` contracts | Adopted (expanding) |
 | Docs & API reference | [Bloody](https://bloodydocs.com/) (`docs/bloody.json`) with integrated OpenAPI 3.1 pages | Adopted |
@@ -40,7 +40,7 @@ Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementati
 
 ## 3. Linear types, contracts & lint discipline
 
-- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 15 workspace crates and `firmware/blood_fw/`.
+- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 14 workspace crates and `firmware/blood_fw/`.
 - **Bandage architectural enforcement:** `blood/bandage.toml` enforces dead-code, package cycles, `test-only-definition`, duplication (threshold `4.0%`), and crate dependency fences as errors.
 - **Linear resource ownership:** Long-lived handles (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`) are declared `linear struct` so forgotten `release` / `close` calls fail at compile time.
 - **Design-by-contract (`ensures`):** Low-level DSP (`lark_dsp.pcm16_to_f32`) and firmware OTA boundary routines (`ota_check_range_impl`, `lark_fw_ota_next_chunk_len`) carry checked `ensures` postconditions.
@@ -48,7 +48,7 @@ Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementati
 ## 4. Deterministic effect testing & zero-alloc budgets
 
 - **Fake effect layers over live I/O:** tests inject `provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(...), ... }` and `std.r#test.TempDir` over real sockets or disk paths.
-- **Hot-path allocation guards:** real-time audio, wire framing (`lark_proto`), `lark_ui` state encoding, framebuffer blitting (`lark_pixel`), MP3/M4A header parsing (`lark_media`), ONNX pre-processing (`lark_onnx`), and Xtensa firmware OTA/ticker paths (`firmware/blood_fw`) carry `@budget(max_heap_allocs: 0)` checks.
+- **Hot-path allocation guards:** real-time audio, wire framing (`lark_proto`), `lark_ui` state encoding, MP3/M4A header parsing (`lark_media`), ONNX pre-processing (`lark_onnx`), and Xtensa firmware OTA/ticker paths (`firmware/blood_fw`) carry `@budget(max_heap_allocs: 0)` checks.
 - **Model checking:** `pkg/verify` BFS state-space exploration verifies capture/playback/barge-in, board UI FSM, optimistic DB versioning, media proxy cache/HLS eviction, audiobook multi-file queues, and OAuth refresh monotonicity.
 
 ## 5. `blood-web` vs. JavaScript boundary

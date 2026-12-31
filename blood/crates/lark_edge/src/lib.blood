@@ -72,24 +72,6 @@ pub fn Edge.share(edge: Edge) -> Edge {
     }
 }
 
-/// Discovers and loads pure-Blood TrueType board fonts (`.ttf`) once into the Edge registry.
-/// Falls back cleanly to built-in Dogica 8x8 bitmap if no `.ttf` is installed or if
-/// `LARK_FONT_REGULAR=dogica`. Returns a short human-readable description for startup logs.
-pub fn Edge.load_fonts(edge: Edge) -> str needs { std.sys.Fs, std.sys.Env } {
-    let (reg_f, bold_f, desc) = discover_board_fonts(edge.config.data_dir)
-    let (emoji_f, emoji_name) = discover_emoji_font(edge.config.data_dir)
-    Shared.with_mutex(edge.reg) { mut r =>
-        r.font_regular = move reg_f
-        r.font_bold = move bold_f
-        r.font_emoji = move emoji_f
-    }
-    if !emoji_name.is_empty() {
-        "${desc} + ${emoji_name}"
-    } else {
-        desc
-    }
-}
-
 /// Binds the TCP v2 terminal server socket and returns an `EdgeRunner` whose `.serve()`
 /// runs the concurrent scoped accept/worker tasks.
 pub fn Edge.start(edge: Edge) -> EdgeRunner needs { std.sys.Net } fails { EdgeError } {
@@ -310,8 +292,7 @@ pub fn Edge.configure_smart_turn(edge: Edge, move engine: lark_onnx.SmartTurnEng
 
 // ---- Display rendering & hardware control ----------------------------------
 
-/// Renders `screen` via `lark_pixel`, diffs dirty horizontal strips against the terminal's
-/// previous framebuffer (`encode_dirty_strips`), sends `MSG_FRAME` envelopes, and returns `rev_lo`.
+/// Encodes `screen` into `lark_ui.UiState` and pushes `MSG_UI_STATE` to `terminal_id`.
 pub fn Edge.render(edge: Edge, terminal_id: str, screen: ScreenSpec) -> u16 fails { EdgeError } {
     registry_render_screen(edge.reg, edge.wakers, terminal_id, screen, false)?
 }
@@ -354,7 +335,7 @@ pub fn Edge.led(edge: Edge, terminal_id: str, cmd: LedCommand) -> () fails { Edg
     registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_LED, payload.view_of())?
 }
 
-/// Sends a pre-rendered LZ4 RGB565-BE ticker strip (`MSG_TICKER`) to `terminal_id` for 60 FPS local scrolling.
+/// Updates the live scrolling caption ticker on `terminal_id` via `MSG_UI_STATE`.
 pub fn Edge.start_ticker(
     edge: Edge,
     terminal_id: str,
@@ -363,16 +344,6 @@ pub fn Edge.start_ticker(
     elapsed_ms: u64 = 0u64,
 ) -> () fails { EdgeError } {
     registry_start_ticker(edge.reg, edge.wakers, terminal_id, caption, hold_ms, elapsed_ms)?
-}
-
-/// Stops and clears any active hardware ticker strip overlay (`MSG_TICKER`) on `terminal_id`.
-pub fn Edge.clear_ticker(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
-    registry_clear_ticker(edge.reg, edge.wakers, terminal_id)?
-}
-
-/// Configures the hardware audio-synced VU sparkline overlay (`MSG_VU`: Off, Mic, or Speaker) on `terminal_id`.
-pub fn Edge.set_vu(edge: Edge, terminal_id: str, mode: u8) -> () fails { EdgeError } {
-    registry_set_vu(edge.reg, edge.wakers, terminal_id, mode)?
 }
 
 // ---- Microphone recording control ------------------------------------------

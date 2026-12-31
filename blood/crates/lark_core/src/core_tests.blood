@@ -378,9 +378,6 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
         assert menu[2u64].label == "Volume"
         assert menu[3u64].label == "Stats"
 
-        // 2. Idle timer countdown pill formats mm:ss · label.
-        assert timer_countdown_pill(mut db, base_ms) == "04:32 · Pasta"
-
         // 3. Open Menu -> Timers drawer -> tap active timer cancels it!
         let effs: Vec<UiEffect> = []
         handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs)
@@ -1011,7 +1008,7 @@ priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker)
         let effects: Vec<UiEffect> = []
         if op == 7u64 {
             abort_terminal(mut state)
-            if !rt.always("abort-resets-idle", state.mode is .Idle && state.live_bars.is_empty() && !state.follow_up_led_active && state.listen_gen > prev_gen) {
+            if !rt.always("abort-resets-idle", state.mode is .Idle && !state.follow_up_led_active && state.listen_gen > prev_gen) {
                 return verify.Check.fail("abort", .Custom("abort-clean"), "abort_terminal did not reset cleanly")
             }
             continue
@@ -1026,13 +1023,12 @@ priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker)
             3u64 => TerminalMode.Thinking { stream_id: .None },
             4u64 => {
                 next_stream += 1u32
-                state.live_bars = [20u8, 40u8]
                 TerminalMode.Speaking { stream_id: next_stream, caption: "Hi" }
             }
             5u64 => TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true },
             _ => TerminalMode.Drawer { drawer: DrawerName.Menu },
         }
-        transition_mode(mut state, target.clone(), "verify", mut effects)
+        transition_mode(mut state, target, "verify", mut effects)
 
         if !rt.always("listen-gen-strictly-increases", state.listen_gen > prev_gen) {
             return verify.Check.fail("transition", .Custom("gen-monotonic"), "listen_gen did not increment")
@@ -1056,11 +1052,7 @@ priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker)
                 return verify.Check.fail("transition", .Custom("led-off"), "follow-up LED remained active")
             }
         }
-        if !(state.mode is .Recording { .. }) && !(state.mode is .Speaking { .. }) {
-            if !rt.always("bars-cleared-when-inactive", state.live_bars.is_empty()) {
-                return verify.Check.fail("transition", .Custom("bars-cleared"), "live_bars non-empty in inactive mode")
-            }
-        }
+
     }
     verify.Check.Pass
 }
@@ -1141,14 +1133,8 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
     }
 }
 
-test "ui: Speaking ticker_offset_px_ms cadence, on_audio_level ticks, and non-takeover card banner expiry" {
+test "ui: Speaking lifecycle, on_audio_level ticks, and non-takeover card banner expiry" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        assert ticker_offset_px_ms(0i64) == 0i32
-        assert ticker_offset_px_ms(450i64) == 0i32
-        assert ticker_offset_px_ms(1450i64) == 60i32
-        let q = quantize_vu_bars([5u8, 20u8, 45u8, 70u8, 95u8])
-        assert q == [0u8, 25u8, 50u8, 75u8, 100u8]
-
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
         defer Router.release(move router)
@@ -1156,34 +1142,13 @@ test "ui: Speaking ticker_offset_px_ms cadence, on_audio_level ticks, and non-ta
         let t0: i64 = 1_795_651_200_000i64
         router.on_terminal_connected(make_test_terminal_info("vocat-tk", "esp-vocat", true), .Some(t0))
 
-        // Speaking updates live_bars via on_audio_level and drives steady wall-clock frames via tick_speaking_frames.
-        assert !router.tick_speaking_frames(.Some(t0))
+        // Speaking starts cleanly and returns to Idle on playback completion.
         let sid_opt = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0))
         let .Some(sid) = sid_opt else {
             assert false
             return
         }
-        for i in 0u32..8u32 {
-            router.on_audio_level("vocat-tk", AudioLevelSource.Speaker, [20u8, 60u8, 80u8, 40u8], .Some(t0 + (i.to_i64() * 83i64)))
-        }
-        assert router.tick_speaking_frames(.Some(t0 + 1000i64))
-        let (ticks_mid, anim_mid) = Shared.with_mutex(router.state) { st =>
-            match st.terminals.get_view("vocat-tk") {
-                .Some(t) => (t.speak_ticks, t.last_anim_ms),
-                .None => (0u32, 0i64),
-            }
-        }
-        assert ticks_mid == 8u32 && anim_mid == t0 + 1000i64
-
         let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64))
-        assert !router.tick_speaking_frames(.Some(t0 + 2050i64))
-        let ticks_after = Shared.with_mutex(router.state) { st =>
-            match st.terminals.get_view("vocat-tk") {
-                .Some(t) => t.speak_ticks,
-                .None => 99u32,
-            }
-        }
-        assert ticks_after == 0u32
 
         // Follow-up listening stays subtle while unvoiced, then expands immediately when speech is detected.
         let gen = Shared.with_mutex(router.state) { st =>
@@ -1242,7 +1207,7 @@ test "ui: Speaking ticker_offset_px_ms cadence, on_audio_level ticks, and non-ta
     }
 }
 
-test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips host speaking ticker loop" {
+test "native UI speaking transition and follow-up cancel" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
@@ -1255,38 +1220,26 @@ test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips hos
         router.on_terminal_connected(lark_edge.TerminalInfo {
             id: "vocat-la",
             board: "esp-vocat",
-            firmware: "0.30.0",
+            firmware: "0.38.0",
             width: 360u16,
             height: 360u16,
             round: true,
             flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
-            capabilities: lark_edge.capabilities_from_flags(lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM),
+            capabilities: lark_edge.capabilities_from_hello(lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM, "0.38.0"),
         }, .Some(t0))
 
-        let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS hardware ticker!", .Some(t0 + 100i64))
+        let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS native UI!", .Some(t0 + 100i64))
         assert sid_opt.is_some()
         let sid = sid_opt ?? 0u32
 
-        // Host speaking frame ticker must skip local_anim boards (returns false when none need host ticks).
-        assert !router.tick_speaking_frames(.Some(t0 + 300i64))
-        let (vu_mode, tk_cap) = Shared.with_mutex(router.state) { st =>
-            match st.terminals.get_view("vocat-la") {
-                .Some(t) => (t.local_vu_mode, t.local_ticker_caption.clone()),
-                .None => (0u8, ""),
-            }
-        }
-        assert vu_mode == lark_proto.VU_MODE_SPEAKER
-        assert tk_cap.contains("60 FPS")
-
-        // Leaving Speaking clears local_vu_mode and local_ticker_caption cleanly.
+        // Leaving Speaking returns cleanly to Idle.
         let _ = router.on_playback_done_sched("vocat-la", sid, false, .Some(t0 + 2000i64))
-        let (vu_after, tk_after) = Shared.with_mutex(router.state) { st =>
+        let tk_after = Shared.with_mutex(router.state) { st =>
             match st.terminals.get_view("vocat-la") {
-                .Some(t) => (t.local_vu_mode, t.local_ticker_caption.clone()),
-                .None => (99u8, "stale"),
+                .Some(t) => t.local_ticker_caption.clone(),
+                .None => "stale",
             }
         }
-        assert vu_after == lark_proto.VU_MODE_OFF
         assert tk_after.is_empty()
 
         // Regression: tapping listen or menu during subtle follow-up cancels old session and ignores stale RecEnd.
@@ -1515,7 +1468,7 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
                     .Ok(_) => {
                         if move (try dec.push(rx.view_of())) is .Ok(envs) {
                             for env in move envs {
-                                if env.msg_type == lark_proto.MSG_TICKER {
+                                if env.msg_type == lark_proto.MSG_UI_STATE {
                                     ticker_count += 1u64
                                 } else if env.msg_type == lark_proto.MSG_TTS_CTRL {
                                     if (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op == lark_proto.TTS_OP_END {

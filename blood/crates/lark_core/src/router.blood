@@ -434,16 +434,6 @@ priv fn apply_ui_effects_detailed(
                     if (try e.start_ticker(terminal_id, caption, hold_ms, elapsed_ms)) is .Err(_) { () }
                 }
             }
-            .ClearTicker { terminal_id } => {
-                if edge_opt is .Some(e) {
-                    if (try e.clear_ticker(terminal_id)) is .Err(_) { () }
-                }
-            }
-            .SetVu { terminal_id, mode } => {
-                if edge_opt is .Some(e) {
-                    if (try e.set_vu(terminal_id, mode)) is .Err(_) { () }
-                }
-            }
             .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
                 cancel_turn_for(r.turn_cancels, terminal_id)
                 if edge_opt is .Some(e) {
@@ -1292,125 +1282,33 @@ pub enum AudioLevelSource {
     Speaker,
 }
 
-/// Updates live VU equalizer levels from `EdgeEvent.AudioLevel`.
-/// During Speaking, updates quantized `live_bars` without bursting renders (steady Wi-Fi-aware
-/// cadence is driven by `Router.tick_speaking_frames`). During Recording, hands-free follow-up
-/// stays subtle until Silero VAD reports `AudioLevelSource.MicVoiced`, then expands immediately.
+/// Promotes subtle hands-free follow-up Recording to active Recording when Silero VAD detects voice.
 pub fn Router.on_audio_level(
     r: Router,
     terminal_id: str,
     source: AudioLevelSource,
-    bars: Vec<u8>,
+    _bars: Vec<u8>,
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
+    if !(source is .MicVoiced) { return }
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let speaking = source is .Speaker
-    let voiced = source is .MicVoiced
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        let match_rec = !speaking && (t.mode is .Recording { .. })
-        let match_spk = speaking && (t.mode is .Speaking { .. })
-        if match_spk && !t.capabilities.local_anim {
-            t.live_bars = quantize_vu_bars(bars.view_of())
-            t.last_bars_ms = now_ms
-            t.speak_ticks = t.speak_ticks.saturating_add(1u32)
-        } else if match_rec {
-            let promoted = false
-            if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
-                if !voiced {
-                    st.terminals.insert(terminal_id.clone(), move t)
-                    return
-                }
-                t.mode = TerminalMode.Recording {
-                    intercom_target: intercom_target.clone(),
-                    follow_up: true,
-                    speech_detected: true,
-                }
-                promoted = true
+        if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
+            t.mode = TerminalMode.Recording {
+                intercom_target: intercom_target.clone(),
+                follow_up: true,
+                speech_detected: true,
             }
-            if t.capabilities.local_anim {
-                if promoted {
-                    let env = build_ui_env(st, now_ms)
-                    emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
-                }
-                st.terminals.insert(terminal_id.clone(), move t)
-                return
-            }
-            t.live_bars = quantize_vu_bars(bars.view_of())
-            t.last_bars_ms = now_ms
-            if promoted || t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= 90i64 {
-                let env = build_ui_env(st, now_ms)
-                emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
-            }
+            let env = build_ui_env(st, now_ms)
+            emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
         }
         st.terminals.insert(terminal_id.clone(), move t)
     }
     if !effects.is_empty() {
         apply_ui_effects(r, effects)
     }
-}
-
-/// Computes Wi-Fi-aware Speaking frame interval (ms): ~12 FPS on strong links (`> -65 dBm`)
-/// and ~9 FPS on weaker links (`<= -65 dBm`) so display updates never starve TTS audio.
-priv fn speaking_frame_interval_ms(tel_opt: Option<lark_edge.TerminalTelemetry>) -> i64 {
-    match tel_opt {
-        .Some(tel) if tel.wifi_rssi <= -65i8 => 115i64,
-        _ => 85i64,
-    }
-}
-
-/// Drives rock-steady Wi-Fi-aware wall-clock animation frames for all Speaking terminals
-/// (smooth scrolling ticker + staggered quantized VU sparkline) with zero SQLite queries.
-/// Returns `true` while at least one terminal is actively Speaking.
-pub fn Router.tick_speaking_frames(
-    r: Router,
-    now_ms_opt: Option<i64> = .None,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let effects: Vec<UiEffect> = []
-    let any_speaking = false
-    Shared.with_mutex(r.state) { mut st =>
-        if st.closed { return }
-        let speaking_tids: Vec<str> = []
-        st.terminals.for_each { tid, t =>
-            if (t.mode is .Speaking { .. }) && !t.capabilities.local_anim {
-                speaking_tids.push(tid.clone())
-            }
-        }
-        if speaking_tids.is_empty() { return }
-        any_speaking = true
-        let env = build_ui_env(st, now_ms)
-        for tid in speaking_tids {
-            if st.terminals.remove(tid) is .Some(t) {
-                if t.speak_started_ms == 0i64 {
-                    t.speak_started_ms = now_ms
-                }
-                let interval_ms = speaking_frame_interval_ms(t.telemetry)
-                if t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= interval_ms {
-                    t.anim_frame_seq = t.anim_frame_seq.saturating_add(1u32)
-                    // Update VU sparkline on every 2nd tick so alternating frames ONLY send the
-                    // single-TCP-packet (~1.2 KiB) ticker text delta over Wi-Fi.
-                    if (t.anim_frame_seq & 1u32) == 1u32 {
-                        if t.last_bars_ms > 0i64 && now_ms - t.last_bars_ms > 320i64 && !t.live_bars.is_empty() {
-                            let decayed: Vec<u8> = Vec.with_capacity(t.live_bars.len())
-                            for b in t.live_bars {
-                                decayed.push(if b >= 25u8 { b - 25u8 } else { 0u8 })
-                            }
-                            t.live_bars = move decayed
-                        }
-                        t.displayed_bars = t.live_bars.clone()
-                    }
-                    emit_render_home_cached(mut t, LiveStatus.Speaking, env, mut effects)
-                }
-                st.terminals.insert(tid.clone(), move t)
-            }
-        }
-    }
-    if !effects.is_empty() {
-        apply_ui_effects(r, effects)
-    }
-    any_speaking
 }
 
 /// Updates the live tool execution phase indicator (`WIKI`, `TIMER`, `NOTE`, `INTERCOM`, `CARD`, etc.)

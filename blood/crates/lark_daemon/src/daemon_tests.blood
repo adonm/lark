@@ -1,6 +1,6 @@
 /// Unit and full end-to-end integration tests for `lark_daemon` (`larkd`):
 /// CLI flag & config resolution, token persistence, real multi-task daemon startup,
-/// ESP32-S3 TCP v2 handshake + initial `MSG_FRAME`, `/health`, `/api/memories`,
+/// ESP32-S3 TCP v2 handshake + initial `MSG_UI_STATE`, `/health`, `/api/memories`,
 /// `/api/status`, live `/remote/events` SSE push, and deterministic clean shutdown.
 namespace lark_daemon
 
@@ -350,7 +350,7 @@ priv fn verify_end_to_end_daemon(
             }
         }
 
-        // 3. Connect a simulated ESP32-S3 VoCat board over TCP v2 -> Welcome -> initial MSG_FRAME!
+        // 3. Connect a simulated ESP32-S3 VoCat board over TCP v2 -> Welcome -> initial MSG_UI_STATE!
         let board_fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)) {
             .Ok(f) => f,
             .Err(e) => return .Some("board TCP v2 connect failed: ${e.kind.message()}"),
@@ -383,7 +383,7 @@ priv fn verify_end_to_end_daemon(
             return .Some("expected MSG_WELCOME, got ${welcome_env.msg_type}")
         }
 
-        // Edge event pump delivers Connected -> Router.on_terminal_connected -> Power + Volume + MSG_FRAME!
+        // Edge event pump delivers Connected -> Router.on_terminal_connected -> Power + Volume + MSG_UI_STATE!
         let saw_frame = false
         let saw_power = false
         let saw_volume = false
@@ -391,7 +391,7 @@ priv fn verify_end_to_end_daemon(
             let .Some(env) = recv_board_envelope_timeout(board_fd, mut dec, mut pending, 3_000_000_000u64) else {
                 break
             }
-            if env.msg_type == lark_proto.MSG_FRAME {
+            if env.msg_type == lark_proto.MSG_UI_STATE {
                 saw_frame = true
                 break
             } else if env.msg_type == lark_proto.MSG_POWER {
@@ -401,7 +401,7 @@ priv fn verify_end_to_end_daemon(
             }
         }
         if !saw_frame {
-            return .Some("board never received initial MSG_FRAME (saw_power=${saw_power}, saw_volume=${saw_volume})")
+            return .Some("board never received initial MSG_UI_STATE (saw_power=${saw_power}, saw_volume=${saw_volume})")
         }
 
         // Send live telemetry from the simulated board.
@@ -561,13 +561,13 @@ priv fn verify_end_to_end_daemon(
             let .Some(env) = recv_board_envelope_timeout(fresh_fd, mut fresh_dec, mut fresh_pending, 3_000_000_000u64) else {
                 break
             }
-            if env.msg_type == lark_proto.MSG_FRAME {
+            if env.msg_type == lark_proto.MSG_UI_STATE {
                 saw_fresh_frame = true
                 break
             }
         }
         if !saw_fresh_frame {
-            return .Some("expected initial MSG_FRAME for vocat-99ab")
+            return .Some("expected initial MSG_UI_STATE for vocat-99ab")
         }
 
         // Confirm auto-registered station-99ab and rename it to "Living Room".
@@ -612,7 +612,7 @@ priv fn verify_end_to_end_daemon(
     }
 }
 
-test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /api/memories, /api/status, live SSE, clean shutdown" {
+test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health, /api/memories, /api/status, live SSE, clean shutdown" {
     let http_cfg = http.ClientFetchConfig {
         allow_http: true,
         allow_private_ips: true,

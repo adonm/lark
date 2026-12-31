@@ -10,57 +10,7 @@ enum {
     DISPLAY_IDLE_DIM_MS = 120000,
     DISPLAY_LEVEL_DIM = 12,
     DISPLAY_LEVEL_BRIGHT = 85,
-    DISPLAY_PKT_QUEUE_CAP = 4,
 };
-
-typedef struct {
-    void *slots[DISPLAY_PKT_QUEUE_CAP];
-    size_t head, count;
-} display_pkt_queue_t;
-
-typedef void (*display_pkt_free_fn)(void *pkt);
-
-static inline void display_pkt_queue_clear(display_pkt_queue_t *q, display_pkt_free_fn free_fn)
-{
-    if (!q) return;
-    while (q->count > 0) {
-        void *pkt = q->slots[q->head];
-        q->slots[q->head] = NULL;
-        q->head = (q->head + 1) % DISPLAY_PKT_QUEUE_CAP;
-        --q->count;
-        if (free_fn && pkt) free_fn(pkt);
-    }
-    q->head = 0;
-}
-
-static inline bool display_pkt_queue_push(display_pkt_queue_t *q, void *pkt, bool full_screen,
-                                          display_pkt_free_fn free_fn)
-{
-    if (!q || !pkt) return false;
-    if (full_screen) {
-        display_pkt_queue_clear(q, free_fn);
-        q->slots[0] = pkt;
-        q->count = 1;
-        return true;
-    }
-    if (q->count >= DISPLAY_PKT_QUEUE_CAP) {
-        if (free_fn) free_fn(pkt);
-        return false;
-    }
-    q->slots[(q->head + q->count) % DISPLAY_PKT_QUEUE_CAP] = pkt;
-    ++q->count;
-    return true;
-}
-
-static inline void *display_pkt_queue_pop(display_pkt_queue_t *q)
-{
-    if (!q || !q->count) return NULL;
-    void *pkt = q->slots[q->head];
-    q->slots[q->head] = NULL;
-    q->head = (q->head + 1) % DISPLAY_PKT_QUEUE_CAP;
-    --q->count;
-    return pkt;
-}
 
 typedef struct {
     frame_bounds_t dirty_bounds;

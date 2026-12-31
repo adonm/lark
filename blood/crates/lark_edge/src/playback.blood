@@ -118,7 +118,7 @@ pub fn TtsPacer.wait_and_commit(
 /// Computes 12 symmetrical perceptual equalizer bar levels (`0..=100`) from 16 kHz mono s16le PCM
 /// directly into caller-owned `out` (`out.len() >= AUDIO_BAR_COUNT`) with zero heap allocations.
 pub fn pcm16_audio_bars_into(pcm: [u8], mut out: [u8]) {
-    let count = lark_pixel.AUDIO_BAR_COUNT
+    let count = AUDIO_BAR_COUNT
     let n_out = if out.len() < count { out.len() } else { count }
     let samples = pcm.len() / 2u64
     if samples < 12u64 {
@@ -156,7 +156,7 @@ pub fn pcm16_audio_bars_into(pcm: [u8], mut out: [u8]) {
 /// Computes 12 symmetrical perceptual equalizer bar levels (`0..=100`) from 16 kHz mono s16le PCM
 /// for live ~12 Hz Braun / TE Listening & Speaking visual feedback.
 pub fn pcm16_audio_bars(pcm: [u8]) -> Vec<u8> {
-    let count = lark_pixel.AUDIO_BAR_COUNT
+    let count = AUDIO_BAR_COUNT
     let out: Vec<u8> = Vec.filled(count, 0u8)
     pcm16_audio_bars_into(pcm, mut out.slice_mut(0u64, count))
     out

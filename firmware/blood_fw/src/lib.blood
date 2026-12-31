@@ -13,9 +13,6 @@ pub const FRAME_WIDTH: u64 = 360u64
 pub const FRAME_HEIGHT: u64 = 360u64
 pub const ANIM_VU_BARS: u64 = 12u64
 pub const ANIM_VU_GAP_PX: u32 = 3u32
-pub const ANIM_TICKER_MAX_STRIP_W: u16 = 4096u16
-pub const ANIM_TICKER_MAX_H: u16 = 36u16
-pub const ANIM_TICKER_MAX_PIXELS: u32 = 131072u32
 
 /// Bidirectional ESP-IDF Hardware Abstraction Layer imported from C (`firmware/main/`).
 pub extern service EspHal {
@@ -43,9 +40,6 @@ pub extern service EspHal {
     fn wifi_force_reconnect() -> () = "lark_esp_hal_wifi_force_reconnect"
     fn net_on_welcome(session: u32, proto_ver: u8) -> () = "lark_esp_hal_net_on_welcome"
     fn net_on_reject(reason: u8, msg: [u8]) -> () = "lark_esp_hal_net_on_reject"
-    fn net_display_frame(payload: [u8]) -> () = "lark_esp_hal_net_display_frame"
-    fn net_display_ticker(payload: [u8]) -> () = "lark_esp_hal_net_display_ticker"
-    fn net_display_vu(payload: [u8]) -> () = "lark_esp_hal_net_display_vu"
     fn net_display_ui_state(payload: [u8]) -> () = "lark_esp_hal_net_display_ui_state"
     fn net_display_brightness(level: u8) -> () = "lark_esp_hal_net_display_brightness"
     fn net_rec_start(session: u32, rec_session: u16) -> () = "lark_esp_hal_net_rec_start"
@@ -152,121 +146,6 @@ priv fn isqrt32(x_in: u32) -> u32 {
         bit = bit >> 2u32
     }
     res
-}
-
-/// Computes the horizontal scroll offset (in pixels) for the 60 FPS hardware ticker strip.
-@export("lark_fw_anim_ticker_scroll_px")
-pub fn lark_fw_anim_ticker_scroll_px(
-    elapsed_ms: u64,
-    strip_w: u16,
-    view_w: u16,
-    speed_px_s: u16,
-    hold_ms: u16,
-    gap_px: u16,
-) -> u16 {
-    if strip_w <= view_w || speed_px_s == 0u16 {
-        return 0u16
-    }
-    let hold = hold_ms.to_u64()
-    if elapsed_ms <= hold {
-        return 0u16
-    }
-    let period = strip_w.to_u64() + gap_px.to_u64()
-    if period == 0u64 {
-        return 0u16
-    }
-    let dist = ((elapsed_ms - hold) * speed_px_s.to_u64()) / 1000u64
-    (dist % period).to_u16()
-}
-
-/// Composites one 60 FPS scrolled ticker frame directly into the 360x360 RGB565 framebuffer.
-@export("lark_fw_anim_ticker_render")
-pub fn lark_fw_anim_ticker_render(
-    mut fb: [u16],
-    strip_px: [u16],
-    x: u16,
-    y: u16,
-    view_w: u16,
-    h: u16,
-    strip_w: u16,
-    gap_px: u16,
-    bg_rgb565: u16,
-    scroll_px: u16,
-) -> bool {
-    if view_w == 0u16 || h == 0u16 || strip_w == 0u16 {
-        return false
-    }
-    let x64 = x.to_u64()
-    let y64 = y.to_u64()
-    let vw = view_w.to_u64()
-    let h64 = h.to_u64()
-    let sw = strip_w.to_u64()
-    if x64 + vw > FRAME_WIDTH || y64 + h64 > FRAME_HEIGHT {
-        return false
-    }
-    if strip_w > ANIM_TICKER_MAX_STRIP_W || h > ANIM_TICKER_MAX_H {
-        return false
-    }
-    let strip_pixels = sw * h64
-    if strip_pixels > ANIM_TICKER_MAX_PIXELS.to_u64() || strip_px.len() < strip_pixels {
-        return false
-    }
-    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT {
-        return false
-    }
-    let bg_px = rgb565_to_fb(bg_rgb565)
-
-    if sw <= vw {
-        let pad_l = (vw - sw) / 2u64
-        let pad_r = vw - pad_l - sw
-        for row in 0u64..h64 {
-            let dst_row = (y64 + row) * FRAME_WIDTH + x64
-            let src_row = row * sw
-            for i in 0u64..pad_l {
-                fb[dst_row + i] = bg_px
-            }
-            for i in 0u64..sw {
-                fb[dst_row + pad_l + i] = strip_px[src_row + i]
-            }
-            for i in 0u64..pad_r {
-                fb[dst_row + pad_l + sw + i] = bg_px
-            }
-        }
-        return true
-    }
-
-    let period = sw + gap_px.to_u64()
-    let pos = if period > 0u64 { scroll_px.to_u64() % period } else { 0u64 }
-    for row in 0u64..h64 {
-        let dst_row = (y64 + row) * FRAME_WIDTH + x64
-        let src_row = row * sw
-        let drawn: u64 = 0u64
-        let cur = pos
-        while drawn < vw {
-            let rem = vw - drawn
-            if cur < sw {
-                let avail = sw - cur
-                let n = if rem < avail { rem } else { avail }
-                for i in 0u64..n {
-                    fb[dst_row + drawn + i] = strip_px[src_row + cur + i]
-                }
-                drawn += n
-                cur += n
-            } else {
-                let avail = period - cur
-                let n = if rem < avail { rem } else { avail }
-                for i in 0u64..n {
-                    fb[dst_row + drawn + i] = bg_px
-                }
-                drawn += n
-                cur += n
-            }
-            if cur >= period {
-                cur -= period
-            }
-        }
-    }
-    true
 }
 
 /// Perceptual 12-bar audio-synced VU sparkline estimator from mono s16le PCM frames (zero heap, zero float).
@@ -503,9 +382,6 @@ pub fn lark_fw_ui_hit_test(
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
     assert lark_fw_blood_version() == 0x0000_2400u32
-    assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
-    assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
-    assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16
 
     // Perceptual VU update on silence decays smoothly; loud speech ramps smoothly into 0..100.
     let quiet: Vec<i16> = Vec.filled(120u64, 0i16)
@@ -520,20 +396,6 @@ test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar r
     // Ticker & VU framebuffer compositing into 360x360 RGB565.
     let fb: Vec<u16> = Vec.filled(FRAME_WIDTH * FRAME_HEIGHT, 0u16)
     let strip: Vec<u16> = Vec.filled(300u64 * 20u64, 0x1234u16)
-    let ok_t = lark_fw_anim_ticker_render(
-        mut fb.items.slice_mut(0u64, FRAME_WIDTH * FRAME_HEIGHT),
-        strip.view_of(),
-        60u16, 250u16, 240u16, 20u16, 300u16, 48u16, 0x0000u16, 10u16,
-    )
-    assert ok_t
-    assert fb[250u64 * FRAME_WIDTH + 60u64] == 0x1234u16
-
-    let ok_v = lark_fw_anim_vu_render(
-        mut fb.items.slice_mut(0u64, FRAME_WIDTH * FRAME_HEIGHT),
-        bars.view_of(),
-        100u16, 200u16, 120u16, 24u16, 2u8, 0x0000u16, 0x1111u16, 0x2222u16, 0x3333u16,
-    )
-    assert ok_v
 }
 
 test "lark_fw: zero-alloc hot path for OTA bounds, chunking, and 60 FPS ticker scroll" {
@@ -542,5 +404,4 @@ test "lark_fw: zero-alloc hot path for OTA bounds, chunking, and 60 FPS ticker s
     assert ota_check_range_impl(4_000_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_LARGE
     assert lark_fw_ota_next_chunk_len(12_000u64, 4_096u64) == 4_096u64
     assert lark_fw_ota_next_chunk_len(512u64, 4_096u64) == 512u64
-    assert lark_fw_anim_ticker_scroll_px(1_200u64, 1_000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
 }

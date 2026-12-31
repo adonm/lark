@@ -6,19 +6,18 @@ Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
 
 ## Workspace and code map
 
-The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across **15 capability-fenced crates** (~97k LOC of Blood) with **zero `blood lint` advice findings** and zero shell scripts in the repository (`lark` CLI handles setup, deploy, firmware builds, flashing, fleet OTA, `pkg/abi` C11 header generation, `pkg/git` repo hygiene, `pkg/xml` SVG checks, Bloody docs checks, and git hooks natively).
+The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across **14 capability-fenced crates** (~88k LOC of Blood) with **zero `blood lint` advice findings** and zero shell scripts in the repository (`lark` CLI handles setup, deploy, firmware builds, flashing, fleet OTA, `pkg/abi` C11 header generation, `pkg/git` repo hygiene, `pkg/xml` SVG checks, Bloody docs checks, and git hooks natively).
 
 | Path | Role |
 | --- | --- |
-| `blood/crates/lark_proto/` | Zero-cap wire protocol v2 codec (`0x4C` envelope, 23 message types including `MSG_UI_STATE`, `pkg/lz4` frame packing). |
+| `blood/crates/lark_proto/` | Zero-cap, zero-dependency wire protocol v2 codec (`0x4C` envelope, 20 message types including `MSG_UI_STATE`). |
 | `blood/crates/lark_dsp/` | `pkg/audio`-backed WAV & polyphase resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
 | `blood/crates/lark_ui/` | Zero-cap `std`-only shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for host hit-testing, native Xtensa LX7 on-device rendering, and WebAssembly virtual dials. |
 | `blood/crates/lark_wasm/` | Zero-cap freestanding `wasm32-unknown-unknown` `blood-web` island (`vocat.wasm`) compiled from `web.IslandHost`/`web.View`: SSR + in-place hydration for `/remote` (6 tabs), virtual VoCat dial via `lark_ui` + `BWC2` Canvas 2D dirty-rect blits, 60 FPS ticker, 12-bar WebAudio VU, exact `HitBox` touch routing, and calendar bulk-paste editor. |
-| `blood/crates/lark_pixel/` | Zero-cap WOFF/TTF/CFF/glyf parser, `fibrin` shaper & rasterizer (`adonm/blood-woff`, `pkg/cache` LRU, `pkg/image`), monochrome emoji fallback, `BoardUiSession`, RGB565-BE rasterizer, `adonm/blood-qr`, `pkg/lz4` frame compression. |
 | `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS (32-tap Blackman-sinc 24 → 16 kHz) over `adonm/blood-onnx` (zero C / zero FFI). |
 | `blood/crates/lark_vk/` | Optional runtime Vulkan 1.3 compute backend (`onnx.GpuAccel`) compiling WGSL INT8 (`dot4I8Packed`) & F32 tiled GEMM kernels via `Joseluk/bgpu` (`bnaga`) with VRAM weight caching and automatic CPU fallback (`LARK_ONNX_VULKAN=0` to disable, `LARK_VULKAN_IGPU=1` to opt into iGPUs). |
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Random, .Stdio]`) pure-Blood `pkg/bsqlite` WAL v2 household database (12 tables) with periodic and shutdown WAL checkpointing. |
-| `blood/crates/lark_edge/` | Capability-fenced TCP `:8766` edge server (no `.Process`, no `.Stdio`, no FFI): terminal registry, capture/VAD/Smart Turn/Parakeet STT & Phonon TTS streaming, fonts, hardware overlays, and 15-min opt-in debug audio ring. |
+| `blood/crates/lark_edge/` | Capability-fenced TCP `:8766` edge server (no `.Process`, no `.Stdio`, no FFI): terminal registry, native `MSG_UI_STATE` screen encoding + `adonm/blood-qr` Pair QR bits, capture/VAD/Smart Turn/Parakeet STT & Phonon TTS streaming, and 15-min opt-in debug audio ring. |
 | `blood/crates/lark_llm/` | Capability-fenced direct TLS SSE LLM client (`AuthStore`, 11 in-process tools, `lark_web` Exa/Wikipedia/Gemini search, model failover); touches only `lark_db` and external HTTPS. |
 | `blood/crates/lark_media/` | Isolated pure-Blood audio codec & media transport leaf crate (no `.Env`, no `.Stdio`, no FFI): sole consumer of `korotkoff` (MP3/FLAC/WAV/Ogg Vorbis/Opus), M4A/M4B demuxing, and `tls12` upstream TLS 1.2 fallback (`MediaFetcher`). |
 | `blood/crates/lark_core/` | Household router, `pkg/metrics`, `pkg/otel` structured voice-turn & remux tracing, zero-LLM fast-paths (intercom, timers, volume, media, listening resume, routines), weather, calendar (with RFC 5545 `.ics` import), `bloodstream` casting & cross-device listening handoff, board FSM, and pure-Blood Delta Chat voice/text bot (zero `ffmpeg`). |
@@ -36,9 +35,8 @@ Blood enforces effects and capabilities at compile time, and `blood/bandage.toml
 
 | Crate | Declared `caps` | FFI | Enforced boundary (`bandage.toml`) |
 | --- | --- | --- | --- |
-| `lark_proto` | `[]` | None | Pure codec (`pkg/lz4` only) |
+| `lark_proto` | `[]` | None | Pure zero-dep codec |
 | `lark_ui` | `[]` | None | `allow = ["std"]` (shared with Xtensa ESP32-S3 & WASM) |
-| `lark_pixel` | `[]` | None | Sole consumer of `woff` (`blood-woff`) |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` (WASM host imports) | Freestanding `wasm32-unknown-unknown` |
 | `lark_dsp` | `[.Fs]` (inherited from `pkg/audio`) | None | Pure DSP + WAV/resampling |
 | `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood ONNX inference (`blood-onnx`) |
@@ -136,7 +134,7 @@ Served from `larkd` HTTP `:8765` as a `blood-web` SSR + WASM island (`lark_wasm`
 - **Shared `lark_ui` layout & touch authority.** Host hit-testing, `/remote` WASM dial, and Xtensa LX7 device rendering compile from the same Blood crate — zero hit-box drift.
 - **Audio and control beat frames.** Outbound priority is always keepalive > control > PCM interleaved with latest coalesced UI state/frame.
 - **Tap to talk (with guarded follow-up).** Capture starts from a tap (or a bounded, proximity-gated 6 s hands-free follow-up) and ends automatically via Silero VAD + Smart Turn (or manual Send/Cancel).
-- **Pure-Blood verification gate.** `./blood/bin/lark check` validates `bandage`, all 15 Blood crates (with `0` `blood lint` findings), firmware Blood tests + C ABI smoke, `pkg/git` repo hygiene/doc-sync, `pkg/xml` SVG diagrams, Bloody docs (`bloody check --strict`), and workflows with zero tracked shell scripts.
+- **Pure-Blood verification gate.** `./blood/bin/lark check` validates `bandage`, all 14 Blood crates (with `0` `blood lint` findings), firmware Blood tests + C ABI smoke, `pkg/git` repo hygiene/doc-sync, `pkg/xml` SVG diagrams, Bloody docs (`bloody check --strict`), and workflows with zero tracked shell scripts.
 
 ## Blood alignment status
 

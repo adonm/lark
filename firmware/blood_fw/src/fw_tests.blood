@@ -1,7 +1,7 @@
 /// Comprehensive unit tests for all pure-Blood ESP-VoCat firmware modules.
 namespace lark_fw
 
-test "lark_fw: frame union, strip copy, commit, LZ4 decompress, offline gfx, touch & display policy" {
+test "lark_fw: frame union, strip copy, offline gfx, touch & display policy" {
     // 1. Word-aligned dirty bounds union
     let bounds: Vec<i32> = [0i32, 0i32, 0i32, 0i32]
     lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 3u16, 10u16, 5u16, 7u16)
@@ -10,27 +10,10 @@ test "lark_fw: frame union, strip copy, commit, LZ4 decompress, offline gfx, tou
     lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 358u16, 0u16, 10u16, 5u16)
     assert bounds[2u64] == 8i32
 
-    // 2. LZ4 block decompression (literals + overlapping RLE match)
-    // Token 0x20 => 2 literals ('A','B'), followed by offset 1, match_len = 0+4 = 4 => "ABBBBB" (6 bytes)
-    // Wait: final sequence must end after literals! So:
-    // Seq 1: token 0x20 (2 lits, match_len 4), lits 'A','B', offset 0x0001 -> "ABBBBB"
-    // Seq 2: token 0x10 (1 lit, end), lit 'C' -> "ABBBBBC" (7 bytes)
-    let lz4_src: [u8; 7] = [0x20u8, 'A', 'B', 0x01u8, 0x00u8, 0x10u8, 'C']
-    let lz4_dst: Vec<u8> = Vec.filled(8u64, 0u8)
-    assert lark_fw_lz4_decompress(lz4_src, mut lz4_dst.items.slice_mut(0u64, 8u64), 7u64)
-    assert lz4_dst[0u64] == 'A' && lz4_dst[1u64] == 'B' && lz4_dst[5u64] == 'B' && lz4_dst[6u64] == 'C'
-    // Wrong expected length fails cleanly
-    assert !lark_fw_lz4_decompress(lz4_src, mut lz4_dst.items.slice_mut(0u64, 8u64), 6u64)
-    // Truncated stream fails cleanly
-    let bad_lz4: [u8; 4] = [0x20u8, 'A', 'B', 0x01u8]
-    assert !lark_fw_lz4_decompress(bad_lz4, mut lz4_dst.items.slice_mut(0u64, 8u64), 6u64)
-
-    // 3. Frame commit + strip copy
+    // 2. Strip copy from framebuffer into SPI DMA buffer
     let fb: Vec<u16> = Vec.filled(FRAME_PIXELS, 0u16)
-    let px: [u8; 8] = [0x34u8, 0x12u8, 0x78u8, 0x56u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
-    assert lark_fw_frame_commit(mut fb.items.slice_mut(0u64, FRAME_PIXELS), px, 4u16, 2u16, 2u16, 2u16)
-    assert fb[2u64 * FRAME_WIDTH + 4u64] == 0x1234u16
-    assert fb[3u64 * FRAME_WIDTH + 5u64] == 0x0403u16
+    fb[2u64 * FRAME_WIDTH + 4u64] = 0x1234u16
+    fb[3u64 * FRAME_WIDTH + 5u64] = 0x0403u16
     let strip: Vec<u16> = Vec.filled(4u64, 0u16)
     assert lark_fw_frame_copy_strip(mut strip.items.slice_mut(0u64, 4u64), fb.view_of(), 4i32, 2i32, 6i32, 4i32, 2i32, 2i32)
     assert strip[0u64] == 0x1234u16 && strip[3u64] == 0x0403u16
@@ -290,17 +273,7 @@ test "lark_fw: wire v2 codecs, select scheduler, OTA header/token, BQ27220 gauge
     assert !lark_fw_power_decode_gauge(true, 4120u16, 105u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
     assert gout[0u64] == -1i32
 
-    // Anim validators & display frame header / paint wait
-    assert lark_fw_anim_ticker_cfg_valid(10u16, 20u16, 200u16, 24u16, 400u16, 1u8)
-    assert !lark_fw_anim_ticker_cfg_valid(10u16, 20u16, 200u16, 24u16, 400u16, 9u8)
-    assert lark_fw_anim_vu_cfg_valid(1u8, 60u16, 100u16, 120u16, 24u16)
-    assert lark_fw_anim_bounds_intersect(0i32, 0i32, 100i32, 100i32, 50u16, 50u16, 10u16, 10u16)
-    assert !lark_fw_anim_bounds_intersect(0i32, 0i32, 50i32, 50i32, 50u16, 50u16, 10u16, 10u16)
-
-    let fhdr: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0x68u8, 0x01u8, 0x68u8, 0x01u8, 5u8, 0u8, 1u8]
-    let fout: Vec<u16> = Vec.filled(6u64, 0u16)
-    assert lark_fw_display_validate_frame_hdr(fhdr, 327680u64, mut fout.items.slice_mut(0u64, 6u64))
-    assert fout[2u64] == 360u16 && fout[3u64] == 360u16 && fout[4u64] == 5u16 && fout[5u64] == 1u16
+    // Display paint wait
     assert lark_fw_display_paint_wait_ms(true, false, false) == 0u32
     assert lark_fw_display_paint_wait_ms(false, true, false) == 16u32
     assert lark_fw_display_paint_wait_ms(false, false, true) == 250u32
