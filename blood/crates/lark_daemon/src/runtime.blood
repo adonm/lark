@@ -601,7 +601,7 @@ priv fn release_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRu
 }
 
 priv fn run_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_edge_runner_slot(move slot)
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     if move taken is .Some(runner) {
@@ -720,7 +720,7 @@ priv fn run_turn_worker(
     move ch: Shared<std.sync.Channel<TurnJob>>,
     move router_box: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -764,7 +764,7 @@ priv fn run_edge_event_pump(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_daemon_flags_shared(move flags)
     let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
     defer release_edge_and_router(move edge, move router)
@@ -1065,7 +1065,7 @@ priv fn run_speech_warmup(
 priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_daemon_flags_shared(move flags)
     let .Some(router) = take_router_slot(move router_slot) else { return }
     defer lark_core.Router.release(move router)
@@ -1153,7 +1153,7 @@ priv fn run_dc_session(
     edge: lark_edge.Edge,
     router: lark_core.Router,
     flags: view Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
     let client = match (try deltachat.Client.open(accounts_dir, cfg.relay, "Lark", true)) {
         .Ok(c) => move c,
@@ -1299,7 +1299,7 @@ priv fn run_dc_supervisor(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_daemon_flags_shared(move flags)
     let .Some(EdgeRouterPair { edge, router }) = take_edge_and_router_slots(move edge_slot, move router_slot) else { return }
     defer release_edge_and_router(move edge, move router)
@@ -1340,7 +1340,7 @@ priv fn run_dc_supervisor(
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, proxy_srv, proxy_handle, flags } = move d
     defer mark_daemon_done_and_release(move http_handle, move proxy_handle, move router, move edge, move flags)
 
@@ -1408,7 +1408,7 @@ pub fn Daemon.run(move d: Daemon)
         let t_dc = fork { run_dc_supervisor(config.clone(), edge_dc_slot.share(), router_dc_slot.share(), flags.share()) }
         let t_mdns = fork { run_mdns_announcer(edge_port, http_port, flags.share()) }
         let t_ota = fork { run_auto_ota_loop(config.clone(), edge_port, router_ota_slot.share(), flags.share()) }
-        let t_fswatch = fork { run_fs_watch_loop(config.clone(), router_watch_slot.share(), http_watch_slot.share(), flags.share()) }
+        let t_fswatch = fork { FsWatchService.run_loop(config.clone(), router_watch_slot.share(), http_watch_slot.share(), flags.share()) }
 
         let _ = http_handle.wait_ready(5_000_000_000u64)
         Shared.with(flags) { f =>
@@ -1463,7 +1463,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) {

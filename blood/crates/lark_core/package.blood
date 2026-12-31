@@ -8,7 +8,7 @@ Package {
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }

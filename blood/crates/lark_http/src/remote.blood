@@ -608,7 +608,7 @@ priv fn handle_remote_api_mutation(
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     if name == "listen/upload" && req.method == "POST" {
         let raw_tok = extract_remote_token(req, true)
@@ -1018,7 +1018,7 @@ pub fn handle_remote(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let path = req.path
     let method = req.method

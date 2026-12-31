@@ -244,11 +244,13 @@ priv fn handle_device_envelope(
     cancels: view Shared<Mutex<PlaybackCancelTable>>,
     events: view std.sync.Sink<EdgeEvent>,
     jobs: view std.sync.Sink<CaptureJob>,
-) needs { std.sys.Clock } {
+) needs { std.Log, std.sys.Clock } {
     match env.msg_type {
         lark_proto.MSG_PING => {
             if env.payload.len() == 4 {
-                if (try registry_send_ctrl(reg, wakers, terminal_id, lark_proto.MSG_PONG, env.payload.view_of())) is .Err(_) {}
+                if (try registry_send_ctrl(reg, wakers, terminal_id, lark_proto.MSG_PONG, env.payload.view_of())) is .Err(e) {
+                    std.Log.warn("lark_edge: pong send failed on '${terminal_id}': ${std.text.show(e)}")
+                }
             }
         }
         lark_proto.MSG_PONG => {}
@@ -350,11 +352,17 @@ priv fn handle_device_envelope(
                 }
                 if hit_opt is .Some(hit) {
                     if hit.action == "stop" {
-                        if (try registry_stop_audio(reg, wakers, cancels, events, terminal_id)) is .Err(_) {}
+                        if (try registry_stop_audio(reg, wakers, cancels, events, terminal_id)) is .Err(e) {
+                            std.Log.warn("lark_edge: stop tap failed on '${terminal_id}': ${std.text.show(e)}")
+                        }
                     } else if hit.action == "rec-cancel" {
-                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_CANCEL)) is .Err(_) {}
+                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_CANCEL)) is .Err(e) {
+                            std.Log.warn("lark_edge: rec-cancel tap failed on '${terminal_id}': ${std.text.show(e)}")
+                        }
                     } else if hit.action == "rec-send" {
-                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_STOP)) is .Err(_) {}
+                        if (try registry_rec_finish_ctrl(reg, wakers, terminal_id, lark_proto.REC_OP_STOP)) is .Err(e) {
+                            std.Log.warn("lark_edge: rec-send tap failed on '${terminal_id}': ${std.text.show(e)}")
+                        }
                     }
                     emit_event(events, .Tap {
                         terminal_id: terminal_id.clone(),

@@ -52,6 +52,11 @@ only_from = ["lark_daemon"]
 reason = "OS filesystem watching (inotify/epoll) belongs in lark_daemon"
 
 [[boundary]]
+to = "log"
+only_from = ["lark_daemon"]
+reason = "Library crates emit via zero-cap std.Log; only lark_daemon configures pkg/log sinks"
+
+[[boundary]]
 to = "deltachat"
 only_from = ["lark_core", "lark_daemon"]
 reason = "Delta Chat transport belongs in lark_core / lark_daemon"

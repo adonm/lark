@@ -53,12 +53,12 @@ graph TD
 | `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet 0.6B INT8 STT, Phonon 31M TTS. |
 | `lark_vk` | `[.Env, .Scheduler]` | `dlopen` (`libvulkan.so.1`) | Sole `bnaga` consumer; WGSL → SPIR-V GPU GEMM accelerator, only imported by `lark_daemon`. |
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns 18-table `pkg/bsqlite` WAL v2 store with periodic/shutdown checkpointing. |
-| `lark_edge` | `[.Clock, .Env, .Fs, .Net, .Random, .Scheduler]` | None | TCP `:8766` terminal registry, `MSG_UI_STATE` + `blood-qr`, VAD/STT/TTS streaming, debug ring. Denies higher crates. |
+| `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | TCP `:8766` terminal registry, `MSG_UI_STATE` + `blood-qr`, VAD/STT/TTS streaming, debug ring. Denies higher crates. |
 | `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Direct TLS SSE LLM client, `AuthStore`, 11 tools, `lark_web`. Touches only `lark_db` and HTTPS. |
 | `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` (MP3/FLAC/WAV/Ogg) + M4A/M4B demux + `tls12` (`MediaFetcher`). |
 | `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Household `Router`, `pkg/metrics`, `pkg/otel`, fast-paths, unified playback/queue/handoff, `deploy_resume`, `deltachat`, `bloodstream`. |
 | `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` + `RouterBuilder` + OpenAPI 3.1 (119 paths / 130 ops), `pkg/ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE. |
-| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (0 C/libs): `larkd` startup, `pkg/watch`, `pkg/semver` auto-OTA, `pkg/schedule`, `otel.http`, `http.Client.Reactor`, mDNS. |
+| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (0 C/libs): confines `std.Unsafe` to `lark_vk`, `std.os.Libc` to `FsWatchService.Live`, provides `TunnelRunner.Live` & `pkg/log` sink, `pkg/semver` auto-OTA, `pkg/schedule`, `otel.http`, `http.Client.Reactor`, mDNS. |
 | `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`, `terminal`, `git` | Native CLI, `pkg/tui`, `pkg/abi` (`lark abi-gen`), `pkg/git` repo hygiene/doc-sync, `pkg/xml` SVG checks, `lark puck-render`. |
 
 ## One voice turn, end to end

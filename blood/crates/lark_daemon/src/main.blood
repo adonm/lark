@@ -28,7 +28,7 @@ priv fn run_cli_daemon(
     flags: CliFlags,
     move sig_watcher: Option<std.sys.SignalWatcher>,
 ) -> u8
-    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     defer close_signal_watcher_opt(move sig_watcher)
 
     let cfg_res = if flags.data_dir.is_some() {
@@ -164,14 +164,24 @@ pub fn main() -> u8 {
                 std.tasks.Tasks = std.tasks.PoolTasks,
                 http.DnsLookup,
             } {
-                provide { std.Unsafe, std.os.Libc } {
-                    provide { lark_vk.VkDriver } {
-                        match lark_vk.VulkanAccel.try_open() {
+                // Confine `std.os.Libc` strictly to `FsWatchService.Live` and `std.Unsafe` strictly to `lark_vk`.
+                provide { std.os.Libc } {
+                    provide { FsWatchService.Live, lark_core.TunnelRunner.Live } {
+                        let vk_opt: Option<lark_vk.VulkanAccel> = provide { std.Unsafe } {
+                            provide { lark_vk.VkDriver } {
+                                lark_vk.VulkanAccel.try_open()
+                            }
+                        }
+                        match move vk_opt {
                             .Some(vk) => {
-                                defer lark_vk.VulkanAccel.close(move vk)
                                 std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()})")
-                                provide { lark_vk.VkGpuAccel(vk.share()) } {
-                                    run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                provide { std.Unsafe } {
+                                    provide { lark_vk.VkDriver } {
+                                        defer lark_vk.VulkanAccel.close(move vk)
+                                        provide { lark_vk.VkGpuAccel(vk.share()) } {
+                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                        }
+                                    }
                                 }
                             }
                             .None => {
@@ -193,7 +203,7 @@ priv fn run_daemon_with_http_reactor(
     move sig_watcher: Option<std.sys.SignalWatcher>,
     reactor_cfg: http.ClientReactorConfig,
 ) -> u8
-    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
     let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
     let exit_code = try {
         provide {

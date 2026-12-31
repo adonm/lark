@@ -617,7 +617,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health,
         allow_http: true,
         allow_private_ips: true,
     }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host } {
         provide {
             tls.Unaudited,
             std.Log.Null,
@@ -625,6 +625,8 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
             http.ClientFetch(http_cfg),
+            FsWatchService.Disabled,
+            lark_core.TunnelRunner.Disabled,
             lark_media.MediaFetcher.Live,
             onnx.NoGpuAccel,
         } {

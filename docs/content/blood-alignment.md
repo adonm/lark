@@ -4,17 +4,17 @@ description: Measured Blood 0.0.28 alignment scorecard, capability fences, first
 keywords: [blood, capabilities, bandage, lint, budget, verify, pkg, abi, otel, semver, ffi, arena, sim]
 ---
 
-Lark is built as a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete invariants enforced today across the **16-crate** host workspace (~89.1k LOC) and `firmware/blood_fw/` (5.4k LOC), alongside the measured gaps driving Phases **B2–B6** on the [Roadmap](./roadmap.md) (**Phase B1** complete).
+Lark is built as a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete invariants enforced today across the **16-crate** host workspace (~89.1k LOC) and `firmware/blood_fw/` (5.4k LOC), alongside the measured gaps driving Phases **B3–B6** on the [Roadmap](./roadmap.md) (**Phases B1–B2** complete).
 
 ## 1. Measured Blood alignment scorecard
 
 | Dimension | Current state (verified) | Next target (Phases B1–B6) |
 | --- | --- | --- |
 | Workspace & firmware crates | **16** host crates (~89.1k LOC, incl. zero-cap `lark_parse`) + `firmware/blood_fw/` (5.4k LOC); `lark_wasm/src/state.blood` split into 5 tab modules | Keep crates modular and domain-focused |
-| `unsafe` / `extern "C"` in host crates | **0** `unsafe` blocks, **0** `extern "C"` declarations | Maintain `0`; narrow `std.os.Libc` in `lark_daemon` to `lark_vk` + `pkg/watch` wrappers |
+| `unsafe` / `extern "C"` in host crates | **0** `unsafe` blocks, **0** `extern "C"` declarations; `std.Unsafe` confined to `lark_vk`, `std.os.Libc` confined to `FsWatchService.Live` | Maintain `0` |
 | `blood lint` (`"allow": []`, `"lexicon": true`) | **0** findings across all 16 crates + `firmware/blood_fw/` | Maintain `0` on every commit |
 | Bandage static analysis | **0** errors, **0** warnings (`unused-export = "error"`, `code-duplication = "error"`, **0.2%** duplicated, `threshold = 1.0%`); top 5 hotspots all `<= 25` (**156** remaining > 25) | Continue decomposing secondary complexity hotspots |
-| Pure / zero-cap cores (`caps: []`) | **6** crates (`lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`, `firmware/blood_fw`) | Strip `.Stdio` from `lark_db`/`lark_llm`/`lark_core`/`lark_http` (Phase B2) |
+| Pure / zero-cap cores & least-privilege | **6** `caps: []` crates; **0** direct `std.sys.Stdio` in library crates & **0** `std.sys.Process` outside `TunnelRunner.Live` (enforced by `lark check-repo`); `lark_edge` drops `.Env`; unified `std.Log` with `pkg/log` confined to `lark_daemon` | Track upstream `pkg/bsqlite` (`.Stdio`) & `pkg/http` (`.Process`) cap splits |
 | Linear resource ownership (`linear struct`) | **21** linear types (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`, etc.) | Extend to `pkg/pool` checkout tickets and structured task join handles |
 | Design-by-contract (`requires` / `ensures`) | **22** `requires`, **7** `ensures` (`lark_dsp`, `lark_onnx`, `blood_fw`) | Cover `lark_proto` framing, `lark_db` pruning bounds, `lark_ui` clipping, `lark_media` ranges |
 | Allocation guards (`@budget`) | **24** `@budget(max_heap_allocs: 0)` checks across 7 crates | Add `max_buffer_copies: 0` and cover `lark_dsp` resampler, `lark_ui` ticks, `lark_wasm` draw |
@@ -31,9 +31,10 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 - **Pure / zero-cap cores (`caps: []`):** `lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
 - **16 capability-fenced crates:** `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon` each carry strict `blood/bandage.toml` boundary rules:
   - `lark_api` and `lark_ui` enforce `allow = ["std"]`; `lark_parse` enforces `allow = ["std", "xml"]`.
-  - `lark_vk` (Vulkan 1.3 via `dlopen("libvulkan.so.1")` + `bnaga`) and `pkg/watch` (`inotify`/`epoll`, zero C files) are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`.
+  - `lark_vk` (Vulkan 1.3 via `dlopen("libvulkan.so.1")` + `bnaga`), `pkg/watch` (`inotify`/`epoll` via `FsWatchService.Live`, zero C files), and `pkg/log` are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`, with `std.Unsafe` confined to `lark_vk` and `std.os.Libc` confined to `FsWatchService.Live`.
+  - `lark_core.TunnelRunner` isolates `opentunnel` subprocess execution behind an injectable shareable service (`TunnelRunner.Live` provided in `lark_daemon`, `TunnelRunner.Disabled` / fake runners in tests); `lark check-repo` rejects any direct `std.sys.Stdio` or `std.sys.Process` in library crates (while upstream `pkg/bsqlite` and `pkg/http` still carry transitive manifest caps).
   - `lark_media` is the sole crate allowed to import `korotkoff` and `tls12`, with no `.Env` and no `.Stdio`.
-  - `lark_edge` has no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `lark_vk`.
+  - `lark_edge` has no `.Env`, no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `lark_vk`.
   - `lark_llm` can only touch `lark_db` and external HTTPS.
 - **Zero-FFI native binary:** `ldd blood/bin/larkd` links strictly `libc` and `libm` (no Python, no Node, no FFmpeg, no `libonnxruntime`, no OpenSSL, no `libsqlite3`).
 

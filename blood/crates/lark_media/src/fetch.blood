@@ -19,7 +19,7 @@ pub layer MediaFetcher.FromClient: MediaFetcher needs { http.Client } {
 
 /// Live upstream fetcher: tries `http.Client` first, then retries https handshake failures through
 /// the pure-Blood TLS 1.2/1.3 client. Non-TLS failures never retry.
-pub layer MediaFetcher.Live: MediaFetcher needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer MediaFetcher.Live: MediaFetcher needs { std.Log, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
         let first: Result<http.ClientResponse, http.ClientError> = try {
             Result.Ok(http.execute_with_redirects(req, config)?)
@@ -30,8 +30,10 @@ pub layer MediaFetcher.Live: MediaFetcher needs { http.Client, http.HostLookup, 
             Result.Ok(resp) => resp,
             Result.Err(err) => {
                 if media_is_tls12_fallback_error(req.url, err) {
+                    std.Log.info("lark_media: TLS 1.3 handshake failed for ${req.url}; retrying via TLS 1.2 fallback")
                     media_tls12_execute_with_redirects(req, config)?
                 } else {
+                    std.Log.warn("lark_media: upstream request failed for ${req.url}: ${err.describe()}")
                     fail err
                 }
             },

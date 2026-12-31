@@ -6,14 +6,20 @@ priv fn serve_one_connection(
     conn_id: u64,
     deps: view ConnDeps,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
 
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(std.sys.IoError { kind, .. }) {
+        std.Log.warn("lark_edge: conn ${conn_id} set_nonblocking failed: ${kind.message()}")
         return
     }
-    let poller_res = try std.sys.Poll.open()
-    let .Ok(poller) = poller_res else { return }
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.Log.warn("lark_edge: conn ${conn_id} poller open failed: ${kind.message()}")
+            return
+        }
+    }
 
     if (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) is .Ok(w) {
         register_conn_waker(deps.wakers, conn_id, move w)
@@ -25,7 +31,8 @@ priv fn serve_one_connection(
         std.sys.Token { raw: TOKEN_FD },
         std.sys.Interest.of(.Readable),
     )
-    if reg_fd_res is .Err(_) {
+    if reg_fd_res is .Err(std.sys.IoError { kind, .. }) {
+        std.Log.warn("lark_edge: conn ${conn_id} poller register failed: ${kind.message()}")
         unregister_conn_waker(deps.wakers, conn_id)
         close_poller_quiet(mut poller)
         return
@@ -227,6 +234,7 @@ priv fn serve_one_connection(
     close_poller_quiet(mut poller)
 
     if terminal_id_opt is .Some(tid) {
+        std.Log.info("lark_edge: terminal '${tid}' disconnected (conn=${conn_id}, reason=${disconnect_reason})")
         unregister_connection(deps.reg, deps.cancels, deps.events, tid, conn_id, disconnect_reason)
     }
 }
@@ -257,7 +265,7 @@ pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
 
 /// Runs the concurrent TCP v2 terminal server until `Edge.close()` is called.
 pub fn EdgeRunner.serve(move runner: EdgeRunner)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     defer std.sys.Net.close_quiet(move listener)
     defer release_stt_slot(move stt)
@@ -265,7 +273,8 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
     defer std.sync.Sink.release(move events)
     defer std.tasks.CancelSource.close(move cancel_src)
 
-    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(std.sys.IoError { kind, .. }) {
+        std.Log.warn("lark_edge: listener set_nonblocking failed: ${kind.message()}")
         return
     }
     let worker_count = Shared.with_mutex(reg) { mut r =>
@@ -354,7 +363,10 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
                         let send_res = fd_sink.try_send(move client_fd)
                         match move send_res {
                             .Ok(()) => {}
-                            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                            .Err(.Full { item }) => {
+                                std.Log.warn("lark_edge: accept queue full; dropping incoming board connection")
+                                std.sys.Net.close_quiet(move item)
+                            }
                             .Err(.Closed { item }) => {
                                 std.sys.Net.close_quiet(move item)
                                 break

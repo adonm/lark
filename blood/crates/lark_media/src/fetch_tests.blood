@@ -18,3 +18,28 @@ test "media_fetch: TLS 1.2 fallback only retries https TLS handshake failures" {
     assert !media_reply_complete(http.ReplyHead { status: 200u16, headers: "", framing: .Sized { len: 5u64 }, body_start: 10u64 }, 12u64)
     assert media_is_redirect_status(308u16) && !media_is_redirect_status(200u16)
 }
+
+priv layer MediaCaptureLog(buf: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(buf) { mut out => out.push("${level.as_str()}|${msg}") }
+    }
+    fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "media_fetch: MediaFetcher.Live emits structured std.Log warning on non-TLS failure" {
+    let buf: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move buf)
+    provide { std.sys.Host } {
+        provide { MediaCaptureLog(buf), http.LiteralLookup, http.Client.Stub(.empty()), MediaFetcher.Live } {
+            let res = try MediaFetcher.execute(http.ClientRequest.get("http://cdn.example.test/fail.mp3"), http.RedirectConfig {})
+            assert res is .Err(_)
+        }
+    }
+    let captured = std.sync.Shared.with_mutex(buf) { out => out.clone() }
+    assert !captured.is_empty()
+    assert captured[0].starts_with("warn|lark_media: upstream request failed")
+}

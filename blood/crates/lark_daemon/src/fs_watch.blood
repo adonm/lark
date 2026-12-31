@@ -79,8 +79,43 @@ priv fn release_http_handle_slot(move slot: Shared<Mutex<Option<lark_http.HttpHa
     }
 }
 
+/// Internal service confining `std.os.Libc` (`pkg/watch` `inotify`/`epoll`) to a single tiny wrapper
+/// so daemon startup and runtime loops never thread `std.os.Libc`.
+shareable service FsWatchService default FsWatchService.Disabled {
+    fn run_loop(
+        config: RuntimeConfig,
+        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
+        move flags: Shared<DaemonFlags>,
+    );
+}
+
+layer FsWatchService.Disabled: FsWatchService needs { std.sys.Fs, std.sys.Net } {
+    fn run_loop(
+        _cfg: RuntimeConfig,
+        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
+        move flags: Shared<DaemonFlags>,
+    ) {
+        release_router_slot(move router_slot)
+        release_http_handle_slot(move http_slot)
+        Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    }
+}
+
+layer FsWatchService.Live: FsWatchService needs { std.os.Libc, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    fn run_loop(
+        cfg: RuntimeConfig,
+        move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+        move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,
+        move flags: Shared<DaemonFlags>,
+    ) {
+        run_fs_watch_loop_libc(cfg, move router_slot, move http_slot, move flags)
+    }
+}
+
 /// Runs the daemon's single `pkg/watch` (`inotify`/`epoll`) event loop until shutdown.
-priv fn run_fs_watch_loop(
+priv fn run_fs_watch_loop_libc(
     cfg: RuntimeConfig,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move http_slot: Shared<Mutex<Option<lark_http.HttpHandle>>>,

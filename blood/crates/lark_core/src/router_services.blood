@@ -223,7 +223,7 @@ pub fn Router.remote_issue(
     contact: str,
     contact_name: str,
     now_ms_opt: Option<i64> = .None,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { RemoteError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, TunnelRunner } fails { RemoteError } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let plan = Shared.with_mutex(r.state) { mut st =>
         st.remote.plan_issue(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact, contact_name)?
@@ -231,13 +231,13 @@ pub fn Router.remote_issue(
     let url = match plan {
         .Ready { url } => url.clone(),
         .Create { bin, args, .. } => {
-            let res = run_opentunnel(bin, args.view_of())
+            let res = TunnelRunner.run(bin, args.view_of(), REMOTE_TUNNEL_TIMEOUT_MS)
             Shared.with_mutex(r.state) { mut st =>
                 st.remote.complete_issue(mut st.db, plan, res, contact, contact_name, now_ms)?
             }
         }
         .Update { bin, args, .. } => {
-            let res = run_opentunnel(bin, args.view_of())
+            let res = TunnelRunner.run(bin, args.view_of(), REMOTE_TUNNEL_TIMEOUT_MS)
             Shared.with_mutex(r.state) { mut st =>
                 st.remote.complete_issue(mut st.db, plan, res, contact, contact_name, now_ms)?
             }
@@ -248,7 +248,7 @@ pub fn Router.remote_issue(
 }
 
 /// Revokes a household remote contact token and notifies SSE listeners.
-pub fn Router.remote_revoke(r: Router, contact: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RemoteError } {
+pub fn Router.remote_revoke(r: Router, contact: str) -> u64 needs { std.sys.Fs, TunnelRunner } fails { RemoteError } {
     let left = Shared.with_mutex(r.state) { mut st =>
         st.remote.revoke(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact)?
     }
@@ -290,7 +290,7 @@ pub fn Router.dc_list_contacts(r: Router) -> Vec<DcContact> needs { std.sys.Fs }
 }
 
 /// Unpairs a Delta Chat contact from the household bot and revokes its remote token.
-pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, std.sys.Process } fails { DeltaChatError } {
+pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, TunnelRunner } fails { DeltaChatError } {
     let key_opt = Shared.with_mutex(r.state) { st =>
         let .Some(dc) = st.dc else {
             fail DeltaChatError { msg: "Delta Chat unavailable" }
@@ -744,7 +744,7 @@ priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std
 
 /// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
 pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_llm.ToolHost
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_router_box(move router_box)
 
     fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {

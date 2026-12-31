@@ -4,7 +4,7 @@
 Package {
     name: "lark_vk"
     caps: [.Env, .Scheduler]
-    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
     deps: [
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
         Dep { name: "bnaga", source: .Git { url: "https://github.com/Joseluk/bgpu.git", tag: "v0.1.3", path: "pkg/bnaga" }, caps: [] }

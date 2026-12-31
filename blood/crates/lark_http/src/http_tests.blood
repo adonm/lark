@@ -16,7 +16,7 @@ priv fn do_http(
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { HttpError } {
-    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
             connect_ms: 5_000u64,
             headers_ms: 5_000u64,
@@ -217,7 +217,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
 }
 
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-test")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -248,7 +248,7 @@ test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions"
 }
 
 test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-rl")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -291,7 +291,7 @@ test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After o
 }
 
 test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-metrics")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -356,7 +356,7 @@ test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 co
 }
 
 test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection, import, and delete" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-cal")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -440,7 +440,7 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
 }
 
 test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat tap state machine, and voice guard" {
-    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-blood-web-wasm")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -718,7 +718,7 @@ test "http: /remote station cards render inline SVG battery icon with state and 
 }
 
 test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, and PRG actions" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         http.ClientStubCtrl.on(
             .Get,
             .Prefix { prefix: "/api/account/info" },
@@ -899,7 +899,7 @@ test "http: LAN media proxy enforces secret URL prefix and CORS preflight" {
 }
 
 test "http: /remote caches static assets, serves gzip, emits modulepreload, and sets PWA cache headers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-remote-cache-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let remote_dir = std.path.join(tmp.path(), "remote")
@@ -1051,4 +1051,47 @@ test "http: RouterBuilder canonical route table & OpenAPI 3.1 generation stay in
             }
         }
     }
+}
+
+priv layer HttpCaptureLog(items: Shared<Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        Shared.with_mutex(items) { mut q => q.push("${level.as_str()}:${msg}") }
+    }
+    fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "lark_http: dispatch_request logs 5xx errors via std.Log" {
+    let items: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move items)
+    provide { std.sys.Host, HttpCaptureLog(items), std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-log")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (router, _tok) = build_test_router(tmp.path())?
+        defer {
+            lark_core.Router.close(router)
+            lark_core.Router.release(move router)
+        }
+        let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex_with(move pair_slot) { move opt =>
+            if move opt is .Some(sess) { lark_core.airplay_pair_cancel(move sess) }
+        }
+        let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache { entries: Map.new() })
+        defer Shared.release_mutex(move asset_cache)
+        let req_qr = HttpRequest {
+            method: "GET",
+            raw_target: "/api/household/pair",
+            path: "/api/household/pair",
+            query_raw: "",
+            headers: [HttpHeader { name: "authorization", value: "Bearer test-admin" }],
+        }
+        let resp_qr = dispatch_request(HttpConfig { admin_token: "test-admin" }, router, pair_slot, asset_cache, req_qr)
+        assert match resp_qr { .Regular { status, .. } => status >= 500u16, _ => false }
+    }
+    let captured = Shared.with_mutex(items) { q => q.clone() }
+    assert captured.len() == 1u64
+    assert captured[0].starts_with("warn:lark_http: GET /api/household/pair -> 5")
 }

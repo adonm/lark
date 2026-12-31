@@ -2,19 +2,13 @@
 
 Lark is built as a showcase real-world Blood application spanning a native Linux daemon (`larkd`), a `wasm32` `blood-web` UI (`/remote`), an operator CLI/TUI (`lark`), and native Xtensa LX7 ESP32-S3 firmware (`firmware/blood_fw/` + shared `lark_ui`).
 
-The foundation (**Phases 1–5**), Media UX & Local Library (**Phases M0–M4**), Architecture Streamlining (**Phases R0–R5**), and **Phase B1** are **complete**. The active frontier below (**Phases B2–B6**) deepens Lark's alignment with idiomatic Blood `0.0.28+` capabilities, static verification, structured concurrency, typed ownership, deterministic simulation, and embedded Xtensa performance.
+The foundation (**Phases 1–5**), Media UX & Local Library (**Phases M0–M4**), Architecture Streamlining (**Phases R0–R5**), and **Phases B1–B2** are **complete**. The active frontier below (**Phases B3–B6**) deepens Lark's alignment with idiomatic Blood `0.0.28+` capabilities, static verification, structured concurrency, typed ownership, deterministic simulation, and embedded Xtensa performance.
 
 ---
 
-## Active Roadmap: Blood-Native Hardening & Idiomatic Excellence (Phases B2–B6)
+## Active Roadmap: Blood-Native Hardening & Idiomatic Excellence (Phases B3–B6)
 
 Grounded in a codebase audit across all **16** workspace crates (~89.1k LOC host Blood, 0 `unsafe`, 0 `blood lint` findings, 0 Bandage warnings) and `firmware/blood_fw/` (5.4k LOC).
-
-### Phase B2 — Tighter Capability Least-Privilege, `std.Log` Unification & FFI Minimization
-- **Confine `.Stdio` to binaries:** Audit and remove `.Stdio` from library crates (`lark_db`, `lark_llm`, `lark_core`, `lark_http`) so only `lark_daemon` and `lark_cli` can write directly to stdout/stderr.
-- **Isolate `.Process` behind a service seam:** Wrap `opentunnel` subprocess control in `lark_core/src/remote.blood` behind an injectable `TunnelRunner` service so `lark_core` tests never spawn OS processes, and track upstream `pkg/http` splitting `.Process` out of its core caps so `lark_llm` / `lark_media` / `lark_http` drop `.Process`.
-- **Unify structured logging on `std.Log` + `pkg/log`:** Standardize `std.Log` capability injection across `lark_edge`, `lark_http`, `lark_media`, and `lark_vk` (with deterministic test log capture), replacing ad-hoc error string drops.
-- **Narrow `std.os.Libc` / `std.Unsafe` scope in `lark_daemon`:** Confine `provide { std.Unsafe, std.os.Libc }` in `lark_daemon/src/main.blood` and `runtime.blood` strictly to the tiny `lark_vk` init and `pkg/watch` wrappers rather than threading `std.os.Libc` across daemon startup functions.
 
 ### Phase B3 — Idiomatic Blood Ownership, Typed Arenas, Structured Concurrency & Contracts
 - **Typed dense IDs (`std.arena.Arena<Id, T>` + `@derive(std.arena.Ordinal)`):** Adopt typed ordinal IDs (currently 0 uses) for terminal registry slots, active capture/playback handles, `lark_ui` hit-boxes, and `lark_wasm` queue/list indices so bare `u64`/`str` indices can never be mixed across tables.
@@ -62,5 +56,6 @@ Grounded in a codebase audit across all **16** workspace crates (~89.1k LOC host
 - **Phase R4 — Upstreamed `bloodstream/pkg/bs_proxy` Engine:** Extracted generic Range caching, `WaitFlag` coalescing, seek-gen prefetching, HLS rewriting, and MKV/MP4→fMP4 remuxing into `bloodstream/pkg/bs_proxy`, shrinking `lark_http/src/media_proxy.blood` from 2,960 to ~310 LOC (−4,145 net LOC).
 - **Phase R5 & `blood-esp@61ec1b760` — Firmware Policy Migration & 32-Bit Xtensa Lowering:** Migrated display backlight/dim/overlay/dirty-rect and TTS jitter/pacing policy into `firmware/blood_fw/` (5,361 LOC Blood vs 4,515 LOC C HAL), and rebuilt against `adonm/blood@61ec1b760` (32-bit word-range lowering & loop-guard fixes: `liblark_fw.a` `.text` −5.02%, `lark.bin` `1,497,536 B`, 64% free).
 
-### Blood-Native Hardening (Phase B1) — Complete
+### Blood-Native Hardening (Phases B1–B2) — Complete
 - **Phase B1 — Zero-Warning Bandage Hygiene, Complexity Decomposition & Zero-Cap `lark_parse`:** Cleared all 34 `unused-export` and 111 `code-duplication` warnings (2.7% → 0.2% duplicated), tightened `blood/bandage.toml` (`unused-export = "error"`, `code-duplication = "error"`, `threshold = 1.0%`), decomposed all 5 top complexity hotspots below 25 (`Router.on_commit`, `parse_podcast_rss`, `Router.tick_vocat_listening`, `Router.remote_vocat_voice`, `scan_book_files`), split `lark_wasm/src/state.blood` (3,295 → 718 LOC) into 5 tab modules, and extracted the zero-cap (`caps: []`) `lark_parse` crate (RSS/Atom, ICS/calendar JSON, civil-date/time, audio metadata/ID3v2) so `lark_core` drops its `xml` dependency.
+- **Phase B2 — Tighter Capability Least-Privilege, `TunnelRunner`, `std.Log` Unification & FFI Minimization:** Confined direct `std.sys.Stdio` strictly to `lark_daemon`/`lark_cli` and `std.sys.Process` to binaries + `TunnelRunner.Live` (enforced in `lark check-repo`; dropped `.Env` from `lark_edge`, `.Stdio` from `lark_vk`/`lark_onnx` `test_caps`, and unused `log` from `lark_llm`, while tracking upstream `pkg/bsqlite`/`pkg/http` manifest ceilings); introduced injectable shareable `lark_core.TunnelRunner` service seam; unified structured `std.Log` across `lark_edge`, `lark_http`, `lark_media`, and `lark_vk` with deterministic capture tests and a `bandage.toml` boundary confining `pkg/log` to `lark_daemon`; and confined `std.Unsafe` strictly to `lark_vk` and `std.os.Libc` strictly to `FsWatchService.Live` in `lark_daemon`.

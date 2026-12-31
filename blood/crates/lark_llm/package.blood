@@ -10,7 +10,6 @@ Package {
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [
-        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "verify", source: .Blood, caps: [] }
     ]

@@ -209,6 +209,29 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
     if check_ws && !text.is_empty() && text.byte(text.len() - 1u64) != '\n' {
         return .Some("missing trailing newline in ${rel}")
     }
+    if check_library_capability_confinement(rel, text) is .Some(err_msg) {
+        return .Some(err_msg)
+    }
+    .None
+}
+
+/// Enforces Phase B2 capability least-privilege across Blood library crates:
+/// - `std.sys.Stdio` is confined strictly to binaries (`lark_daemon`, `lark_cli`).
+/// - `std.sys.Process` is confined to binaries plus the single `TunnelRunner.Live` seam in `lark_core/src/remote.blood`.
+priv fn check_library_capability_confinement(rel: str, text: str) -> Option<str> {
+    if !rel.starts_with("blood/crates/") || !rel.ends_with(".blood") {
+        return .None
+    }
+    let is_binary_crate = rel.starts_with("blood/crates/lark_daemon/") || rel.starts_with("blood/crates/lark_cli/")
+    if is_binary_crate {
+        return .None
+    }
+    if text.contains("std.sys.Stdio") {
+        return .Some("library crate file ${rel} references std.sys.Stdio (confine Stdio to lark_daemon/lark_cli; use std.Log)")
+    }
+    if rel != "blood/crates/lark_core/src/remote.blood" && text.contains("std.sys.Process") {
+        return .Some("library crate file ${rel} references std.sys.Process (isolate behind TunnelRunner or binary crates)")
+    }
     .None
 }
 

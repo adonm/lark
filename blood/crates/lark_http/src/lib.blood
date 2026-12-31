@@ -11,11 +11,18 @@ pub fn dispatch_request(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    let method = req.method.clone()
+    let path = req.path.clone()
     let res = try dispatch_inner(config, router, pair_slot, asset_cache, req)
     match move res {
         .Ok(resp) => resp,
-        .Err(err) => HttpResponse.from_error(err),
+        .Err(err) => {
+            if err.status >= 500u16 {
+                std.Log.warn("lark_http: ${method} ${path} -> ${err.status}: ${err.message}")
+            }
+            HttpResponse.from_error(err)
+        }
     }
 }
 
@@ -26,7 +33,7 @@ priv fn dispatch_inner(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let path = req.path
 

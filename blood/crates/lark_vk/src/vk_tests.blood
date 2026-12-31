@@ -3,7 +3,7 @@ namespace lark_vk
 
 test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU fallback)" {
     provide { std.Unsafe } {
-    provide { VkDriver, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { VkDriver, std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let m: u64 = 64u64
         let k: u64 = 256u64
         let n: u64 = 512u64
@@ -78,8 +78,8 @@ test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU f
                         if d > max_f32 { max_f32 = d }
                     }
                     let st = vk.stats()
-                    let _ = try std.sys.Stdio.write_out(
-                        "lark_vk [${vk.device_name()}] dot4=${st.hardware_dot4} i8_max_err=${max_i8} f32_max_err=${max_f32} dispatches=(${st.int8_dispatches},${st.f32_dispatches})\n"
+                    std.Log.info(
+                        "lark_vk [${vk.device_name()}] dot4=${st.hardware_dot4} i8_max_err=${max_i8} f32_max_err=${max_f32} dispatches=(${st.int8_dispatches},${st.f32_dispatches})"
                     )
                     assert st.int8_dispatches >= 1u64
                     assert st.f32_dispatches >= 1u64
@@ -114,8 +114,8 @@ test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU f
                                 }
                                 let st2 = vk.stats()
                                 let vram_mb = st2.vram_weight_bytes / (1024u64 * 1024u64)
-                                let _ = try std.sys.Stdio.write_out(
-                                    "PARAKEET 5s ENCODER: cpu=${cpu_ms}ms | vk_rx6600=${gpu_ms}ms (prewarm=${pw_ms}ms, vram=${vram_mb}MB, i8_ops=${st2.int8_dispatches}, max_err=${enc_err})\n"
+                                std.Log.info(
+                                    "PARAKEET 5s ENCODER: cpu=${cpu_ms}ms | vk_rx6600=${gpu_ms}ms (prewarm=${pw_ms}ms, vram=${vram_mb}MB, i8_ops=${st2.int8_dispatches}, max_err=${enc_err})"
                                 )
                                 assert enc_err < 1e-3f32
                             }
@@ -132,4 +132,32 @@ test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU f
         }
     }
     }
+}
+
+priv layer VkCaptureLog(entries: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(entries) { mut list => list.push("${level.as_str()}:${msg}") }
+    }
+    fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "lark_vk emits structured std.Log message when disabled via env" {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move entries)
+    provide { std.Unsafe } {
+        provide { VkDriver, VkCaptureLog(entries), std.sys.Env.Test } {
+            std.sys.Env.Test.set("LARK_ONNX_VULKAN", "0")
+            if VulkanAccel.try_open() is .Some(vk) {
+                VulkanAccel.close(move vk)
+                assert false
+            }
+        }
+    }
+    let captured = std.sync.Shared.with_mutex(entries) { list => list.clone() }
+    assert captured.len() == 1u64
+    assert captured[0].contains("LARK_ONNX_VULKAN=0")
 }

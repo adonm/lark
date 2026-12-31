@@ -19,7 +19,7 @@ The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across 
 | `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS (32-tap Blackman-sinc 24 → 16 kHz) over `adonm/blood-onnx` (zero C / zero FFI). |
 | `blood/crates/lark_vk/` | Optional runtime Vulkan 1.3 compute backend (`onnx.GpuAccel`) compiling WGSL INT8 (`dot4I8Packed`) & F32 tiled GEMM kernels via `Joseluk/bgpu` (`bnaga`) with VRAM weight caching and automatic CPU fallback (`LARK_ONNX_VULKAN=0` to disable, `LARK_VULKAN_IGPU=1` to opt into iGPUs). |
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Random, .Stdio]`) pure-Blood `pkg/bsqlite` WAL v2 household database (18 tables) with periodic and shutdown WAL checkpointing. |
-| `blood/crates/lark_edge/` | Capability-fenced TCP `:8766` edge server (no `.Process`, no `.Stdio`, no FFI): terminal registry, native `MSG_UI_STATE` screen encoding + `adonm/blood-qr` Pair QR bits, capture/VAD/Smart Turn/Parakeet STT & Phonon TTS streaming, and 15-min opt-in debug audio ring. |
+| `blood/crates/lark_edge/` | Capability-fenced TCP `:8766` edge server (no `.Env`, no `.Process`, no `.Stdio`, no FFI): terminal registry, native `MSG_UI_STATE` screen encoding + `adonm/blood-qr` Pair QR bits, capture/VAD/Smart Turn/Parakeet STT & Phonon TTS streaming, and 15-min opt-in debug audio ring. |
 | `blood/crates/lark_llm/` | Capability-fenced direct TLS SSE LLM client (`AuthStore`, 11 in-process tools, `lark_web` Exa/Wikipedia/Gemini search, model failover); touches only `lark_db` and external HTTPS. |
 | `blood/crates/lark_media/` | Isolated pure-Blood audio codec & media transport leaf crate (no `.Env`, no `.Stdio`, no FFI): sole consumer of `korotkoff` (MP3/FLAC/WAV/Ogg Vorbis/Opus), M4A/M4B demuxing, and `tls12` upstream TLS 1.2 fallback (`MediaFetcher`). |
 | `blood/crates/lark_core/` | Household router, `pkg/metrics`, `pkg/otel` structured voice-turn & proxy tracing, zero-LLM fast-paths (intercom, timers, volume, media, listening/queue/sleep/handoff, routines), weather, calendar (with RFC 5545 `.ics` import), unified `PlaybackItem`/`PlaybackQueue`/`PlaybackTarget` engine (`bloodstream` casting, local audiobook scanner, podcast RSS, VoCat streaming, cross-device handoff), zero-interruption deploy auto-resume (`deploy_resume.blood`), board FSM, and pure-Blood Delta Chat voice/text bot. |
@@ -46,12 +46,12 @@ Every crate declares least-privilege `caps` in `package.blood`, with static boun
 | `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood `blood-onnx` only |
 | `lark_vk` | `[.Env, .Scheduler]` | `dlopen` (`libvulkan.so.1`) | Sole `bnaga` consumer; only imported by `lark_daemon` |
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns `bsqlite` storage (shared only with `lark_llm` read-only auth) |
-| `lark_edge` | `[.Clock, .Env, .Fs, .Net, .Random, .Scheduler]` | None | Denies `lark_db`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`, `lark_vk`; sole `qr` consumer |
+| `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | Denies `lark_db`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`, `lark_vk`; sole `qr` consumer |
 | `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Denies `lark_edge`, `lark_media`, `lark_core`, `lark_http`, `lark_daemon`, `lark_vk`, `lark_onnx` |
 | `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` + `tls12`; denies all higher crates |
 | `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Owns `Router`, `pkg/metrics`, `pkg/otel`, `deltachat`, `bloodstream`, `bs_proxy` state; no FFI / `lark_vk` |
 | `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Owns `BoundServer`, `RouterBuilder`, `ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE |
-| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (`lark_vk` + `pkg/watch` `inotify`/`epoll`, 0 C/libs) |
+| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (`std.Unsafe` confined to `lark_vk`, `std.os.Libc` confined to `FsWatchService.Live`, sole `pkg/log` sink) |
 | `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`, `terminal`, `git` | Host operator binary (`pkg/abi`, `pkg/git`, `pkg/xml`, `pkg/image`) |
 
 ## One voice turn, end to end

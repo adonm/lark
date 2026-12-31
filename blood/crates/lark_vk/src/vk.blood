@@ -1094,20 +1094,25 @@ pub struct VulkanAccel {
 
 /// Probes Vulkan at runtime and opens the first discrete GPU (or iGPU when `LARK_VULKAN_IGPU=1`).
 /// Returns `.None` if disabled (`LARK_ONNX_VULKAN=0`), if `libvulkan` is absent, or if only CPU adapters exist.
-pub fn VulkanAccel.try_open() -> Option<VulkanAccel> needs { std.sys.Env, VkDriver } {
+pub fn VulkanAccel.try_open() -> Option<VulkanAccel> needs { std.Log, std.sys.Env, VkDriver } {
     if (std.sys.Env.var("LARK_ONNX_VULKAN") ?? "") == "0" || (std.sys.Env.var("ONNX_VULKAN") ?? "") == "0" {
+        std.Log.info("lark_vk: disabled via LARK_ONNX_VULKAN=0; using CPU")
         return .None
     }
     let allow_igpu = (std.sys.Env.var("LARK_VULKAN_IGPU") ?? "") == "1" || (std.sys.Env.var("ONNX_VULKAN_IGPU") ?? "") == "1"
     match (try open_vk_runtime(allow_igpu)) {
         .Ok(rt) => {
             let name = rt.device_name.clone()
+            std.Log.info("lark_vk: initialized Vulkan 1.3 device '${name}' (dot4=${rt.hardware_dot4})")
             .Some(VulkanAccel {
                 state: std.sync.Shared.new_mutex(.Some(move rt)),
                 name,
             })
         }
-        .Err(_) => .None,
+        .Err(VkError {}) => {
+            std.Log.info("lark_vk: Vulkan unavailable; falling back to CPU")
+            .None
+        }
     }
 }
 
@@ -1167,7 +1172,7 @@ pub fn VulkanAccel.release(move vk: VulkanAccel) {
 /// `onnx.GpuAccel` layer backed by `VulkanAccel`.
 /// Provided once at process/test root inside `provide { std.Unsafe } { provide { lark_vk.VkDriver } { ... } }`;
 /// downstream code only needs `{ onnx.GpuAccel }` and works across spawned `std.tasks.Tasks` workers.
-pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { VkDriver } {
+pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { std.Log, VkDriver } {
     defer VulkanAccel.release(move vk)
 
     fn prewarm_int8_weight(graph_id: u64, slot_b: u64, n: u64, k: u64, b_t: [u8], col_sums: [i32]) {
@@ -1175,7 +1180,9 @@ pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { VkDriver } {
         std.sync.Shared.with_mutex(vk.state) { mut opt =>
             let cur = std.mem.replace(mut opt, .None)
             if move cur is .Some(rt) {
-                if (try rt.get_or_upload_int8(graph_id, slot_b, n, k, b_t, col_sums)) is .Err(VkError {}) {}
+                if (try rt.get_or_upload_int8(graph_id, slot_b, n, k, b_t, col_sums)) is .Err(VkError {}) {
+                    std.Log.warn("lark_vk: INT8 prewarm failed (graph=${graph_id} slot=${slot_b})")
+                }
                 opt = .Some(move rt)
             }
         }
@@ -1186,7 +1193,9 @@ pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { VkDriver } {
         std.sync.Shared.with_mutex(vk.state) { mut opt =>
             let cur = std.mem.replace(mut opt, .None)
             if move cur is .Some(rt) {
-                if (try rt.get_or_upload_f32(graph_id, slot_b, n, k, b, trans_b)) is .Err(VkError {}) {}
+                if (try rt.get_or_upload_f32(graph_id, slot_b, n, k, b, trans_b)) is .Err(VkError {}) {
+                    std.Log.warn("lark_vk: F32 prewarm failed (graph=${graph_id} slot=${slot_b})")
+                }
                 opt = .Some(move rt)
             }
         }

@@ -5,7 +5,7 @@ namespace lark_edge
 // ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
 
 priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { EdgeRunner.close(move r) }
     }
@@ -84,7 +84,7 @@ priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload:
 // ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
 
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
@@ -342,7 +342,7 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
 // ---- Test 2: In-process STT & TTS backend wiring ---------------------------
 
 test "in-process synthetic stt and tts backends enforce silence and speakable guards" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert !has_speakable_text("")
         assert !has_speakable_text("   ... --- !!  ")
         assert has_speakable_text("Hello Lark!")
@@ -417,7 +417,7 @@ test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
 }
 
 test "paced pcm streaming frames 640B chunks, procedural audio, and barge-in abort" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let chime = lark_dsp.synth_chime("celebrate", lark_dsp.SAMPLE_RATE)
         assert chime.len() > 0 && chime.len() % 2 == 0
         let tune = synth_tune_pcm16([lark_dsp.NoteEvent { note: "C5", beats: 0.5 }], 120.0, "chime")
@@ -556,7 +556,7 @@ test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs qu
 }
 
 test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let edge = Edge.new(EdgeConfig {
             host: "127.0.0.1",
             port: 0,
@@ -700,7 +700,7 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
 }
 
 test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and serves valid WAV over live capture" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // 1. Disabled by default.
         let off_edge = Edge.new(EdgeConfig { disable_models: true })
         let off_st = off_edge.debug_audio_status()
@@ -978,4 +978,52 @@ test "ticker: Edwin speed cadence clamps cleanly across word lengths" {
     assert spd >= 230u16 && spd <= 245u16
     assert compute_ticker_speed_px_s(text100, 200u16) == 130u16
     assert compute_ticker_speed_px_s(text100, 3000u16) == 280u16
+}
+
+priv layer EdgeCaptureLog(logs: Shared<Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        Shared.with_mutex(logs) { mut v => v.push("${level.as_str()}:${msg}") }
+    }
+    fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "lark_edge: handle_device_envelope emits structured std.Log warning on failed pong" {
+    let logs: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move logs)
+    let reg = Shared.new_mutex(new_server_registry(EdgeConfig {}))
+    defer Shared.release_mutex(move reg)
+    let silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>> = Shared.new_mutex(.None)
+    defer Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    let wakers: Shared<Mutex<WakerTable>> = Shared.new_mutex(new_waker_table())
+    defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
+    let cancels: Shared<Mutex<PlaybackCancelTable>> = Shared.new_mutex(new_playback_cancel_table())
+    defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
+    let ev_ch: std.sync.Channel<EdgeEvent> = std.sync.Channel.new(8u64)
+    let ev_sink = ev_ch.sink()
+    defer {
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.close(ev_ch)
+        std.sync.Channel.release(move ev_ch)
+    }
+    let job_ch: std.sync.Channel<CaptureJob> = std.sync.Channel.new(4u64)
+    let job_sink = job_ch.sink()
+    defer {
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.close(job_ch)
+        std.sync.Channel.release(move job_ch)
+    }
+    // Sending MSG_PING for an unregistered terminal triggers structured std.Log.warn instead of silent drop.
+    let env = lark_proto.WireEnvelope { msg_type: lark_proto.MSG_PING, seq: 1u16, payload: [1u8, 2u8, 3u8, 4u8] }
+    provide { EdgeCaptureLog(logs), std.sys.Clock.Test } {
+        handle_device_envelope("ghost-term", 1u64, env, 1000u64, reg, silero, wakers, cancels, ev_sink, job_sink)
+    }
+    let captured = Shared.with_mutex(logs) { v => v.clone() }
+    assert captured.len() == 1u64
+    assert captured[0].starts_with("warn:lark_edge: pong send failed on 'ghost-term'")
 }
