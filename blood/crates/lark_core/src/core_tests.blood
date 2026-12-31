@@ -2659,10 +2659,8 @@ test "listening: podcast RSS parser, date/duration helpers, and latest/trailer/r
     let ep2 = feed.episodes[1u64]
     assert ep2.episode_type == "trailer"
     assert ep2.duration_secs == 2110.0
-    assert parse_duration_secs("45:30") == 2730.0
-    assert parse_duration_secs("90") == 90.0
-    assert parse_rss_date_epoch("Tue, 02 Jan 2024 10:00:00 +0000") == 1704189600i64
-    assert parse_rss_date_epoch("not a date") == 0i64
+    assert lark_parse.parse_duration_secs("45:30") == 2730.0
+    assert lark_parse.parse_duration_secs("90") == 90.0
     let latest = choose_podcast_episode(feed, .None)?
     assert latest.guid == "guid-1"
     let resumed = choose_podcast_episode(feed, .Some(lark_db.ListeningProgress { media_key: "podcast:feed|guid-1", kind: "podcast", episode_guid: "guid-2", finished: false }))?

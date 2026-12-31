@@ -4,17 +4,17 @@ description: Measured Blood 0.0.28 alignment scorecard, capability fences, first
 keywords: [blood, capabilities, bandage, lint, budget, verify, pkg, abi, otel, semver, ffi, arena, sim]
 ---
 
-Lark is built as a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete invariants enforced today across the **15-crate** host workspace (~89.1k LOC) and `firmware/blood_fw/` (5.4k LOC), alongside the measured gaps driving Phases **B1–B6** on the [Roadmap](./roadmap.md).
+Lark is built as a showcase real-world application for **Blood** (`0.0.28`). This guide documents the concrete invariants enforced today across the **16-crate** host workspace (~89.1k LOC) and `firmware/blood_fw/` (5.4k LOC), alongside the measured gaps driving Phases **B2–B6** on the [Roadmap](./roadmap.md) (**Phase B1** complete).
 
 ## 1. Measured Blood alignment scorecard
 
 | Dimension | Current state (verified) | Next target (Phases B1–B6) |
 | --- | --- | --- |
-| Workspace & firmware crates | **15** host crates (~89.1k LOC) + `firmware/blood_fw/` (5.4k LOC) | Extract zero-cap pure RSS/ICS parsers from `lark_core`; split `lark_wasm/src/state.blood` (3.3k LOC) |
+| Workspace & firmware crates | **16** host crates (~89.1k LOC, incl. zero-cap `lark_parse`) + `firmware/blood_fw/` (5.4k LOC); `lark_wasm/src/state.blood` split into 5 tab modules | Keep crates modular and domain-focused |
 | `unsafe` / `extern "C"` in host crates | **0** `unsafe` blocks, **0** `extern "C"` declarations | Maintain `0`; narrow `std.os.Libc` in `lark_daemon` to `lark_vk` + `pkg/watch` wrappers |
-| `blood lint` (`"allow": []`, `"lexicon": true`) | **0** findings across all 15 crates + `firmware/blood_fw/` | Maintain `0` on every commit |
-| Bandage static analysis | **0** errors; **145** warnings (34 `unused-export`, 111 `code-duplication` at 2.7%), **167** functions > 25 complexity | **0** `unused-export` (promote to `error`), duplication `< 1.5%`, decompose top hotspots (`on_commit` 491 → `< 25`) |
-| Pure / zero-cap cores (`caps: []`) | **5** crates (`lark_api`, `lark_proto`, `lark_ui`, `lark_wasm`, `firmware/blood_fw`) | Add pure parser crate; strip `.Stdio` from `lark_db`/`lark_llm`/`lark_core`/`lark_http` |
+| `blood lint` (`"allow": []`, `"lexicon": true`) | **0** findings across all 16 crates + `firmware/blood_fw/` | Maintain `0` on every commit |
+| Bandage static analysis | **0** errors, **0** warnings (`unused-export = "error"`, `code-duplication = "error"`, **0.2%** duplicated, `threshold = 1.0%`); top 5 hotspots all `<= 25` (**156** remaining > 25) | Continue decomposing secondary complexity hotspots |
+| Pure / zero-cap cores (`caps: []`) | **6** crates (`lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`, `firmware/blood_fw`) | Strip `.Stdio` from `lark_db`/`lark_llm`/`lark_core`/`lark_http` (Phase B2) |
 | Linear resource ownership (`linear struct`) | **21** linear types (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`, etc.) | Extend to `pkg/pool` checkout tickets and structured task join handles |
 | Design-by-contract (`requires` / `ensures`) | **22** `requires`, **7** `ensures` (`lark_dsp`, `lark_onnx`, `blood_fw`) | Cover `lark_proto` framing, `lark_db` pruning bounds, `lark_ui` clipping, `lark_media` ranges |
 | Allocation guards (`@budget`) | **24** `@budget(max_heap_allocs: 0)` checks across 7 crates | Add `max_buffer_copies: 0` and cover `lark_dsp` resampler, `lark_ui` ticks, `lark_wasm` draw |
@@ -28,9 +28,9 @@ Lark is built as a showcase real-world application for **Blood** (`0.0.28`). Thi
 
 Every Blood crate declares its exact capabilities in `package.blood`, and transitive capabilities from git/first-party packages must be granted explicitly in `blood/workspace.blood`.
 
-- **Pure / zero-cap cores (`caps: []`):** `lark_api`, `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
-- **15 capability-fenced crates:** `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon` each carry strict `blood/bandage.toml` boundary rules:
-  - `lark_api` and `lark_ui` enforce `allow = ["std"]`.
+- **Pure / zero-cap cores (`caps: []`):** `lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`, and `firmware/blood_fw` cannot touch the filesystem, network, clock, or processes.
+- **16 capability-fenced crates:** `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon` each carry strict `blood/bandage.toml` boundary rules:
+  - `lark_api` and `lark_ui` enforce `allow = ["std"]`; `lark_parse` enforces `allow = ["std", "xml"]`.
   - `lark_vk` (Vulkan 1.3 via `dlopen("libvulkan.so.1")` + `bnaga`) and `pkg/watch` (`inotify`/`epoll`, zero C files) are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`.
   - `lark_media` is the sole crate allowed to import `korotkoff` and `tls12`, with no `.Env` and no `.Stdio`.
   - `lark_edge` has no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `lark_vk`.
@@ -64,7 +64,7 @@ Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementati
 
 ## 4. Linear types, contracts & lint discipline
 
-- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 15 workspace crates and `firmware/blood_fw/`.
+- **Zero lint findings:** `blood/blood-lint.json` enforces `"allow": []` and `"lexicon": true`, with **0** `blood lint` findings across all 16 workspace crates and `firmware/blood_fw/`.
 - **Bandage architectural enforcement:** `blood/bandage.toml` enforces dead-code, package cycles, `test-only-definition`, duplication (current threshold `4.0%`, target `1.5%` in Phase B1), and crate dependency fences as errors.
 - **Linear resource ownership:** 21 long-lived handles (`Router`, `LarkTracer`, `LarkMetrics`, `HttpServer`, `MediaProxyServer`, `Brain`, etc.) are declared `linear struct` so forgotten `release` / `close` calls fail at compile time.
 - **Design-by-contract (`requires` / `ensures`):** Low-level DSP (`lark_dsp.pcm16_to_f32`), ONNX helpers, and firmware OTA/audio boundary routines (`ota_check_range_impl`, `lark_fw_ota_next_chunk_len`, `lark_fw_debug_mic_copy_len`) carry checked `ensures` postconditions.

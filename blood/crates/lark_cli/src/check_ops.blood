@@ -375,6 +375,7 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
         [
             "test", "--release",
             "crates/lark_api/",
+            "crates/lark_parse/",
             "crates/lark_proto/",
             "crates/lark_dsp/",
             "crates/lark_ui/",

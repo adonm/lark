@@ -470,11 +470,11 @@ priv fn run_calc_tool(
     if op == "date" {
         let now_ms = current_now_ms(ctx)
         let tz_s = (ctx.tz_offset_secs ?? (8i32 * 3600i32)).to_i64()
-        let today = lark_db.local_ymd_from_ms(now_ms, tz_s)
+        let today = lark_parse.local_ymd_from_ms(now_ms, tz_s)
 
         // Sub-mode A: timezone conversion (`time` + `from` + `to`)
         if opt_str_field(obj, "time", "calc", 1u64, 32u64)? is .Some(t_raw) {
-            let .Some(hhmm) = lark_db.normalize_hhmm(t_raw) else {
+            let .Some(hhmm) = lark_parse.normalize_hhmm(t_raw) else {
                 fail LlmError.ToolInput { msg: "invalid time \"${t_raw}\"" }
             }
             let from_tz = opt_str_field(obj, "from", "calc", 1u64, 32u64)? ?? "perth"
@@ -509,23 +509,23 @@ priv fn run_calc_tool(
         }
 
         let from_d = opt_str_field(obj, "from_date", "calc", 1u64, 16u64)? ?? today.clone()
-        let .Some((fy, fm, fd)) = lark_db.parse_ymd(from_d) else {
+        let .Some((fy, fm, fd)) = lark_parse.parse_ymd(from_d) else {
             fail LlmError.ToolInput { msg: "invalid from_date \"${from_d}\" (expected YYYY-MM-DD)" }
         }
-        let f_days = lark_db.ymd_to_days(fy, fm, fd)
+        let f_days = lark_parse.ymd_to_days(fy, fm, fd)
 
         // Sub-mode B: date_diff (`to_date`)
         if opt_str_field(obj, "to_date", "calc", 1u64, 16u64)? is .Some(to_d) {
-            let .Some((ty, tm, td)) = lark_db.parse_ymd(to_d) else {
+            let .Some((ty, tm, td)) = lark_parse.parse_ymd(to_d) else {
                 fail LlmError.ToolInput { msg: "invalid to_date \"${to_d}\" (expected YYYY-MM-DD)" }
             }
-            let diff = lark_db.ymd_to_days(ty, tm, td) - f_days
+            let diff = lark_parse.ymd_to_days(ty, tm, td) - f_days
             w.field_str("from_date", from_d)
             w.field_str("to_date", to_d)
             w.field_i64("days", diff)
             w.field_i64("weeks", diff / 7i64)
             w.field_i64("rem_days", diff % 7i64)
-            w.field_str("to_weekday", lark_db.dow_short(lark_db.days_to_dow(f_days + diff)))
+            w.field_str("to_weekday", lark_parse.dow_short(lark_parse.days_to_dow(f_days + diff)))
             w.end_object()
             return ToolResult { ok: true, json: w.finish() }
         }
@@ -533,12 +533,12 @@ priv fn run_calc_tool(
         // Sub-mode C: date_add (`days`)
         let add_days = opt_int_field(obj, "days", "calc", true, -36500i64, true, 36500i64)? ?? 0i64
         let target_days = f_days + add_days
-        let (ry, rm, rd) = lark_db.days_to_ymd(target_days)
-        let res_ymd = lark_db.format_ymd(ry, rm, rd)
+        let (ry, rm, rd) = lark_parse.days_to_ymd(target_days)
+        let res_ymd = lark_parse.format_ymd(ry, rm, rd)
         w.field_str("from_date", from_d)
         w.field_i64("days", add_days)
         w.field_str("date", res_ymd)
-        w.field_str("weekday", lark_db.dow_short(lark_db.days_to_dow(target_days)))
+        w.field_str("weekday", lark_parse.dow_short(lark_parse.days_to_dow(target_days)))
         w.end_object()
         return ToolResult { ok: true, json: w.finish() }
     }

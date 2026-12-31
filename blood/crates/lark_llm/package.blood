@@ -2,6 +2,7 @@ Package {
     name: "lark_llm"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "cache", source: .Blood }

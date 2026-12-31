@@ -9,7 +9,7 @@ pub fn Router.today_ymd(r: Router) -> str needs { std.sys.Fs, std.sys.Clock } {
     let tz_s = Shared.with_mutex(r.state) { st =>
         resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name)
     }
-    lark_db.local_ymd_from_ms(now_ms, tz_s)
+    lark_parse.local_ymd_from_ms(now_ms, tz_s)
 }
 
 /// Lists all raw household calendar event rules stored in `lark.db`.
@@ -66,60 +66,6 @@ pub struct CalendarParseResult {
     pub warning: Option<str> = .None,
 }
 
-priv fn strip_code_fences(raw: str) -> str {
-    let s = raw.trim()
-    if !s.starts_with("```") { return s }
-    let first_nl = match (try s.find("\n")) {
-        .Ok(idx) => idx,
-        .Err(_) => return s,
-    }
-    let inner_v: view str = s[(first_nl + 1u64)..s.len()]
-    let inner = inner_v.trim()
-    if inner.ends_with("```") && inner.len() >= 3u64 {
-        let cut: view str = inner[0u64..(inner.len() - 3u64)]
-        return cut.trim()
-    }
-    inner
-}
-
-priv fn extract_json_array_slice(raw: str) -> Option<str> {
-    let trimmed = strip_code_fences(raw)
-    let Ok(start) = (try trimmed.find("[")) else { return .None }
-    let end_opt: Option<u64> = .None
-    let i = trimmed.len()
-    while i > start {
-        i -= 1u64
-        if trimmed.byte(i) == ']' {
-            end_opt = .Some(i)
-            break
-        }
-    }
-    let .Some(end) = end_opt else { return .None }
-    if end < start { return .None }
-    let sub: view str = trimmed[start..(end + 1u64)]
-    .Some(sub.to_owned())
-}
-
-priv fn json_field_str_or_join(item: view std.json.Value, key: str, sep: str) -> str {
-    let .Some(v) = item.get_view(key) else { return "" }
-    if v.as_str() is .Some(s) {
-        return s.trim()
-    }
-    if v.is_array() {
-        let parts: Vec<str> = []
-        for i in 0u64..v.len() {
-            if v.at_view(i) is .Some(el) {
-                if el.as_str() is .Some(s) {
-                    let t = s.trim()
-                    if !t.is_empty() { parts.push(t) }
-                }
-            }
-        }
-        return std.text.join(parts, sep)
-    }
-    ""
-}
-
 priv fn llm_error_summary(err: lark_llm.LlmError) -> str {
     match err {
         .Http { status, msg } => if status > 0u16 { "LLM HTTP ${status}: ${msg}" } else { "LLM error: ${msg}" },
@@ -132,62 +78,21 @@ priv fn llm_error_summary(err: lark_llm.LlmError) -> str {
     }
 }
 
-priv fn parse_llm_calendar_array(arr_view: view std.json.Value) -> Vec<lark_db.CalendarEvent> {
-    let out: Vec<lark_db.CalendarEvent> = []
-    for i in 0u64..arr_view.len() {
-        if out.len() >= 64u64 { break }
-        let .Some(item) = arr_view.at_view(i) else { continue }
-        if !item.is_object() { continue }
-        let title = json_field_str_or_join(item, "title", " ")
-        let raw_date = json_field_str_or_join(item, "start_date", "")
-        let start_date: str = ""
-        let inferred_time: str = ""
-        if lark_db.parse_ymd(raw_date).is_some() {
-            start_date = raw_date.clone()
-        } else if raw_date.len() > 10u64 {
-            let dv: view str = raw_date[0u64..10u64]
-            let d_part = dv.to_owned()
-            if lark_db.parse_ymd(d_part).is_some() {
-                start_date = d_part
-                let sep = raw_date.byte(10u64)
-                if (sep == 'T' || sep == ' ') && raw_date.len() >= 16u64 {
-                    let tv: view str = raw_date[11u64..16u64]
-                    inferred_time = lark_db.normalize_hhmm(tv.to_owned()) ?? ""
-                }
-            }
-        }
-        if title.is_empty() || start_date.is_empty() { continue }
-        let raw_time = json_field_str_or_join(item, "start_time", "")
-        let start_time = match lark_db.normalize_hhmm(raw_time) {
-            .Some(t) => t,
-            .None => inferred_time,
-        }
-        let raw_end = json_field_str_or_join(item, "end_time", "")
-        let end_time = lark_db.normalize_hhmm(raw_end) ?? ""
-        let rec_raw = std.text.lower(json_field_str_or_join(item, "recur", ""))
-        let r#recur = if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
-            rec_raw
-        } else {
-            ""
-        }
-        let recur_days = json_field_str_or_join(item, "recur_days", ",")
-        let until_raw = json_field_str_or_join(item, "until_date", "")
-        let until_date = if lark_db.parse_ymd(until_raw).is_some() { until_raw } else { "" }
-        let who = json_field_str_or_join(item, "who", ", ")
-        let location = json_field_str_or_join(item, "location", ", ")
-        let notes = json_field_str_or_join(item, "notes", " ")
+priv fn parsed_to_db_calendar_events(items: Vec<lark_parse.ParsedCalendarEvent>) -> Vec<lark_db.CalendarEvent> {
+    let out: Vec<lark_db.CalendarEvent> = Vec.with_capacity(items.len())
+    for ev in items {
         out.push(lark_db.CalendarEvent {
-            title,
-            start_date,
-            start_time,
-            end_time,
-            r#recur,
-            recur_days,
-            until_date,
-            who,
-            location,
-            notes,
-            source: "import",
+            title: ev.title.clone(),
+            start_date: ev.start_date.clone(),
+            start_time: ev.start_time.clone(),
+            end_time: ev.end_time.clone(),
+            r#recur: ev.r#recur.clone(),
+            recur_days: ev.recur_days.clone(),
+            until_date: ev.until_date.clone(),
+            who: ev.who.clone(),
+            location: ev.location.clone(),
+            notes: ev.notes.clone(),
+            source: ev.source.clone(),
         })
     }
     out
@@ -196,26 +101,11 @@ priv fn parse_llm_calendar_array(arr_view: view std.json.Value) -> Vec<lark_db.C
 /// Parses an LLM-returned calendar JSON payload (array, fenced code block, or `{"events": [...]}`
 /// wrapper) into normalized `CalendarEvent` entries.
 pub fn parse_llm_calendar_json(raw: str) -> Option<Vec<lark_db.CalendarEvent>> {
-    let cleaned = strip_code_fences(raw)
-    let root_opt: Option<std.json.Value> = match (try std.json.Value.parse(cleaned)) {
-        .Ok(v) => .Some(v),
-        .Err(_) => match extract_json_array_slice(cleaned) {
-            .Some(arr_str) => (try std.json.Value.parse(arr_str)).ok(),
-            .None => .None,
-        },
+    match lark_parse.parse_llm_calendar_json(raw) {
+        .Some(evs) => .Some(parsed_to_db_calendar_events(evs)),
+        .None => .None,
     }
-    let .Some(root) = root_opt else { return .None }
-    if root.is_array() {
-        return .Some(parse_llm_calendar_array(root))
-    }
-    if root.is_object() {
-        let .Some(ev_v) = root.get_view("events") else { return .None }
-        if !ev_v.is_array() { return .None }
-        return .Some(parse_llm_calendar_array(ev_v))
-    }
-    .None
 }
-
 /// Parses pasted wall-calendar or freeform schedule text into structured `CalendarEvent` previews.
 /// When `use_llm` is `false`, uses the instant deterministic Blood line parser. When `use_llm` is
 /// `true`, runs a stateless LLM extraction pass anchored to today's date (falling back to the
@@ -242,8 +132,8 @@ pub fn Router.parse_calendar_text(
         }
     }
     let now_ms = wall_now_ms()
-    let dow_s = match lark_db.parse_ymd(today) {
-        .Some((y, m, d)) => lark_db.dow_short(lark_db.days_to_dow(lark_db.ymd_to_days(y, m, d))),
+    let dow_s = match lark_parse.parse_ymd(today) {
+        .Some((y, m, d)) => lark_parse.dow_short(lark_parse.days_to_dow(lark_parse.ymd_to_days(y, m, d))),
         .None => "",
     }
     let sys_prompt = "Extract household calendar events from the user's pasted wall-calendar text. Today is ${today} (${dow_s}). Return ONLY a valid JSON array of objects (no prose, no markdown). Each object: {\"title\":string,\"start_date\":\"YYYY-MM-DD\",\"start_time\":\"HH:MM\" or \"\",\"end_time\":\"HH:MM\" or \"\",\"recur\":\"\"|\"daily\"|\"weekly\"|\"weekdays\"|\"weekends\"|\"monthly\"|\"yearly\",\"recur_days\":\"\" or comma-separated mon/tue/wed/thu/fri/sat/sun,\"until_date\":\"YYYY-MM-DD\" or \"\",\"who\":string,\"location\":string,\"notes\":string}. Resolve relative dates (e.g. next Tue, 14 May) from today. Max 64 events."
@@ -309,159 +199,10 @@ pub fn Router.parse_calendar_text(
 
 // ---- Pure-Blood RFC 5545 iCalendar (.ics) import parser ---------------------
 
-priv fn unfold_ics_lines(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for raw_line in raw.lines() {
-        let line = raw_line.replace("\r", "")
-        if (line.starts_with(" ") || line.starts_with("\t")) && !out.is_empty() {
-            let last_idx = out.len() - 1u64
-            let tail_v: view str = line[1u64..line.len()]
-            let merged = "${out[last_idx]}${tail_v}"
-            out[last_idx] = merged
-        } else {
-            out.push(line)
-        }
-    }
-    out
-}
-
-priv fn ics_unescape(s: str) -> str {
-    s.replace("\\n", " ")
-        .replace("\\N", " ")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
-        .trim()
-}
-
-priv fn parse_ics_dt(raw: str) -> (str, str) {
-    let s = raw.trim()
-    if s.len() < 8u64 { return ("", "") }
-    let y: view str = s[0u64..4u64]
-    let m: view str = s[4u64..6u64]
-    let d: view str = s[6u64..8u64]
-    let ymd = "${y}-${m}-${d}"
-    if lark_db.parse_ymd(ymd).is_none() { return ("", "") }
-    if s.len() >= 13u64 && (s.byte(8u64) == 'T' || s.byte(8u64) == 't') {
-        let hh: view str = s[9u64..11u64]
-        let mm: view str = s[11u64..13u64]
-        let t = "${hh}:${mm}"
-        return (ymd, lark_db.normalize_hhmm(t) ?? "")
-    }
-    (ymd, "")
-}
-
-priv fn parse_ics_rrule(raw: str) -> (str, str) {
-    let rec_kind = "none"
-    let days: Vec<str> = []
-    for part in raw.split(";") {
-        let p = part.trim()
-        let up = std.text.upper(p)
-        if up.starts_with("FREQ=") {
-            let fv: view str = up[5u64..up.len()]
-            if fv == "DAILY" { rec_kind = "daily" }
-            else if fv == "WEEKLY" { rec_kind = "weekly" }
-            else if fv == "MONTHLY" { rec_kind = "monthly" }
-            else if fv == "YEARLY" { rec_kind = "yearly" }
-        } else if up.starts_with("BYDAY=") {
-            let dv: view str = up[6u64..up.len()]
-            for tok in dv.to_owned().split(",") {
-                let t = tok.trim()
-                if t == "MO" { days.push("mon") }
-                else if t == "TU" { days.push("tue") }
-                else if t == "WE" { days.push("wed") }
-                else if t == "TH" { days.push("thu") }
-                else if t == "FR" { days.push("fri") }
-                else if t == "SA" { days.push("sat") }
-                else if t == "SU" { days.push("sun") }
-            }
-        }
-    }
-    (rec_kind, std.text.join(days, ","))
-}
-
 /// Parses RFC 5545 iCalendar (`.ics`) text into normalized `lark_db.CalendarEvent` entries.
 pub fn parse_ics_calendar(raw: str) -> Vec<lark_db.CalendarEvent> {
-    let out: Vec<lark_db.CalendarEvent> = []
-    let in_event = false
-    let title = ""
-    let start_date = ""
-    let start_time = ""
-    let end_time = ""
-    let rec_kind = "none"
-    let recur_days = ""
-    let location = ""
-    let notes = ""
-    for line in unfold_ics_lines(raw) {
-        let trimmed = line.trim()
-        let up = std.text.upper(trimmed)
-        if up == "BEGIN:VEVENT" {
-            in_event = true
-            title = ""
-            start_date = ""
-            start_time = ""
-            end_time = ""
-            rec_kind = "none"
-            recur_days = ""
-            location = ""
-            notes = ""
-            continue
-        }
-        if up == "END:VEVENT" {
-            if in_event && !title.is_empty() && !start_date.is_empty() {
-                out.push(lark_db.CalendarEvent {
-                    title: title.clone(),
-                    start_date: start_date.clone(),
-                    start_time: start_time.clone(),
-                    end_time: end_time.clone(),
-                    r#recur: rec_kind.clone(),
-                    recur_days: recur_days.clone(),
-                    location: location.clone(),
-                    notes: notes.clone(),
-                    source: "ics",
-                })
-            }
-            in_event = false
-            continue
-        }
-        if !in_event { continue }
-        let colon = match (try trimmed.find(":")) {
-            .Ok(i) => i,
-            .Err(_) => continue,
-        }
-        let key_part_v: view str = trimmed[0u64..colon]
-        let key_part = std.text.upper(key_part_v.to_owned())
-        let val_v: view str = trimmed[(colon + 1u64)..trimmed.len()]
-        let val = val_v.to_owned()
-        let prop = match (try key_part.find(";")) {
-            .Ok(semi) => {
-                let pv: view str = key_part[0u64..semi]
-                pv.to_owned()
-            }
-            .Err(_) => key_part,
-        }
-        if prop == "SUMMARY" {
-            title = ics_unescape(val)
-        } else if prop == "DTSTART" {
-            let (d, t) = parse_ics_dt(val)
-            start_date = d
-            start_time = t
-        } else if prop == "DTEND" {
-            let (_d, t) = parse_ics_dt(val)
-            end_time = t
-        } else if prop == "RRULE" {
-            let (r, rd) = parse_ics_rrule(val)
-            rec_kind = r
-            recur_days = rd
-        } else if prop == "LOCATION" {
-            location = ics_unescape(val)
-        } else if prop == "DESCRIPTION" {
-            notes = ics_unescape(val)
-        }
-    }
-    out
+    parsed_to_db_calendar_events(lark_parse.parse_ics_calendar(raw))
 }
-
 /// Imports RFC 5545 `.ics` VEVENT entries directly into `lark.db` and notifies SSE listeners.
 pub fn Router.import_calendar_ics(
     r: Router,

@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
+        Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
@@ -25,7 +26,6 @@ Package {
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
-        Dep { name: "xml", source: .Blood, caps: [] }
     ]
     test_deps: [
         Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.2.1" }, caps: [.Random] }

@@ -1,28 +1,18 @@
 ---
 title: Roadmap
-description: Active Blood-native hardening roadmap (Phases B1–B6) and completed milestones across the 15-crate workspace, unified media engine, and Xtensa LX7 firmware.
+description: Active Blood-native hardening roadmap (Phases B2–B6) and completed milestones across the 16-crate workspace, unified media engine, and Xtensa LX7 firmware.
 keywords: [roadmap, blood, bandage, capabilities, arena, structured-concurrency, sim, xtensa, kallsup]
 ---
 
 Lark is built as a showcase real-world Blood application spanning a native Linux daemon (`larkd`), a `wasm32` `blood-web` UI (`/remote`), an operator CLI/TUI (`lark`), and native Xtensa LX7 ESP32-S3 firmware (`firmware/blood_fw/` + shared `lark_ui`).
 
-The foundation (**Phases 1–5**), Media UX & Local Library (**Phases M0–M4**), and Architecture Streamlining (**Phases R0–R5**) are **complete**. The active frontier below (**Phases B1–B6**) deepens Lark's alignment with idiomatic Blood `0.0.28+` capabilities, static verification, structured concurrency, typed ownership, deterministic simulation, and embedded Xtensa performance.
+The foundation (**Phases 1–5**), Media UX & Local Library (**Phases M0–M4**), Architecture Streamlining (**Phases R0–R5**), and **Phase B1** are **complete**. The active frontier below (**Phases B2–B6**) deepens Lark's alignment with idiomatic Blood `0.0.28+` capabilities, static verification, structured concurrency, typed ownership, deterministic simulation, and embedded Xtensa performance.
 
 ---
 
-## Active Roadmap: Blood-Native Hardening & Idiomatic Excellence (Phases B1–B6)
+## Active Roadmap: Blood-Native Hardening & Idiomatic Excellence (Phases B2–B6)
 
-Grounded in a codebase audit across all **15** workspace crates (~89.1k LOC host Blood, 0 `unsafe`, 0 `blood lint` findings) and `firmware/blood_fw/` (5.4k LOC).
-
-### Phase B1 — Zero-Warning Bandage Hygiene, Complexity Decomposition & Modularity
-- **Eliminate Bandage warnings & tighten gates:** Clear all **34 `unused-export`** and **111 `code-duplication`** (2.7%) warnings reported by `bandage audit`; promote `unused-export = "error"` and lower `[duplication] threshold` from `4.0%` → `1.5%` in `blood/bandage.toml`.
-- **Decompose cognitive-complexity hotspots (167 functions > 25):** Break up the largest state machines into pure, unit-testable transition functions:
-  - `lark_core.Router.on_commit` (complexity 491)
-  - `lark_core.parse_podcast_rss` (complexity 303)
-  - `lark_core.Router.tick_vocat_listening` (complexity 201)
-  - `lark_core.Router.remote_vocat_voice` (complexity 149)
-  - `lark_core.scan_book_files` (complexity 90)
-- **Split oversized modules:** Decompose `lark_wasm/src/state.blood` (3,295 LOC) by tab domain (`state_home`, `state_listen`, `state_watch`, `state_plan`, `state_system`), and extract pure zero-cap (`caps: []`) RSS/ICS/audio-metadata parsers out of `lark_core` (24.1k LOC) so parsing logic cannot touch `Fs` or `Net`.
+Grounded in a codebase audit across all **16** workspace crates (~89.1k LOC host Blood, 0 `unsafe`, 0 `blood lint` findings, 0 Bandage warnings) and `firmware/blood_fw/` (5.4k LOC).
 
 ### Phase B2 — Tighter Capability Least-Privilege, `std.Log` Unification & FFI Minimization
 - **Confine `.Stdio` to binaries:** Audit and remove `.Stdio` from library crates (`lark_db`, `lark_llm`, `lark_core`, `lark_http`) so only `lark_daemon` and `lark_cli` can write directly to stdout/stderr.
@@ -75,3 +65,6 @@ Grounded in a codebase audit across all **15** workspace crates (~89.1k LOC host
 - **Phase R3 — Shared `lark_api` DTO Crate & Simplified `/remote` RPC:** Created zero-cap `std`-only `lark_api` eliminating 22 mirrored DTO structs across `lark_wasm` and `lark_cli`, retired the parallel PRG form path, and factored 31 reply decoders into generic `decode_reply<T: std.Json>` (−992 net LOC).
 - **Phase R4 — Upstreamed `bloodstream/pkg/bs_proxy` Engine:** Extracted generic Range caching, `WaitFlag` coalescing, seek-gen prefetching, HLS rewriting, and MKV/MP4→fMP4 remuxing into `bloodstream/pkg/bs_proxy`, shrinking `lark_http/src/media_proxy.blood` from 2,960 to ~310 LOC (−4,145 net LOC).
 - **Phase R5 & `blood-esp@61ec1b760` — Firmware Policy Migration & 32-Bit Xtensa Lowering:** Migrated display backlight/dim/overlay/dirty-rect and TTS jitter/pacing policy into `firmware/blood_fw/` (5,361 LOC Blood vs 4,515 LOC C HAL), and rebuilt against `adonm/blood@61ec1b760` (32-bit word-range lowering & loop-guard fixes: `liblark_fw.a` `.text` −5.02%, `lark.bin` `1,497,536 B`, 64% free).
+
+### Blood-Native Hardening (Phase B1) — Complete
+- **Phase B1 — Zero-Warning Bandage Hygiene, Complexity Decomposition & Zero-Cap `lark_parse`:** Cleared all 34 `unused-export` and 111 `code-duplication` warnings (2.7% → 0.2% duplicated), tightened `blood/bandage.toml` (`unused-export = "error"`, `code-duplication = "error"`, `threshold = 1.0%`), decomposed all 5 top complexity hotspots below 25 (`Router.on_commit`, `parse_podcast_rss`, `Router.tick_vocat_listening`, `Router.remote_vocat_voice`, `scan_book_files`), split `lark_wasm/src/state.blood` (3,295 → 718 LOC) into 5 tab modules, and extracted the zero-cap (`caps: []`) `lark_parse` crate (RSS/Atom, ICS/calendar JSON, civil-date/time, audio metadata/ID3v2) so `lark_core` drops its `xml` dependency.

@@ -1,0 +1,57 @@
+/// Pure zero-cap unit tests for `lark_parse` (RSS, ICS, LLM calendar JSON, dates, audio metadata).
+namespace lark_parse
+
+test "parse_podcast_rss extracts feed metadata, RFC 2822 dates, and enclosures" {
+    let xml_doc = "<?xml version=\"1.0\"?><rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\"><channel><title>Lark Radio</title><itunes:author>Ada</itunes:author><item><title>Episode One</title><guid>ep-1</guid><pubDate>Fri, 10 Apr 2026 09:30:00 GMT</pubDate><itunes:duration>1:02:03</itunes:duration><enclosure url=\"https://cdn.example/ep1.mp3\" type=\"audio/mpeg\" length=\"42000\"/></item></channel></rss>"
+    let xml_bytes = std.bytes.of_str(xml_doc)
+    let feed = parse_podcast_rss(xml_bytes.view_of(), "https://feeds.example/rss.xml")?
+    assert feed.title == "Lark Radio"
+    assert feed.author == "Ada"
+    assert feed.episodes.len() == 1u64
+    assert feed.episodes[0].title == "Episode One"
+    assert feed.episodes[0].guid == "ep-1"
+    assert feed.episodes[0].url == "https://cdn.example/ep1.mp3"
+    assert feed.episodes[0].size_bytes == 42000u64
+    assert feed.episodes[0].duration_secs == 3723.0
+    assert feed.episodes[0].published_epoch == ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 9i64 * 3600i64 + 30i64 * 60i64
+    assert parse_rss_date_epoch("Tue, 02 Jan 2024 10:00:00 +0000") == 1704189600i64
+    assert parse_rss_date_epoch("not a date") == 0i64
+}
+
+test "parse_ics_calendar and parse_llm_calendar_json normalize dates, times, and rrules" {
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Standup\r\nDTSTART:20260410T093000Z\r\nDTEND:20260410T100000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,FR\r\nLOCATION:Studio\\, 2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let evs = parse_ics_calendar(ics)
+    assert evs.len() == 1u64
+    assert evs[0].title == "Standup"
+    assert evs[0].start_date == "2026-04-10"
+    assert evs[0].start_time == "09:30"
+    assert evs[0].end_time == "10:00"
+    assert evs[0].r#recur == "weekly"
+    assert evs[0].recur_days == "mon,fri"
+    assert evs[0].location == "Studio, 2"
+
+    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-05-01T14:15\",\"who\":[\"Sam\",\"Jo\"]}]\n```"
+    let parsed = parse_llm_calendar_json(fenced)
+    assert parsed is .Some(list) && list.len() == 1u64 && list[0].start_time == "14:15" && list[0].who == "Sam, Jo"
+    assert parse_llm_calendar_json("not json").is_none()
+}
+
+test "audio_meta helpers and ID3v2 tag parsing work purely on slices" {
+    assert is_audio_ext("chapter_01.m4b")
+    assert mime_for_audio_ext("track.mp3") == "audio/mpeg"
+    assert is_cover_filename("cover.jpg")
+    assert humanize_filename("01_Dune_Part_One.m4b") == "01 Dune Part One"
+    assert slugify_library_id("Dune: Messiah (1969)") == "dune-messiah-1969"
+    assert sanitize_audio_filename("../books/My Book!.mp3") == .Some("My Book_.mp3")
+    assert sanitize_audio_filename("readme.txt").is_none()
+
+    // Minimal ID3v2.3 header with a UTF-8 TIT2 frame ("Dune")
+    let raw: Vec<u8> = [
+        'I', 'D', '3', 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 15u8,
+        'T', 'I', 'T', '2', 0u8, 0u8, 0u8, 5u8, 0u8, 0u8,
+        3u8, 'D', 'u', 'n', 'e',
+    ]
+    let tags = parse_id3v2_tags(raw.view_of())
+    assert tags.header_len == 25u64
+    assert tags.title == "Dune"
+}

@@ -6,11 +6,12 @@ Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
 
 ## Workspace and code map
 
-The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across **15 capability-fenced crates** (~89.1k LOC host Blood + ~5.4k LOC Xtensa firmware Blood in `firmware/blood_fw/`, **zero `unsafe`**, **zero `extern "C"`** in host Blood crates, **zero `blood lint` advice findings**, and zero shell scripts in the repository). `lark` CLI handles setup, deploy, firmware builds, flashing, fleet OTA, `pkg/abi` C11 header generation, `pkg/git` repo hygiene, `pkg/xml` SVG checks, Bloody docs checks, and git hooks natively.
+The Blood workspace (`blood/workspace.blood`) pins `toolchain: "0.0.28"` across **16 capability-fenced crates** (~89.1k LOC host Blood + ~5.4k LOC Xtensa firmware Blood in `firmware/blood_fw/`, **zero `unsafe`**, **zero `extern "C"`** in host Blood crates, **zero `blood lint` advice findings**, and zero shell scripts in the repository). `lark` CLI handles setup, deploy, firmware builds, flashing, fleet OTA, `pkg/abi` C11 header generation, `pkg/git` repo hygiene, `pkg/xml` SVG checks, Bloody docs checks, and git hooks natively.
 
 | Path | Role |
 | --- | --- |
 | `blood/crates/lark_api/` | Zero-cap, `std`-only shared API/DTO crate (`MetricsSummary`, `MediaConfigPublic`, `ActiveMediaPlayback`, `ListenPlayback`, `PlaybackItem`, `PlaybackPlayOutcome`, `PlaybackHandoffOutcome`, `ListeningBookmark`, etc.) shared across `lark_db`, `lark_core`, `lark_http`, `lark_wasm`, and `lark_cli`. |
+| `blood/crates/lark_parse/` | Zero-cap (`caps: []`, `allow = ["std", "xml"]`) pure parser crate owning RSS 2.0/Atom podcast feeds, RFC 5545 `.ics` & LLM calendar JSON, Howard Hinnant civil-date/time normalization, audio filename/MIME/slug sanitization, and ID3v2 tag decoding. |
 | `blood/crates/lark_proto/` | Zero-cap, zero-dependency wire protocol v2 codec (`0x4C` envelope, 20 message types including `MSG_UI_STATE`). |
 | `blood/crates/lark_dsp/` | `pkg/audio`-backed WAV & polyphase resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
 | `blood/crates/lark_ui/` | Zero-cap `std`-only shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for host hit-testing, native Xtensa LX7 on-device rendering, and WebAssembly virtual dials. |

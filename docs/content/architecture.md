@@ -1,6 +1,6 @@
 ---
 title: Architecture
-description: 15-crate Blood workspace, capability fences, voice pipeline, unified media, 20-message wire v2, 18-table SQLite WAL, and 11 tools.
+description: 16-crate Blood workspace, capability fences, voice pipeline, unified media, 20-message wire v2, 18-table SQLite WAL, and 11 tools.
 keywords: [architecture, crates, capabilities, bandage, sqlite, llm, wasm, vocat, otel, bs_proxy]
 ---
 
@@ -10,7 +10,7 @@ Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
 
 ## Workspace and capability fences
 
-`blood/workspace.blood` pins `toolchain: "0.0.28"` across **15 capability-fenced crates** (~89.1k LOC host Blood + ~5.4k LOC Xtensa firmware Blood in `firmware/blood_fw/`, **zero `unsafe`**, **zero `extern "C"`** in host Blood crates, **zero `blood lint` advice findings**), with static boundary enforcement via `blood/bandage.toml` and `blood/blood-lint.json`.
+`blood/workspace.blood` pins `toolchain: "0.0.28"` across **16 capability-fenced crates** (~89.1k LOC host Blood + ~5.4k LOC Xtensa firmware Blood in `firmware/blood_fw/`, **zero `unsafe`**, **zero `extern "C"`** in host Blood crates, **zero `blood lint` advice findings**), with static boundary enforcement via `blood/bandage.toml` and `blood/blood-lint.json`.
 
 ```mermaid
 graph TD
@@ -27,8 +27,12 @@ graph TD
   CORE --> MEDIA[lark_media · korotkoff + tls12]
   CORE --> DB[lark_db · bsqlite WAL v2]
   CORE --> API
+  CORE --> PARSE[lark_parse · zero-cap parsers]
   DB --> API
+  DB --> PARSE
+  MEDIA --> PARSE
   LLM --> DB
+  LLM --> PARSE
   EDGE --> PROTO[lark_proto · pure]
   EDGE --> DSP[lark_dsp · Fs]
   EDGE --> UI[lark_ui · std-only]
@@ -41,6 +45,7 @@ graph TD
 | Crate | Declared `caps` | FFI | Role & enforced boundary |
 | --- | --- | --- | --- |
 | `lark_api` | `[]` | None | `allow = ["std"]`: shared API/DTO types compiled for host and `wasm32`. |
+| `lark_parse` | `[]` | None | `allow = ["std", "xml"]`: zero-cap RSS/Atom, ICS/calendar JSON, civil-date, and audio-metadata/ID3v2 parsers. |
 | `lark_proto` | `[]` | None | Zero-dep wire protocol v2 codec (`0x4C` envelope, 20 messages). |
 | `lark_ui` | `[]` | None | `allow = ["std"]`: shared Braun/TE 360 × 360 instrument UI for host, Xtensa LX7, and WASM. |
 | `lark_wasm` | `[]` | `bw_*`, `blood_*` | Freestanding `wasm32-unknown-unknown` `blood-web` `/remote` island (`vocat.wasm`, 5 tabs). |

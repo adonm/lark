@@ -44,153 +44,8 @@ pub struct RoutineRow {
     pub updated_at: i64 = 0i64,
 }
 
-// ---- Pure civil-date helpers (Howard Hinnant algorithm) ---------------------
-
-pub fn is_leap_year(y: i64) -> bool {
-    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
-}
-
-pub fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64,
-        4i64 | 6i64 | 9i64 | 11i64 => 30i64,
-        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 },
-        _ => 30i64,
-    }
-}
-
-/// Converts civil `(year, month 1..12, day 1..31)` to days since `1970-01-01`.
-pub fn ymd_to_days(y_in: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
-    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
-    let yoe = y - era * 400i64
-    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
-    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
-    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
-    era * 146097i64 + doe - 719468i64
-}
-
-/// Converts days since `1970-01-01` back to civil `(year, month 1..12, day 1..31)`.
-pub fn days_to_ymd(z_in: i64) -> (i64, i64, i64) {
-    let z = z_in + 719468i64
-    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
-    let doe = z - era * 146097i64
-    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
-    let y0 = yoe + era * 400i64
-    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
-    let mp = (5i64 * doy + 2i64) / 153i64
-    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
-    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
-    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
-    (y, m, d)
-}
-
-/// Returns `0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat` for `days` since `1970-01-01`.
-pub fn days_to_dow(days: i64) -> i64 {
-    let r = (days + 4i64) % 7i64
-    if r < 0i64 { r + 7i64 } else { r }
-}
-
-pub fn dow_short(dow: i64) -> str {
-    match dow {
-        0i64 => "Sun",
-        1i64 => "Mon",
-        2i64 => "Tue",
-        3i64 => "Wed",
-        4i64 => "Thu",
-        5i64 => "Fri",
-        _ => "Sat",
-    }
-}
-
-priv fn push_pad2(mut out: str, n: i64) {
-    let v = if n < 0i64 { 0i64 } else { n % 100i64 }
-    if v < 10i64 { out.push("0") }
-    std.text.push_i64(mut out, v)
-}
-
-pub fn format_ymd(y: i64, m: i64, d: i64) -> str {
-    let s: str = ""
-    std.text.push_i64(mut s, y)
-    s.push("-")
-    push_pad2(mut s, m)
-    s.push("-")
-    push_pad2(mut s, d)
-    s
-}
-
-/// Parses `"YYYY-MM-DD"` into `(year, month, day)`.
-pub fn parse_ymd(raw: str) -> Option<(i64, i64, i64)> {
-    let s = raw.trim()
-    if s.len() != 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
-    let yv: view str = s[0u64..4u64]
-    let mv: view str = s[5u64..7u64]
-    let dv: view str = s[8u64..10u64]
-    let y = (try std.num.parse_i64(yv.to_owned())).ok()?
-    let m = (try std.num.parse_i64(mv.to_owned())).ok()?
-    let d = (try std.num.parse_i64(dv.to_owned())).ok()?
-    if y < 1970i64 || y > 2199i64 || m < 1i64 || m > 12i64 { return .None }
-    if d < 1i64 || d > days_in_month(y, m) { return .None }
-    .Some((y, m, d))
-}
-
-/// Formats UTC epoch milliseconds + timezone offset seconds into local `"YYYY-MM-DD"`.
-pub fn local_ymd_from_ms(unix_ms: i64, tz_offset_secs: i64) -> str {
-    let local_s = (unix_ms / 1000i64) + tz_offset_secs
-    let days = if local_s >= 0i64 { local_s / 86400i64 } else { (local_s - 86399i64) / 86400i64 }
-    let (y, m, d) = days_to_ymd(days)
-    format_ymd(y, m, d)
-}
-
-/// Normalizes a time token like `"9:30"`, `"09:30"`, `"3:30pm"`, `"15:30"` into `"HH:MM"`.
-pub fn normalize_hhmm(raw: str) -> Option<str> {
-    let s = std.text.lower(raw.trim())
-    if s.is_empty() { return .None }
-    let is_pm = s.ends_with("pm")
-    let is_am = s.ends_with("am")
-    let body = if is_pm || is_am {
-        let bv: view str = s[0u64..(s.len() - 2u64)]
-        bv.trim()
-    } else {
-        s
-    }
-    let parts = body.split(":")
-    let (h_raw, m_raw): (i64, i64) = if parts.len() == 2u64 {
-        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
-        let m = (try std.num.parse_i64(parts[1u64].trim())).ok()?
-        (h, m)
-    } else if parts.len() == 3u64 {
-        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
-        let m = (try std.num.parse_i64(parts[1u64].trim())).ok()?
-        let sec = (try std.num.parse_i64(parts[2u64].trim())).ok()?
-        if sec < 0i64 || sec > 59i64 { return .None }
-        (h, m)
-    } else if parts.len() == 1u64 && (is_am || is_pm) {
-        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
-        (h, 0i64)
-    } else {
-        return .None
-    }
-    if m_raw < 0i64 || m_raw > 59i64 { return .None }
-    let h = if is_pm {
-        if h_raw < 1i64 || h_raw > 12i64 { return .None }
-        if h_raw == 12i64 { 12i64 } else { h_raw + 12i64 }
-    } else if is_am {
-        if h_raw < 1i64 || h_raw > 12i64 { return .None }
-        if h_raw == 12i64 { 0i64 } else { h_raw }
-    } else {
-        if h_raw < 0i64 || h_raw > 23i64 { return .None }
-        h_raw
-    }
-    let out: str = ""
-    push_pad2(mut out, h)
-    out.push(":")
-    push_pad2(mut out, m_raw)
-    .Some(out)
-}
-
 priv fn dow_matches_csv(dow: i64, csv: str) -> bool {
-    let want = std.text.lower(dow_short(dow))
+    let want = std.text.lower(lark_parse.dow_short(dow))
     for tok in csv.split(",") {
         let t = std.text.lower(tok.trim())
         if t.len() >= 3u64 {
@@ -201,14 +56,14 @@ priv fn dow_matches_csv(dow: i64, csv: str) -> bool {
     false
 }
 
-/// Checks whether `ev` occurs on civil date `(y, m, d)` (`day_num = ymd_to_days(y, m, d)`).
+/// Checks whether `ev` occurs on civil date `(y, m, d)` (`day_num = lark_parse.ymd_to_days(y, m, d)`).
 pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) -> bool {
-    let .Some((sy, sm, sd)) = parse_ymd(ev.start_date) else { return false }
-    let start_day = ymd_to_days(sy, sm, sd)
+    let .Some((sy, sm, sd)) = lark_parse.parse_ymd(ev.start_date) else { return false }
+    let start_day = lark_parse.ymd_to_days(sy, sm, sd)
     if day_num < start_day { return false }
     if !ev.until_date.trim().is_empty() {
-        if parse_ymd(ev.until_date) is .Some((uy, um, ud)) {
-            if day_num > ymd_to_days(uy, um, ud) { return false }
+        if lark_parse.parse_ymd(ev.until_date) is .Some((uy, um, ud)) {
+            if day_num > lark_parse.ymd_to_days(uy, um, ud) { return false }
         }
     }
     let rec = std.text.lower(ev.r#recur.trim())
@@ -218,7 +73,7 @@ pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) 
     if rec == "daily" {
         return true
     }
-    let dow = days_to_dow(day_num)
+    let dow = lark_parse.days_to_dow(day_num)
     if rec == "weekdays" {
         return dow >= 1i64 && dow <= 5i64
     }
@@ -229,16 +84,16 @@ pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) 
         if !ev.recur_days.trim().is_empty() {
             return dow_matches_csv(dow, ev.recur_days)
         }
-        return dow == days_to_dow(start_day)
+        return dow == lark_parse.days_to_dow(start_day)
     }
     if rec == "monthly" {
-        let dim = days_in_month(y, m)
+        let dim = lark_parse.days_in_month(y, m)
         let target_d = if sd > dim { dim } else { sd }
         return d == target_d
     }
     if rec == "yearly" {
         if m != sm { return false }
-        let dim = days_in_month(y, m)
+        let dim = lark_parse.days_in_month(y, m)
         let target_d = if sd > dim { dim } else { sd }
         return d == target_d
     }
@@ -253,14 +108,14 @@ pub fn expand_calendar_occurrences(
     days_ahead: i64,
 ) -> Vec<CalendarOccurrence> {
     let out: Vec<CalendarOccurrence> = []
-    let .Some((fy, fm, fd)) = parse_ymd(from_ymd) else { return out }
+    let .Some((fy, fm, fd)) = lark_parse.parse_ymd(from_ymd) else { return out }
     let span = if days_ahead < 1i64 { 1i64 } else if days_ahead > 90i64 { 90i64 } else { days_ahead }
-    let base_day = ymd_to_days(fy, fm, fd)
+    let base_day = lark_parse.ymd_to_days(fy, fm, fd)
     for offset in 0i64..span {
         let day_num = base_day + offset
-        let (y, m, d) = days_to_ymd(day_num)
-        let date_s = format_ymd(y, m, d)
-        let wd = dow_short(days_to_dow(day_num))
+        let (y, m, d) = lark_parse.days_to_ymd(day_num)
+        let date_s = lark_parse.format_ymd(y, m, d)
+        let wd = lark_parse.dow_short(lark_parse.days_to_dow(day_num))
         for i in 0u64..events.len() {
             let ev = events[i]
             if event_occurs_on(ev, y, m, d, day_num) {
@@ -372,8 +227,8 @@ priv fn parse_month_day_date(
             y = today_year + 1i64
         }
     }
-    if d <= days_in_month(y, month) {
-        .Some(format_ymd(y, month, d))
+    if d <= lark_parse.days_in_month(y, month) {
+        .Some(lark_parse.format_ymd(y, month, d))
     } else {
         .None
     }
@@ -384,9 +239,9 @@ priv fn parse_month_day_date(
 /// `Dec 28 10:00 Dentist`, `28 Dec - Dentist`, or `Thu 3:30pm Lyra swimming [weekly]`.
 pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent> {
     let out: Vec<CalendarEvent> = []
-    let (ty, tm, td) = parse_ymd(today_ymd) ?? (2026i64, 1i64, 1i64)
-    let today_days = ymd_to_days(ty, tm, td)
-    let today_dow = days_to_dow(today_days)
+    let (ty, tm, td) = lark_parse.parse_ymd(today_ymd) ?? (2026i64, 1i64, 1i64)
+    let today_days = lark_parse.ymd_to_days(ty, tm, td)
+    let today_dow = lark_parse.days_to_dow(today_days)
 
     for raw_line in raw_text.lines() {
         let line = strip_bullet_prefix(raw_line)
@@ -444,8 +299,8 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
             start_date = today_ymd.clone()
             idx = 1u64
         } else if w0 == "tomorrow" {
-            let (ny, nm, nd) = days_to_ymd(today_days + 1i64)
-            start_date = format_ymd(ny, nm, nd)
+            let (ny, nm, nd) = lark_parse.days_to_ymd(today_days + 1i64)
+            start_date = lark_parse.format_ymd(ny, nm, nd)
             idx = 1u64
         } else if w0 == "daily" || w0 == "weekdays" || w0 == "weekends" {
             start_date = today_ymd.clone()
@@ -457,7 +312,7 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
         if start_date.is_empty() && !had_every && idx + 2u64 < words.len() && weekday_name_to_dow(words[idx].replace(",", "").replace(":", "")).is_some() {
             let next0 = words[idx + 1u64].replace(",", "").replace(":", "")
             let next1 = words[idx + 2u64].replace(",", "").replace(":", "")
-            if parse_ymd(next0).is_some() || month_name_to_num(next0).is_some() || month_name_to_num(next1).is_some() {
+            if lark_parse.parse_ymd(next0).is_some() || month_name_to_num(next0).is_some() || month_name_to_num(next1).is_some() {
                 idx += 1u64
             }
         }
@@ -465,8 +320,8 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
         if start_date.is_empty() && idx < words.len() {
             let tok0 = words[idx].replace(",", "").replace(":", "")
             // Pattern A: `YYYY-MM-DD`
-            if parse_ymd(tok0) is .Some((y, m, d)) {
-                start_date = format_ymd(y, m, d)
+            if lark_parse.parse_ymd(tok0) is .Some((y, m, d)) {
+                start_date = lark_parse.format_ymd(y, m, d)
                 idx += 1u64
             } else if idx + 2u64 < words.len() && month_name_to_num(tok0) is .Some(m) {
                 // Pattern B: `Dec 28` or `Dec 28, 2026`
@@ -482,13 +337,13 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
             } else if weekday_name_to_dow(tok0) is .Some(wd) {
                 // Pattern D: `Thu 3:30pm Swimming` or `Every Tue 6pm Bins out`
                 let delta = (wd - today_dow + 7i64) % 7i64
-                let (ny, nm, nd) = days_to_ymd(today_days + delta)
-                start_date = format_ymd(ny, nm, nd)
+                let (ny, nm, nd) = lark_parse.days_to_ymd(today_days + delta)
+                start_date = lark_parse.format_ymd(ny, nm, nd)
                 if had_every && r#recur.is_empty() {
                     r#recur = "weekly"
                 }
                 if r#recur == "weekly" {
-                    recur_days = std.text.lower(dow_short(wd))
+                    recur_days = std.text.lower(lark_parse.dow_short(wd))
                 }
                 idx += 1u64
             }
@@ -507,11 +362,11 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
         let end_time: str = ""
         let t_tok = words[idx].replace(",", "")
         let range_parts = t_tok.split("-")
-        if range_parts.len() == 2u64 && normalize_hhmm(range_parts[0u64]) is .Some(st_t) && normalize_hhmm(range_parts[1u64]) is .Some(en_t) {
+        if range_parts.len() == 2u64 && lark_parse.normalize_hhmm(range_parts[0u64]) is .Some(st_t) && lark_parse.normalize_hhmm(range_parts[1u64]) is .Some(en_t) {
             start_time = st_t
             end_time = en_t
             idx += 1u64
-        } else if normalize_hhmm(t_tok) is .Some(st_t) {
+        } else if lark_parse.normalize_hhmm(t_tok) is .Some(st_t) {
             start_time = st_t
             idx += 1u64
         }
@@ -628,12 +483,12 @@ pub fn LarkDb.upsert_calendar_event(
 ) -> CalendarEvent needs { std.sys.Fs } fails { DbError } {
     let title = ev.title.trim()
     let start_date = ev.start_date.trim()
-    let start_time = match normalize_hhmm(ev.start_time) {
+    let start_time = match lark_parse.normalize_hhmm(ev.start_time) {
         .Some(t) => t,
         .None => ev.start_time.trim(),
     }
     let eff_id = if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() }
-    let end_time = match normalize_hhmm(ev.end_time) {
+    let end_time = match lark_parse.normalize_hhmm(ev.end_time) {
         .Some(t) => t,
         .None => ev.end_time.trim(),
     }

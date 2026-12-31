@@ -333,7 +333,7 @@ priv fn format_spoken_calendar_day(
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let tz_s = resolved_tz_offset_secs(now_ms, tz_off, tz_name)
     let target_ms = now_ms + days_offset * 86_400_000i64
-    let target_ymd = lark_db.local_ymd_from_ms(target_ms, tz_s)
+    let target_ymd = lark_parse.local_ymd_from_ms(target_ms, tz_s)
     let day_lbl = if days_offset == 0i64 { "today" } else { "tomorrow" }
     let occs = Shared.with_mutex(r.state) { mut st =>
         (try st.db.upcoming_calendar_occurrences(target_ymd, 1i64)).ok() ?? []

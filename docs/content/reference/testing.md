@@ -1,17 +1,18 @@
 ---
 title: Testing & Verification
-description: The lark check push gate, 15-crate Blood test suites, --fast inner loop, Bloody docs validation, and benchmarks.
+description: The lark check push gate, 16-crate Blood test suites, --fast inner loop, Bloody docs validation, and benchmarks.
 tags: [reference]
 keywords: [testing, check, bandage, lint, budget, verify, benchmarks, bloody]
 ---
 
-`./blood/bin/lark check` is the push gate: `bandage` dead-code/architecture/duplication analysis, the full **15-crate** Blood workspace (`load`, `check`, `lint` with zero suppressed lints in `blood/blood-lint.json`, `test`, and native `--opt 3 --lto thin` `larkd`, `lark`, and `vocat.wasm` builds), firmware Blood unit/PBT/task-loop tests + C ABI smoke verification, native `lark check-repo` (hygiene, shim bans, external `.Git` dep parity, doc-sync), `pkg/xml` SVG diagram validation, **Bloody docs validation** (`bloody check --strict` when installed), and `arbitre` workflow lint when installed.
+`./blood/bin/lark check` is the push gate: `bandage` dead-code/architecture/duplication analysis, the full **16-crate** Blood workspace (`load`, `check`, `lint` with zero suppressed lints in `blood/blood-lint.json`, `test`, and native `--opt 3 --lto thin` `larkd`, `lark`, and `vocat.wasm` builds), firmware Blood unit/PBT/task-loop tests + C ABI smoke verification, native `lark check-repo` (hygiene, shim bans, external `.Git` dep parity, doc-sync), `pkg/xml` SVG diagram validation, **Bloody docs validation** (`bloody check --strict` when installed), and `arbitre` workflow lint when installed.
 
 Install native git hooks once per clone with `./blood/bin/lark hooks install`: `pre-commit` runs `lark check --fast` and `pre-push` runs the full `lark check`.
 
-## Blood workspace test coverage (15 crates)
+## Blood workspace test coverage (16 crates)
 
 - **`lark_api`** — zero-cap `std`-only shared API/DTO serde round-trip parity across host and `wasm32`.
+- **`lark_parse`** — zero-cap (`BLOOD_TEST_VM=1`) RSS/Atom feed, RFC 5545 `.ics`, LLM calendar JSON, civil-date/time, audio filename/MIME/slug, and ID3v2 tag parsing.
 - **`lark_proto`** — 20-message wire v2 golden round-trip & property tests (matching `firmware/main/proto.h` & `lark abi-gen`), `@budget(max_heap_allocs: 0)` fixed-frame decode/encode checks, and `blood bench` round-trips.
 - **`lark_dsp`** — `pkg/audio` WAV/resampling, room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog, `@budget(max_heap_allocs: 0)` PCM RMS checks, and benchmarks.
 - **`lark_ui`** — shared Braun/TE 360 × 360 round instrument engine, baked 11 px `Departure Mono` atlas, local clock/countdown formatting, compact binary `UI_STATE` (`0x90`) codec, 60 FPS partial ticker/VU rendering, and host/device hit-testing.

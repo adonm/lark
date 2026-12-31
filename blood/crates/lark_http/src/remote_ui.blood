@@ -64,10 +64,10 @@ pub fn render_remote_page(
 }
 
 priv fn next_day_ymd(today: str) -> str {
-    match lark_db.parse_ymd(today) {
+    match lark_parse.parse_ymd(today) {
         .Some((y, m, d)) => {
-            let (ty, tm, td) = lark_db.days_to_ymd(lark_db.ymd_to_days(y, m, d) + 1i64)
-            lark_db.format_ymd(ty, tm, td)
+            let (ty, tm, td) = lark_parse.days_to_ymd(lark_parse.ymd_to_days(y, m, d) + 1i64)
+            lark_parse.format_ymd(ty, tm, td)
         }
         .None => "",
     }

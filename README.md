@@ -125,7 +125,7 @@ link.
 ./blood/bin/lark hooks install
 ```
 
-Runs `bandage`, the full **15-crate** Blood check/lint/test/build suite (zero lint advice),
+Runs `bandage`, the full **16-crate** Blood check/lint/test/build suite (zero lint advice),
 firmware tests + C ABI smoke, repo hygiene & doc-sync, SVG diagram validation,
 in-repo Bloody docs validation (`bloody check --strict` when installed), and
 `arbitre` workflow lint when installed. See
@@ -229,7 +229,7 @@ bloody check --strict # validate links, images, components, and config
 bloody build          # write static site + search + llms.txt to docs/out/
 ```
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 15-crate workspace (0 `unsafe`), capability fences, voice pipeline, unified media/listening, 20-message wire v2, 18-table data model, and invariants.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 16-crate workspace (0 `unsafe`), capability fences, voice pipeline, unified media/listening, 20-message wire v2, 18-table data model, and invariants.
 - [ROADMAP.md](ROADMAP.md) — active Blood-native hardening roadmap (Phases B1–B6) and completed milestones (Phases 1–5, M0–M4, R0–R5).
 - [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — measured Blood `0.0.28` alignment scorecard, package map, FFI fences, lint discipline, and next-frontier targets.
 - [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — unified playback/queue/handoff, `bloodstream`/`bs_proxy` HLS remuxing, local audiobook library, and deploy auto-resume.

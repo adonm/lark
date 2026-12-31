@@ -158,20 +158,6 @@ priv fn mp3_parse_vbr_frames(buf: [u8], frame_off: u64, frame_size: u64) -> Opti
     .None
 }
 
-priv fn id3_syncsafe_u32(bytes: [u8], off: u64) -> u64 {
-    (bytes[off].to_u64() << 21u64)
-        | (bytes[off + 1u64].to_u64() << 14u64)
-        | (bytes[off + 2u64].to_u64() << 7u64)
-        | bytes[off + 3u64].to_u64()
-}
-
-priv fn id3_header_sizes(bytes: [u8]) -> Option<(u64, u64)> {
-    if bytes.len() < 10u64 || !bytes[0u64..3u64].eq(b"ID3") { return .None }
-    let tag_size = id3_syncsafe_u32(bytes, 6u64)
-    let footer: u64 = if (bytes[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
-    .Some((tag_size, 10u64 + tag_size + footer))
-}
-
 pub fn Mp3Stream.open(
     url: str,
     start_secs: f64,
@@ -185,7 +171,7 @@ pub fn Mp3Stream.open(
     }
     if probe.body.is_empty() { return .Err(MediaCodecError.BadGateway { msg: "Empty MP3 audio response" }) }
     let total: u64 = if probe.total > 0u64 { probe.total } else { probe.body.len() }
-    let id3_len: u64 = match id3_header_sizes(probe.body.view_of()) {
+    let id3_len: u64 = match lark_parse.id3_header_sizes(probe.body.view_of()) {
         .Some((_, total_len)) => total_len
         .None => 0u64
     }
@@ -320,52 +306,6 @@ pub struct Mp3Metadata {
     pub duration_secs: f64 = 0.0
 }
 
-priv fn id3_decode_text_frame(payload: [u8]) -> str {
-    if payload.len() <= 1u64 { return "" }
-    let enc = payload[0u64]
-    if enc == 0u8 || enc == 3u8 {
-        let end = payload.len()
-        while end > 1u64 && payload[end - 1u64] == 0u8 { end -= 1u64 }
-        return std.text.from_utf8_lossy(payload[1u64..end]).trim().clone()
-    }
-    if enc == 1u8 || enc == 2u8 {
-        let start = 1u64
-        let le = enc == 1u8
-        if enc == 1u8 && payload.len() >= 3u64 {
-            if payload[1u64] == 0xffu8 && payload[2u64] == 0xfeu8 {
-                le = true
-                start = 3u64
-            } else if payload[1u64] == 0xfeu8 && payload[2u64] == 0xffu8 {
-                le = false
-                start = 3u64
-            }
-        }
-        let b = std.bytes.Bytes.new()
-        let p = start
-        while p + 1u64 < payload.len() {
-            let cp: u32 = if le {
-                payload[p].to_u32() | (payload[p + 1u64].to_u32() << 8u32)
-            } else {
-                (payload[p].to_u32() << 8u32) | payload[p + 1u64].to_u32()
-            }
-            p += 2u64
-            if cp == 0u32 { break }
-            if cp < 0x80u32 {
-                b.push_byte(cp.to_u8())
-            } else if cp < 0x800u32 {
-                b.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
-                b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
-            } else {
-                b.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
-                b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
-                b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
-            }
-        }
-        return std.text.from_utf8_lossy(b.view_of()).trim().clone()
-    }
-    ""
-}
-
 /// Probes a local MP3 file for ID3v2 tags (`TIT2`, `TPE1`/`TPE2`, `TALB`) and VBR/CBR duration.
 pub fn probe_mp3_file(path: str) -> Result<Mp3Metadata, MediaCodecError> needs { std.sys.Fs } {
     let meta = Mp3Metadata {}
@@ -374,34 +314,11 @@ pub fn probe_mp3_file(path: str) -> Result<Mp3Metadata, MediaCodecError> needs {
         .Err(e) => return .Err(e),
     }
     let total = probe.total
-    let id3_len: u64 = 0u64
-    if id3_header_sizes(probe.body.view_of()) is .Some((sz, total_len)) {
-        let ver = probe.body[3u64]
-        id3_len = total_len
-        let limit = if 10u64 + sz < probe.body.len() { 10u64 + sz } else { probe.body.len() }
-        let p = 10u64
-        if ver == 3u8 || ver == 4u8 {
-            while p + 10u64 <= limit {
-                if probe.body[p] == 0u8 { break }
-                let fid = std.text.from_utf8_lossy(probe.body[p..p + 4u64])
-                let fsz: u64 = if ver == 4u8 {
-                    id3_syncsafe_u32(probe.body.view_of(), p + 4u64)
-                } else {
-                    m4a_u32(probe.body.view_of(), p + 4u64).to_u64()
-                }
-                if fsz == 0u64 || p + 10u64 + fsz > limit { break }
-                let payload = probe.body[p + 10u64..p + 10u64 + fsz]
-                if fid == "TIT2" && meta.title.is_empty() {
-                    meta.title = id3_decode_text_frame(payload)
-                } else if (fid == "TPE1" || fid == "TPE2") && meta.author.is_empty() {
-                    meta.author = id3_decode_text_frame(payload)
-                } else if fid == "TALB" && meta.album.is_empty() {
-                    meta.album = id3_decode_text_frame(payload)
-                }
-                p += 10u64 + fsz
-            }
-        }
-    }
+    let tags = lark_parse.parse_id3v2_tags(probe.body.view_of())
+    let id3_len: u64 = tags.header_len
+    meta.title = tags.title
+    meta.author = tags.author
+    meta.album = tags.album
     let (buf_start, buf_body) = if id3_len >= probe.body.len() && id3_len < total {
         match media_file_range(path, id3_len, id3_len + 262_143u64) {
             .Ok(r2) if !r2.body.is_empty() => (id3_len, r2.body),

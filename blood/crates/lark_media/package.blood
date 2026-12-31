@@ -2,6 +2,7 @@ Package {
     name: "lark_media"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
+        Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "korotkoff", source: .Git { url: "https://github.com/sithtoast/korotkoff.git", tag: "v0.4.0" }, caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

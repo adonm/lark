@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
+        Dep { name: "lark_parse", source: .Path { path: "../lark_parse" }, caps: [] }
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
         Dep { name: "lark_wasm", source: .Path { path: "../lark_wasm" }, caps: [] }

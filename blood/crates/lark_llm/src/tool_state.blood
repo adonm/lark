@@ -261,7 +261,7 @@ priv fn run_state_tool(
     if include.contains("calendar") {
         let cal_days = opt_int_field(obj, "calendar_days", "state", true, 1i64, true, 60i64)? ?? 14i64
         let tz_s = (eff_tz_off ?? 0i32).to_i64()
-        let today = lark_db.local_ymd_from_ms(now_ms, tz_s)
+        let today = lark_parse.local_ymd_from_ms(now_ms, tz_s)
         let occs = match (try db.upcoming_calendar_occurrences(today, cal_days)) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },

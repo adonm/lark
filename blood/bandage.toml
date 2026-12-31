@@ -82,6 +82,11 @@ allow = ["std"]
 reason = "lark_api is a zero-cap pure-std shared wire DTO crate compiled for host and wasm32"
 
 [[boundary]]
+from = "lark_parse"
+allow = ["std", "xml"]
+reason = "lark_parse is a zero-cap pure parser crate (RSS, ICS, calendar JSON, civil dates, audio metadata) that cannot touch Fs, Net, Clock, or Process"
+
+[[boundary]]
 from = "lark_edge"
 deny = ["lark_db", "lark_llm", "lark_media", "lark_core", "lark_http", "lark_daemon", "lark_vk"]
 reason = "lark_edge is a capability-fenced TCP/speech leaf crate"

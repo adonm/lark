@@ -26,108 +26,6 @@ pub fn Router.audiobook_dir(r: Router) -> str {
     Shared.with_mutex(r.state) { mut st => st.audiobook_dir.clone() }
 }
 
-priv fn is_audio_ext(name_lower: str) -> bool {
-    name_lower.ends_with(".m4b")
-        || name_lower.ends_with(".m4a")
-        || name_lower.ends_with(".mp3")
-        || name_lower.ends_with(".mp4")
-        || name_lower.ends_with(".ogg")
-        || name_lower.ends_with(".opus")
-        || name_lower.ends_with(".flac")
-        || name_lower.ends_with(".wav")
-}
-
-priv fn mime_for_audio_ext(name_lower: str) -> str {
-    if name_lower.ends_with(".m4b") || name_lower.ends_with(".m4a") || name_lower.ends_with(".mp4") { return "audio/mp4" }
-    if name_lower.ends_with(".mp3") { return "audio/mpeg" }
-    if name_lower.ends_with(".ogg") || name_lower.ends_with(".opus") { return "audio/ogg" }
-    if name_lower.ends_with(".flac") { return "audio/flac" }
-    if name_lower.ends_with(".wav") { return "audio/wav" }
-    "application/octet-stream"
-}
-
-priv fn is_cover_filename(name_lower: str) -> bool {
-    name_lower == "cover.jpg"
-        || name_lower == "cover.jpeg"
-        || name_lower == "cover.png"
-        || name_lower == "folder.jpg"
-        || name_lower == "folder.jpeg"
-        || name_lower == "folder.png"
-        || name_lower == "artwork.jpg"
-        || name_lower == "artwork.png"
-}
-
-priv fn strip_file_extension(name: str) -> str {
-    let i = name.len()
-    while i > 0u64 {
-        i -= 1u64
-        if name.byte(i) == '.' {
-            if i == 0u64 { return name.clone() }
-            return name[0u64..i].clone()
-        }
-    }
-    name.clone()
-}
-
-priv fn humanize_filename(raw: str) -> str {
-    let stem = strip_file_extension(raw).replace("_", " ").trim()
-    if stem.is_empty() { raw.trim() } else { stem }
-}
-
-priv fn slugify_library_id(raw: str) -> str {
-    let low = std.text.ascii_lower_str(raw.trim())
-    let out = std.bytes.Bytes.with_capacity(low.len())
-    let prev_dash = true
-    for i in 0u64..low.len() {
-        if out.len() >= 72u64 { break }
-        let b = low.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-        if ok {
-            out.push_byte(b)
-            prev_dash = false
-        } else if !prev_dash {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    let s = out.to_str() ?? ""
-    let trimmed = s.trim()
-    while trimmed.ends_with("-") {
-        trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
-    }
-    if trimmed.is_empty() { "book" } else { trimmed }
-}
-
-priv fn sanitize_audio_filename(raw: str) -> Option<str> {
-    let t = raw.trim()
-    if t.is_empty() || t.len() > 180u64 { return .None }
-    // Take only the basename after any '/' or '\'
-    let base = t
-    let i = base.len()
-    while i > 0u64 {
-        i -= 1u64
-        let b = base.byte(i)
-        if b == '/' || b == '\\' {
-            base = base[i + 1u64..base.len()].clone()
-            break
-        }
-    }
-    if base.is_empty() || base.starts_with(".") || base.contains("..") { return .None }
-    let out = std.bytes.Bytes.with_capacity(base.len())
-    for k in 0u64..base.len() {
-        let b = base.byte(k)
-        let safe = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '.' || b == '-' || b == '_' || b == ' ' || b == '(' || b == ')'
-        if safe { out.push_byte(b) } else { out.push_byte('_') }
-    }
-    let clean = (out.to_str() ?? "").trim()
-    if clean.is_empty() || clean.starts_with(".") || clean.contains("..") { return .None }
-    if !is_audio_ext(std.text.ascii_lower_str(clean)) { return .None }
-    .Some(clean)
-}
-
 priv fn sort_strings_asc(mut items: Vec<str>) {
     let n = items.len()
     if n <= 1u64 { return }
@@ -228,8 +126,8 @@ priv fn scan_single_audio_track(
 ) needs { std.sys.Fs } {
     let base_name = std.path.file_name(fp) ?? fp.clone()
     let low = std.text.ascii_lower_str(base_name)
-    let mime = mime_for_audio_ext(low)
-    let track_title = humanize_filename(base_name)
+    let mime = lark_parse.mime_for_audio_ext(low)
+    let track_title = lark_parse.humanize_filename(base_name)
     let track_dur: f64 = 0.0
 
     if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") {
@@ -389,12 +287,12 @@ pub fn Router.scan_local_audiobooks(r: Router) -> u64 needs { std.sys.Fs, std.sy
         let .Ok(st) = st_res else { continue }
         if st.kind == .File {
             let low = std.text.ascii_lower_str(ent.name)
-            if !is_audio_ext(low) { continue }
-            let bid = slugify_library_id(strip_file_extension(ent.name))
+            if !lark_parse.is_audio_ext(low) { continue }
+            let bid = lark_parse.slugify_library_id(lark_parse.strip_file_extension(ent.name))
             live_ids.push(bid.clone())
             let files: Vec<str> = [full]
             let prev = existing_map.lookup(bid.clone())
-            if scan_book_files(ScanBookTarget { audiobook_dir: dir.clone(), book_id: bid, dir_path: dir.clone(), fallback_title: humanize_filename(ent.name), folder_cover: "" }, files.view_of(), now_ms, prev) is .Some(u) {
+            if scan_book_files(ScanBookTarget { audiobook_dir: dir.clone(), book_id: bid, dir_path: dir.clone(), fallback_title: lark_parse.humanize_filename(ent.name), folder_cover: "" }, files.view_of(), now_ms, prev) is .Some(u) {
                 updates.push(u)
             }
         } else if st.kind == .Dir {
@@ -404,9 +302,9 @@ pub fn Router.scan_local_audiobooks(r: Router) -> u64 needs { std.sys.Fs, std.sy
             for se in sub_entries {
                 if se.name.starts_with(".") { continue }
                 let low = std.text.ascii_lower_str(se.name)
-                if is_audio_ext(low) {
+                if lark_parse.is_audio_ext(low) {
                     audio_names.push(se.name.clone())
-                } else if folder_cover.is_empty() && is_cover_filename(low) {
+                } else if folder_cover.is_empty() && lark_parse.is_cover_filename(low) {
                     folder_cover = std.path.join(full, se.name)
                 }
             }
@@ -416,10 +314,10 @@ pub fn Router.scan_local_audiobooks(r: Router) -> u64 needs { std.sys.Fs, std.sy
             for an in audio_names {
                 file_paths.push(std.path.join(full, an))
             }
-            let bid = slugify_library_id(ent.name)
+            let bid = lark_parse.slugify_library_id(ent.name)
             live_ids.push(bid.clone())
             let prev = existing_map.lookup(bid.clone())
-            if scan_book_files(ScanBookTarget { audiobook_dir: dir.clone(), book_id: bid, dir_path: full, fallback_title: humanize_filename(ent.name), folder_cover }, file_paths.view_of(), now_ms, prev) is .Some(u) {
+            if scan_book_files(ScanBookTarget { audiobook_dir: dir.clone(), book_id: bid, dir_path: full, fallback_title: lark_parse.humanize_filename(ent.name), folder_cover }, file_paths.view_of(), now_ms, prev) is .Some(u) {
                 updates.push(u)
             }
         }
@@ -493,7 +391,7 @@ pub fn Router.listen_library_save_chunk(
     if base_dir.is_empty() {
         fail CoreError.Unavailable { msg: "Local audiobook folder is not configured" }
     }
-    let .Some(clean_name) = sanitize_audio_filename(filename) else {
+    let .Some(clean_name) = lark_parse.sanitize_audio_filename(filename) else {
         fail CoreError.BadRequest { msg: "Unsupported or invalid audio filename (expected .m4b, .m4a, .mp3, .ogg, .opus, .flac, or .wav)" }
     }
     if offset + data.len() > MAX_UPLOAD_BOOK_BYTES {
@@ -502,9 +400,9 @@ pub fn Router.listen_library_save_chunk(
     let folder_label = if !title.trim().is_empty() {
         title.trim()
     } else {
-        strip_file_extension(clean_name)
+        lark_parse.strip_file_extension(clean_name)
     }
-    let slug = slugify_library_id(folder_label)
+    let slug = lark_parse.slugify_library_id(folder_label)
     let book_dir = std.path.join(base_dir, slug)
     if (try std.sys.Fs.make_dir_all(book_dir)) is .Err(e) {
         fail CoreError.Internal { msg: "Failed to create audiobook directory: ${std.text.show(e)}" }
@@ -537,7 +435,7 @@ pub fn Router.listen_library_save_chunk(
         detail = r.listen_library_get(slug)
         // If user explicitly supplied a title/author and file had none (e.g. untagged MP3), apply them!
         if detail is .Some(det) {
-            let need_patch = (!title.trim().is_empty() && det.book.title == humanize_filename(slug))
+            let need_patch = (!title.trim().is_empty() && det.book.title == lark_parse.humanize_filename(slug))
                 || (!author.trim().is_empty() && det.book.author.is_empty())
             if need_patch {
                 let patched = det.book.clone()
