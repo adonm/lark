@@ -35,23 +35,19 @@ priv fn is_form_urlencoded(raw: str) -> bool {
     std.text.ascii_lower_str(base.trim()) == "application/x-www-form-urlencoded"
 }
 
-/// Normalizes a `/remote` tab query/form parameter into one of the six canonical tabs.
+/// Normalizes a `/remote` tab query/form parameter into one of the five canonical tabs.
 pub fn normalize_remote_tab(tab_raw: str) -> str {
     let t = std.text.ascii_lower_str(tab_raw.trim())
     if t == "listen" {
         "listen"
-    } else if t == "calendar" || t == "plan" {
-        "calendar"
-    } else if t == "notes" || t == "memories" {
-        "notes"
-    } else if t == "history" || t == "log" {
-        "history"
-    } else if t == "media" || t == "watch" {
-        "media"
-    } else if t == "settings" || t == "system" {
-        "settings"
+    } else if t == "watch" {
+        "watch"
+    } else if t == "plan" {
+        "plan"
+    } else if t == "system" {
+        "system"
     } else {
-        "status"
+        "home"
     }
 }
 
@@ -191,7 +187,7 @@ pub fn handle_remote_form_action(
     if action == "household_save" {
         let loc = form_field(fields.view_of(), "weather_location").trim()
         if loc.is_empty() {
-            return prg_redirect("settings", "error", "Enter a weather location.")
+            return prg_redirect("system", "error", "Enter a weather location.")
         }
         let eff_loc = loc.clone()
         let eff_lat: Option<str> = .None
@@ -211,9 +207,9 @@ pub fn handle_remote_form_action(
                     router.set_weather(.Some(wx))
                 }
             }
-            .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
+            .Err(e) => return prg_redirect("system", "error", map_db_error(e).message),
         }
-        return prg_redirect("settings", "ok", "Weather location updated.")
+        return prg_redirect("system", "ok", "Weather location updated.")
     }
 
     if action == "timer_add" {
@@ -251,7 +247,7 @@ pub fn handle_remote_form_action(
         let title = form_field(fields.view_of(), "title").trim()
         let start_date = form_field(fields.view_of(), "start_date").trim()
         if title.is_empty() || lark_db.parse_ymd(start_date).is_none() {
-            return prg_redirect("calendar", "error", "Enter a title and valid date (YYYY-MM-DD).")
+            return prg_redirect("plan", "error", "Enter a title and valid date (YYYY-MM-DD).")
         }
         let raw_time = form_field(fields.view_of(), "start_time").trim()
         let start_time = if raw_time.is_empty() {
@@ -259,7 +255,7 @@ pub fn handle_remote_form_action(
         } else {
             match lark_db.normalize_hhmm(raw_time) {
                 .Some(t) => t,
-                .None => return prg_redirect("calendar", "error", "Enter time as HH:MM."),
+                .None => return prg_redirect("plan", "error", "Enter time as HH:MM."),
             }
         }
         let rec_raw = std.text.lower(form_field(fields.view_of(), "recur").trim())
@@ -279,29 +275,29 @@ pub fn handle_remote_form_action(
             location,
             source: "remote",
         })) {
-            .Ok(_) => return prg_redirect("calendar", "ok", "Event added."),
-            .Err(e) => return prg_redirect("calendar", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("plan", "ok", "Event added."),
+            .Err(e) => return prg_redirect("plan", "error", map_db_error(e).message),
         }
     }
 
     if action == "calendar_delete" {
         let cid = form_field(fields.view_of(), "event_id").trim()
-        if cid.is_empty() { return prg_redirect("calendar", "error", "Missing event ID.") }
+        if cid.is_empty() { return prg_redirect("plan", "error", "Missing event ID.") }
         match (try router.delete_calendar_event(cid)) {
-            .Ok(_) => return prg_redirect("calendar", "ok", "Event deleted."),
-            .Err(e) => return prg_redirect("calendar", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("plan", "ok", "Event deleted."),
+            .Err(e) => return prg_redirect("plan", "error", map_db_error(e).message),
         }
     }
 
     if action == "calendar_bulk_paste" {
         let raw_text = form_field(fields.view_of(), "text").trim()
         if raw_text.is_empty() {
-            return prg_redirect("calendar", "error", "Paste at least one calendar line.")
+            return prg_redirect("plan", "error", "Paste at least one calendar line.")
         }
         let today = router.today_ymd()
         let parsed = lark_db.parse_calendar_lines(raw_text, today)
         if parsed.is_empty() {
-            return prg_redirect("calendar", "error", "No dated events found in pasted lines.")
+            return prg_redirect("plan", "error", "No dated events found in pasted lines.")
         }
         let saved: u64 = 0u64
         for ev in parsed {
@@ -310,18 +306,18 @@ pub fn handle_remote_form_action(
             }
         }
         let plural = if saved == 1u64 { "event" } else { "events" }
-        return prg_redirect("calendar", "ok", "Imported ${saved} ${plural}.")
+        return prg_redirect("plan", "ok", "Imported ${saved} ${plural}.")
     }
 
     if action == "memory_save" {
         let key = form_field(fields.view_of(), "key").trim()
         let val_raw = form_field(fields.view_of(), "value").trim()
         if key.is_empty() || val_raw.is_empty() {
-            return prg_redirect("notes", "error", "Enter both a key and a value.")
+            return prg_redirect("plan", "error", "Enter both a key and a value.")
         }
         let val_json = parse_memory_form_value(val_raw)
         if val_json.len() > MEMORY_MAX_BYTES {
-            return prg_redirect("notes", "error", "Note value is too large.")
+            return prg_redirect("plan", "error", "Note value is too large.")
         }
         let updated_by = if scope.contact_name.trim().is_empty() {
             scope.contact.clone()
@@ -335,8 +331,8 @@ pub fn handle_remote_form_action(
             expected_version: .None,
             updated_by,
         })) {
-            .Ok(_) => return prg_redirect("notes", "ok", "Note saved."),
-            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("plan", "ok", "Note saved."),
+            .Err(e) => return prg_redirect("plan", "error", map_db_error(e).message),
         }
     }
 
@@ -344,10 +340,10 @@ pub fn handle_remote_form_action(
         let raw_scope = form_field(fields.view_of(), "scope").trim()
         let key = form_field(fields.view_of(), "key").trim()
         let resolved_scope = normalize_memory_scope(raw_scope, "")
-        if key.is_empty() { return prg_redirect("notes", "error", "Key is required.") }
+        if key.is_empty() { return prg_redirect("plan", "error", "Key is required.") }
         match (try router.delete_memory(resolved_scope, key)) {
-            .Ok(_) => return prg_redirect("notes", "ok", "Note deleted."),
-            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("plan", "ok", "Note deleted."),
+            .Err(e) => return prg_redirect("plan", "error", map_db_error(e).message),
         }
     }
 
@@ -365,16 +361,16 @@ pub fn handle_remote_form_action(
             endpoint_url,
             enabled: true,
         })) {
-            .Ok(_) => return prg_redirect("media", "ok", "Stream source saved."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Stream source saved."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
     if action == "media_source_delete" {
         let id = form_field(fields.view_of(), "id").trim()
         match (try router.delete_debrid_source(id)) {
-            .Ok(_) => return prg_redirect("media", "ok", "Stream source removed."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Stream source removed."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -383,8 +379,8 @@ pub fn handle_remote_form_action(
         let dir = form_field(fields.view_of(), "direction").trim()
         let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
         match (try router.move_debrid_source(id, delta)) {
-            .Ok(_) => return prg_redirect("media", "ok", "Stream source priority updated."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Stream source priority updated."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -392,16 +388,16 @@ pub fn handle_remote_form_action(
         let id = form_field(fields.view_of(), "id").trim()
         let enabled = form_field(fields.view_of(), "enabled").trim() == "1"
         match (try router.toggle_debrid_source(id, enabled)) {
-            .Ok(_) => return prg_redirect("media", "ok", if enabled { "Stream source enabled." } else { "Stream source paused." }),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", if enabled { "Stream source enabled." } else { "Stream source paused." }),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
     if action == "media_source_test" {
         let id = form_field(fields.view_of(), "id").trim()
         match (try router.test_debrid_source(id)) {
-            .Ok((out, _)) => return prg_redirect("media", if out.ok { "ok" } else { "error" }, out.detail),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok((out, _)) => return prg_redirect("watch", if out.ok { "ok" } else { "error" }, out.detail),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -433,16 +429,16 @@ pub fn handle_remote_form_action(
             station_id,
             enabled,
         })) {
-            .Ok(_) => return prg_redirect("media", "ok", "Cast target saved."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Cast target saved."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
     if action == "media_target_delete" {
         let id = form_field(fields.view_of(), "id").trim()
         match (try router.delete_cast_target(id)) {
-            .Ok(_) => return prg_redirect("media", "ok", "Cast target removed."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Cast target removed."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -451,8 +447,8 @@ pub fn handle_remote_form_action(
         let dir = form_field(fields.view_of(), "direction").trim()
         let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
         match (try router.move_cast_target(id, delta)) {
-            .Ok(_) => return prg_redirect("media", "ok", "Cast target priority updated."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Cast target priority updated."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -460,8 +456,8 @@ pub fn handle_remote_form_action(
         let id = form_field(fields.view_of(), "id").trim()
         let enabled = form_field(fields.view_of(), "enabled").trim() == "1"
         match (try router.toggle_cast_target(id, enabled)) {
-            .Ok(_) => return prg_redirect("media", "ok", if enabled { "Cast target enabled." } else { "Cast target paused." }),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", if enabled { "Cast target enabled." } else { "Cast target paused." }),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -470,8 +466,8 @@ pub fn handle_remote_form_action(
         let dir = form_field(fields.view_of(), "direction").trim()
         let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
         match (try router.move_protocol_priority(protocol, delta)) {
-            .Ok(_) => return prg_redirect("media", "ok", "Protocol priority updated."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Protocol priority updated."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
 
@@ -479,8 +475,8 @@ pub fn handle_remote_form_action(
         let max_q = form_field(fields.view_of(), "max_quality").trim()
         let cached_only = form_field(fields.view_of(), "prefer_cached_only").trim() == "1"
         match (try router.patch_media_prefs(.Some(cached_only), .Some(max_q))) {
-            .Ok(_) => return prg_redirect("media", "ok", "Stream preferences saved."),
-            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("watch", "ok", "Stream preferences saved."),
+            .Err(e) => return prg_redirect("watch", "error", map_db_error(e).message),
         }
     }
     if action == "revoke" {

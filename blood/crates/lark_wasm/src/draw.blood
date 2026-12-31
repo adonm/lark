@@ -175,7 +175,7 @@ priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
 priv fn draw_flash(s: State, mut v: web.View<Msg>) {
     if s.flash_msg.is_empty() { return }
     let tone = if s.flash_tone == "error" { "error" } else { "ok" }
-    let role = if s.active_tab == "media" && tone != "error" {
+    let role = if s.active_tab == "watch" && tone != "error" {
         "presentation"
     } else if tone == "error" {
         "alert"
@@ -305,9 +305,9 @@ priv fn draw_vocat_dock(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) {
     v.div { v =>
-        v.id("panel-status")
+        v.id("panel-home")
         v.class("tab-panel")
-        v.hidden(s.active_tab != "status")
+        v.hidden(s.active_tab != "home")
         draw_stations_tab(s, mut v)
     }
 }
@@ -316,7 +316,7 @@ priv fn draw_panel_plan(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.id("panel-plan")
         v.class("tab-panel")
-        v.hidden(s.active_tab != "calendar")
+        v.hidden(s.active_tab != "plan")
         v.div { v =>
             v.class("subtabs-bar")
             v.role("tablist")
@@ -353,7 +353,7 @@ priv fn draw_panel_system(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.id("panel-system")
         v.class("tab-panel")
-        v.hidden(s.active_tab != "settings")
+        v.hidden(s.active_tab != "system")
         v.div { v =>
             v.class("subtabs-bar")
             v.role("tablist")
@@ -438,7 +438,7 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
                                 v.attr("method", "post")
                                 v.attr("action", "/remote/action")
                                 v.on_submit(.TimerCancel(idx.to_u32()))
-                                hidden_fields(mut v, s.token.clone(), "timer_cancel", "status")
+                                hidden_fields(mut v, s.token.clone(), "timer_cancel", "home")
                                 v.input { v => v.type_attr("hidden"); v.name_attr("timer_id"); v.attr("value", tm.id.clone()) }
                                 v.button { v =>
                                     v.type_attr("submit")
@@ -457,7 +457,7 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
                 v.attr("action", "/remote/action")
                 v.class("row-form")
                 v.on_submit(.TimerAddSubmit)
-                hidden_fields(mut v, s.token.clone(), "timer_add", "status")
+                hidden_fields(mut v, s.token.clone(), "timer_add", "home")
                 v.div { v =>
                     v.class("field-group")
                     v.label { v => v.class("field-label"); v.attr("for", "tm-label"); v.text("Label") }
@@ -504,7 +504,7 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
                 v.attr("action", "/remote/action")
                 v.class("row-form")
                 v.on_submit(.IntercomSubmit)
-                hidden_fields(mut v, s.token.clone(), "intercom", "status")
+                hidden_fields(mut v, s.token.clone(), "intercom", "home")
                 v.div { v =>
                     v.class("field-group")
                     v.label { v => v.class("field-label"); v.attr("for", "ic-to"); v.text("Target") }
@@ -656,7 +656,7 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
                 v.attr("action", "/remote/action")
                 v.class("range-row")
                 v.on_submit(.VolumeCommit(idx))
-                hidden_fields(mut v, s.token.clone(), "volume", "status")
+                hidden_fields(mut v, s.token.clone(), "volume", "home")
                 v.input { v => v.type_attr("hidden"); v.name_attr("terminal"); v.attr("value", tid.clone()) }
                 v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("Vol") }
                 v.input { v =>
@@ -692,7 +692,7 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
                     v.attr("action", "/remote/action")
                     v.class("row-form")
                     v.on_submit(.RenameSubmit(idx))
-                    hidden_fields(mut v, s.token.clone(), "station_save", "status")
+                    hidden_fields(mut v, s.token.clone(), "station_save", "home")
                     v.input { v => v.type_attr("hidden"); v.name_attr("station_id"); v.attr("value", sid.clone()) }
                     v.div { v =>
                         v.class("field-group")
@@ -770,7 +770,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                                 v.attr("method", "post")
                                 v.attr("action", "/remote/action")
                                 v.on_submit(.CalDeleteClick(idx.to_u32()))
-                                hidden_fields(mut v, s.token.clone(), "calendar_delete", "calendar")
+                                hidden_fields(mut v, s.token.clone(), "calendar_delete", "plan")
                                 v.input { v => v.type_attr("hidden"); v.name_attr("event_id"); v.attr("value", occ.event_id.clone()) }
                                 v.button { v =>
                                     v.type_attr("submit")
@@ -797,7 +797,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
             v.class("stack-form")
             v.aria("labelledby", "cal-add-heading")
             v.on_submit(.CalAddSubmit)
-            hidden_fields(mut v, s.token.clone(), "calendar_add", "calendar")
+            hidden_fields(mut v, s.token.clone(), "calendar_add", "plan")
             v.div { v =>
                 v.class("row-form")
                 v.div { v =>
@@ -926,7 +926,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                     v.attr("action", "/remote/action")
                     v.class("stack-form")
                     v.aria("labelledby", "cal-paste-heading")
-                    hidden_fields(mut v, s.token.clone(), "calendar_bulk_paste", "calendar")
+                    hidden_fields(mut v, s.token.clone(), "calendar_bulk_paste", "plan")
                     v.div { v =>
                         v.class("field-group")
                         v.label { v => v.class("field-label"); v.attr("for", "cal-paste-text"); v.text("Calendar Text") }
@@ -1110,7 +1110,7 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
             v.attr("action", "/remote/action")
             v.class("row-form")
             v.on_submit(.NoteSaveSubmit)
-            hidden_fields(mut v, s.token.clone(), "memory_save", "notes")
+            hidden_fields(mut v, s.token.clone(), "memory_save", "plan")
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "note-key"); v.text("Name") }
@@ -1221,7 +1221,7 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
                                     v.attr("method", "post")
                                     v.attr("action", "/remote/action")
                                     v.on_submit(.NoteDelete(m_idx))
-                                    hidden_fields(mut v, s.token.clone(), "memory_delete", "notes")
+                                    hidden_fields(mut v, s.token.clone(), "memory_delete", "plan")
                                     v.input { v => v.type_attr("hidden"); v.name_attr("scope"); v.attr("value", m.scope.clone()) }
                                     v.input { v => v.type_attr("hidden"); v.name_attr("key"); v.attr("value", m.key.clone()) }
                                     v.button { v =>
@@ -1263,7 +1263,7 @@ priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
             v.attr("action", "/remote")
             v.class("row-form")
             v.on_submit(.LogFilterSubmit)
-            v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", "history") }
+            v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", "system") }
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "hist-q"); v.text("Search") }
@@ -1381,7 +1381,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             v.attr("action", "/remote/action")
             v.class("row-form")
             v.on_submit(.WeatherSubmit)
-            hidden_fields(mut v, s.token.clone(), "household_save", "settings")
+            hidden_fields(mut v, s.token.clone(), "household_save", "system")
             v.div { v =>
                 v.class("field-group")
                 v.label { v => v.class("field-label"); v.attr("for", "hh-loc"); v.text("Weather Location") }
@@ -1517,7 +1517,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             v.attr("method", "post")
             v.attr("action", "/remote/action")
             v.on_submit(.RevokeClick)
-            hidden_fields(mut v, s.token.clone(), "revoke", "settings")
+            hidden_fields(mut v, s.token.clone(), "revoke", "system")
             v.button { v =>
                 v.type_attr("submit")
                 v.class("btn-danger")

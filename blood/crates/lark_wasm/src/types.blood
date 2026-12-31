@@ -275,7 +275,7 @@ pub struct UiStateEntry {
 @derive(Eq, Show, std.Json)
 pub struct InitStateView {
     pub token: str = ""
-    pub active_tab: str = "status"
+    pub active_tab: str = "home"
     pub flash_tone: str = ""
     pub flash_msg: str = ""
     pub member_name: str = ""

@@ -199,7 +199,7 @@ pub enum ReqKind {
 
 pub struct State {
     pub token: str = ""
-    pub active_tab: str = "status"
+    pub active_tab: str = "home"
     pub plan_sub: str = "calendar"
     pub sys_sub: str = "settings"
     pub flash_tone: str = ""
@@ -338,18 +338,18 @@ pub struct State {
 
 pub fn tab_name(idx: u8) -> str {
     if idx == 1u8 { "listen" }
-    else if idx == 2u8 { "media" }
-    else if idx == 3u8 { "calendar" }
-    else if idx == 4u8 { "settings" }
-    else { "status" }
+    else if idx == 2u8 { "watch" }
+    else if idx == 3u8 { "plan" }
+    else if idx == 4u8 { "system" }
+    else { "home" }
 }
 
 pub fn tab_index(name: str) -> u8 {
     let t = std.text.ascii_lower_str(name.trim())
     if t == "listen" { 1u8 }
-    else if t == "media" || t == "watch" { 2u8 }
-    else if t == "calendar" || t == "plan" || t == "notes" || t == "memories" { 3u8 }
-    else if t == "settings" || t == "system" || t == "history" || t == "log" { 4u8 }
+    else if t == "watch" { 2u8 }
+    else if t == "plan" { 3u8 }
+    else if t == "system" { 4u8 }
     else { 0u8 }
 }
 
@@ -365,8 +365,8 @@ pub fn init_state(raw: str) -> State {
     let s = State {
         token: init.token.clone(),
         active_tab: tab_name(tab_index(init.active_tab)),
-        plan_sub: if init.active_tab == "notes" || init.active_tab == "memories" { "notes" } else { "calendar" },
-        sys_sub: if init.active_tab == "history" || init.active_tab == "log" { "log" } else { "settings" },
+        plan_sub: "calendar",
+        sys_sub: "settings",
         flash_tone: init.flash_tone.clone(),
         flash_msg: init.flash_msg.clone(),
         member_name: init.member_name.clone(),
@@ -395,16 +395,16 @@ pub fn init_state(raw: str) -> State {
 
 pub fn tab_page_title(tab: str) -> str {
     if tab == "listen" { "Listen | Lark Household" }
-    else if tab == "media" { "Watch | Lark Household" }
-    else if tab == "calendar" || tab == "notes" { "Plan | Lark Household" }
-    else if tab == "settings" || tab == "history" { "System | Lark Household" }
+    else if tab == "watch" { "Watch | Lark Household" }
+    else if tab == "plan" { "Plan | Lark Household" }
+    else if tab == "system" { "System | Lark Household" }
     else { "Home | Lark Household" }
 }
 
 priv fn parse_tab_from_url(url: str) -> str {
     let q = match (try std.text.split_once(url, "?")) {
         .Ok(p) => p.after,
-        .Err(_) => return "status",
+        .Err(_) => return "home",
     }
     for part in q.split("&") {
         if (try std.text.split_once(part, "=")) is .Ok(kv) {
@@ -413,7 +413,7 @@ priv fn parse_tab_from_url(url: str) -> str {
             }
         }
     }
-    "status"
+    "home"
 }
 
 pub fn draft_str(list: [(str, str)], key: str, fallback: str) -> str {
@@ -498,7 +498,7 @@ priv fn redraw_vocat(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool) ->
 }
 
 priv fn schedule_timer_ui(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.timer_tick_pending || s.page_hidden || s.active_tab != "status" || s.snapshot.timers.is_empty() {
+    if s.timer_tick_pending || s.page_hidden || s.active_tab != "home" || s.snapshot.timers.is_empty() {
         return
     }
     s.timer_tick_pending = true
@@ -521,7 +521,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     schedule_timer_ui(mut s, mut cmds)
     if s.active_tab == "listen" {
         refresh_listen_workspace(mut s, mut cmds)
-    } else if s.active_tab == "settings" && s.sys_sub == "log" {
+    } else if s.active_tab == "system" && s.sys_sub == "log" {
         refresh_history(mut s, mut cmds)
     }
 }
@@ -700,11 +700,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.confirm_revoke = false
             cmds.push_state("/remote?tab=${next}")
             cmds.set_title(tab_page_title(next))
-            if s.active_tab == "status" { schedule_timer_ui(mut s, mut cmds) }
+            if s.active_tab == "home" { schedule_timer_ui(mut s, mut cmds) }
             if s.active_tab == "listen" { refresh_listen_workspace(mut s, mut cmds) }
-            if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
-            if s.active_tab == "settings" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
-            if s.active_tab == "media" && s.snapshot.media.youtube.signed_in && s.yt_tab != "search" && s.yt_videos.is_empty() && !s.yt_busy {
+            if s.active_tab == "plan" { refresh_calendar(mut s, mut cmds) }
+            if s.active_tab == "system" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
+            if s.active_tab == "watch" && s.snapshot.media.youtube.signed_in && s.yt_tab != "search" && s.yt_videos.is_empty() && !s.yt_busy {
                 s.yt_busy = true
                 s.yt_status = "Loading YouTube feed…"
                 let payload = std.json.encode(YouTubeFeedPayload { feed: s.yt_tab.clone(), limit: 10i64 })
@@ -3031,7 +3031,7 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             if req == REQ_TIMER_UI {
                 s.timer_tick_pending = false
-                if !s.snapshot.timers.is_empty() && s.active_tab == "status" && !s.page_hidden {
+                if !s.snapshot.timers.is_empty() && s.active_tab == "home" && !s.page_hidden {
                     s.timer_elapsed_s += 1i64
                     schedule_timer_ui(mut s, mut cmds)
                     return true
@@ -3070,18 +3070,14 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             false
         }
         .PopState(url) => {
-            let raw_is_notes = url.contains("tab=notes") || url.contains("tab=memories")
-            let raw_is_log = url.contains("tab=history") || url.contains("tab=log")
             let next = parse_tab_from_url(url)
-            if raw_is_notes { s.plan_sub = "notes" } else if next == "calendar" { s.plan_sub = "calendar" }
-            if raw_is_log { s.sys_sub = "log" } else if next == "settings" { s.sys_sub = "settings" }
-            if s.active_tab == next && !raw_is_notes && !raw_is_log { return false }
+            if s.active_tab == next { return false }
             s.active_tab = next.clone()
             cmds.set_title(tab_page_title(next))
-            if s.active_tab == "status" { schedule_timer_ui(mut s, mut cmds) }
+            if s.active_tab == "home" { schedule_timer_ui(mut s, mut cmds) }
             if s.active_tab == "listen" { refresh_listen_workspace(mut s, mut cmds) }
-            if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
-            if s.active_tab == "settings" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
+            if s.active_tab == "plan" { refresh_calendar(mut s, mut cmds) }
+            if s.active_tab == "system" && s.sys_sub == "log" { refresh_history(mut s, mut cmds) }
             true
         }
         .Storage(req, val) => {

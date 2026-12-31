@@ -44,7 +44,7 @@ pub fn handle_remote_listen_mutation(
         let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
         let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
-        if device == "vocat" || device == "voice" || device == "speaker" {
+        if device == "vocat" {
             let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), target: target.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
@@ -103,7 +103,7 @@ pub fn handle_remote_listen_mutation(
         let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
         let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
-        if device == "vocat" || device == "voice" || device == "speaker" {
+        if device == "vocat" {
             let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, target: target.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),

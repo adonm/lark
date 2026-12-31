@@ -3,13 +3,13 @@
 namespace lark_wasm
 
 priv fn sample_init_json() -> str {
-    r#"{"token":"tok-1","active_tab":"calendar","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=calendar","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"fast_path_total":2,"preemptive_hits_total":0,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
+    r#"{"token":"tok-1","active_tab":"plan","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=plan","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"fast_path_total":2,"preemptive_hits_total":0,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
 }
 
 test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
     let st = init_state(sample_init_json())
     assert st.token == "tok-1"
-    assert st.active_tab == "calendar"
+    assert st.active_tab == "plan"
     assert st.flash_msg == "Timer set."
     assert st.snapshot.stations.len() == 1u64
     assert st.snapshot.stations[0].name == "Kitchen"
@@ -44,7 +44,7 @@ test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar pa
     assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
     assert st.active_tab == "listen"
     assert on(mut st, .Tab(3u8), web.Event.empty(), mut cmds)
-    assert st.active_tab == "calendar"
+    assert st.active_tab == "plan"
     assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds)
     assert st.plan_sub == "notes"
     cmds.clear()
@@ -150,7 +150,7 @@ test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" 
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: snap }), mut cmds)
     assert st.snapshot.stations[0].name == "Kitchen 2"
     // Pointer tap on virtual dial listen starts recording; mic-stop -> pcm -> voice fetch.
-    st.active_tab = "status"
+    st.active_tab = "home"
     let c2 = web.Cmds.new<Msg>()
     init(mut st, mut c2)
     let down = web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0")
@@ -297,7 +297,7 @@ test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calend
 test "lark_wasm: Media tab renders priority lists, toggles secret visibility, and dispatches media API fetches" {
     let init_json = r#"{
         "token": "tok-media",
-        "active_tab": "media",
+        "active_tab": "watch",
         "member_name": "Sam",
         "snapshot": {
             "household": {"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},
@@ -319,13 +319,17 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
         }
     }"#
     let st = init_state(init_json)
-    assert st.active_tab == "media"
+    assert st.active_tab == "watch"
+    assert tab_index("home") == 0u8
+    assert tab_name(0u8) == "home"
     assert tab_index("listen") == 1u8
     assert tab_name(1u8) == "listen"
-    assert tab_index("media") == 2u8
-    assert tab_name(2u8) == "media"
-    assert tab_index("calendar") == 3u8
-    assert tab_index("settings") == 4u8
+    assert tab_index("watch") == 2u8
+    assert tab_name(2u8) == "watch"
+    assert tab_index("plan") == 3u8
+    assert tab_name(3u8) == "plan"
+    assert tab_index("system") == 4u8
+    assert tab_name(4u8) == "system"
 
     // 1. SSR renders Media tab with priority lists, badges, and masked secret hints
     let v0 = web.View.new<Msg>()
@@ -377,7 +381,7 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
 test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispatches search/play/control" {
     let init_json = r#"{
         "token": "tok-media",
-        "active_tab": "media",
+        "active_tab": "watch",
         "snapshot": {
             "stations": [],
             "timers": [],
@@ -445,7 +449,7 @@ test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispa
 test "media tab renders Recent Playback history and dispatches resume, restart, and remove" {
     let init_json = r#"{
         "token": "tok-hist",
-        "active_tab": "media",
+        "active_tab": "watch",
         "snapshot": {
             "media": {
                 "sources": [],
@@ -544,7 +548,7 @@ test "media tab renders Recent Playback history and dispatches resume, restart, 
 test "media tab YouTube device login flow, copy button, feed tabs, video cards, and TV pairing" {
     let init_json = r#"{
         "token": "tok-yt",
-        "active_tab": "media",
+        "active_tab": "watch",
         "snapshot": {
             "stations": [],
             "timers": [],
@@ -677,17 +681,16 @@ test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media
     // Tab switch clears flash and syncs history/title; PopState switches back.
     assert !st.flash_msg.is_empty()
     assert on(mut st, .Tab(0u8), web.Event.empty(), mut cmds)
-    assert st.active_tab == "status"
+    assert st.active_tab == "home"
     assert st.flash_msg.is_empty()
-    assert notify(mut st, .PopState("/remote?tab=notes"), mut cmds)
-    assert st.active_tab == "calendar" && st.plan_sub == "notes"
+    assert notify(mut st, .PopState("/remote?tab=plan"), mut cmds)
+    assert st.active_tab == "plan" && st.plan_sub == "calendar"
 
     // Quick timer preset dispatches POST /remote/api/timers without reload.
     assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds)
     assert st.ui_action_req != 0u32 && st.ui_busy
 
     // Recurring calendar event delete requires two-tap confirmation.
-    assert on(mut st, .PlanSubTab(0u8), web.Event.empty(), mut cmds)
     assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds)
     assert st.confirm_del_cal_id == "e1"
     assert st.cal_mut_req == 0u32

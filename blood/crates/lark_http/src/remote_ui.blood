@@ -11,14 +11,14 @@ pub fn render_remote_page(
     raw_token: str,
     data_dir: str = "",
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "home")
     let page_title = if active_tab == "listen" {
         "Listen | Lark Household"
-    } else if active_tab == "calendar" || active_tab == "notes" {
-        "Plan | Lark Household"
-    } else if active_tab == "media" {
+    } else if active_tab == "watch" {
         "Watch | Lark Household"
-    } else if active_tab == "settings" || active_tab == "history" {
+    } else if active_tab == "plan" {
+        "Plan | Lark Household"
+    } else if active_tab == "system" {
         "System | Lark Household"
     } else {
         "Home | Lark Household"
@@ -129,7 +129,7 @@ pub fn build_remote_init_state(
     hook_url: str,
     worklet_url: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "home")
     let flash_tone = (req.query_param("flash") ?? "").trim()
     let flash_msg = (req.query_param("msg") ?? "").trim()
 
@@ -137,7 +137,7 @@ pub fn build_remote_init_state(
     let snap = build_remote_snapshot(router)
     let snap_json = snap.to_json()
 
-    // History tab query controls (`GET /remote?tab=history&q=...&channel=...&sort=...`).
+    // System Activity Log query controls (`GET /remote?tab=system&q=...&channel=...&sort=...`).
     let q = (req.query_param("q") ?? "").trim()
     let ch_raw = (req.query_param("channel") ?? "all").trim()
     let channel_name = if ch_raw == "in_person" {

@@ -206,7 +206,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
             .Post,
             "${base}/remote/action",
             [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "same-origin")],
-            .Some("csrf_token=${remote_tok}&action=timer_add&tab=status&label=Eggs&minutes=5"),
+            .Some("csrf_token=${remote_tok}&action=timer_add&tab=home&label=Eggs&minutes=5"),
         )?
         if form_ok.status != 303u16 { return .Some("POST /remote/action expected 303, got ${form_ok.status}") }
 
@@ -215,7 +215,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
             .Post,
             "${base}/remote/action",
             [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "cross-site")],
-            .Some("csrf_token=${remote_tok}&action=timer_add&tab=status&label=Bad&minutes=5"),
+            .Some("csrf_token=${remote_tok}&action=timer_add&tab=home&label=Bad&minutes=5"),
         )?
         if xsite.status != 403u16 { return .Some("cross-site form POST must fail 403") }
 
@@ -391,7 +391,7 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
             let hdr_post = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
             let check_res: Result<bool, HttpError> = try {
                 // 1. Calendar SSR page
-                let page_r = do_http(.Get, "${base}/remote?tab=calendar", hdr_get, .None)?
+                let page_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get, .None)?
                 let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
 
                 // 2. Bulk paste quick parse (not duplicate yet)
@@ -488,7 +488,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                 let c2d_js_r = do_http(.Get, "${base}/remote/blood-canvas2d.js", [], .None)?
                 let hook_js_r = do_http(.Get, "${base}/remote/remote-hook.js", [], .None)?
                 let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [], .None)?
-                let settings_r = do_http(.Get, "${base}/remote?tab=settings", hdr_get, .None)?
+                let settings_r = do_http(.Get, "${base}/remote?tab=system", hdr_get, .None)?
                 let settings_html = std.text.from_utf8_lossy(settings_r.body.view_of())
                 let wasm_magic_ok = wasm_r.body.len() > 1000u64
                     && wasm_r.body[0] == 0x00u8
@@ -497,7 +497,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                     && wasm_r.body[3] == 0x6du8
 
                 // 3. Tab navigation is server-rendered into the same island shell; no HTMX partials.
-                let tab_r = do_http(.Get, "${base}/remote?tab=notes", hdr_get, .None)?
+                let tab_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get, .None)?
                 let tab_html = std.text.from_utf8_lossy(tab_r.body.view_of())
 
                 // 4. Form action POST returns a 303 PRG redirect (Tier 0 forms enhanced by the island).
@@ -505,7 +505,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                     .Post,
                     "${base}/remote/action",
                     hdr_form,
-                    .Some("csrf_token=${tok}&action=timer_add&tab=status&label=Tea&minutes=4"),
+                    .Some("csrf_token=${tok}&action=timer_add&tab=home&label=Tea&minutes=4"),
                 )?
 
                 // 4b. Renaming a station via station_save only updates its name and keeps auto_listen=true;
@@ -514,7 +514,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                     .Post,
                     "${base}/remote/action",
                     hdr_form,
-                    .Some("csrf_token=${tok}&action=station_save&tab=status&station_id=kitchen&name=Chef+Kitchen"),
+                    .Some("csrf_token=${tok}&action=station_save&tab=home&station_id=kitchen&name=Chef+Kitchen"),
                 )?
                 let state_after_ren = do_http(.Get, "${base}/remote/api/state", hdr_get, .None)?
                 let state_after_txt = std.text.from_utf8_lossy(state_after_ren.body.view_of())
@@ -615,7 +615,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                     .Some(ui) => ui.volume == 100u8,
                     .None => false,
                 }
-                let hist_r = do_http(.Get, "${base}/remote?tab=history", hdr_get, .None)?
+                let hist_r = do_http(.Get, "${base}/remote?tab=system", hdr_get, .None)?
                 let hist_html = std.text.from_utf8_lossy(hist_r.body.view_of())
                 let hist_ok = hist_r.status == 200u16
                     && hist_html.contains("id=\"log-jump-latest\"")
@@ -800,11 +800,11 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                     r#"{"prefer_cached_only":false,"max_quality":"1080p"}"#,
                 ))?
 
-                // 4. Fetch GET /remote/api/media and GET /remote?tab=media SSR HTML
+                // 4. Fetch GET /remote/api/media and GET /remote?tab=watch SSR HTML
                 let r_get = do_http(.Get, "${base}/remote/api/media", [("X-Lark-Remote-Token", tok.clone())], .None)?
                 let get_txt = std.text.from_utf8_lossy(r_get.bytes())
 
-                let r_html = do_http(.Get, "${base}/remote?tab=media&token=${tok}", [], .None)?
+                let r_html = do_http(.Get, "${base}/remote?tab=watch&token=${tok}", [], .None)?
                 let html_txt = std.text.from_utf8_lossy(r_html.bytes())
 
                 // 4b. Listening player API endpoints + SSR trigger button.
@@ -819,7 +819,7 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                 let r_lunauth = do_http(.Post, "${base}/remote/api/listen/search", [("Content-Type", "application/json")], .Some(r#"{"query":"Dune"}"#))?
 
                 // 5. PRG zero-JS form action on /remote/action
-                let form_body = "csrf_token=${tok}&action=media_prefs_save&tab=media&max_quality=720p&prefer_cached_only=1"
+                let form_body = "csrf_token=${tok}&action=media_prefs_save&tab=watch&max_quality=720p&prefer_cached_only=1"
                 let r_prg = do_http(
                     .Post,
                     "${base}/remote/action",
@@ -838,9 +838,9 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
                 } else if r_get.status != 200u16 || get_txt.contains("secret_pm_5555") || get_txt.contains("secret_tb_6666") || !get_txt.contains("••••5555") {
                     .Some("GET /remote/api/media leaked secret or missing mask: ${get_txt}")
                 } else if r_html.status != 200u16 || !html_txt.contains("Stream &amp; Debrid Sources") || html_txt.contains("secret_pm_5555") {
-                    .Some("SSR /remote?tab=media failed or leaked secret")
+                    .Some("SSR /remote?tab=watch failed or leaked secret")
                 } else if !html_txt.contains("Open Listening Player") {
-                    .Some("SSR /remote?tab=media missing listening player trigger")
+                    .Some("SSR /remote?tab=watch missing listening player trigger")
                 } else if r_lh.status != 200u16 || !lh_txt.contains(r#""ok":true"#) || !lh_txt.contains(r#""history":[]"#) {
                     .Some("GET /remote/api/listen/history failed: ${r_lh.status} ${lh_txt}")
                 } else if r_ls.status != 200u16 || !ls_txt.contains(r#""ok":true"#) || !ls_txt.contains(r#""collision":false"#) {
