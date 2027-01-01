@@ -673,7 +673,7 @@ priv fn set_dc_meta(mut db: lark_db.LarkDb, key: str, val: str) needs { std.Log,
 
 priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_err: bool)
     -> std.Result<(), lark_core.DeltaChatError>
-    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
+    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls } {
     match (try client.send_text(cid, body)) {
         .Ok(_) => .Ok(()),
         .Err(err) => {
@@ -684,7 +684,7 @@ priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_
 }
 
 priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
-    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
     let client = match (try deltachat.Client.open(accounts_dir, cfg.relay, "Lark", true)) {
         .Ok(c) => move c,
@@ -754,7 +754,7 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
 }
 
 priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
     if cfg.skip_dc { return }
@@ -779,7 +779,7 @@ priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
     let Daemon { config, handle, edge_runner, http_srv, proxy_srv } = move d
     defer mark_daemon_done_and_release(move handle)
 
@@ -836,7 +836,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) { d.run() }

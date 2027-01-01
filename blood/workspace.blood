@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["crates/*"]
     grants: [
         Grant { via: ["deltachat", "imap"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/blood-mail.git", path: "pkg/imap" } }
