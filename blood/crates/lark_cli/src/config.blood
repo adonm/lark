@@ -1,9 +1,6 @@
 /// Configuration, token resolution, shared helpers, and ESP-IDF OTA header inspection (`lark_cli`).
 namespace lark_cli
 
-pub const DEFAULT_BASE_URL: str = "http://127.0.0.1:8765"
-pub const DEFAULT_TIMEOUT_MS: u64 = 15_000
-
 /// Typed failure returned by CLI configuration, HTTP API, firmware parsing, and command handlers.
 @derive(Eq, Show)
 pub enum CliError {
@@ -28,9 +25,9 @@ pub fn CliError.message(e: CliError) -> str {
 /// Resolved CLI runtime configuration.
 @derive(Eq, Show)
 pub struct CliConfig {
-    pub base_url: str = DEFAULT_BASE_URL,
+    pub base_url: str = "http://127.0.0.1:8765",
     pub token: str = "",
-    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    pub timeout_ms: u64 = 15_000,
 }
 
 priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
@@ -108,7 +105,7 @@ pub fn resolve_base_url() -> str needs { std.sys.Env } {
 
 /// Loads `CliConfig` from process environment and config files.
 pub fn load_config() -> CliConfig needs { std.sys.Env, std.sys.Fs } {
-    CliConfig { base_url: resolve_base_url(), token: resolve_token(), timeout_ms: DEFAULT_TIMEOUT_MS }
+    CliConfig { base_url: resolve_base_url(), token: resolve_token() }
 }
 
 /// Extracts the ASCII firmware version from an ESP-IDF application binary header

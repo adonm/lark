@@ -558,3 +558,532 @@ test "lark_db: persistent playback_queue enqueue, play_next, reorder, pop, remov
         assert db.clear_playback_queue()? == 1u64 && db.list_playback_queue()?.is_empty()
     }
 }
+
+// ---- pkg/verify playback queue & listening reference models ----------------
+
+@derive(Copy, Eq, Hash)
+priv struct QueueRefState {
+    pub len: u8 = 0u8,
+    pub ids: [u8; 4] = [0u8; 4],
+}
+
+@derive(Copy, Eq)
+priv enum QueueRefAction {
+    EnqBack(u8),
+    EnqNext(u8),
+    MoveUp(u8),
+    MoveDown(u8),
+    Pop,
+    Remove(u8),
+    Clear,
+}
+
+@derive(Copy)
+priv struct QueueRefModel {}
+
+priv fn queue_ref_index(s: QueueRefState, id: u8) -> i64 {
+    for i in 0u64..s.len.to_u64() {
+        if s.ids[i] == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn queue_ref_step(s: QueueRefState, a: QueueRefAction) -> Option<QueueRefState> {
+    let next = s
+    match a {
+        .EnqBack(id) => {
+            let idx = queue_ref_index(s, id)
+            if idx >= 0i64 {
+                let i = idx.to_u64()
+                while i + 1u64 < s.len.to_u64() {
+                    next.ids[i] = next.ids[i + 1u64]
+                    i += 1u64
+                }
+                next.len = s.len - 1u8
+            } else if s.len >= 4u8 {
+                return .None
+            }
+            next.ids[next.len.to_u64()] = id
+            next.len = next.len + 1u8
+        }
+        .EnqNext(id) => {
+            let idx = queue_ref_index(s, id)
+            if idx >= 0i64 {
+                let j = idx.to_u64()
+                while j > 0u64 {
+                    next.ids[j] = next.ids[j - 1u64]
+                    j -= 1u64
+                }
+                next.ids[0u64] = id
+            } else {
+                if s.len >= 4u8 { return .None }
+                let j = s.len.to_u64()
+                while j > 0u64 {
+                    next.ids[j] = next.ids[j - 1u64]
+                    j -= 1u64
+                }
+                next.ids[0u64] = id
+                next.len = s.len + 1u8
+            }
+        }
+        .MoveUp(id) => {
+            let idx = queue_ref_index(s, id)
+            if idx <= 0i64 { return .None }
+            let i = idx.to_u64()
+            let tmp = next.ids[i]
+            next.ids[i] = next.ids[i - 1u64]
+            next.ids[i - 1u64] = tmp
+        }
+        .MoveDown(id) => {
+            let idx = queue_ref_index(s, id)
+            if idx < 0i64 || idx.to_u64() + 1u64 >= s.len.to_u64() { return .None }
+            let i = idx.to_u64()
+            let tmp = next.ids[i]
+            next.ids[i] = next.ids[i + 1u64]
+            next.ids[i + 1u64] = tmp
+        }
+        .Pop => {
+            if s.len == 0u8 { return .None }
+            let i = 0u64
+            while i + 1u64 < s.len.to_u64() {
+                next.ids[i] = next.ids[i + 1u64]
+                i += 1u64
+            }
+            next.len = s.len - 1u8
+            next.ids[next.len.to_u64()] = 0u8
+        }
+        .Remove(id) => {
+            let idx = queue_ref_index(s, id)
+            if idx < 0i64 { return .None }
+            let i = idx.to_u64()
+            while i + 1u64 < s.len.to_u64() {
+                next.ids[i] = next.ids[i + 1u64]
+                i += 1u64
+            }
+            next.len = s.len - 1u8
+            next.ids[next.len.to_u64()] = 0u8
+        }
+        .Clear => {
+            next.len = 0u8
+            next.ids = [0u8; 4]
+        }
+    }
+    .Some(next)
+}
+
+impl verify.Model<QueueRefState, QueueRefAction> for QueueRefModel {
+    fn init(_m: QueueRefModel, mut out: Vec<QueueRefState>) {
+        out.push(QueueRefState {})
+    }
+    fn actions(_m: QueueRefModel, s: QueueRefState, mut out: Vec<QueueRefAction>) {
+        for id in 1u8..=3u8 {
+            out.push(.EnqBack(id))
+            out.push(.EnqNext(id))
+            let idx = queue_ref_index(s, id)
+            if idx > 0i64 { out.push(.MoveUp(id)) }
+            if idx >= 0i64 && idx.to_u64() + 1u64 < s.len.to_u64() { out.push(.MoveDown(id)) }
+            if idx >= 0i64 { out.push(.Remove(id)) }
+        }
+        if s.len > 0u8 { out.push(.Pop) }
+        out.push(.Clear)
+    }
+    fn step(_m: QueueRefModel, s: QueueRefState, a: QueueRefAction) -> Option<QueueRefState> {
+        queue_ref_step(s, a)
+    }
+    fn check(_m: QueueRefModel, s: QueueRefState, mut broken: Vec<verify.FailureId>) {
+        if s.len > 4u8 {
+            broken.push(verify.FailureId.invariant("playback_queue", .Custom("length-bound")))
+        }
+        for i in 0u64..4u64 {
+            let live = i < s.len.to_u64()
+            if live != (s.ids[i] != 0u8) {
+                broken.push(verify.FailureId.invariant("playback_queue", .Custom("dense-prefix")))
+            }
+            for j in (i + 1u64)..4u64 {
+                if s.ids[i] != 0u8 && s.ids[i] == s.ids[j] {
+                    broken.push(verify.FailureId.invariant("playback_queue", .Custom("duplicate-id")))
+                }
+            }
+        }
+        if s.len.to_u64() > 3u64 {
+            broken.push(verify.FailureId.invariant("playback_queue", .Custom("unexpected-length")))
+        }
+    }
+}
+
+priv fn queue_action_real(mut db: LarkDb, a: QueueRefAction) -> bool needs { std.sys.Fs } fails { DbError } {
+    match a {
+        .EnqBack(id) => {
+            let _ = db.enqueue_playback_item(PlaybackQueueRow {
+                id: "q-${id}", kind: "movie", media_key: "movie:${id}", title: "T${id}", added_at_ms: id.to_i64(),
+            }, .Back)?
+            true
+        }
+        .EnqNext(id) => {
+            let _ = db.enqueue_playback_item(PlaybackQueueRow {
+                id: "q-${id}", kind: "movie", media_key: "movie:${id}", title: "T${id}", added_at_ms: id.to_i64(),
+            }, .Next)?
+            true
+        }
+        .MoveUp(id) => db.move_playback_queue_item("q-${id}", -1i64)?
+        .MoveDown(id) => db.move_playback_queue_item("q-${id}", 1i64)?
+        .Pop => db.pop_next_playback_item()? is .Some
+        .Remove(id) => db.remove_playback_queue_item("q-${id}")?
+        .Clear => {
+            let _ = db.clear_playback_queue()?
+            true
+        }
+    }
+}
+
+priv fn queue_model_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { DbError } {
+    let db = LarkDb.open_memory()?
+    defer LarkDb.close(move db)
+    let state = QueueRefState {}
+    for _step in 0u64..14u64 {
+        let op = t.pick(7u64)
+        let id = t.uint_span(1u64, 3u64).to_u8()
+        let action: QueueRefAction = if op == 0u64 { .EnqBack(id) } else if op == 1u64 { .EnqNext(id) } else if op == 2u64 { .MoveUp(id) } else if op == 3u64 { .MoveDown(id) } else if op == 4u64 { .Pop } else if op == 5u64 { .Remove(id) } else { .Clear }
+        let next_opt = queue_ref_step(state, action)
+        let real_ok = queue_action_real(mut db, action)?
+        if real_ok != (next_opt is .Some) { return false }
+        if next_opt is .Some(ns) { state = ns }
+        let rows = db.list_playback_queue()?
+        if rows.len() != state.len.to_u64() { return false }
+        for i in 0u64..state.len.to_u64() {
+            if rows[i].id != "q-${state.ids[i]}" || rows[i].position != i.to_i64() { return false }
+        }
+    }
+    true
+}
+
+priv fn queue_model_trial(mut t: std.Tape) -> bool {
+    provide { std.sys.MemFs } {
+        match (try queue_model_trial_body(mut t)) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "verify: playback queue reference model exhaustive proof" {
+    let sp = verify.spec<QueueRefModel, QueueRefState, QueueRefAction>(QueueRefModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(64u64), deadlock: true })
+}
+
+test "property: playback_queue matches reference model with dense gap-free positions" {
+    verify.property(seed: 0x51a9_c0deu64, trials: 64u64) { mut t => queue_model_trial(mut t) }
+}
+
+test "listening: playback queue enforces MAX_PLAYBACK_QUEUE and keeps dense positions" {
+    provide { std.sys.MemFs } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+        for i in 0u64..205u64 {
+            let _ = db.enqueue_playback_item(PlaybackQueueRow {
+                id: "cap-${i}", kind: "movie", media_key: "movie:${i}", title: "Cap ${i}", added_at_ms: i.to_i64(),
+            }, if i % 2u64 == 0u64 { .Back } else { .Next })?
+        }
+        let rows = db.list_playback_queue()?
+        assert rows.len() == MAX_PLAYBACK_QUEUE
+        for i in 0u64..rows.len() {
+            assert rows[i].position == i.to_i64()
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ListenModelEntry {
+    pub present: bool = false,
+    pub key: u8 = 0u8,
+    pub updated_at: u8 = 0u8,
+    pub finished: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ListenModelState {
+    pub len: u8 = 0u8,
+    pub entries: [ListenModelEntry; 3] = [ListenModelEntry {}, ListenModelEntry {}, ListenModelEntry {}],
+    pub post_prune: bool = false,
+    pub prune_max: u8 = 0u8,
+}
+
+@derive(Copy, Eq)
+priv enum ListenModelAction {
+    Save(u8, u8, bool),
+    Delete(u8),
+    Prune(u8),
+}
+
+@derive(Copy)
+priv struct ListenModel {}
+
+priv fn listen_entry_before(a: ListenModelEntry, b: ListenModelEntry) -> bool {
+    if a.updated_at != b.updated_at { return a.updated_at > b.updated_at }
+    a.key < b.key
+}
+
+priv fn listen_model_find(s: ListenModelState, key: u8) -> i64 {
+    for i in 0u64..s.len.to_u64() {
+        if s.entries[i].present && s.entries[i].key == key { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn listen_model_sort(s: ListenModelState) -> ListenModelState {
+    let out = s
+    let i = 1u64
+    while i < s.len.to_u64() {
+        let j = i
+        while j > 0u64 && !listen_entry_before(out.entries[j - 1u64], out.entries[j]) {
+            let tmp = out.entries[j]
+            out.entries[j] = out.entries[j - 1u64]
+            out.entries[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn listen_model_step(s: ListenModelState, a: ListenModelAction) -> Option<ListenModelState> {
+    let next = s
+    match a {
+        .Save(key, updated_at, finished) => {
+            let entry = ListenModelEntry { present: true, key, updated_at, finished }
+            let idx = listen_model_find(s, key)
+            if idx >= 0i64 {
+                next.entries[idx.to_u64()] = entry
+            } else {
+                if s.len >= 3u8 { return .None }
+                next.entries[s.len.to_u64()] = entry
+                next.len = s.len + 1u8
+            }
+            next.post_prune = false
+            .Some(listen_model_sort(next))
+        }
+        .Delete(key) => {
+            let idx = listen_model_find(s, key)
+            if idx < 0i64 { return .None }
+            let i = idx.to_u64()
+            while i + 1u64 < s.len.to_u64() {
+                next.entries[i] = next.entries[i + 1u64]
+                i += 1u64
+            }
+            next.len = s.len - 1u8
+            next.entries[next.len.to_u64()] = ListenModelEntry {}
+            next.post_prune = false
+            .Some(next)
+        }
+        .Prune(max_rows) => {
+            if max_rows == 0u8 { return .None }
+            let overflow = if s.len > max_rows { s.len - max_rows } else { 0u8 }
+            let i = 0u64
+            while i < overflow.to_u64() {
+                let best = 0u64
+                let best_entry = next.entries[0u64]
+                for j in 1u64..next.len.to_u64() {
+                    let e = next.entries[j]
+                    // Eviction priority: finished rows first, then oldest updated_at, then key.
+                    let better = if e.finished != best_entry.finished {
+                        e.finished
+                    } else if e.updated_at != best_entry.updated_at {
+                        e.updated_at < best_entry.updated_at
+                    } else {
+                        e.key < best_entry.key
+                    }
+                    if better { best = j; best_entry = e }
+                }
+                let k = best
+                while k + 1u64 < next.len.to_u64() {
+                    next.entries[k] = next.entries[k + 1u64]
+                    k += 1u64
+                }
+                next.len = next.len - 1u8
+                next.entries[next.len.to_u64()] = ListenModelEntry {}
+                i += 1u64
+            }
+            next.post_prune = true
+            next.prune_max = max_rows
+            .Some(listen_model_sort(next))
+        }
+    }
+}
+
+impl verify.Model<ListenModelState, ListenModelAction> for ListenModel {
+    fn init(_m: ListenModel, mut out: Vec<ListenModelState>) {
+        out.push(ListenModelState {})
+    }
+    fn actions(_m: ListenModel, s: ListenModelState, mut out: Vec<ListenModelAction>) {
+        for key in 0u8..3u8 {
+            for upd in 0u8..3u8 {
+                out.push(.Save(key, upd, false))
+                out.push(.Save(key, upd, true))
+            }
+            if listen_model_find(s, key) >= 0i64 { out.push(.Delete(key)) }
+        }
+        out.push(.Prune(1u8))
+        out.push(.Prune(2u8))
+        out.push(.Prune(3u8))
+    }
+    fn step(_m: ListenModel, s: ListenModelState, a: ListenModelAction) -> Option<ListenModelState> {
+        listen_model_step(s, a)
+    }
+    fn check(_m: ListenModel, s: ListenModelState, mut broken: Vec<verify.FailureId>) {
+        if s.len > 3u8 {
+            broken.push(verify.FailureId.invariant("listening", .Custom("length-bound")))
+        }
+        if s.post_prune && s.len > s.prune_max {
+            broken.push(verify.FailureId.invariant("listening", .Custom("prune-bound")))
+        }
+        for i in 0u64..s.len.to_u64() {
+            let e = s.entries[i]
+            if !e.present || e.key >= 3u8 || e.updated_at >= 3u8 {
+                broken.push(verify.FailureId.invariant("listening", .Custom("entry-valid")))
+            }
+            for j in (i + 1u64)..s.len.to_u64() {
+                let o = s.entries[j]
+                if e.key == o.key {
+                    broken.push(verify.FailureId.invariant("listening", .Custom("duplicate-key")))
+                }
+                if !listen_entry_before(e, o) {
+                    broken.push(verify.FailureId.invariant("listening", .Custom("sorted-newest-first")))
+                }
+            }
+        }
+        for i in s.len.to_u64()..3u64 {
+            if s.entries[i].present {
+                broken.push(verify.FailureId.invariant("listening", .Custom("dense-prefix")))
+            }
+        }
+    }
+}
+
+priv fn listen_model_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { DbError } {
+    let db = LarkDb.open_memory()?
+    defer LarkDb.close(move db)
+    let state = ListenModelState {}
+    for _step in 0u64..14u64 {
+        let op = t.pick(3u64)
+        let key = t.uint_span(0u64, 2u64).to_u8()
+        let action: ListenModelAction = if op == 0u64 {
+            .Save(key, t.uint_span(0u64, 2u64).to_u8(), t.bool())
+        } else if op == 1u64 {
+            .Delete(key)
+        } else {
+            .Prune(t.uint_span(1u64, 3u64).to_u8())
+        }
+        let next_opt = listen_model_step(state, action)
+        let real_ok = match action {
+            .Save(k, upd, fin) => {
+                db.save_listening_progress(ListeningProgress {
+                    media_key: "l${k}", kind: "podcast", title: "L${k}", updated_at_ms: upd.to_i64(), finished: fin,
+                })?
+                true
+            }
+            .Delete(k) => db.delete_listening_progress("l${k}")?,
+            .Prune(max_rows) => {
+                prune_listening_progress(mut db, max_rows.to_u64())?
+                true
+            }
+        }
+        if real_ok != (next_opt is .Some) { return false }
+        if next_opt is .Some(ns) { state = ns }
+        let rows = db.list_listening_progress(10u64)?
+        if rows.len() != state.len.to_u64() { return false }
+        for i in 0u64..state.len.to_u64() {
+            let e = state.entries[i]
+            if rows[i].media_key != "l${e.key}" || rows[i].updated_at_ms != e.updated_at.to_i64() || rows[i].finished != e.finished {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn listen_model_trial(mut t: std.Tape) -> bool {
+    provide { std.sys.MemFs } {
+        match (try listen_model_trial_body(mut t)) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "verify: listening progress reference model exhaustive proof" {
+    let sp = verify.spec<ListenModel, ListenModelState, ListenModelAction>(ListenModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(4096u64), max_depth: .Some(64u64), deadlock: true })
+}
+
+test "property: listening progress matches reference model ordering and finished-first pruning" {
+    verify.property(seed: 0x1157_e41du64, trials: 64u64) { mut t => listen_model_trial(mut t) }
+}
+
+// ---- DST power-loss WAL cut sweep for file-backed LarkDb -------------------
+
+priv fn cut_db_err() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, "/lark.db")
+}
+
+priv fn cut_db_setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { std.sys.Clock.Fixed } {
+        try {
+            let db = LarkDb.open("/lark.db")?
+            defer LarkDb.close(move db)
+            let _ = db.upsert_station(StationUpsert { id: "seed", name: "Seed", updated_at: .Some(1i64) })?
+            let _ = db.checkpoint(true)?
+        } catch {
+            _ => fail cut_db_err()
+        }
+    }
+}
+
+priv fn cut_db_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { std.sys.Clock.Fixed } {
+        try {
+            let db = LarkDb.open("/lark.db")?
+            defer LarkDb.close(move db)
+            let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(2i64) })?
+            let _ = db.patch_household_settings(HouseholdPatch { voice: .Some("zoey") })?
+            let _ = db.checkpoint(true)?
+        } catch {
+            _ => fail cut_db_err()
+        }
+    }
+}
+
+priv fn cut_db_verify_body() -> bool needs { std.sys.Fs } {
+    let db = match (try LarkDb.open("/lark.db")) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer LarkDb.close(move db)
+    let seed = match (try db.get_station("seed")) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let kitchen = match (try db.get_station("kitchen")) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let hh = match (try db.get_household_settings()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let ok_name = match kitchen { .Some(k) => k.name == "Kitchen", .None => true }
+    let ok_voice = hh.voice == DEFAULT_VOICE || hh.voice == "zoey"
+    seed is .Some && ok_name && ok_voice
+}
+
+priv layer LarkDbCutSweepTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { cut_db_setup()? }
+    fn run() fails { std.sys.IoError } { cut_db_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_db_verify_body() }
+}
+
+test "DST: file-backed WAL LarkDb open/write/checkpoint survives sim_fs_cut_sweep" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, LarkDbCutSweepTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.passed() && sweep.edges() >= 2u64 && sweep.checks() > sweep.edges()
+}

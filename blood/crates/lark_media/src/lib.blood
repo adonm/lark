@@ -27,16 +27,8 @@ pub struct MediaHttpRange {
 
 priv fn parse_u64_digits(s: str) -> u64 {
     let t = s.trim()
-    if t.is_empty() { return 0u64 }
-    let acc: u64 = 0u64
-    for i in 0u64..t.len() {
-        let b = t.byte(i)
-        if b < 48u8 || b > 57u8 { return 0u64 }
-        let d = (b - 48u8).to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 { return 0u64 }
-        acc = acc * 10u64 + d
-    }
-    acc
+    if t.is_empty() || !std.text.is_ascii_digit(t.byte(0u64)) { return 0u64 }
+    (try std.num.parse_u64(t)).ok() ?? 0u64
 }
 
 priv fn parse_content_range_total(raw: str) -> u64 {
@@ -62,17 +54,14 @@ pub fn media_http_range(
     }
     if end < start { return .Err(.BadRequest { msg: "Invalid HTTP byte range" }) }
     let range_value = "bytes=${start}-${end}"
-    let req0 = match (try http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.41 (household listening)")) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
+    let req0 = http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.41 (household listening)") catch {
+        e => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
     }
-    let req1 = match (try req0.with_header("Range", range_value)) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(.BadRequest { msg: "invalid range header: ${std.text.show(e)}" }),
+    let req1 = req0.with_header("Range", range_value) catch {
+        e => return .Err(.BadRequest { msg: "invalid range header: ${std.text.show(e)}" }),
     }
-    let req2 = match (try req1.with_header("Accept", "*/*")) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
+    let req2 = req1.with_header("Accept", "*/*") catch {
+        e => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
     }
     let want_len = (end - start) + 1u64
     let min_cap: u64 = 8_388_608u64

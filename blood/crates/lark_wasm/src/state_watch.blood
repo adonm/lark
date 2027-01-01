@@ -22,7 +22,7 @@ priv fn dispatch_media_history_play(mut s: State, idx: u32, restart: bool, mut c
     let verb = if restart { "Restarting" } else { "Resuming" }
     let _ = set_media_msg(mut s, "${verb} '${entry.title}'...", true, "")
     let url = if restart { "/remote/api/media/history/restart" } else { "/remote/api/media/history/resume" }
-    post_json(mut s, mut cmds, .MediaPlay, url, MediaHistoryActionPayload { media_key: entry.media_key, target: s.watch_target.clone() })
+    post_json(mut s, mut cmds, .MediaPlay, url, lark_api.MediaHistoryRequest { media_key: entry.media_key, target: s.watch_target.clone() })
     true
 }
 
@@ -56,10 +56,10 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             s.watch_in_flight = true
             if q.starts_with("http://") || q.starts_with("https://") {
                 let _ = set_media_msg(mut s, "Casting direct URL to TV...", true, "")
-                post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", MediaPlayPayload { query: q, target: s.watch_target.clone() })
+                post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest { query: q, target: s.watch_target.clone() })
             } else {
                 let _ = set_media_msg(mut s, "Searching catalog...", true, "")
-                post_json(mut s, mut cmds, .MediaSearch, "/remote/api/media/search", MediaSearchPayload { query: q, limit: 12i64 })
+                post_json(mut s, mut cmds, .MediaSearch, "/remote/api/media/search", lark_api.MediaSearchRequest { query: q, limit: 12i64 })
             }
             true
         }
@@ -70,10 +70,10 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             let is_direct = q.starts_with("http://") || q.starts_with("https://")
             s.watch_in_flight = true
             let _ = set_media_msg(mut s, "Resolving stream and casting to TV...", true, "")
-            post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", MediaPlayPayload {
+            post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest {
                 query: q,
-                season: if is_direct { 0u32 } else { parse_u64_or(s.watch_season, 0u64).to_u32() },
-                episode: if is_direct { 0u32 } else { parse_u64_or(s.watch_episode, 0u64).to_u32() },
+                season: if is_direct { 0i64 } else { parse_u64_or(s.watch_season, 0u64).to_i64() },
+                episode: if is_direct { 0i64 } else { parse_u64_or(s.watch_episode, 0u64).to_i64() },
                 target: s.watch_target.clone(),
             })
             true
@@ -86,10 +86,10 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             let is_series = item.kind == "series"
             s.watch_in_flight = true
             let _ = set_media_msg(mut s, "Resolving '${item.name}' and casting to TV...", true, "")
-            post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", MediaPlayPayload {
+            post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest {
                 imdb_id: item.id, kind: item.kind, title: item.name,
-                season: if is_series { parse_u64_or(s.watch_season, 1u64).to_u32() } else { 0u32 },
-                episode: if is_series { parse_u64_or(s.watch_episode, 1u64).to_u32() } else { 0u32 },
+                season: if is_series { parse_u64_or(s.watch_season, 1u64).to_i64() } else { 0i64 },
+                episode: if is_series { parse_u64_or(s.watch_episode, 1u64).to_i64() } else { 0i64 },
                 target: s.watch_target.clone(),
             })
             true
@@ -103,7 +103,7 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             let entry = s.snapshot.media_history[i].clone()
             s.media_busy = true
             s.media_notice = "Removing '${entry.title}' from playback history..."
-            post_json(mut s, mut cmds, .MediaAction, "/remote/api/media/history/remove", MediaHistoryActionPayload { media_key: entry.media_key, target: "" })
+            post_json(mut s, mut cmds, .MediaAction, "/remote/api/media/history/remove", lark_api.MediaHistoryRequest { media_key: entry.media_key, target: "" })
             true
         }
         .MediaHandoffTv(idx) => {
@@ -117,7 +117,7 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             }
             s.ctrl_busy = true
             let _ = set_media_msg(mut s, "Transferring '${src_pb.title}' to selected TV…", true, "")
-            post_json(mut s, mut cmds, .PlaybackHandoff, "/remote/api/playback/handoff", PlaybackHandoffPayload {
+            post_json(mut s, mut cmds, .PlaybackHandoff, "/remote/api/playback/handoff", lark_api.PlaybackHandoffRequest {
                 from_target_id: src_pb.target_id.clone(), device: "tv", target: dest,
             })
             true
@@ -138,7 +138,7 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
             }
             s.ctrl_busy = true
             s.media_notice = "Sending ${action} to TV..."
-            post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", MediaControlPayload {
+            post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", lark_api.MediaControlRequest {
                 target: playback_target_id(s, i), action, value,
             })
             true
@@ -147,7 +147,7 @@ priv fn on_watch(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>,
         .MediaCtrlVol(idx) => {
             let i = idx.to_u64()
             let clamped = apply_media_ctrl_vol_draft(mut s, i, ev.value)
-            post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", MediaControlPayload {
+            post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", lark_api.MediaControlRequest {
                 target: playback_target_id(s, i), action: "volume", value: clamped.to_f64(),
             })
             true
@@ -171,7 +171,7 @@ priv fn finish_media_reply(mut s: State, status: u32, ok: bool, text: MediaReply
 
 priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.media_busy = false
-    let .Some(res) = decode_reply<MediaActionReplyView>(reply) else {
+    let .Some(res) = decode_reply<lark_api.MediaActionReply>(reply) else {
         return set_media_msg(mut s, "Media action failed (HTTP ${reply.status}).", false, "error")
     }
     if res.history is .Some(hist) { s.snapshot.media_history = hist; s.snapshot_rev += 1u64 }
@@ -180,14 +180,14 @@ priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_media_search_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.watch_in_flight = false
-    let .Some(res) = decode_reply<MediaSearchReplyView>(reply) else {
+    let .Some(res) = decode_reply<lark_api.MediaSearchReply>(reply) else {
         return set_media_msg(mut s, "Search failed (HTTP ${reply.status}).", true, "")
     }
     if reply.status != 200u32 || !res.ok {
         return set_media_msg(mut s, if !res.error.is_empty() { res.error } else { "Search failed." }, true, "")
     }
-    if res.season > 0u32 { s.watch_season = "${res.season}" }
-    if res.episode > 0u32 { s.watch_episode = "${res.episode}" }
+    if res.season > 0u64 { s.watch_season = "${res.season}" }
+    if res.episode > 0u64 { s.watch_episode = "${res.episode}" }
     s.watch_results = res.titles
     let n = s.watch_results.len()
     let msg = if n == 0u64 { "No matching titles found for '${res.parsed_title}'." }
@@ -198,7 +198,7 @@ priv fn handle_media_search_reply(mut s: State, reply: web.FetchReply) -> bool {
 
 priv fn handle_media_play_reply(mut s: State, reply: web.FetchReply, is_ctrl: bool) -> bool {
     if is_ctrl { s.ctrl_busy = false } else { s.watch_in_flight = false }
-    let .Some(res) = decode_reply<MediaPlayReplyView>(reply) else {
+    let .Some(res) = decode_reply<lark_api.MediaPlayReply>(reply) else {
         let lbl = if is_ctrl { "TV control" } else { "Cast request" }
         return set_media_msg(mut s, "${lbl} failed (HTTP ${reply.status}).", !is_ctrl, "error")
     }

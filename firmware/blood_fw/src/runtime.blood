@@ -186,17 +186,15 @@ pub fn lark_fw_audio_mix_sample(
     chime: bool,
     chime_sample: i16,
 ) -> i16 {
-    let s = if played_samples < AUDIO_FADE_SAMPLES_U32 {
-        (sample_in * played_samples.to_i32()) / AUDIO_FADE_SAMPLES_U32.to_i32()
+    let s64: i64 = if played_samples < AUDIO_FADE_SAMPLES_U32 {
+        (sample_in.to_i64() * played_samples.to_i64()) / AUDIO_FADE_SAMPLES_U32.to_i64()
     } else {
-        sample_in
+        sample_in.to_i64()
     }
-    if chime {
-        s += chime_sample.to_i32()
-    }
-    if s > 32767i32 {
+    let s = if chime { s64 + chime_sample.to_i64() } else { s64 }
+    if s > 32767i64 {
         32767i16
-    } else if s < -32768i32 {
+    } else if s < -32768i64 {
         -32768i16
     } else {
         s.to_i16()

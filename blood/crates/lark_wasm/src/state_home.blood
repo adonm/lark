@@ -70,11 +70,11 @@ priv fn cancel_voice(mut s: State, mut cmds: web.Cmds<Msg>) {
 }
 
 priv fn send_tap(mut s: State, mut cmds: web.Cmds<Msg>, action: str, arg: str) {
-    post_json(mut s, mut cmds, .Tap, "/remote/api/vocat/tap", TapRequestView { station: s.target.clone(), action: action.clone(), arg: arg.clone() })
+    post_json(mut s, mut cmds, .Tap, "/remote/api/vocat/tap", lark_api.VocatTapRequest { station: s.target.clone(), action: action.clone(), arg: arg.clone() })
 }
 
 priv fn send_voice(mut s: State, mut cmds: web.Cmds<Msg>, pcm_b64: str) {
-    post_json(mut s, mut cmds, .Voice, "/remote/api/vocat/voice", VoiceRequestView { station: s.target.clone(), pcm16_b64: pcm_b64.clone() })
+    post_json(mut s, mut cmds, .Voice, "/remote/api/vocat/voice", lark_api.VocatVoiceRequest { station: s.target.clone(), pcm16_b64: pcm_b64.clone() })
 }
 
 priv fn scale_coord(coord: f64, extent: f64) -> i32 {
@@ -153,7 +153,7 @@ priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             let .Some(tid) = st.terminal_id else { return false }
             s.ui_busy = true
             let vol = volume_draft(s, tid, st.volume ?? 50i64)
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/volume", VolumePayload { terminal: tid, volume: vol })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/volume", lark_api.VolumeRequest { terminal: tid, volume: .Some(vol) })
             true
         }
         .RenameInput(idx) => {
@@ -169,7 +169,7 @@ priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             let next_name = draft_str(s.rename_drafts.view_of(), st.id, st.name).trim()
             if next_name.is_empty() { return set_flash(mut s, "error", "Room name is required.") }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/station", RenameStationPayload { station_id: st.id, name: next_name })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/station", lark_api.RenameStationRequest { station_id: st.id, name: next_name })
             true
         }
         .IntercomTo => { s.intercom_to = ev.value.clone(); false }
@@ -181,7 +181,7 @@ priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             s.ui_busy = true
             let to = if s.intercom_to.trim().is_empty() { "all" } else { s.intercom_to.trim() }
             s.intercom_text = ""
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/intercom", IntercomPayload { to, text })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/intercom", lark_api.IntercomRequest { to: .Some(to), text })
             true
         }
         .TimerLabelInput => { s.timer_label = ev.value.clone(); false }
@@ -193,14 +193,14 @@ priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             s.ui_busy = true
             let label = s.timer_label.trim()
             s.timer_label = ""
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", TimerCreatePayload { label, in_seconds: (mins * 60u64).to_f64() })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", lark_api.TimerEditRequest { label: .Some(label), in_seconds: .Some((mins * 60u64).to_f64()) })
             true
         }
         .QuickTimer(mins) => {
             cmds.prevent_default()
             let m = if mins == 0u32 { 5u32 } else { mins }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", TimerCreatePayload { label: "${m}m timer", in_seconds: (m.to_u64() * 60u64).to_f64() })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", lark_api.TimerEditRequest { label: .Some("${m}m timer"), in_seconds: .Some((m.to_u64() * 60u64).to_f64()) })
             true
         }
         .TimerCancel(idx) => {
@@ -216,7 +216,7 @@ priv fn on_home(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
 }
 
 priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let .Some(res) = decode_reply<TapReplyView>(reply) else { return false }
+    let .Some(res) = decode_reply<lark_api.VocatTapReply>(reply) else { return false }
     if reply.status == 200u32 && res.ok && !res.ui_state_b64.is_empty() {
         set_ui_state(mut s, s.target.clone(), res.ui_state_b64)
         if s.phase == "idle" { apply_current_ui(mut s); let _ = redraw_vocat(mut s, mut cmds, true) }
@@ -225,7 +225,7 @@ priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds
 }
 
 priv fn handle_voice_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let .Some(res) = decode_reply<VoiceReplyView>(reply) else { return set_voice_idle(mut s, "Voice turn failed.", mut cmds) }
+    let .Some(res) = decode_reply<lark_api.VocatVoiceReply>(reply) else { return set_voice_idle(mut s, "Voice turn failed.", mut cmds) }
     if reply.status != 200u32 || !res.ok {
         return set_voice_idle(mut s, if !res.error.is_empty() { res.error } else { "Voice turn failed." }, mut cmds)
     }

@@ -62,21 +62,18 @@ pub fn build_remote_calendar_json(router: lark_core.Router, include_events: bool
     std.json.encode(RemoteCalendarResp { today: today.clone(), tomorrow: next_day_ymd(today), upcoming, events })
 }
 
-@derive(std.Json) priv struct RemoteInitAssets { hook: str, sse: str, worklet: str }
-@derive(std.Json) priv struct RemoteInitPair { qr: str, address: str }
-@derive(std.Json) priv struct RemoteInitUiState { id: str, b64: str }
 @derive(std.Json) priv struct VocatUiStatesResp { stations: Map<str, str> }
 
 @derive(std.Json)
 priv struct RemoteInitState {
     token: str, active_tab: str, flash_tone: str, flash_msg: str, member_name: str,
-    assets: RemoteInitAssets,
+    assets: lark_api.AssetUrls,
     @std.Json(raw) snapshot: str, @std.Json(raw) calendar: str, @std.Json(raw) history: str,
     history_q: str, history_channel: str, history_sort: str,
-    pair: RemoteInitPair,
+    pair: lark_api.PairView,
     @std.Json(omit_empty) auth: Option<llm_auth.AuthHealthSummary> = .None,
     metrics: lark_api.MetricsSummary,
-    ui_states: Vec<RemoteInitUiState>,
+    ui_states: Vec<lark_api.UiStateEntry>,
 }
 
 /// Builds the JSON state passed to the `lark_wasm` island via `data-bw-state`.
@@ -93,19 +90,19 @@ pub fn build_remote_init_state(
         _ => ("all", lark_db.RemoteHistoryChannel.All),
     }
     let sort_name = if (req.query_param("sort") ?? "latest").trim() == "oldest" { "oldest" } else { "latest" }
-    let ui_states: Vec<RemoteInitUiState> = [RemoteInitUiState { id: sid.clone(), b64: encode_ui_b64(ui) } for (sid, ui) in router.station_ui_states()]
+    let ui_states: Vec<lark_api.UiStateEntry> = [lark_api.UiStateEntry { id: sid.clone(), b64: encode_ui_b64(ui) } for (sid, ui) in router.station_ui_states()]
     std.json.encode(RemoteInitState {
         token: raw_token.clone(),
         active_tab: normalize_remote_tab(req.query_param("tab") ?? "home"),
         flash_tone: (req.query_param("flash") ?? "").trim(),
         flash_msg: (req.query_param("msg") ?? "").trim(),
         member_name: scope.contact_name.clone(),
-        assets: RemoteInitAssets { hook: hook_url.clone(), sse: "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&since=${init_ver}", worklet: worklet_url.clone() },
+        assets: lark_api.AssetUrls { hook: hook_url.clone(), sse: "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&since=${init_ver}", worklet: worklet_url.clone() },
         snapshot: snap.to_json(),
         calendar: build_remote_calendar_json(router, false),
         history: router.history(.None, channel, scope.contact, q, 30i64, .None).to_json(),
         history_q: q, history_channel: channel_name, history_sort: sort_name,
-        pair: RemoteInitPair { qr: (try router.dc_pairing_qr()).ok() ?? "", address: snap.household.dc_address },
+        pair: lark_api.PairView { qr: (try router.dc_pairing_qr()).ok() ?? "", address: snap.household.dc_address },
         auth: router.auth_health(), metrics: router.metrics_summary(), ui_states,
     })
 }

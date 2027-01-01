@@ -216,3 +216,202 @@ test "lark_ui: all 60 FPS anim modes allocate 0 heap bytes and clip_dirty_rect e
     assert clipped.x0 == 10u16 && clipped.y0 == 20u16 && clipped.x1 == SCREEN_W.to_u16() && clipped.y1 == SCREEN_H.to_u16()
     assert clip_dirty_rect(200u16, 200u16, 100u16, 100u16) == DirtyRect {}
 }
+
+priv fn gen_ui_state(mut t: std.Tape) -> UiState {
+    let items: Vec<UiItem> = []
+    for _i in 0u64..t.uint_span(0u64, 4u64) {
+        items.push(UiItem {
+            id: t.ascii(20u64), label: t.utf8(32u64), detail: t.ascii(24u64),
+            action: t.ascii(24u64), arg: t.ascii(24u64), tag: t.ascii(8u64),
+        })
+    }
+    let stats: Vec<UiStatRow> = []
+    for _i in 0u64..t.uint_span(0u64, 4u64) {
+        stats.push(UiStatRow { label: t.utf8(24u64), value: t.utf8(24u64) })
+    }
+    UiState {
+        screen: t.utf8(24u64), rev: t.draw<u16>(), status: t.utf8(16u64),
+        station_name: t.utf8(32u64), unix_ms: t.draw<i64>(), tz_offset_secs: t.draw<i64>(),
+        weather_text: t.utf8(32u64), weather_icon: t.ascii(12u64),
+        timer_label: t.utf8(32u64), timer_end_ms: t.draw<i64>(), status_label: t.utf8(24u64),
+        caption: t.utf8(64u64), ticker_speed_px_s: t.draw<u16>(), ticker_hold_ms: t.draw<u16>(),
+        ticker_elapsed_ms: t.draw<u64>(), vu_mode: t.draw<u8>(), subtle_listen: t.bool(),
+        show_intercom: t.bool(), auto_listen: t.bool(), volume: t.draw<u8>(),
+        title: t.utf8(32u64), heading: t.utf8(32u64), body: t.utf8(64u64), accent: t.ascii(12u64),
+        progress: t.draw<i32>(), has_banner: t.bool(), ringing: t.bool(), page: t.draw<u32>(),
+        active_id: t.ascii(20u64), empty_text: t.utf8(24u64), items, stats,
+        qr_size: t.draw<u16>(), qr_bits_hex: t.ascii(24u64),
+        battery_pct: t.draw<i8>(), charging: t.bool(),
+    }
+}
+
+priv fn gen_render_state(mut t: std.Tape, elapsed_ms: u64) -> UiState {
+    let screens: [str; 11] = ["home", "menu", "volume", "timer_alert", "card", "pair", "stats", "choice", "checklist", "canvas", "listening"]
+    let statuses: [str; 4] = ["idle", "listening", "speaking", "recording"]
+    let items: Vec<UiItem> = []
+    for i in 0u64..t.uint_span(1u64, 4u64) {
+        items.push(UiItem {
+            id: "it-${i}", label: t.ascii(16u64), detail: t.ascii(12u64),
+            action: "act-${i}", arg: t.ascii(12u64), tag: t.ascii(4u64),
+        })
+    }
+    let stats: Vec<UiStatRow> = [UiStatRow { label: "Station", value: t.ascii(12u64) }]
+    UiState {
+        screen: screens[t.pick(11u64)].clone(), rev: t.draw<u16>(), status: statuses[t.pick(4u64)].clone(),
+        station_name: "Kitchen", unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS,
+        weather_text: t.ascii(16u64), weather_icon: t.ascii(8u64), timer_label: t.ascii(12u64),
+        timer_end_ms: if t.bool() { SAMPLE_UTC_MS + 60_000i64 } else { 0i64 },
+        status_label: t.ascii(12u64), caption: t.utf8(48u64),
+        ticker_speed_px_s: t.draw<u16>(), ticker_hold_ms: t.draw<u16>(),
+        ticker_elapsed_ms: t.uint_span(0u64, std.u64.MAX - elapsed_ms), vu_mode: t.uint_span(0u64, 3u64).to_u8(), subtle_listen: t.bool(),
+        show_intercom: t.bool(), auto_listen: t.bool(), volume: t.uint_span(0u64, 101u64).to_u8(),
+        title: t.ascii(16u64), heading: t.ascii(16u64), body: t.ascii(32u64), accent: "mint",
+        progress: (t.uint_span(0u64, 101u64).to_i32()) - 1i32, has_banner: t.bool(), ringing: t.bool(),
+        page: t.uint_span(0u64, 3u64).to_u32(), active_id: t.ascii(16u64), empty_text: t.ascii(16u64),
+        items, stats, qr_size: t.uint_span(0u64, 16u64).to_u16(), qr_bits_hex: t.ascii(16u64),
+        battery_pct: t.draw<i8>(), charging: t.bool(),
+    }
+}
+
+test "property: UiState binary wire round-trips arbitrary generated states" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..6u64 {
+        let st = gen_ui_state(mut t)
+        let raw = encode_ui_state(st)
+        let decoded = decode_ui_state(raw.view_of())
+        assert decoded is .Some(d) && d == st
+        if decoded is .Some(d) {
+            assert encode_ui_state(d) == raw
+            let (off, len) = wire_caption_span(raw.view_of())
+            assert off.to_u64() + len.to_u64() <= raw.len()
+        }
+    }
+}
+
+test "property: arbitrary bytes never trap decode_ui_state and canonicalize" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..6u64 {
+        let wire: Vec<u8> = if t.bool() {
+            t.bytes(200u64)
+        } else {
+            let enc = encode_ui_state(gen_ui_state(mut t))
+            if t.bool() && !enc.is_empty() {
+                let pos = t.uint_span(0u64, enc.len() - 1u64)
+                enc[pos] = t.draw<u8>()
+            }
+            if t.bool() {
+                let n = t.uint_span(0u64, enc.len())
+                enc.view_of()[0u64..n].to_vec()
+            } else { enc }
+        }
+        let (off, len) = wire_caption_span(wire.view_of())
+        assert off.to_u64() + len.to_u64() <= wire.len()
+        match decode_ui_state(wire.view_of()) {
+            .Some(st) => {
+                let canon = encode_ui_state(st)
+                let .Some(st2) = decode_ui_state(canon.view_of()) else { assert false; return }
+                assert encode_ui_state(st2) == canon
+                let (o2, l2) = wire_caption_span(canon.view_of())
+                assert o2.to_u64() + l2.to_u64() <= canon.len()
+            }
+            .None => ()
+        }
+    }
+}
+
+test "property: clip_dirty_rect always returns a canonical in-bounds rectangle" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..8u64 {
+        let edge = t.pick(5u64)
+        let x0 = if t.bool() { t.draw<u16>() } else if edge == 0u64 { 0u16 } else if edge == 1u64 { SCREEN_W.to_u16() } else if edge == 2u64 { 65535u16 } else { t.uint_span(0u64, 400u64).to_u16() }
+        let y0 = if t.bool() { t.draw<u16>() } else { t.uint_span(0u64, 400u64).to_u16() }
+        let x1 = if t.bool() { t.draw<u16>() } else { t.uint_span(0u64, 400u64).to_u16() }
+        let y1 = if t.bool() { t.draw<u16>() } else { t.uint_span(0u64, 400u64).to_u16() }
+        let r = clip_dirty_rect(x0, y0, x1, y1)
+        assert r.x0 <= r.x1 && r.x1 <= SCREEN_W.to_u16()
+        assert r.y0 <= r.y1 && r.y1 <= SCREEN_H.to_u16()
+        let wmax = SCREEN_W.to_u16()
+        let hmax = SCREEN_H.to_u16()
+        let cx0 = if x0 < wmax { x0 } else { wmax }
+        let cy0 = if y0 < hmax { y0 } else { hmax }
+        let cx1 = if x1 < wmax { x1 } else { wmax }
+        let cy1 = if y1 < hmax { y1 } else { hmax }
+        if cx0 >= cx1 || cy0 >= cy1 {
+            assert r == DirtyRect {}
+        } else {
+            assert r == DirtyRect { x0: cx0, y0: cy0, x1: cx1, y1: cy1 }
+        }
+    }
+}
+
+test "property: rendered hit boxes stay in bounds and agree with hit_test_ui" (seed: u64, mut t: std.Tape) {
+    let vu = sample_vu()
+    let fb = blank_fb()
+    for _scenario in 0u64..4u64 {
+        let elapsed_ms = t.draw<u64>()
+        let st = gen_render_state(mut t, elapsed_ms)
+        let opts = RenderOptions {
+            elapsed_ms, linked: t.bool(),
+            pressed_idx: -1i32, full_redraw: true,
+        }
+        let res = render_fb(st, opts, vu.view_of(), mut fb)
+        assert res.dirty == DirtyRect { x0: 0u16, y0: 0u16, x1: SCREEN_W.to_u16(), y1: SCREEN_H.to_u16() }
+        let n_hits = res.hits.len()
+        for idx in 0u64..n_hits {
+            let hid = HitId { raw: idx.to_u32() }
+            let h = res.hits.at_view(hid)
+            assert h.w > 0u16 && h.h > 0u16 && h.x < SCREEN_W.to_u16() && h.y < SCREEN_H.to_u16()
+            assert h.x.to_u32() + h.w.to_u32() <= SCREEN_W
+            assert h.y.to_u32() + h.h.to_u32() <= SCREEN_H
+            let cx = h.x + h.w / 2u16
+            let cy = h.y + h.h / 2u16
+            let found = hit_test_ui(st, opts.elapsed_ms, opts.linked, cx, cy)
+            if found is .Some((fid, fh)) {
+                assert fid.raw < n_hits
+                assert fh.x.to_u32() + fh.w.to_u32() <= SCREEN_W && fh.y.to_u32() + fh.h.to_u32() <= SCREEN_H
+            }
+        }
+        if n_hits > 0u64 {
+            let top_idx = n_hits - 1u64
+            let top = res.hits.at_view(HitId { raw: top_idx.to_u32() })
+            let cx = top.x + top.w / 2u16
+            let cy = top.y + top.h / 2u16
+            let found = hit_test_ui(st, opts.elapsed_ms, opts.linked, cx, cy)
+            assert found is .Some((fid, fh)) && fid.raw == top_idx.to_u32()
+            if found is .Some((fid, fh)) {
+                assert fh.id == top.id && fh.action == top.action && fh.arg == top.arg
+            }
+        }
+    }
+}
+
+test "property: ticker scroll matches exact modulo math over full u64 elapsed domain" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..6u64 {
+        let text_w = t.draw<u32>()
+        let view_w = t.draw<u16>()
+        let elapsed_ms = t.draw<u64>()
+        let speed_px_s = t.draw<u16>()
+        let hold_ms = t.draw<u16>()
+        let gap_px = t.draw<u16>()
+        let period = text_w.to_u64() + gap_px.to_u64()
+        let expected: u32 = if text_w <= view_w.to_u32() || speed_px_s == 0u16 || elapsed_ms <= hold_ms.to_u64() || period == 0u64 {
+            0u32
+        } else {
+            let d = (elapsed_ms - hold_ms.to_u64()) % (period * 1000u64)
+            (((d * speed_px_s.to_u64()) / 1000u64) % period).to_u32()
+        }
+        assert ticker_scroll_for_width(text_w, view_w, elapsed_ms, speed_px_s, hold_ms, gap_px) == expected
+    }
+    let fb = blank_fb()
+    let vu = sample_vu()
+    let caption = std.text.repeat("Now playing a very long household announcement caption ", 8u64)
+    let cap_bytes = std.bytes.of_str(caption)
+    for _scenario in 0u64..3u64 {
+        let elapsed_ms = t.draw<u64>()
+        let speed_px_s = t.draw<u16>()
+        let hold_ms = t.draw<u16>()
+        let d = render_ui_anim_zero_alloc(
+            ANIM_KIND_SPEAKING, cap_bytes.view_of(), 0u64, speed_px_s, hold_ms, elapsed_ms,
+            vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS),
+        )
+        assert d.x0 == HOME_TICKER_X.to_u16() && d.y0 == HOME_TICKER_Y.to_u16()
+        assert d.y1 == (HOME_VU_Y + HOME_VU_H).to_u16() && d.x1 <= SCREEN_W.to_u16()
+    }
+}

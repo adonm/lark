@@ -2,23 +2,6 @@
 /// unified playback history, persistent Up Next queue CRUD/advance, unified play, and handoff.
 namespace lark_http
 
-@derive(std.Json)
-priv struct PlaybackItemBody {
-    id: str = "", kind: str = "", media_key: str = "", title: str = "", subtitle: str = "",
-    source_url: str = "", imdb_id: str = "", season: i64 = 0i64, episode: i64 = 0i64,
-    feed_url: str = "", episode_guid: str = "", artwork_url: str = "", duration_secs: f64 = 0.0,
-    target_hint: str = "", added_by: str = "", play_next: bool = false,
-    device: str = "", target: str = "", station_id: str = "", protocol: str = "",
-}
-@derive(std.Json) priv struct QueueIdReq { id: str = "", delta: i64 = 0i64 }
-@derive(std.Json) priv struct PlaybackHandoffBody { media_key: str = "", from_target_id: str = "", device: str = "", target: str = "", station_id: str = "", protocol: str = "" }
-@derive(std.Json) priv struct QueueListResp { ok: bool = true, queue: Vec<lark_api.PlaybackItem> }
-@derive(std.Json) priv struct QueueAddResp { ok: bool = true, item: lark_api.PlaybackItem, queue: Vec<lark_api.PlaybackItem> }
-@derive(std.Json) priv struct QueueRemoveResp { ok: bool = true, removed: bool, queue: Vec<lark_api.PlaybackItem> }
-@derive(std.Json) priv struct QueueMoveResp { ok: bool = true, moved: bool, queue: Vec<lark_api.PlaybackItem> }
-@derive(std.Json) priv struct QueueClearResp { ok: bool = true, cleared: i64, queue: Vec<lark_api.PlaybackItem> = [] }
-@derive(std.Json) priv struct QueueNextResp { ok: bool = true, outcome: lark_api.PlaybackPlayOutcome, queue: Vec<lark_api.PlaybackItem>, playbacks: Vec<lark_api.ActiveMediaPlayback> }
-
 priv fn playback_outcome_resp<T: std.Json>(router: lark_core.Router, outcome: T) -> HttpResponse {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -29,7 +12,7 @@ priv fn playback_outcome_resp<T: std.Json>(router: lark_core.Router, outcome: T)
     HttpResponse.json(200u16, w.finish())
 }
 
-priv fn to_playback_item(b: PlaybackItemBody) -> lark_api.PlaybackItem fails { HttpError } {
+priv fn to_playback_item(b: lark_api.PlaybackItemRequest) -> lark_api.PlaybackItem fails { HttpError } {
     lark_api.PlaybackItem {
         id: bound_str(b.id, 128u64, "id")?,
         kind: bound_str(b.kind, 24u64, "kind")?,
@@ -66,58 +49,63 @@ pub fn handle_remote_playback_history_get(router: lark_core.Router, req: HttpReq
 
 /// Handles `GET /remote/api/playback/queue`.
 pub fn handle_remote_playback_queue_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    json_ok(QueueListResp { queue: router.playback_queue_list() catch { e => fail map_core_error(e) } })
+    json_ok(lark_api.PlaybackQueueReply { ok: true, queue: router.playback_queue_list() catch { e => fail map_core_error(e) } })
 }
 
 /// Handles `POST /remote/api/playback/*` (after CSRF token & JSON guard).
 pub fn handle_remote_playback_mutation(
     router: lark_core.Router,
     req: HttpRequest,
-    subpath: str,
+    _subpath: str,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
     if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
-    match subpath {
-        "queue/add" => {
-            let b = decode_json_body<PlaybackItemBody>(req, true)?
+    match req.route_id {
+        172u32 => {
+            let b = decode_json_body<lark_api.PlaybackItemRequest>(req, true)?
             let placement = if b.play_next { lark_db.QueueInsert.Next } else { lark_db.QueueInsert.Back }
             let pb_item = to_playback_item(b)?
             let item = router.playback_queue_add(pb_item, placement) catch { e => fail map_core_error(e) }
-            json_ok(QueueAddResp { item, queue: (try router.playback_queue_list()).ok() ?? [] })
+            json_ok(lark_api.PlaybackQueueReply { ok: true, item: .Some(item), queue: (try router.playback_queue_list()).ok() ?? [] })
         }
-        "queue/remove" => {
-            let b = decode_json_body<QueueIdReq>(req, true)?
+        173u32 => {
+            let b = decode_json_body<lark_api.PlaybackQueueIdRequest>(req, true)?
             let id = req_str(b.id, 128u64, "Queue item id is required")?
             let removed = router.playback_queue_remove(id) catch { e => fail map_core_error(e) }
-            json_ok(QueueRemoveResp { removed, queue: (try router.playback_queue_list()).ok() ?? [] })
+            json_ok(lark_api.PlaybackQueueReply { ok: true, removed: .Some(removed), queue: (try router.playback_queue_list()).ok() ?? [] })
         }
-        "queue/move" => {
-            let b = decode_json_body<QueueIdReq>(req, true)?
+        174u32 => {
+            let b = decode_json_body<lark_api.PlaybackQueueMoveRequest>(req, true)?
             if b.delta == 0i64 { fail http_error(400u16, "Non-zero delta is required") }
             let id = req_str(b.id, 128u64, "Queue item id is required")?
             let moved = router.playback_queue_move(id, b.delta) catch { e => fail map_core_error(e) }
-            json_ok(QueueMoveResp { moved, queue: (try router.playback_queue_list()).ok() ?? [] })
+            json_ok(lark_api.PlaybackQueueReply { ok: true, moved: .Some(moved), queue: (try router.playback_queue_list()).ok() ?? [] })
         }
-        "queue/clear" => {
+        175u32 => {
             let cleared = router.playback_queue_clear() catch { e => fail map_core_error(e) }
-            json_ok(QueueClearResp { cleared: cleared.to_i64() })
+            json_ok(lark_api.PlaybackQueueReply { ok: true, cleared: .Some(cleared.to_i64()), queue: [] })
         }
-        "queue/next" => {
-            let b = decode_json_body<PlaybackHandoffBody>(req, false)?
+        176u32 => {
+            let b = decode_json_body<lark_api.PlaybackHandoffRequest>(req, false)?
             let target = to_playback_target(lark_api.PlaybackTargetHint { device: b.device, target: b.target, station_id: b.station_id, protocol: b.protocol })?
             let outcome = router.playback_play_next(target) catch { e => fail map_core_error(e) }
-            json_ok(QueueNextResp { outcome, queue: (try router.playback_queue_list()).ok() ?? [], playbacks: router.media_playback_snapshot() })
+            json_ok(lark_api.PlaybackQueueReply {
+                ok: true,
+                outcome: .Some(outcome),
+                queue: (try router.playback_queue_list()).ok() ?? [],
+                playbacks: .Some(router.media_playback_snapshot()),
+            })
         }
-        "play" => {
-            let b = decode_json_body<PlaybackItemBody>(req, true)?
+        177u32 => {
+            let b = decode_json_body<lark_api.PlaybackItemRequest>(req, true)?
             let target = to_playback_target(lark_api.PlaybackTargetHint { device: b.device.clone(), target: b.target.clone(), station_id: b.station_id.clone(), protocol: b.protocol.clone() })?
             let pb_item = to_playback_item(b)?
             let outcome = router.playback_play_item(pb_item, target) catch { e => fail map_core_error(e) }
             playback_outcome_resp(router, outcome)
         }
-        "handoff" => {
-            let b = decode_json_body<PlaybackHandoffBody>(req, true)?
+        178u32 => {
+            let b = decode_json_body<lark_api.PlaybackHandoffRequest>(req, true)?
             let hreq = lark_core.PlaybackHandoffReq {
                 media_key: bound_str(b.media_key, 256u64, "media_key")?,
                 from_target_id: bound_str(b.from_target_id, 128u64, "from_target_id")?,
@@ -127,7 +115,11 @@ pub fn handle_remote_playback_mutation(
                 protocol: bound_str(b.protocol, 24u64, "protocol")?,
             }
             let outcome = router.playback_handoff(hreq) catch { e => fail map_core_error(e) }
-            playback_outcome_resp(router, outcome)
+            json_ok(lark_api.PlaybackHandoffReply {
+                ok: true,
+                outcome: .Some(outcome),
+                playbacks: router.media_playback_snapshot(),
+            })
         }
         _ => fail http_error(404u16, "Not found"),
     }

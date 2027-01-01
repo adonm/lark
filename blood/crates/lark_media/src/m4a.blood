@@ -30,20 +30,23 @@ priv fn m4a_u64(d: [u8], at: u64) -> u64 {
 }
 
 priv fn m4a_parse_box_header(d: [u8], p: u64, end: u64) -> Option<M4aBoxHeader> {
-    if p + 8u64 > end || p + 8u64 > d.len() { return .None }
+    if p > end || p > d.len() { return .None }
+    let bound = if end < d.len() { end } else { d.len() }
+    if bound - p < 8u64 { return .None }
     let size32 = m4a_u32(d, p).to_u64()
     let fourcc = m4a_u32(d, p + 4u64)
     let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
     let size: u64 = if size32 == 1u64 {
-        if p + 16u64 > end || p + 16u64 > d.len() { return .None }
+        if bound - p < 16u64 { return .None }
         m4a_u64(d, p + 8u64)
     } else if size32 == 0u64 {
         end - p
     } else {
         size32
     }
-    if size < hdr || p + size > end + 1u64 { return .None }
-    let box_end = if p + size > end { end } else { p + size }
+    let rem = end - p
+    if size < hdr || size > rem.saturating_add(1u64) { return .None }
+    let box_end = if size > rem { end } else { p + size }
     .Some(M4aBoxHeader { fourcc, payload_start: p + hdr, end: box_end })
 }
 

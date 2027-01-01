@@ -30,6 +30,14 @@ priv fn dispatch_inner(
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
+    let id = req.route_id
+    if id != http.NO_ROUTE {
+        if id == 12u32 { return handle_ota(config, req)? }
+        if id == 1u32 { return handle_health(config, router) }
+        if id == 2u32 { return HttpResponse.json(200u16, generate_openapi_json()) }
+        if id >= 60u32 { return handle_remote(config, router, asset_cache, req)? }
+        return handle_admin(config, router, req)?
+    }
     let path = req.path
     if path == REMOTE_PATH || path.starts_with("${REMOTE_PATH}/") {
         return handle_remote(config, router, asset_cache, req)?

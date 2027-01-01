@@ -383,3 +383,361 @@ test "lark_wasm: typed HitId Arena hit lookup allocates 0 heap bytes and QueueIn
     assert q.get_view(q0) is .Some(it) && it.title == "Episode 1"
     assert q.get_view(QueueIndex { raw: 9u32 }).is_none()
 }
+
+// ---- Seeded property & simulation tests ------------------------------------
+
+priv fn fuzz_str(mut t: std.Tape) -> str { t.utf8(16u64) }
+
+priv fn fuzz_opt_str(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(t.utf8(16u64)) } else { .None }
+}
+
+priv fn fuzz_snapshot(mut t: std.Tape) -> SnapshotView {
+    SnapshotView {
+        household: HouseholdView {
+            voice: fuzz_str(mut t), weather_location: fuzz_str(mut t),
+            weather_lat: fuzz_str(mut t), weather_lon: fuzz_str(mut t),
+            dc_account_id: t.int_span(-1000i64, 1000i64), dc_address: fuzz_str(mut t),
+            weather: if t.bool() {
+                .Some(WeatherView {
+                    location: fuzz_str(mut t), temp_c: t.int_span(-40i64, 60i64).to_i32(),
+                    code: t.draw<i32>(), summary: fuzz_str(mut t), updated_ms: t.int_span(-1000i64, 100000i64),
+                })
+            } else { .None },
+        },
+        stations: t.vec(2u64, |mut tt: std.Tape| -> StationView {
+            StationView {
+                id: fuzz_str(mut tt), name: fuzz_str(mut tt), owner_name: fuzz_str(mut tt),
+                voice: fuzz_str(mut tt), effective_voice: fuzz_str(mut tt),
+                auto_listen: tt.bool(), online: tt.bool(), live_state: fuzz_str(mut tt),
+                terminal_id: fuzz_opt_str(mut tt),
+                volume: if tt.bool() { .Some(tt.int_span(0i64, 100i64)) } else { .None },
+                battery_pct: if tt.bool() { .Some(tt.int_span(-10i64, 120i64)) } else { .None },
+                charging: if tt.bool() { .Some(tt.bool()) } else { .None },
+            }
+        }),
+        timers: t.vec(2u64, |mut tt: std.Tape| -> TimerView {
+            TimerView {
+                id: fuzz_str(mut tt), station_id: fuzz_str(mut tt), label: fuzz_str(mut tt),
+                say: fuzz_str(mut tt), chime: fuzz_str(mut tt), fire_at: fuzz_str(mut tt),
+                fire_at_local: fuzz_str(mut tt), remaining_s: tt.int_span(-100i64, 100000i64),
+                r#recur: fuzz_opt_str(mut tt),
+            }
+        }),
+        memories: t.vec(2u64, |mut tt: std.Tape| -> MemoryView {
+            MemoryView {
+                scope: fuzz_str(mut tt), key: fuzz_str(mut tt),
+                value: if tt.bool() { std.json.Value.Str { value: fuzz_str(mut tt) } } else { std.json.Value.Null },
+                version: tt.int_span(-10i64, 100i64), updated_at: tt.int_span(-1000i64, 100000i64),
+                updated_by: fuzz_opt_str(mut tt),
+            }
+        }),
+        media: lark_api.MediaConfigPublic {},
+        media_playback: [],
+        media_history: [],
+    }
+}
+
+priv fn apply_fuzz_snapshot(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) -> bool {
+    let json = std.json.encode(fuzz_snapshot(mut t))
+    notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: json }), mut cmds)
+}
+
+priv fn apply_fuzz_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
+    match t.pick(34u64) {
+        0u64 => { let _ = on(mut st, .Tab(t.pick(8u64).to_u8()), web.Event.empty(), mut cmds) }
+        1u64 => { let _ = on(mut st, .PlanSubTab(t.pick(4u64).to_u8()), web.Event.empty(), mut cmds) }
+        2u64 => { let _ = on(mut st, .SysSubTab(t.pick(2u64).to_u8()), web.Event.empty(), mut cmds) }
+        3u64 => { let _ = on(mut st, .ToggleDock, web.Event.empty(), mut cmds) }
+        4u64 => { let _ = on(mut st, .DismissFlash, web.Event.empty(), mut cmds) }
+        5u64 => { let _ = on(mut st, .TargetPick, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
+        6u64 => { let _ = on(mut st, .Talk, web.Event.empty(), mut cmds) }
+        7u64 => { let _ = on(mut st, .Stop, web.Event.empty(), mut cmds) }
+        8u64 => { let i = t.draw<u32>(); let _ = on(mut st, .VolumeInput(i), web.Event.text(web.EVENT_INPUT, t.utf8(8u64)), mut cmds) }
+        9u64 => { let i = t.draw<u32>(); let _ = on(mut st, .VolumeCommit(i), web.Event.empty(), mut cmds) }
+        10u64 => { let i = t.draw<u32>(); let _ = on(mut st, .RenameInput(i), web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
+        11u64 => { let i = t.draw<u32>(); let _ = on(mut st, .RenameSubmit(i), web.Event.empty(), mut cmds) }
+        12u64 => { let _ = on(mut st, .IntercomTo, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
+        13u64 => { let _ = on(mut st, .IntercomText, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
+        14u64 => { let _ = on(mut st, .IntercomSubmit, web.Event.empty(), mut cmds) }
+        15u64 => { let _ = on(mut st, .TimerLabelInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
+        16u64 => { let _ = on(mut st, .TimerMinsInput, web.Event.text(web.EVENT_INPUT, t.utf8(8u64)), mut cmds) }
+        17u64 => { let _ = on(mut st, .TimerAddSubmit, web.Event.empty(), mut cmds) }
+        18u64 => { let _ = on(mut st, .QuickTimer(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        19u64 => { let _ = on(mut st, .TimerCancel(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        20u64 => { let _ = on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
+        21u64 => { let _ = on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
+        22u64 => { let _ = on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds) }
+        23u64 => { let _ = on(mut st, .CalDeleteClick(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        24u64 => { let _ = on(mut st, .NoteKeyInput, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
+        25u64 => { let _ = on(mut st, .NoteValInput, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
+        26u64 => { let _ = on(mut st, .NoteSaveSubmit, web.Event.empty(), mut cmds) }
+        27u64 => { let _ = on(mut st, .NoteEdit(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        28u64 => { let _ = on(mut st, .NoteDelete(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        29u64 => { let _ = on(mut st, .NoteRemoveItem(t.draw<u32>(), t.draw<u32>()), web.Event.empty(), mut cmds) }
+        30u64 => { let _ = on(mut st, .LogFilterSubmit, web.Event.empty(), mut cmds) }
+        31u64 => { let _ = on(mut st, .LogLoadMore, web.Event.empty(), mut cmds) }
+        32u64 => { let _ = on(mut st, .WeatherSubmit, web.Event.empty(), mut cmds) }
+        33u64 => { let _ = on(mut st, .RevokeClick, web.Event.empty(), mut cmds) }
+        _ => ()
+    }
+}
+
+priv fn apply_fuzz_listen_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
+    match t.pick(20u64) {
+        0u64 => { let _ = on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
+        1u64 => { let _ = on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, t.utf8(12u64)), mut cmds) }
+        2u64 => { let _ = on(mut st, .ListenSearchSubmit, web.Event.empty(), mut cmds) }
+        3u64 => { let _ = on(mut st, .ListenResultPodcastLatest(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        4u64 => { let _ = on(mut st, .ListenResultPodcastResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        5u64 => { let _ = on(mut st, .ListenHistoryResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        6u64 => { let _ = on(mut st, .ListenHistoryRestart(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        7u64 => { let _ = on(mut st, .ListenHistoryRemove(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        8u64 => { let _ = on(mut st, .ListenQueuePrev, web.Event.empty(), mut cmds) }
+        9u64 => { let _ = on(mut st, .ListenQueueNext, web.Event.empty(), mut cmds) }
+        10u64 => { let _ = on(mut st, .ListenHandoffNow, web.Event.empty(), mut cmds) }
+        11u64 => { let _ = on(mut st, .ListenPlayToggle, web.Event.empty(), mut cmds) }
+        12u64 => { let _ = on(mut st, .ListenSkipBack, web.Event.empty(), mut cmds) }
+        13u64 => { let _ = on(mut st, .ListenSkipFwd, web.Event.empty(), mut cmds) }
+        14u64 => { let _ = on(mut st, .ListenSeekInput, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
+        15u64 => { let _ = on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds) }
+        16u64 => { let _ = on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds) }
+        17u64 => { let _ = on(mut st, .ListenBrowseEpisodesResult(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        18u64 => { let _ = on(mut st, .ListenPlayEpisode(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        _ => { let _ = on(mut st, .ListenCloseEpisodes, web.Event.empty(), mut cmds) }
+    }
+}
+
+priv fn apply_fuzz_media_queue_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
+    match t.pick(22u64) {
+        0u64 => { let _ = on(mut st, .MediaWatchQuery, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
+        1u64 => { let _ = on(mut st, .MediaWatchTarget, web.Event.text(web.EVENT_CHANGE, t.utf8(12u64)), mut cmds) }
+        2u64 => { let _ = on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds) }
+        3u64 => { let _ = on(mut st, .MediaQuickPlay, web.Event.empty(), mut cmds) }
+        4u64 => { let _ = on(mut st, .MediaCastTitle(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        5u64 => { let _ = on(mut st, .MediaHistoryResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        6u64 => { let _ = on(mut st, .MediaHistoryRestart(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        7u64 => { let _ = on(mut st, .MediaHistoryRemove(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        8u64 => { let _ = on(mut st, .MediaCtrlAction(t.draw<u32>(), t.pick(6u64).to_u8()), web.Event.empty(), mut cmds) }
+        9u64 => { let _ = on(mut st, .MediaHandoffTv(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        10u64 => { let _ = on(mut st, .PlaybackQueuePlayNext, web.Event.empty(), mut cmds) }
+        11u64 => { let _ = on(mut st, .PlaybackQueueClear, web.Event.empty(), mut cmds) }
+        12u64 => { let idx = QueueIndex { raw: t.draw<u32>() }; let _ = on(mut st, .PlaybackQueueRemove(idx), web.Event.empty(), mut cmds) }
+        13u64 => { let idx = QueueIndex { raw: t.draw<u32>() }; let d = t.int_span(-3i64, 3i64).to_i8(); let _ = on(mut st, .PlaybackQueueMove(idx, d), web.Event.empty(), mut cmds) }
+        14u64 => { let _ = on(mut st, .PlaybackQueueAddWatchHistory(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        15u64 => { let _ = on(mut st, .PointerDown, web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0"), mut cmds) }
+        16u64 => { let _ = on(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0"), mut cmds) }
+        17u64 => { let _ = on(mut st, .PointerCancel, web.Event.empty(), mut cmds) }
+        18u64 => { let _ = on(mut st, .CanvasKeyDown, web.Event.text(web.EVENT_KEYDOWN, t.utf8(8u64)), mut cmds) }
+        19u64 => { let _ = on(mut st, .PlaybackQueueMove(QueueIndex { raw: t.draw<u32>() }, -1i8), web.Event.empty(), mut cmds) }
+        20u64 => { let _ = on(mut st, .MediaCtrlVol(t.draw<u32>()), web.Event.empty(), mut cmds) }
+        _ => { let _ = on(mut st, .LogSortInput, web.Event.text(web.EVENT_CHANGE, t.utf8(8u64)), mut cmds) }
+    }
+}
+
+priv fn apply_fuzz_port_event(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
+    let name = match t.pick(8u64) {
+        0u64 => "ui_states", 1u64 => "pcm", 2u64 => "speak-done", 3u64 => "vu",
+        4u64 => "error", 5u64 => "listen-time", 6u64 => "listen-checkpoint", _ => "listen-ended",
+    }
+    let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: name, data: t.utf8(32u64) }), mut cmds)
+}
+
+priv fn apply_fuzz_notify(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
+    match t.pick(8u64) {
+        0u64 => { let _ = notify(mut st, .Visibility(t.bool()), mut cmds) }
+        1u64 => { let _ = notify(mut st, .PopState(t.utf8(24u64)), mut cmds) }
+        2u64 => { let _ = notify(mut st, .Storage(REQ_DOCK_STORE, t.utf8(8u64)), mut cmds) }
+        3u64 => { let _ = notify(mut st, .Timeout(t.pick(16u64).to_u32()), mut cmds) }
+        4u64 => {
+            let body = if t.bool() { "{}" } else { t.utf8(32u64) }
+            let status = match t.pick(3u64) { 0u64 => 200u32, 1u64 => 400u32, _ => 500u32 }
+            let _ = notify(mut st, .FetchOk(t.draw<u32>(), web.FetchReply { status, body }), mut cmds)
+        }
+        5u64 => { let _ = notify(mut st, .FetchErr(t.draw<u32>(), t.utf8(16u64)), mut cmds) }
+        6u64 => { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
+        _ => { let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: t.utf8(16u64) }), mut cmds) }
+    }
+}
+
+priv fn snapshot_revs(st: State) -> (u64, u64, u64, u64, u64) {
+    (st.snapshot_rev, st.calendar_rev, st.history_rev, st.metrics_rev, st.dock_rev)
+}
+
+priv fn revs_monotonic(prev: (u64, u64, u64, u64, u64), cur: (u64, u64, u64, u64, u64)) -> bool {
+    cur.0 >= prev.0 && cur.1 >= prev.1 && cur.2 >= prev.2 && cur.3 >= prev.3 && cur.4 >= prev.4
+}
+
+priv fn arena_bounds_ok(st: State, mut t: std.Tape) -> bool {
+    let qraw = t.draw<u32>()
+    let hraw = t.draw<u32>()
+    let qlen = st.playback_queue.len()
+    let hlen = st.vocat.hits.len()
+    let q_ok = st.playback_queue.get_view(QueueIndex { raw: qraw }).is_some() == (qraw.to_u64() < qlen)
+    let h_ok = st.vocat.hits.get_view(lark_ui.HitId { raw: hraw }).is_some() == (hraw.to_u64() < hlen)
+    q_ok && h_ok
+}
+
+priv fn seeded_fuzz_state() -> State {
+    let st = init_state(sample_init_json())
+    let ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen", volume: 60u8 }
+    let wire = lark_ui.encode_ui_state(ui)
+    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
+    st.target = "virtual"
+    st
+}
+
+priv fn run_reducer_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let st = seeded_fuzz_state()
+    let cmds = web.Cmds.new<Msg>()
+    init(mut st, mut cmds)
+    cmds.clear()
+    let qcount = t.uint_span(0u64, 4u64)
+    for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
+    let revs = snapshot_revs(st)
+    for _step in 0u64..10u64 {
+        let op = t.pick(10u64)
+        if op == 0u64 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
+        else if op == 1u64 { apply_fuzz_port_event(mut st, mut t, mut cmds) }
+        else if op == 2u64 { apply_fuzz_notify(mut st, mut t, mut cmds) }
+        else if op == 3u64 { apply_fuzz_listen_action(mut st, mut t, mut cmds) }
+        else if op == 4u64 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) }
+        else { apply_fuzz_action(mut st, mut t, mut cmds) }
+        cmds.clear()
+        let cur = snapshot_revs(st)
+        if !rt.always("revisions-monotonic", revs_monotonic(revs, cur)) {
+            return verify.Check.fail("reducer", .Custom("revision-regression"), "state revision counter decreased")
+        }
+        if !rt.always("arena-index-bounds", arena_bounds_ok(st, mut t)) {
+            return verify.Check.fail("reducer", .Custom("arena-bounds"), "arena index out of bounds")
+        }
+        let x = t.int_span(-100i64, 500i64).to_i32()
+        let y = t.int_span(-100i64, 500i64).to_i32()
+        let hi = vocat_hit_index(st.vocat, x, y)
+        let hit_ok = hi < 0i32 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some()
+        if !rt.always("hit-index-bounds", hit_ok) {
+            return verify.Check.fail("reducer", .Custom("hit-bounds"), "vocat hit index out of bounds")
+        }
+        revs = cur
+    }
+    verify.Check.Pass
+}
+
+test "verify: lark_wasm reducer simulation keeps revisions monotonic and arena indices in bounds" {
+    verify.simulate("lark_wasm_reducer_invariants", verify.CampaignOptions { seed: 42u64, trials: 12u64, max_steps: 10u64 }) { mut t, mut rt =>
+        run_reducer_sim(mut t, mut rt)
+    }.assert_ok()
+}
+
+priv fn expected_memo_rev(st: State, key: u64) -> u64 {
+    match key {
+        1u64 | 2u64 | 4u64 => st.snapshot_rev,
+        3u64 => st.calendar_rev,
+        5u64 => st.history_rev,
+        6u64 => st.metrics_rev,
+        _ => 0u64,
+    }
+}
+
+priv fn check_memo_nodes(st: State, v: web.View<Msg>) -> bool {
+    let found = false
+    for i in 0u64..v.nodes.len() {
+        let node = v.nodes[i]
+        if node.kind is .Memo {
+            let key = node.memo_key
+            if key >= 1u64 && key <= 6u64 {
+                found = true
+                if node.rev != expected_memo_rev(st, key) { return false }
+            }
+        }
+    }
+    found
+}
+
+test "property: View.memo revisions stay aligned and monotonic across state updates" {
+    verify.property(seed: 0x6d65_6d6fu64, trials: 12u64) { mut t =>
+        let host = web.IslandHost.new<State, Msg>(init_state(sample_init_json()))
+        let cmds = web.Cmds.new<Msg>()
+        init(mut host.state, mut cmds)
+        cmds.clear()
+        let out: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+        let prev = snapshot_revs(host.state)
+        let v0 = host.begin_view()
+        draw(host.state, mut v0)
+        let ok = check_memo_nodes(host.state, v0)
+        host.mount(move v0, mut out)
+        for _step in 0u64..4u64 {
+            let op = t.pick(5u64)
+            if op == 0u64 { let _ = on(mut host.state, .Tab(t.pick(8u64).to_u8()), web.Event.empty(), mut cmds) }
+            else if op == 1u64 { let _ = apply_fuzz_snapshot(mut host.state, mut t, mut cmds) }
+            else if op == 2u64 {
+                host.state.cal_req = 777u32
+                let body = r#"{"today":"2026-01-01","tomorrow":"2026-01-02","upcoming":[]}"#
+                let _ = notify(mut host.state, .FetchOk(777u32, web.FetchReply { status: 200u32, body }), mut cmds)
+            }
+            else if op == 3u64 {
+                host.state.hist_req = 778u32
+                let body = r#"{"items":[],"has_more":false}"#
+                let _ = notify(mut host.state, .FetchOk(778u32, web.FetchReply { status: 200u32, body }), mut cmds)
+            }
+            else { let _ = on(mut host.state, .PlanSubTab(1u8), web.Event.empty(), mut cmds) }
+            cmds.clear()
+            let cur = snapshot_revs(host.state)
+            if !revs_monotonic(prev, cur) { return false }
+            let v = host.begin_view()
+            draw(host.state, mut v)
+            let memo_ok = check_memo_nodes(host.state, v)
+            host.mount(move v, mut out)
+            if !memo_ok { return false }
+            prev = cur
+        }
+        ok
+    }
+}
+
+test "property: arbitrary HitId/QueueIndex arena lookups stay in bounds" {
+    verify.property(seed: 0x7175_6575u64, trials: 48u64) { mut t =>
+        let st = seeded_fuzz_state()
+        let cmds = web.Cmds.new<Msg>()
+        init(mut st, mut cmds)
+        let qcount = t.uint_span(0u64, 6u64)
+        for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
+        let bounds_ok = arena_bounds_ok(st, mut t)
+        let idx = QueueIndex { raw: t.draw<u32>() }
+        let before = st.playback_queue.len()
+        let _ = on(mut st, .PlaybackQueueRemove(idx), web.Event.empty(), mut cmds)
+        let _ = on(mut st, .PlaybackQueueMove(idx, 1i8), web.Event.empty(), mut cmds)
+        let after = st.playback_queue.len()
+        let x = t.int_span(-200i64, 600i64).to_i32()
+        let y = t.int_span(-200i64, 600i64).to_i32()
+        let hi = vocat_hit_index(st.vocat, x, y)
+        let hit_ok = hi < 0i32 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some()
+        bounds_ok && before == after && hit_ok
+    }
+}
+
+test "property: reducer tape fuzz keeps revisions monotonic and arena indices in bounds" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..3u64 {
+        let st = seeded_fuzz_state()
+        let cmds = web.Cmds.new<Msg>()
+        init(mut st, mut cmds)
+        cmds.clear()
+        let qcount = t.uint_span(0u64, 4u64)
+        for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "fq${i}", kind: "movie", title: "Fuzz ${i}" }) }
+        let revs = snapshot_revs(st)
+        for _step in 0u64..6u64 {
+            let op = t.pick(7u64)
+            if op == 0u64 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
+            else if op == 1u64 { apply_fuzz_port_event(mut st, mut t, mut cmds) }
+            else if op == 2u64 { apply_fuzz_notify(mut st, mut t, mut cmds) }
+            else if op == 3u64 { apply_fuzz_listen_action(mut st, mut t, mut cmds) }
+            else if op == 4u64 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) }
+            else { apply_fuzz_action(mut st, mut t, mut cmds) }
+            cmds.clear()
+            let cur = snapshot_revs(st)
+            assert revs_monotonic(revs, cur)
+            assert arena_bounds_ok(st, mut t)
+            revs = cur
+        }
+    }
+}

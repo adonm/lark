@@ -33,10 +33,7 @@ priv fn run_proc(
         let entries: Vec<str> = []
         for (k, v) in std.sys.Env.vars() {
             if k.is_empty() || spec.env_drop.contains(k) { continue }
-            let overridden = false
-            for i in 0u64..spec.env_set.len() {
-                if spec.env_set[i].0 == k { overridden = true }
-            }
+            let overridden = spec.env_set.any { pair => pair.0 == k }
             if !overridden { entries.push("${k}=${v}") }
         }
         for i in 0u64..spec.env_set.len() {
@@ -121,9 +118,7 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn resolve_host_binary(env_override: str, bin_name: str, fallbacks: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !env_override.is_empty() {
-        if env_nonempty(env_override) is .Some(v) && is_executable_file(v) { return .Some(v) }
-    }
+    if env_nonempty(env_override) is .Some(v) && is_executable_file(v) { return .Some(v) }
     if std.sys.Env.var("PATH") is .Some(path_env) {
         for dir in path_env.split(":") {
             if dir.is_empty() { continue }

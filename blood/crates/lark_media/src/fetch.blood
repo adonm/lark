@@ -59,28 +59,16 @@ priv fn media_url_text(u: http.Url) -> str {
 }
 
 priv fn media_tls12_client_error(method: http.Method, url: str, detail: str, kind: http.TlsErrorKind) -> http.ClientError {
-    http.ClientError.Request {
-        method,
-        url: url.clone(),
-        kind: http.RequestError.Tls { kind, detail: detail.clone() },
-    }
+    http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Tls { kind, detail: detail.clone() } }
 }
 
 priv fn media_tls12_timeout(method: http.Method, url: str) -> http.ClientError {
-    http.ClientError.Request {
-        method,
-        url: url.clone(),
-        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
-    }
+    http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total } }
 }
 
 priv fn media_tls12_io_error(method: http.Method, url: str, err: std.sys.IoError) -> http.ClientError {
     if err.kind is std.sys.IoKind.TimedOut { return media_tls12_timeout(method, url) }
-    http.ClientError.Request {
-        method,
-        url: url.clone(),
-        kind: http.RequestError.Transport { detail: std.text.show(err) },
-    }
+    http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Transport { detail: std.text.show(err) } }
 }
 
 priv fn media_tls12_kind(kind: tls12.ErrorKind) -> http.TlsErrorKind {
@@ -170,30 +158,18 @@ priv fn media_resolve_addr(u: http.Url, method: http.Method, url: str, deadline_
     if (try std.sys.SocketAddr.parse_ip(u.host, u.port)) is .Ok(addr) { return addr }
     if u.host == "localhost" { return std.sys.SocketAddr.localhost(u.port) }
     let addrs: Vec<str> = http.HostLookup.resolve(u.host) catch {
-        err => fail http.ClientError.Request {
-            method,
-            url: url.clone(),
-            kind: http.RequestError.Dns { host: u.host.clone(), detail: std.text.show(err) },
-        },
+        err => fail http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Dns { host: u.host.clone(), detail: std.text.show(err) } },
     }
     for a in addrs {
         if (try std.sys.SocketAddr.parse_ip(a, u.port)) is .Ok(addr) { return addr }
     }
     let _ = deadline_ns
-    fail http.ClientError.Request {
-        method,
-        url: url.clone(),
-        kind: http.RequestError.Dns { host: u.host.clone(), detail: "no usable address" },
-    }
+    fail http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Dns { host: u.host.clone(), detail: "no usable address" } }
 }
 
 priv fn media_format_request_headers(req: http.ClientRequest) -> str fails { http.ClientError } {
     if !req.body.is_empty() {
-        fail http.ClientError.Request {
-            method: req.method,
-            url: req.url.clone(),
-            kind: http.RequestError.Transport { detail: "TLS 1.2 fallback supports empty request bodies only" },
-        }
+        fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "TLS 1.2 fallback supports empty request bodies only" } }
     }
     let out: str = ""
     for entry in req.headers.entries() {
@@ -202,11 +178,7 @@ priv fn media_format_request_headers(req: http.ClientRequest) -> str fails { htt
         try {
             std.text.push_utf8(mut out, entry.value.view_of())?
         } catch {
-            std.Malformed { .. } => fail http.ClientError.Request {
-                method: req.method,
-                url: req.url.clone(),
-                kind: http.RequestError.Transport { detail: "non-UTF-8 request header" },
-            },
+            std.Malformed { .. } => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "non-UTF-8 request header" } },
         }
         out.push("\r\n")
     }
@@ -233,11 +205,7 @@ priv fn media_flush_wire(
         match sent {
             Option.Some { value: n } => {
                 if n == 0u64 {
-                    fail http.ClientError.Request {
-                        method,
-                        url: url.clone(),
-                        kind: http.RequestError.Transport { detail: "socket accepted zero bytes" },
-                    }
+                    fail http.ClientError.Request { method, url: url.clone(), kind: http.RequestError.Transport { detail: "socket accepted zero bytes" } }
                 }
                 off += n
             },
@@ -284,26 +252,12 @@ priv fn media_reply_headers(raw: str, method: http.Method, url: str) -> http.Cli
         if t.is_empty() { continue }
         let colon = match (try t.find(":")) {
             .Ok(i) => i,
-            .Err(_) => fail http.ClientError.Response {
-                method,
-                url: url.clone(),
-                status: 0u16,
-                headers: http.ClientHeaders.new(),
-                body: [],
-                kind: http.ResponseError.Malformed { detail: "malformed upstream header" },
-            },
+            .Err(_) => fail media_response_error(method, url, move http.ResponseError.Malformed { detail: "malformed upstream header" }),
         }
         let name = t[0u64..colon].clone()
         let value = t[colon + 1u64..t.len()].trim().clone()
         h.append(name, value) catch {
-            _ => fail http.ClientError.Response {
-                method,
-                url: url.clone(),
-                status: 0u16,
-                headers: http.ClientHeaders.new(),
-                body: [],
-                kind: http.ResponseError.Malformed { detail: "invalid upstream header" },
-            },
+            _ => fail media_response_error(method, url, move http.ResponseError.Malformed { detail: "invalid upstream header" }),
         }
     }
     h
@@ -319,14 +273,7 @@ priv fn media_reply_complete(head: http.ReplyHead, rx_len: u64) -> bool {
 }
 
 priv fn media_response_error(method: http.Method, url: str, move kind: http.ResponseError) -> http.ClientError {
-    http.ClientError.Response {
-        method,
-        url: url.clone(),
-        status: 0u16,
-        headers: http.ClientHeaders.new(),
-        body: [],
-        kind,
-    }
+    http.ClientError.Response { method, url: url.clone(), status: 0u16, headers: http.ClientHeaders.new(), body: [], kind }
 }
 
 priv fn media_tls12_fetch_once(
@@ -446,14 +393,7 @@ priv fn media_tls12_fetch_once(
                 if plain.is_empty() {
                     fail media_tls12_client_error(method, url, "peer closed before response", http.TlsErrorKind.Closed)
                 }
-                fail http.ClientError.Response {
-                    method,
-                    url: url.clone(),
-                    status: 0u16,
-                    headers: http.ClientHeaders.new(),
-                    body: [],
-                    kind: http.ResponseError.Malformed { detail: "truncated upstream reply" },
-                }
+                fail media_response_error(method, url, move http.ResponseError.Malformed { detail: "truncated upstream reply" })
             },
             .Handshaking | .Open => (),
         }
@@ -481,13 +421,7 @@ priv fn media_tls12_fetch_once(
     if !close_wire.is_empty() { let _ = std.sys.Net.send_from(fd, close_wire, 0u64) ?? 0u64 }
 
     let headers = media_reply_headers(reply.headers, method, url)?
-    http.ClientResponse {
-        status: reply.status,
-        headers,
-        body: reply.body,
-        method,
-        url: url.clone(),
-    }
+    http.ClientResponse { status: reply.status, headers, body: reply.body, method, url: url.clone() }
 }
 
 @budget(max_heap_allocs: 0)
@@ -502,51 +436,27 @@ priv fn media_tls12_execute_with_redirects(
     let headers_text = media_format_request_headers(req)?
     let initial: http.Url = match (try http.parse_url(req.url)) {
         .Ok(u) => u,
-        .Err(err) => fail http.ClientError.Request {
-            method: req.method,
-            url: req.url.clone(),
-            kind: http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" },
-        },
+        .Err(err) => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" } },
     }
     let max_hops: u32 = config.max_redirects
     let hops: u32 = 0u32
     let cur: http.Url = initial
     loop (current: http.Url = cur, hop: u32 = hops) {
         if current.scheme is http.Scheme.Http {
-            fail http.ClientError.Request {
-                method: req.method,
-                url: media_url_text(current),
-                kind: http.RequestError.Insecure,
-            }
+            fail http.ClientError.Request { method: req.method, url: media_url_text(current), kind: http.RequestError.Insecure }
         }
         let current_text = media_url_text(current)
         let resp = media_tls12_fetch_once(req, current, req.method, current_text, headers_text)?
         if media_is_redirect_status(resp.status) && resp.headers.get("location") is .Some(loc) {
             if hop >= max_hops {
-                fail http.ClientError.Request {
-                    method: req.method,
-                    url: current_text.clone(),
-                    kind: http.RequestError.BadRedirect { detail: "too many redirects" },
-                }
+                fail http.ClientError.Request { method: req.method, url: current_text.clone(), kind: http.RequestError.BadRedirect { detail: "too many redirects" } }
             }
             let next: http.Url = http.resolve_location(current, loc) catch {
-                http.FetchError.BadRedirect { why } => fail http.ClientError.Request {
-                    method: req.method,
-                    url: current_text.clone(),
-                    kind: http.RequestError.BadRedirect { detail: why.clone() },
-                },
-                _ => fail http.ClientError.Request {
-                    method: req.method,
-                    url: current_text.clone(),
-                    kind: http.RequestError.BadRedirect { detail: "invalid Location" },
-                },
+                http.FetchError.BadRedirect { why } => fail http.ClientError.Request { method: req.method, url: current_text.clone(), kind: http.RequestError.BadRedirect { detail: why.clone() } },
+                _ => fail http.ClientError.Request { method: req.method, url: current_text.clone(), kind: http.RequestError.BadRedirect { detail: "invalid Location" } },
             }
             if next.scheme is http.Scheme.Http && !config.allow_https_downgrade {
-                fail http.ClientError.Request {
-                    method: req.method,
-                    url: media_url_text(next),
-                    kind: http.RequestError.BadRedirect { detail: "https downgrade refused" },
-                }
+                fail http.ClientError.Request { method: req.method, url: media_url_text(next), kind: http.RequestError.BadRedirect { detail: "https downgrade refused" } }
             }
             continue(next, hop + 1u32)
         }

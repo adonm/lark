@@ -876,15 +876,15 @@ pub fn lark_fw_crown_update(
 
     // 1. Accumulate and emit bounded signed i8 detent delta without dropping fast spins.
     let total_delta = state[5u64].wrapping_add(raw_delta)
-    if total_delta != 0i32 {
-        let step = if total_delta > 127i32 {
-            127i32
-        } else if total_delta < -127i32 {
-            -127i32
-        } else {
-            total_delta
-        }
-        state[5u64] = total_delta - step
+    let step = if total_delta > 127i32 {
+        127i32
+    } else if total_delta < -127i32 {
+        -127i32
+    } else {
+        total_delta
+    }
+    state[5u64] = total_delta - step
+    if step != 0i32 {
         out_events[0u64] = INPUT_ROTARY_DELTA
         out_events[1u64] = 0u8
         out_events[2u64] = step.to_i8().to_u8()

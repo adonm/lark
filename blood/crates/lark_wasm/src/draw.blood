@@ -162,7 +162,7 @@ priv fn draw_hook(s: State, mut v: web.View<Msg>) {
         v.attr("data-listen-token", s.token)
         if !s.listen.finished && s.listen.queue is .Some(q) && !q.media_key.is_empty() {
             let dur = if s.listen.duration_secs > 0.0 { s.listen.duration_secs } else { q.duration_secs }
-            v.attr("data-listen-keepalive", std.json.encode(ListenProgressPayload {
+            v.attr("data-listen-keepalive", std.json.encode(lark_api.ListenProgressRequest {
                 media_key: q.media_key.clone(), file_index: q.index.to_i64(),
                 position_secs: s.listen.current_time_secs, duration_secs: dur, finished: false,
             }))

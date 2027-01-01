@@ -26,3 +26,140 @@ test "adversarial: malformed RSS never panics" {
     assert parse_duration_secs("not:a:time") == 0.0
     assert parse_duration_secs("") == 0.0
 }
+
+priv const TEST_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+test "property: generated RSS feed round-trips items, URLs, timestamps, and durations" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..3u64 {
+        let n_items = t.uint_span(1u64, 4u64)
+        let show_tag = t.uint_span(0u64, 999u64)
+        let feed_title = "Show ${show_tag}"
+        let author = "Author ${t.uint_span(0u64, 999u64)}"
+        let xml = "<?xml version=\"1.0\"?><rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\"><channel><title>${feed_title}</title><itunes:author>${author}</itunes:author>"
+        let want_titles: Vec<str> = []
+        let want_guids: Vec<str> = []
+        let want_urls: Vec<str> = []
+        let want_sizes: Vec<u64> = []
+        let want_epochs: Vec<i64> = []
+        let want_durations: Vec<f64> = []
+        for i in 0u64..n_items {
+            let day = t.uint_span(1u64, 28u64).to_i64()
+            let month = t.uint_span(1u64, 12u64)
+            let year = t.uint_span(2000u64, 2030u64).to_i64()
+            let hour = t.uint_span(0u64, 23u64).to_i64()
+            let minute = t.uint_span(0u64, 59u64).to_i64()
+            let second = t.uint_span(0u64, 59u64).to_i64()
+            let date_str = "Fri, ${day} ${TEST_MONTHS[month - 1u64]} ${year} ${hour}:${minute}:${second} +0000"
+            let epoch = date.ymd_to_days(year, month.to_i64(), day) * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+            let style = t.pick(3u64)
+            let dur_str: str = ""
+            let want_dur: f64 = 0.0
+            if style == 0u64 {
+                let h = t.uint_span(0u64, 10u64)
+                let m = t.uint_span(0u64, 59u64)
+                let s = t.uint_span(0u64, 59u64)
+                dur_str = "${h}:${m}:${s}"
+                want_dur = (h * 3600u64 + m * 60u64 + s).to_f64()
+            } else if style == 1u64 {
+                let m = t.uint_span(0u64, 120u64)
+                let s = t.uint_span(0u64, 59u64)
+                dur_str = "${m}:${s}"
+                want_dur = (m * 60u64 + s).to_f64()
+            } else {
+                let total = t.uint_span(0u64, 9999u64)
+                dur_str = "${total}"
+                want_dur = total.to_f64()
+            }
+            let url = "https://cdn.example/ep-${show_tag}-${i}.mp3?q=${t.uint_span(0u64, 99u64)}"
+            let guid = "guid-${show_tag}-${t.uint_span(0u64, 9999u64)}-${i}"
+            let size = t.uint_span(0u64, 100_000u64)
+            let title = "Episode ${i}"
+            xml.push("<item><title>${title}</title><guid>${guid}</guid><pubDate>${date_str}</pubDate><itunes:duration>${dur_str}</itunes:duration><enclosure url=\"${url}\" type=\"audio/mpeg\" length=\"${size}\"/></item>")
+            want_titles.push(title)
+            want_guids.push(guid)
+            want_urls.push(url)
+            want_sizes.push(size)
+            want_epochs.push(epoch)
+            want_durations.push(want_dur)
+        }
+        xml.push("</channel></rss>")
+        let body = std.bytes.of_str(xml)
+        let feed = parse_podcast_rss(body.view_of(), "https://feeds.example/test.xml")?
+        assert feed.title == feed_title && feed.author == author && feed.episodes.len() == n_items
+        for i in 0u64..n_items {
+            let ep = feed.episodes[i]
+            assert ep.title == want_titles[i] && ep.guid == want_guids[i] && ep.url == want_urls[i]
+            assert ep.mime == "audio/mpeg" && ep.size_bytes == want_sizes[i]
+            assert ep.published_epoch == want_epochs[i] && ep.duration_secs == want_durations[i]
+        }
+    }
+}
+
+test "property: arbitrary and mutated RSS, dates, and durations never trap and stay bounded" (seed: u64, mut t: std.Tape) {
+    let feed_url = "https://feeds.example/fuzz.xml"
+    for _scenario in 0u64..6u64 {
+        let mode = t.pick(3u64)
+        let body: Vec<u8> = if mode == 0u64 {
+            t.bytes(128u64)
+        } else {
+            let base = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>T ${t.uint_span(0u64, 99u64)}</title><item><title>E</title><guid>g</guid><pubDate>Fri, 10 Apr 2026 09:30:00 GMT</pubDate><itunes:duration>1:02:03</itunes:duration><enclosure url=\"https://cdn.example/e.mp3\" type=\"audio/mpeg\" length=\"12\"/></item></channel></rss>"
+            let bytes = std.bytes.of_str(base)
+            if mode == 1u64 && !bytes.is_empty() {
+                let pos = t.uint_span(0u64, bytes.len() - 1u64)
+                bytes[pos] = t.draw<u8>()
+                bytes
+            } else {
+                bytes[0u64..t.uint_span(0u64, bytes.len())].to_vec()
+            }
+        }
+        assert parse_body_bounded(body.view_of(), feed_url)
+
+        let day = t.uint_span(1u64, 28u64).to_i64()
+        let month = t.uint_span(1u64, 12u64)
+        let year = t.uint_span(1970u64, 2099u64).to_i64()
+        let hour = t.uint_span(0u64, 23u64).to_i64()
+        let minute = t.uint_span(0u64, 59u64).to_i64()
+        let second = t.uint_span(0u64, 59u64).to_i64()
+        let tz = t.pick(3u64)
+        let tz_str = if tz == 0u64 { "GMT" } else if tz == 1u64 { "+0530" } else { "-0700" }
+        let offset = if tz == 1u64 { 5i64 * 3600i64 + 30i64 * 60i64 } else if tz == 2u64 { -7i64 * 3600i64 } else { 0i64 }
+        let date_str = "Mon, ${day} ${TEST_MONTHS[month - 1u64]} ${year} ${hour}:${minute}:${second} ${tz_str}"
+        let expected = date.ymd_to_days(year, month.to_i64(), day) * 86400i64 + hour * 3600i64 + minute * 60i64 + second - offset
+        assert parse_rss_date_epoch(date_str) == expected
+        let junk = t.ascii(40u64)
+        let _ = parse_rss_date_epoch(junk)
+        let _ = parse_rss_date_epoch(t.utf8(40u64))
+
+        let h = t.uint_span(0u64, 99u64)
+        let m = t.uint_span(0u64, 59u64)
+        let s = t.uint_span(0u64, 59u64)
+        let d1 = parse_duration_secs("${h}:${m}:${s}")
+        assert d1 == (h * 3600u64 + m * 60u64 + s).to_f64()
+        let d2 = parse_duration_secs("${m}:${s}")
+        assert d2 == (m * 60u64 + s).to_f64()
+        let secs = t.uint_span(0u64, 100_000u64)
+        assert parse_duration_secs("${secs}") == secs.to_f64()
+        let _ = parse_duration_secs(t.ascii(32u64))
+        let _ = parse_duration_secs(t.utf8(32u64))
+    }
+}
+
+priv fn parse_body_bounded(body: [u8], feed_url: str) -> bool {
+    match (try parse_podcast_rss(body, feed_url)) {
+        .Err(_) => true,
+        .Ok(feed) => {
+            let limit = body.len() + feed_url.len() + 16u64
+            if feed.title.len() > limit || feed.author.len() > limit || feed.artwork_url.len() > limit {
+                return false
+            }
+            if feed.episodes.len() > body.len() + 1u64 { return false }
+            for ep in feed.episodes {
+                if ep.title.len() > limit || ep.guid.len() > limit || ep.url.len() > limit || ep.mime.len() > limit {
+                    return false
+                }
+                if ep.duration_secs < 0.0 || ep.duration_secs != ep.duration_secs { return false }
+            }
+            true
+        }
+    }
+}

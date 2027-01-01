@@ -35,3 +35,415 @@ test "lark_api: shared DTOs round-trip JSON cleanly" {
     }
     assert std.json.decode<PlaybackPlayOutcome>(std.json.encode(out))? == out
 }
+
+// ---- Seeded property round-trips -------------------------------------------
+
+priv fn gen_str(mut t: std.Tape) -> str {
+    let specials: [str; 8] = ["", "a", "with space", "quote\"\\slash", "line\nbreak", "日本語", "😀🎵", "\u{0}?"]
+    if t.pick(4u64) == 0u64 { specials[t.pick(specials.len)].clone() } else { t.utf8(48u64) }
+}
+
+priv fn gen_opt_str(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(gen_str(mut t)) } else { .None }
+}
+
+priv fn gen_f64(mut t: std.Tape) -> f64 {
+    let edges: [f64; 12] = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.0e-308, 1.0e308, 1.7976931348623157e308, 0.1, 123456.789, -98.7654321]
+    if t.bool() { edges[t.pick(edges.len)] } else {
+        let f = t.draw<f64>()
+        if std.f64.is_nan(f) || std.f64.is_infinite(f) { edges[t.pick(edges.len)] } else { f }
+    }
+}
+
+priv fn gen_i64(mut t: std.Tape) -> i64 {
+    if t.bool() { t.int_span(-1_000_000_000_000i64, 1_000_000_000_000i64) } else { t.draw<i64>() }
+}
+
+priv fn gen_u16(mut t: std.Tape) -> u16 { t.draw<u16>() }
+priv fn gen_u32(mut t: std.Tape) -> u32 { t.draw<u32>() }
+priv fn gen_u64(mut t: std.Tape) -> u64 { t.draw<u64>() }
+priv fn gen_i32(mut t: std.Tape) -> i32 { t.draw<i32>() }
+
+priv fn gen_bool(mut t: std.Tape) -> bool { t.bool() }
+
+priv fn gen_json_value(mut t: std.Tape) -> std.json.Value {
+    match t.pick(4u64) {
+        0u64 => std.json.Value.Null,
+        1u64 => std.json.Value.Bool { value: t.bool() },
+        2u64 => std.json.Value.Str { value: gen_str(mut t) },
+        _ => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = t.uint_span(0u64, 3u64)
+            for _ in 0u64..n {
+                if t.bool() { std.buf.push(mut items, std.json.Value.Str { value: gen_str(mut t) }) }
+                else { std.buf.push(mut items, std.json.Value.Bool { value: t.bool() }) }
+            }
+            std.json.Value.List { items: move items }
+        }
+    }
+}
+
+priv fn check_dto<T: std.Json + std.Eq>(val: T) -> bool {
+    match (try std.json.decode<T>(std.json.encode(val))) {
+        .Ok(back) => back == val,
+        .Err(_) => false,
+    }
+}
+
+priv fn gen_hist(mut t: std.Tape) -> MetricsHistogramSummary {
+    MetricsHistogramSummary { count: gen_u64(mut t), avg_ms: gen_u64(mut t), p50_ms: gen_u64(mut t), p95_ms: gen_u64(mut t) }
+}
+
+priv fn gen_debrid(mut t: std.Tape) -> DebridSourcePublic {
+    DebridSourcePublic {
+        id: gen_str(mut t), provider: gen_str(mut t), label: gen_str(mut t), has_api_key: gen_bool(mut t),
+        key_hint: gen_str(mut t), endpoint_hint: gen_str(mut t), enabled: gen_bool(mut t),
+        status: gen_str(mut t), status_detail: gen_str(mut t), checked_at_ms: gen_i64(mut t),
+    }
+}
+
+priv fn gen_cast_target(mut t: std.Tape) -> CastTargetPublic {
+    CastTargetPublic {
+        id: gen_str(mut t), name: gen_str(mut t), protocol: gen_str(mut t), host: gen_str(mut t),
+        port: gen_u16(mut t), location_url: gen_str(mut t), model: gen_str(mut t), device_id: gen_str(mut t),
+        station_id: gen_str(mut t), enabled: gen_bool(mut t),
+        airplay_requires_pin: gen_bool(mut t), airplay_paired: gen_bool(mut t),
+    }
+}
+
+priv fn gen_discovered(mut t: std.Tape) -> DiscoveredCastDevice {
+    DiscoveredCastDevice {
+        name: gen_str(mut t), protocol: gen_str(mut t), host: gen_str(mut t), port: gen_u16(mut t),
+        location_url: gen_str(mut t), model: gen_str(mut t), manufacturer: gen_str(mut t),
+        device_id: gen_str(mut t), airplay_requires_pin: gen_bool(mut t), features_summary: gen_str(mut t),
+    }
+}
+
+priv fn gen_media_title(mut t: std.Tape) -> MediaSearchTitle {
+    MediaSearchTitle { id: gen_str(mut t), kind: gen_str(mut t), name: gen_str(mut t), year: gen_u16(mut t), poster: gen_str(mut t) }
+}
+
+priv fn gen_media_history_entry(mut t: std.Tape) -> MediaHistoryEntry {
+    MediaHistoryEntry {
+        media_key: gen_str(mut t), title: gen_str(mut t), kind: gen_str(mut t), imdb_id: gen_str(mut t),
+        season: gen_u32(mut t), episode: gen_u32(mut t), position_secs: gen_f64(mut t), duration_secs: gen_f64(mut t),
+        updated_at_ms: gen_i64(mut t),
+    }
+}
+
+priv fn gen_active_media(mut t: std.Tape) -> ActiveMediaPlayback {
+    ActiveMediaPlayback {
+        target_id: gen_str(mut t), target_name: gen_str(mut t), protocol: gen_str(mut t), title: gen_str(mut t),
+        kind: gen_str(mut t), imdb_id: gen_str(mut t), season: gen_u32(mut t), episode: gen_u32(mut t),
+        state: gen_str(mut t), position_secs: gen_f64(mut t), duration_secs: gen_f64(mut t),
+        volume: gen_i32(mut t), muted: gen_bool(mut t), source_label: gen_str(mut t),
+        quality_label: gen_str(mut t), updated_at_ms: gen_i64(mut t),
+    }
+}
+
+priv fn gen_listen_audio(mut t: std.Tape) -> ListenAudioFile {
+    ListenAudioFile { url: gen_str(mut t), title: gen_str(mut t), mime: gen_str(mut t), size_bytes: gen_u64(mut t), duration_secs: gen_f64(mut t) }
+}
+
+priv fn gen_listen_item(mut t: std.Tape) -> ListenSearchItem {
+    ListenSearchItem {
+        media_type: gen_str(mut t), id: gen_str(mut t), title: gen_str(mut t), author: gen_str(mut t),
+        cover_url: gen_str(mut t), feed_url: gen_str(mut t), source: gen_str(mut t),
+    }
+}
+
+priv fn gen_listen_history_item(mut t: std.Tape) -> ListenHistoryItem {
+    ListenHistoryItem {
+        media_key: gen_str(mut t), kind: gen_str(mut t), title: gen_str(mut t), author: gen_str(mut t),
+        feed_url: gen_str(mut t), episode_guid: gen_str(mut t), position_secs: gen_f64(mut t),
+        duration_secs: gen_f64(mut t), file_index: gen_i64(mut t), file_count: gen_i64(mut t),
+        finished: gen_bool(mut t), updated_at_ms: gen_i64(mut t),
+    }
+}
+
+priv fn gen_listen_playback(mut t: std.Tape) -> ListenPlayback {
+    ListenPlayback {
+        media_key: gen_str(mut t), kind: gen_str(mut t), title: gen_str(mut t), author: gen_str(mut t),
+        feed_url: gen_str(mut t), episode_guid: gen_str(mut t), files: t.vec(3u64, |mut tt: std.Tape| -> ListenAudioFile { gen_listen_audio(mut tt) }),
+        index: gen_u64(mut t), position_secs: gen_f64(mut t), duration_secs: gen_f64(mut t),
+        source_label: gen_str(mut t), quality_label: gen_str(mut t), artwork_url: gen_str(mut t),
+    }
+}
+
+priv fn gen_playback_item(mut t: std.Tape) -> PlaybackItem {
+    PlaybackItem {
+        id: gen_str(mut t), position: gen_i64(mut t), kind: gen_str(mut t), media_key: gen_str(mut t),
+        title: gen_str(mut t), subtitle: gen_str(mut t), source_url: gen_str(mut t), imdb_id: gen_str(mut t),
+        season: gen_u32(mut t), episode: gen_u32(mut t), feed_url: gen_str(mut t), episode_guid: gen_str(mut t),
+        artwork_url: gen_str(mut t), duration_secs: gen_f64(mut t), target_hint: gen_str(mut t),
+        added_by: gen_str(mut t), added_at_ms: gen_i64(mut t),
+    }
+}
+
+priv fn gen_playback_history(mut t: std.Tape) -> PlaybackHistoryItem {
+    PlaybackHistoryItem {
+        media_key: gen_str(mut t), kind: gen_str(mut t), title: gen_str(mut t), subtitle: gen_str(mut t),
+        imdb_id: gen_str(mut t), season: gen_u32(mut t), episode: gen_u32(mut t), feed_url: gen_str(mut t),
+        episode_guid: gen_str(mut t), position_secs: gen_f64(mut t), duration_secs: gen_f64(mut t),
+        file_index: gen_u64(mut t), file_count: gen_u64(mut t), finished: gen_bool(mut t), updated_at_ms: gen_i64(mut t),
+    }
+}
+
+test "property: lark_api media, playback, listen, metrics DTOs JSON round-trip" {
+    verify.property(seed: 0x1a2b_3c4du64, trials: 48u64) { mut t =>
+        let hist = gen_hist(mut t)
+        let metrics = MetricsSummary {
+            turns_total: gen_u64(mut t), timers_fired_total: gen_u64(mut t), intercom_sent_total: gen_u64(mut t),
+            terminals_online: gen_i64(mut t), stt_ms: hist,
+            endpoint_wait_ms: gen_hist(mut t), llm_ttft_ms: gen_hist(mut t), llm_turn_ms: gen_hist(mut t),
+            tts_ttfb_ms: gen_hist(mut t), tts_turn_ms: gen_hist(mut t), turn_e2e_ms: gen_hist(mut t),
+        }
+        let media_cfg = MediaConfigPublic {
+            sources: t.vec(3u64, |mut tt: std.Tape| -> DebridSourcePublic { gen_debrid(mut tt) }),
+            cast_targets: t.vec(3u64, |mut tt: std.Tape| -> CastTargetPublic { gen_cast_target(mut tt) }),
+            protocol_priority: t.vec(4u64, |mut tt: std.Tape| -> str { gen_str(mut tt) }),
+            prefer_cached_only: gen_bool(mut t), max_quality: gen_str(mut t),
+        }
+        let listen_playback = gen_listen_playback(mut t)
+        let play_outcome = PlaybackPlayOutcome {
+            kind: gen_str(mut t), device: gen_str(mut t), title: gen_str(mut t), target_name: gen_str(mut t),
+            media_key: gen_str(mut t),
+            tv: if t.bool() { .Some(gen_active_media(mut t)) } else { .None },
+            listen: if t.bool() { .Some(gen_listen_playback(mut t)) } else { .None },
+        }
+        let handoff_outcome = PlaybackHandoffOutcome {
+            kind: gen_str(mut t), title: gen_str(mut t), from_device: gen_str(mut t), to_device: gen_str(mut t),
+            target_name: gen_str(mut t), position_secs: gen_f64(mut t),
+            tv: if t.bool() { .Some(gen_active_media(mut t)) } else { .None },
+            listen: if t.bool() { .Some(gen_listen_playback(mut t)) } else { .None },
+        }
+        let all_ok = check_dto(metrics)
+            && check_dto(hist)
+            && check_dto(gen_debrid(mut t))
+            && check_dto(gen_cast_target(mut t))
+            && check_dto(media_cfg)
+            && check_dto(gen_discovered(mut t))
+            && check_dto(gen_media_title(mut t))
+            && check_dto(gen_media_history_entry(mut t))
+            && check_dto(gen_active_media(mut t))
+            && check_dto(PlaybackTargetHint { device: gen_str(mut t), target: gen_str(mut t), station_id: gen_str(mut t), protocol: gen_str(mut t) })
+            && check_dto(gen_playback_item(mut t))
+            && check_dto(gen_playback_history(mut t))
+            && check_dto(play_outcome)
+            && check_dto(handoff_outcome)
+            && check_dto(gen_listen_audio(mut t))
+            && check_dto(gen_listen_item(mut t))
+            && check_dto(ListenSearchResult { query: gen_str(mut t), items: t.vec(3u64, |mut tt: std.Tape| -> ListenSearchItem { gen_listen_item(mut tt) }) })
+            && check_dto(gen_listen_history_item(mut t))
+            && check_dto(listen_playback)
+        all_ok
+    }
+}
+
+priv fn gen_timer_edit(mut t: std.Tape) -> TimerEditRequest {
+    TimerEditRequest {
+        label: gen_opt_str(mut t), in_seconds: if t.bool() { .Some(gen_f64(mut t)) } else { .None },
+        station_id: gen_opt_str(mut t), at: gen_opt_str(mut t), say: gen_opt_str(mut t), chime: gen_opt_str(mut t),
+        wake_agent: if t.bool() { .Some(t.bool()) } else { .None },
+        notes: if t.bool() {
+            let v = gen_json_value(mut t)
+            .Some(if v is .Null { std.json.Value.Str { value: "" } } else { v })
+        } else { .None },
+        r#recur: gen_opt_str(mut t),
+    }
+}
+
+priv fn gen_calendar_event(mut t: std.Tape) -> CalendarEventRequest {
+    CalendarEventRequest {
+        title: gen_str(mut t), start_date: gen_str(mut t), start_time: gen_str(mut t), r#recur: gen_str(mut t),
+        who: gen_str(mut t), location: gen_str(mut t), id: gen_str(mut t), end_time: gen_str(mut t),
+        recur_days: gen_str(mut t), until_date: gen_str(mut t), notes: gen_str(mut t),
+    }
+}
+
+priv fn gen_media_play_req(mut t: std.Tape) -> MediaPlayRequest {
+    MediaPlayRequest {
+        query: gen_str(mut t), imdb_id: gen_str(mut t), kind: gen_str(mut t), title: gen_str(mut t),
+        season: gen_i64(mut t), episode: gen_i64(mut t), target: gen_str(mut t), url: gen_str(mut t),
+        subtitle_url: gen_str(mut t), station_id: gen_str(mut t), protocol: gen_str(mut t),
+        restart: if t.bool() { .Some(t.bool()) } else { .None },
+    }
+}
+
+priv fn gen_playback_item_req(mut t: std.Tape) -> PlaybackItemRequest {
+    PlaybackItemRequest {
+        kind: gen_str(mut t), media_key: gen_str(mut t), title: gen_str(mut t), subtitle: gen_str(mut t),
+        imdb_id: gen_str(mut t), season: gen_i64(mut t), episode: gen_i64(mut t), duration_secs: gen_f64(mut t),
+        play_next: gen_bool(mut t), id: gen_str(mut t), source_url: gen_str(mut t), feed_url: gen_str(mut t),
+        episode_guid: gen_str(mut t), artwork_url: gen_str(mut t), target_hint: gen_str(mut t),
+        added_by: gen_str(mut t), device: gen_str(mut t), target: gen_str(mut t), station_id: gen_str(mut t),
+        protocol: gen_str(mut t),
+    }
+}
+
+priv fn gen_listen_play_reply(mut t: std.Tape) -> ListenPlayReply {
+    ListenPlayReply {
+        ok: gen_bool(mut t), browser: gen_bool(mut t),
+        playback: if t.bool() { .Some(gen_listen_playback(mut t)) } else { .None },
+        tv: if t.bool() { .Some(gen_active_media(mut t)) } else { .None },
+        playbacks: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> ActiveMediaPlayback { gen_active_media(mut tt) })) } else { .None },
+        history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> MediaHistoryEntry { gen_media_history_entry(mut tt) })) } else { .None },
+        listen_history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> ListenHistoryItem { gen_listen_history_item(mut tt) })) } else { .None },
+        error: gen_str(mut t), message: gen_str(mut t),
+    }
+}
+
+priv fn gen_listen_episode(mut t: std.Tape) -> ListenEpisode {
+    ListenEpisode {
+        guid: gen_str(mut t), title: gen_str(mut t), url: gen_str(mut t), mime: gen_str(mut t),
+        size_bytes: gen_u64(mut t), published_epoch: gen_i64(mut t), duration_secs: gen_f64(mut t),
+        episode_type: gen_str(mut t), season: gen_u32(mut t), episode: gen_u32(mut t),
+    }
+}
+
+test "property: shared /remote request and reply DTOs JSON round-trip" {
+    verify.property(seed: 0x5eed_404du64, trials: 48u64) { mut t =>
+        let listen_play = gen_listen_play_reply(mut t)
+        let queue_reply = PlaybackQueueReply {
+            ok: gen_bool(mut t),
+            item: if t.bool() { .Some(gen_playback_item(mut t)) } else { .None },
+            removed: if t.bool() { .Some(t.bool()) } else { .None },
+            moved: if t.bool() { .Some(t.bool()) } else { .None },
+            cleared: if t.bool() { .Some(gen_i64(mut t)) } else { .None },
+            outcome: if t.bool() {
+                .Some(PlaybackPlayOutcome {
+                    kind: gen_str(mut t), device: gen_str(mut t), title: gen_str(mut t), target_name: gen_str(mut t),
+                    media_key: gen_str(mut t), tv: .None, listen: if t.bool() { .Some(gen_listen_playback(mut t)) } else { .None },
+                })
+            } else { .None },
+            queue: t.vec(3u64, |mut tt: std.Tape| -> PlaybackItem { gen_playback_item(mut tt) }),
+            playbacks: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> ActiveMediaPlayback { gen_active_media(mut tt) })) } else { .None },
+            error: gen_str(mut t), message: gen_str(mut t),
+        }
+        let handoff_reply = PlaybackHandoffReply {
+            ok: gen_bool(mut t),
+            outcome: if t.bool() {
+                .Some(PlaybackHandoffOutcome {
+                    kind: gen_str(mut t), title: gen_str(mut t), from_device: gen_str(mut t), to_device: gen_str(mut t),
+                    target_name: gen_str(mut t), position_secs: gen_f64(mut t), tv: .None, listen: .None,
+                })
+            } else { .None },
+            playbacks: t.vec(2u64, |mut tt: std.Tape| -> ActiveMediaPlayback { gen_active_media(mut tt) }),
+            error: gen_str(mut t), message: gen_str(mut t),
+        }
+        let all_ok = check_dto(AssetUrls { hook: gen_str(mut t), sse: gen_str(mut t), worklet: gen_str(mut t) })
+            && check_dto(PairView { qr: gen_str(mut t), address: gen_str(mut t) })
+            && check_dto(UiStateEntry { id: gen_str(mut t), b64: gen_str(mut t) })
+            && check_dto(VocatTapRequest { station: gen_str(mut t), action: gen_str(mut t), arg: gen_str(mut t) })
+            && check_dto(VocatVoiceRequest { station: gen_str(mut t), pcm16_b64: gen_str(mut t) })
+            && check_dto(IntercomRequest { to: gen_opt_str(mut t), text: gen_str(mut t), from: gen_opt_str(mut t) })
+            && check_dto(VolumeRequest { terminal: gen_str(mut t), volume: if t.bool() { .Some(gen_i64(mut t)) } else { .None } })
+            && check_dto(RenameStationRequest { station_id: gen_str(mut t), name: gen_str(mut t) })
+            && check_dto(gen_timer_edit(mut t))
+            && check_dto(gen_calendar_event(mut t))
+            && check_dto(MemoryPostRequest {
+                op: gen_opt_str(mut t), scope: gen_opt_str(mut t), key: gen_str(mut t), value: gen_json_value(mut t),
+                expected_version: if t.bool() { .Some(gen_i64(mut t)) } else { .None }, updated_by: gen_opt_str(mut t),
+            })
+            && check_dto(HouseholdPatchRequest {
+                weather_location: gen_opt_str(mut t), voice: gen_opt_str(mut t),
+                weather_lat: gen_opt_str(mut t), weather_lon: gen_opt_str(mut t),
+            })
+            && check_dto(MediaSearchRequest { query: gen_str(mut t), limit: gen_i64(mut t) })
+            && check_dto(MediaControlRequest { target: gen_str(mut t), action: gen_str(mut t), value: gen_f64(mut t), station_id: gen_str(mut t) })
+            && check_dto(gen_media_play_req(mut t))
+            && check_dto(MediaHistoryRequest { media_key: gen_str(mut t), target: gen_str(mut t), station_id: gen_str(mut t), protocol: gen_str(mut t) })
+            && check_dto(ListenSearchRequest { query: gen_str(mut t) })
+            && check_dto(ListenPlayPodcastRequest {
+                query: gen_str(mut t), mode: gen_str(mut t), device: gen_str(mut t), target: gen_str(mut t),
+                station_id: gen_str(mut t), protocol: gen_str(mut t),
+            })
+            && check_dto(ListenProgressRequest {
+                media_key: gen_str(mut t), file_index: gen_i64(mut t), position_secs: gen_f64(mut t),
+                duration_secs: gen_f64(mut t), finished: gen_bool(mut t),
+            })
+            && check_dto(ListenHandoffRequest {
+                media_key: gen_str(mut t), device: gen_str(mut t), target: gen_str(mut t),
+                station_id: gen_str(mut t), protocol: gen_str(mut t),
+            })
+            && check_dto(MediaKeyRequest { media_key: gen_str(mut t) })
+            && check_dto(gen_playback_item_req(mut t))
+            && check_dto(PlaybackQueueIdRequest { id: gen_str(mut t) })
+            && check_dto(PlaybackQueueMoveRequest { id: gen_str(mut t), delta: gen_i64(mut t) })
+            && check_dto(PlaybackTargetRequest { device: gen_str(mut t), target: gen_str(mut t), station_id: gen_str(mut t) })
+            && check_dto(PlaybackHandoffRequest {
+                from_target_id: gen_str(mut t), media_key: gen_str(mut t), device: gen_str(mut t),
+                target: gen_str(mut t), station_id: gen_str(mut t), protocol: gen_str(mut t),
+            })
+            && check_dto(VocatTapReply { ok: gen_bool(mut t), message: gen_str(mut t), ui_state_b64: gen_str(mut t), error: gen_str(mut t) })
+            && check_dto(VocatVoiceReply {
+                ok: gen_bool(mut t), transcript: gen_str(mut t), reply: gen_str(mut t),
+                audio_wav_b64: gen_str(mut t), audio_chunks_b64: t.vec(3u64, |mut tt: std.Tape| -> str { gen_str(mut tt) }),
+                ui_state_b64: gen_str(mut t), error: gen_str(mut t),
+            })
+            && check_dto(MediaSearchReply {
+                ok: gen_bool(mut t), query: gen_str(mut t), parsed_title: gen_str(mut t),
+                season: gen_u64(mut t), episode: gen_u64(mut t),
+                titles: t.vec(3u64, |mut tt: std.Tape| -> MediaSearchTitle { gen_media_title(mut tt) }),
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(MediaPlayReply {
+                ok: gen_bool(mut t), message: gen_str(mut t),
+                playback: if t.bool() { .Some(gen_active_media(mut t)) } else { .None },
+                playbacks: t.vec(2u64, |mut tt: std.Tape| -> ActiveMediaPlayback { gen_active_media(mut tt) }),
+                history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> MediaHistoryEntry { gen_media_history_entry(mut tt) })) } else { .None },
+                error: gen_str(mut t),
+            })
+            && check_dto(MediaActionReply {
+                ok: gen_bool(mut t), message: gen_str(mut t),
+                history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> MediaHistoryEntry { gen_media_history_entry(mut tt) })) } else { .None },
+                error: gen_str(mut t),
+            })
+            && check_dto(ListenSearchReply {
+                ok: gen_bool(mut t),
+                result: ListenSearchResult { query: gen_str(mut t), items: t.vec(2u64, |mut tt: std.Tape| -> ListenSearchItem { gen_listen_item(mut tt) }) },
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(listen_play)
+            && check_dto(ListenProgressReply {
+                ok: gen_bool(mut t), saved: gen_bool(mut t),
+                listen_history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> ListenHistoryItem { gen_listen_history_item(mut tt) })) } else { .None },
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(ListenRemoveReply {
+                ok: gen_bool(mut t), removed: gen_bool(mut t),
+                listen_history: if t.bool() { .Some(t.vec(2u64, |mut tt: std.Tape| -> ListenHistoryItem { gen_listen_history_item(mut tt) })) } else { .None },
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(ListenHistoryReply {
+                ok: gen_bool(mut t),
+                history: t.vec(2u64, |mut tt: std.Tape| -> ListenHistoryItem { gen_listen_history_item(mut tt) }),
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(gen_listen_episode(mut t))
+            && check_dto(ListenEpisodesReply {
+                ok: gen_bool(mut t), feed_url: gen_str(mut t), title: gen_str(mut t), author: gen_str(mut t),
+                artwork_url: gen_str(mut t), episodes: t.vec(2u64, |mut tt: std.Tape| -> ListenEpisode { gen_listen_episode(mut tt) }),
+                error: gen_str(mut t), message: gen_str(mut t),
+            })
+            && check_dto(queue_reply)
+            && check_dto(handoff_reply)
+        all_ok
+    }
+}
+
+test "property: lark_api DTO tape round-trip" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..4u64 {
+        let ok = check_dto(gen_debrid(mut t))
+            && check_dto(gen_cast_target(mut t))
+            && check_dto(gen_media_history_entry(mut t))
+            && check_dto(gen_active_media(mut t))
+            && check_dto(gen_listen_playback(mut t))
+            && check_dto(gen_playback_item(mut t))
+            && check_dto(gen_calendar_event(mut t))
+            && check_dto(gen_media_play_req(mut t))
+            && check_dto(gen_playback_item_req(mut t))
+            && check_dto(gen_listen_play_reply(mut t))
+        assert ok
+    }
+}

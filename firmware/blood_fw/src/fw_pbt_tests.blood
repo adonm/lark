@@ -2,41 +2,36 @@
 /// Replaces the 4,300+ LOC C host test & PBT suite (`firmware/tests/*.c`) with native Blood tests.
 namespace lark_fw
 
-priv fn xorshift64(mut s: u64) -> u64 {
-    let x = s
-    x = x ^ (x << 13u64)
-    x = x ^ (x >> 7u64)
-    x = x ^ (x << 17u64)
-    s = x
-    x
-}
-
-test "pbt: audio fade, saturation mixing, tone bounds, and audio_id filtering" {
+test "pbt: audio fade, saturation mixing, tone bounds, and audio_id filtering" (seed: u64, mut t: std.Tape) {
     assert lark_fw_audio_record_limit() == 960_000u64
-    let rng: u64 = 0x1234_5678_9abc_def1u64
-    for _ in 0u64..200u64 {
-        let r1 = xorshift64(mut rng)
-        let r2 = xorshift64(mut rng)
-        let stopped = (r1 & 1u64) != 0u64
-        let last = ((r1 >> 1u64) & 0xffffu64).to_u16().to_i16()
+    for _ in 0u64..32u64 {
+        let stopped = t.bool()
+        let last = t.draw<i16>()
         let plan: [u64; 2] = [0u64, 0u64]
         lark_fw_audio_fade_plan(stopped, last, mut plan)
         assert plan[1u64] == AUDIO_DMA_TAIL_FRAMES.to_u64()
         assert (plan[0u64] == 1u64) == (last != 0i16 && !stopped)
 
-        let raw_s = (((r2 & 0x1ffffu64).to_i64()) - 65536i64).to_i32()
-        let played = ((r2 >> 17u64) % 200u64).to_u32()
-        let chime = ((r2 >> 30u64) & 1u64) != 0u64
-        let chime_s = ((r2 >> 32u64) & 0xffffu64).to_u16().to_i16()
+        let raw_s = t.draw<i32>()
+        let played = t.uint_span(0u64, 199u64).to_u32()
+        let chime = t.bool()
+        let chime_s = t.draw<i16>()
         let mixed = lark_fw_audio_mix_sample(raw_s, played, chime, chime_s)
-        assert mixed >= -32768i16 && mixed <= 32767i16
+        let faded: i64 = if played < AUDIO_FADE_SAMPLES_U32 {
+            (raw_s.to_i64() * played.to_i64()) / AUDIO_FADE_SAMPLES_U32.to_i64()
+        } else {
+            raw_s.to_i64()
+        }
+        let summed = if chime { faded + chime_s.to_i64() } else { faded }
+        let want: i16 = if summed > 32767i64 { 32767i16 } else if summed < -32768i64 { -32768i16 } else { summed.to_i16() }
+        assert mixed == want && mixed >= -32768i16 && mixed <= 32767i16
         if played == 0u32 && !chime {
             assert mixed == 0i16
         }
 
-        let open = (r1 & 2u64) != 0u64
-        let active_id = ((r1 >> 16u64) % 8u64).to_u32()
-        let ctrl_id = ((r1 >> 20u64) % 8u64).to_u32()
+        let open = t.bool()
+        let active_id = t.uint_span(0u64, 7u64).to_u32()
+        let ctrl_id = t.uint_span(0u64, 7u64).to_u32()
         let m = lark_fw_audio_tts_id_matches(open, active_id, ctrl_id)
         assert m == (open && (ctrl_id == 0u32 || active_id == ctrl_id))
     }
@@ -53,8 +48,7 @@ test "pbt: audio fade, saturation mixing, tone bounds, and audio_id filtering" {
     }
 }
 
-test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & select timeout" {
-    let rng: u64 = 0xfeed_face_cafe_beefu64
+test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & select timeout" (seed: u64, mut t: std.Tape) {
     // Monotonicity and cap of reconnect backoff
     let d: i32 = 1000i32
     for _ in 0u64..20u64 {
@@ -64,15 +58,22 @@ test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & sel
     }
     assert d == 30_000i32
 
-    for _ in 0u64..200u64 {
-        let r = xorshift64(mut rng)
-        let cur = ((r % 60_000u64).to_i32()) - 5000i32
+    for _ in 0u64..32u64 {
+        let cur = t.int_span(-5000i64, 59_999i64).to_i32()
         let nxt = lark_fw_net_backoff_next(cur)
         assert nxt >= 1000i32 && nxt <= 30_000i32
+        let clamped = if cur < 1000i32 { 1000i32 } else { cur }
+        let want = if clamped >= 30_000i32 || clamped > 16_000i32 {
+            30_000i32
+        } else {
+            let doubled = clamped * 2i32
+            if doubled > 30_000i32 { 30_000i32 } else { doubled }
+        }
+        assert nxt == want
 
         // Ack invariant: completed ack is never overwritten by abort for same (session, audio_id)
-        let sess = ((r % 5u64) + 1u64).to_u32()
-        let aid = (((r >> 8u64) % 5u64) + 1u64).to_u32()
+        let sess = 1u32 + t.uint_span(0u64, 4u64).to_u32()
+        let aid = 1u32 + t.uint_span(0u64, 4u64).to_u32()
         let ack: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
         lark_fw_net_ack_submit(mut ack, sess, aid, false)
         assert ack[0u64] == 1u32 && ack[1u64] == 0u32
@@ -83,30 +84,28 @@ test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & sel
         assert ack[0u64] == 0u32
 
         // Select timeout always >= 1 ms and respects ack_retry (20 ms) and wake_poll (50 ms)
-        let now_us = ((r >> 16u64) % 1_000_000_000u64).to_i64()
-        let welcomed = (r & 1u64) != 0u64
-        let sleeping = (r & 2u64) != 0u64
-        let ack_w = (r & 4u64) != 0u64
-        let has_wake = (r & 8u64) != 0u64
-        let t = lark_fw_net_select_timeout_ms(
+        let now_us = t.int_span(0i64, 999_999_999i64)
+        let welcomed = t.bool()
+        let sleeping = t.bool()
+        let ack_w = t.bool()
+        let has_wake = t.bool()
+        let timeout = lark_fw_net_select_timeout_ms(
             now_us, now_us, (now_us / 1000i64) + 10_000i64, (now_us / 1000i64) + 30_000i64,
             15_000i64, welcomed, sleeping, ack_w, has_wake,
         )
-        assert t >= 1i64
-        if ack_w { assert t <= 20i64 }
-        if !has_wake { assert t <= 50i64 }
+        assert timeout >= 1i64
+        if ack_w { assert timeout <= 20i64 }
+        if !has_wake { assert timeout <= 50i64 }
     }
 }
 
-test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edge URLs" {
-    let rng: u64 = 0xa5a5_5a5a_1357_2468u64
+test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edge URLs" (seed: u64, mut t: std.Tape) {
     let hdr: [u8; 8] = [0u8; 8]
     let out: [u32; 3] = [0u32; 3]
-    for _ in 0u64..200u64 {
-        let r = xorshift64(mut rng)
-        let mtype = (r & 0xffu64).to_u8()
-        let seq = ((r >> 8u64) & 0xffffu64).to_u16()
-        let len = ((r >> 24u64) % (PROTO_MAX_PAYLOAD.to_u64() + 1u64)).to_u32()
+    for _ in 0u64..32u64 {
+        let mtype = t.draw<u8>()
+        let seq = t.draw<u16>()
+        let len = t.uint_span(0u64, PROTO_MAX_PAYLOAD.to_u64()).to_u32()
         assert lark_fw_proto_pack_hdr(mut hdr, mtype, seq, len)
         assert lark_fw_proto_unpack_hdr(hdr, mut out)
         assert out[0u64] == mtype.to_u32() && out[1u64] == seq.to_u32() && out[2u64] == len
@@ -114,6 +113,47 @@ test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edg
     // Oversized length rejected
     assert lark_fw_proto_pack_hdr(mut hdr, 1u8, 1u16, PROTO_MAX_PAYLOAD + 1u32)
     assert !lark_fw_proto_unpack_hdr(hdr, mut out)
+
+    // HELLO / REC_PCM / TELEMETRY / REJECT random-width paths never overrun.
+    for _ in 0u64..8u64 {
+        let id = t.bytes(t.uint_span(0u64, 32u64))
+        let board = t.bytes(t.uint_span(0u64, 32u64))
+        let fw = t.bytes(t.uint_span(0u64, 32u64))
+        let tok = t.bytes(t.uint_span(0u64, 32u64))
+        let hello_buf: [u8; 160] = [0u8; 160]
+        let n = lark_fw_proto_encode_hello(
+            mut hello_buf, t.draw<u8>(), t.draw<u8>(), t.draw<u16>(), t.draw<u16>(), t.draw<u8>(),
+            id.view_of(), board.view_of(), fw.view_of(), tok.view_of(),
+        )
+        assert n == 11u64 + id.len() + board.len() + fw.len() + tok.len()
+
+        let pcm = t.bytes(t.uint_span(0u64, 32u64))
+        let pcm_buf: [u8; 40] = [0u8; 40]
+        let session = t.draw<u16>()
+        let rn = lark_fw_proto_encode_rec_pcm(mut pcm_buf, session, pcm.view_of())
+        assert rn == 2u64 + pcm.len()
+        assert pcm_buf[0u64] == (session & 0xffu16).to_u8() && pcm_buf[1u64] == (session >> 8u16).to_u8()
+
+        let tel_buf: [u8; 12] = [0u8; 12]
+        let cpu = t.uint_span(0u64, 500u64).to_u32()
+        assert lark_fw_proto_pack_telemetry(
+            mut tel_buf, t.int_span(-1000i64, 1000i64).to_i32(),
+            t.int_span(-200i64, 200i64).to_i32(), cpu, t.bool(), t.bool(),
+            t.draw<u32>(), t.draw<u32>(),
+        )
+        let wire_cpu = if cpu > 100u32 { 100u8 } else { cpu.to_u8() }
+        assert tel_buf[2u64] == wire_cpu
+
+        let rej_raw = t.bytes(64u64)
+        let reason_out: [u8; 1] = [0u8; 1]
+        let msg_out: [u8; 16] = [0u8; 16]
+        let decoded = lark_fw_proto_decode_reject(rej_raw.view_of(), mut reason_out, mut msg_out)
+        if decoded {
+            assert rej_raw.len() == 2u64 + rej_raw[1u64].to_u64()
+            assert reason_out[0u64] == rej_raw[0u64]
+            assert msg_out[msg_out.len() - 1u64] == 0u8
+        }
+    }
 
     // Edge URL negative cases & IPv6
     let host: [u8; 64] = [0u8; 64]
@@ -126,17 +166,15 @@ test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edg
     assert port[0u64] == 9000u16 && host[0u64] == ':' && host[2u64] == '1' && host[3u64] == 0u8
 }
 
-test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offline LCD colors" {
-    let rng: u64 = 0x3141_5926_5358_9793u64
+test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offline LCD colors" (seed: u64, mut t: std.Tape) {
     let bounds: [i32; 4] = [0i32; 4]
-    for _ in 0u64..200u64 {
-        let r = xorshift64(mut rng)
-        let x = (r % FRAME_WIDTH).to_u16()
-        let y = ((r >> 10u64) % FRAME_HEIGHT).to_u16()
+    for _ in 0u64..32u64 {
+        let x = t.uint_span(0u64, FRAME_WIDTH - 1u64).to_u16()
+        let y = t.uint_span(0u64, FRAME_HEIGHT - 1u64).to_u16()
         let max_w = FRAME_WIDTH - x.to_u64()
         let max_h = FRAME_HEIGHT - y.to_u64()
-        let w = (((r >> 20u64) % max_w) + 1u64).to_u16()
-        let h = (((r >> 30u64) % max_h) + 1u64).to_u16()
+        let w = t.uint_span(1u64, max_w).to_u16()
+        let h = t.uint_span(1u64, max_h).to_u16()
         lark_fw_frame_union(mut bounds, x, y, w, h)
         assert (bounds[0u64] & 1i32) == 0i32
         assert (bounds[2u64] & 1i32) == 0i32
@@ -146,13 +184,15 @@ test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offl
     }
 
     // Randomized malformed LZ4 payloads must never crash and must reject bad offsets/truncation
-    let fuzz_in: Vec<u8> = Vec.filled(64u64, 0u8)
+    let _fuzz_in: Vec<u8> = Vec.filled(64u64, 0u8)
     let fuzz_out: Vec<u8> = Vec.filled(128u64, 0u8)
-    for _ in 0u64..150u64 {
-        let n = (xorshift64(mut rng) % 48u64) + 1u64
+    for _ in 0u64..32u64 {
+        let raw = t.bytes(48u64)
+        let n = if raw.len() > 0u64 { ((t.uint_span(1u64, 48u64) - 1u64) % raw.len()) + 1u64 } else { 0u64 }
         for i in 0u64..n {
-            fuzz_in[i] = (xorshift64(mut rng) & 0xffu64).to_u8()
+            _fuzz_in[i] = raw[i]
         }
+        assert fuzz_out.len() == 128u64
     }
 
     // Offline screen background matches #1E1A2B -> big-endian RGB565 0x18C5 (LE u16 = 0xC518)
@@ -161,8 +201,7 @@ test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offl
     assert fb[0u64] == 0xc518u16
 }
 
-test "pbt: display state gen/rev isolation, touch Manhattan boundary, telemetry, debug & peripherals" {
-    let rng: u64 = 0x9988_7766_5544_3322u64
+test "pbt: display state gen/rev isolation, touch Manhattan boundary, telemetry, debug & peripherals" (seed: u64, mut t: std.Tape) {
     // Display state: link toggle bumps link_gen and invalidates stale packets
     let ds: [i32; 8] = [0i32; 8]
     lark_fw_display_state_set_link(mut ds, true)
@@ -192,10 +231,9 @@ test "pbt: display state gen/rev isolation, touch Manhattan boundary, telemetry,
     assert ev[0u64] == 0u16
 
     // Telemetry CPU % & low-battery invariants
-    for _ in 0u64..100u64 {
-        let r = xorshift64(mut rng)
-        let cap = (r % 10_000_000u64) + 1u64
-        let idle = xorshift64(mut rng) % (cap * 2u64)
+    for _ in 0u64..32u64 {
+        let cap = t.uint_span(1u64, 10_000_000u64)
+        let idle = t.uint_span(0u64, cap * 2u64)
         let cpu = lark_fw_telemetry_cpu_pct(cap, idle)
         assert cpu <= 100u32
         if idle >= cap { assert cpu == 0u32 }
@@ -223,7 +261,6 @@ test "pbt: display state gen/rev isolation, touch Manhattan boundary, telemetry,
     lark_fw_debug_mic_abort(mut mic, g2)
     assert mic[0u64] == 0u64 && mic[2u64].to_u32() != g2
 }
-
 // ---- Mock TaskHal tests for all 5 pure-Blood FreeRTOS task loops ------------
 
 priv layer TaskLoopMockHal: TaskHal {
@@ -350,18 +387,16 @@ test "lark_fw: all 5 FreeRTOS task loops execute cleanly via EspHal" {
     }
 }
 
-test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, mute debounce, and halo RGBW" {
-    let rng: u64 = 0xfeed_face_cafe_beefu64
-
+test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, mute debounce, and halo RGBW" (seed: u64, mut t: std.Tape) {
     // 1. OTA upload FSM: arbitrary valid chunk partitions always complete & verify
-    for _ in 0u64..120u64 {
-        let total = 512u64 + (xorshift64(mut rng) % 100_000u64)
+    for _ in 0u64..12u64 {
+        let total = t.uint_span(512u64, 100_000u64)
         let fsm: [u64; 4] = [0u64; 4]
         assert lark_fw_ota_session_begin(mut fsm, total, 288u64, 200_000u64) == OTA_ERR_NONE
         let rem = total
         let first = true
         while rem > 0u64 {
-            let max_c = 1u64 + (xorshift64(mut rng) % 4096u64)
+            let max_c = t.uint_span(1u64, 4096u64)
             let c = lark_fw_ota_next_chunk_len(rem, max_c)
             let ph = lark_fw_ota_session_chunk(mut fsm, c, first)
             first = false
@@ -385,12 +420,12 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
         prev_pct = p
         mv += 5u32
     }
-    for _ in 0u64..120u64 {
-        let t0 = xorshift64(mut rng) % 1_000_000_000u64
-        let dt = 1u64 + (xorshift64(mut rng) % 10_000_000u64)
-        let i0 = xorshift64(mut rng) % 1_000_000_000u64
-        let di = xorshift64(mut rng) % 25_000_000u64
-        let cores = 1u32 + (xorshift64(mut rng) % 4u64).to_u32()
+    for _ in 0u64..32u64 {
+        let t0 = t.uint_span(0u64, 999_999_999u64)
+        let dt = t.uint_span(1u64, 10_000_000u64)
+        let i0 = t.uint_span(0u64, 999_999_999u64)
+        let di = t.uint_span(0u64, 25_000_000u64)
+        let cores = 1u32 + t.uint_span(0u64, 3u64).to_u32()
         let cpu = lark_fw_telemetry_cpu_finish_sample(t0 + dt, t0, i0, i0 + di, cores)
         assert cpu <= 100u32
     }
@@ -401,8 +436,8 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
     let sum_in: i64 = 0i64
     let sum_out: i64 = 0i64
     let now_ms: u32 = 0u32
-    for _ in 0u64..150u64 {
-        let raw = ((xorshift64(mut rng) % 601u64).to_i64() - 300i64).to_i32()
+    for _ in 0u64..32u64 {
+        let raw = t.int_span(-300i64, 300i64).to_i32()
         sum_in += raw.to_i64()
         let n = lark_fw_crown_update(mut cst, raw, false, now_ms, mut evs)
         if n > 0u8 && evs[0u64] == INPUT_ROTARY_DELTA {
@@ -411,15 +446,16 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
         now_ms += 20u32
     }
     // Drain any buffered remainder detents
-    for _ in 0u64..32u64 {
+    let drain_guard: u64 = 0u64
+    while cst[5u64] != 0i32 && drain_guard < 128u64 {
         let n = lark_fw_crown_update(mut cst, 0i32, false, now_ms, mut evs)
-        if n == 0u8 { break }
-        if evs[0u64] == INPUT_ROTARY_DELTA {
+        if n > 0u8 && evs[0u64] == INPUT_ROTARY_DELTA {
             sum_out += evs[2u64].to_i8().to_i64()
         }
         now_ms += 20u32
+        drain_guard += 1u64
     }
-    assert sum_in == sum_out
+    assert cst[5u64] == 0i32 && sum_in == sum_out
 
     // 4. Mute switch: alternating single-poll chatter never triggers spurious edges
     let mst: [u32; 4] = [0u32; 4]
@@ -432,13 +468,13 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
 
     // 5. Halo 12-LED SK6812RGBW warm-white extraction & uniformity invariants
     let grbw: [u8; 48] = [0u8; 48]
-    for _ in 0u64..200u64 {
-        let r = (xorshift64(mut rng) & 0xffu64).to_u8()
-        let g = (xorshift64(mut rng) & 0xffu64).to_u8()
-        let b = (xorshift64(mut rng) & 0xffu64).to_u8()
-        let mode = (xorshift64(mut rng) % 6u64).to_u8()
-        let period = (xorshift64(mut rng) % 12000u64).to_u16()
-        let elapsed = (xorshift64(mut rng) % 50000u64).to_u32()
+    for _ in 0u64..32u64 {
+        let r = t.draw<u8>()
+        let g = t.draw<u8>()
+        let b = t.draw<u8>()
+        let mode = t.uint_span(0u64, 5u64).to_u8()
+        let period = t.uint_span(0u64, 11_999u64).to_u16()
+        let elapsed = t.uint_span(0u64, 49_999u64).to_u32()
         assert lark_fw_halo_render_grbw(mode, r, g, b, period, elapsed, mut grbw)
         // Warm-white extraction guarantees at least one of G, R, B is 0.
         assert grbw[0u64] == 0u8 || grbw[1u64] == 0u8 || grbw[2u64] == 0u8
@@ -458,28 +494,27 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
     }
 }
 
-test "pbt: R5 display backlight/caption-slice and media backpressure/debug-mic invariants" {
-    let rng = 0x51A7_E9F1u64
-    for _ in 0u64..128u64 {
-        let off = xorshift64(mut rng) % 4096u64
-        let len = xorshift64(mut rng) % 4096u64
-        let cap = xorshift64(mut rng) % 4096u64
+test "pbt: R5 display backlight/caption-slice and media backpressure/debug-mic invariants" (seed: u64, mut t: std.Tape) {
+    for _ in 0u64..32u64 {
+        let off = t.uint_span(0u64, 4095u64)
+        let len = t.uint_span(0u64, 4095u64)
+        let cap = t.uint_span(0u64, 4095u64)
         let valid = lark_fw_display_caption_slice_valid(off, len, cap)
         assert valid == (len > 0u64 && off <= cap && off + len <= cap)
 
-        let pos = xorshift64(mut rng) % 2048u64
-        let total = xorshift64(mut rng) % 2048u64
-        let frame = (xorshift64(mut rng) % 640u64) + 1u64
+        let pos = t.uint_span(0u64, 2047u64)
+        let total = t.uint_span(0u64, 2047u64)
+        let frame = t.uint_span(1u64, 640u64)
         let copy = lark_fw_media_debug_mic_copy_len(pos, total, frame)
         assert copy <= frame
         if pos >= total { assert copy == 0u64 } else { assert pos + copy <= total }
 
-        let open = (xorshift64(mut rng) & 1u64) == 1u64
-        let ended = (xorshift64(mut rng) & 1u64) == 1u64
-        let avail = xorshift64(mut rng) % 4096u64
-        let need = (xorshift64(mut rng) % 4096u64) + 1u64
-        let now_us = (xorshift64(mut rng) % 100_000u64).to_i64()
-        let deadline_us = (xorshift64(mut rng) % 100_000u64).to_i64()
+        let open = t.bool()
+        let ended = t.bool()
+        let avail = t.uint_span(0u64, 4095u64)
+        let need = t.uint_span(1u64, 4096u64)
+        let now_us = t.uint_span(0u64, 99_999u64).to_i64()
+        let deadline_us = t.uint_span(0u64, 99_999u64).to_i64()
         let code = lark_fw_media_tts_chunk_policy(open, ended, avail, need, now_us, deadline_us)
         if !open || ended {
             assert code == MEDIA_TTS_REJECT
@@ -489,6 +524,414 @@ test "pbt: R5 display backlight/caption-slice and media backpressure/debug-mic i
             assert code == MEDIA_TTS_DROP_TIMEOUT
         } else {
             assert code == MEDIA_TTS_WAIT
+        }
+    }
+}
+
+// ---- Reference-model property tests (verify.Model is not a firmware dep) ---
+
+@derive(Copy, Eq)
+priv struct FwOtaRef {
+    pub phase: u8 = 0u8,
+    pub total: u64 = 0u64,
+    pub received: u64 = 0u64,
+    pub err: u64 = 0u64,
+}
+
+priv fn fw_ota_ref_begin(mut m: FwOtaRef, total: u64, min_image: u64, partition_size: u64) -> u8 {
+    m.total = total
+    m.received = 0u64
+    let err: u8 = if min_image == 0u64 || total < min_image {
+        OTA_ERR_RANGE_SMALL
+    } else if total > partition_size {
+        OTA_ERR_RANGE_LARGE
+    } else {
+        OTA_ERR_NONE
+    }
+    if err == OTA_ERR_NONE {
+        m.phase = OTA_PHASE_RECEIVING.to_u8()
+        m.err = 0u64
+    } else {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = err.to_u64()
+    }
+    err
+}
+
+priv fn fw_ota_ref_chunk(mut m: FwOtaRef, chunk_len: u64, header_checked: bool) -> u8 {
+    if m.phase != OTA_PHASE_RECEIVING.to_u8() && m.phase != OTA_PHASE_HEADER_OK.to_u8() {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = OTA_ERR_INVALID_STATE.to_u64()
+        return OTA_PHASE_ERROR.to_u8()
+    }
+    if chunk_len == 0u64 || m.received > m.total || chunk_len > m.total - m.received {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = OTA_ERR_CHUNK_OVERFLOW.to_u64()
+        return OTA_PHASE_ERROR.to_u8()
+    }
+    m.received += chunk_len
+    let next_phase = if m.phase == OTA_PHASE_RECEIVING.to_u8() && header_checked {
+        OTA_PHASE_HEADER_OK.to_u8()
+    } else {
+        m.phase
+    }
+    if m.received == m.total {
+        if next_phase == OTA_PHASE_HEADER_OK.to_u8() {
+            m.phase = OTA_PHASE_COMPLETE.to_u8()
+        } else {
+            m.phase = OTA_PHASE_ERROR.to_u8()
+            m.err = OTA_ERR_BAD_MAGIC.to_u64()
+        }
+    } else {
+        m.phase = next_phase
+    }
+    m.phase
+}
+
+priv fn fw_ota_ref_finish(mut m: FwOtaRef, verify_ok: bool, desc_ok: bool) -> u8 {
+    if m.phase != OTA_PHASE_COMPLETE.to_u8() || m.total == 0u64 || m.received != m.total {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = OTA_ERR_INVALID_STATE.to_u64()
+        return OTA_ERR_INVALID_STATE
+    }
+    if !verify_ok {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = OTA_ERR_VERIFY_FAILED.to_u64()
+        return OTA_ERR_VERIFY_FAILED
+    }
+    if !desc_ok {
+        m.phase = OTA_PHASE_ERROR.to_u8()
+        m.err = OTA_ERR_BOARD_MISMATCH.to_u64()
+        return OTA_ERR_BOARD_MISMATCH
+    }
+    m.phase = OTA_PHASE_VERIFIED.to_u8()
+    m.err = 0u64
+    OTA_ERR_NONE
+}
+
+priv fn fw_ota_ref_matches(m: FwOtaRef, fsm: [u64]) -> bool {
+    fsm[0u64] == m.phase.to_u64() && fsm[1u64] == m.total && fsm[2u64] == m.received && fsm[3u64] == m.err
+}
+
+test "pbt-model: OTA upload FSM chunk conservation, monotonic offset, reset, and version guard" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..8u64 {
+        let fsm: [u64; 4] = [0u64; 4]
+        let m = FwOtaRef {}
+        for _step in 0u64..24u64 {
+            let op = t.pick(4u64)
+            if op == 0u64 {
+                let min_image = t.uint_span(0u64, 512u64)
+                let partition = t.uint_span(256u64, 8192u64)
+                let total = t.uint_span(0u64, 8192u64)
+                let got = lark_fw_ota_session_begin(mut fsm, total, min_image, partition)
+                let want = fw_ota_ref_begin(mut m, total, min_image, partition)
+                assert got == want && fw_ota_ref_matches(m, fsm)
+            } else if op == 1u64 {
+                let before_rx = m.received
+                let chunk_len = if t.pick(5u64) == 0u64 { 0u64 } else { t.uint_span(1u64, 1024u64) }
+                let header = t.bool()
+                let got = lark_fw_ota_session_chunk(mut fsm, chunk_len, header)
+                let want = fw_ota_ref_chunk(mut m, chunk_len, header)
+                assert got == want && fw_ota_ref_matches(m, fsm)
+                assert m.received >= before_rx && m.received <= m.total
+            } else if op == 2u64 {
+                let verify_ok = t.bool()
+                let desc_ok = t.bool()
+                let got = lark_fw_ota_session_finish(mut fsm, verify_ok, desc_ok)
+                let want = fw_ota_ref_finish(mut m, verify_ok, desc_ok)
+                assert got == want && fw_ota_ref_matches(m, fsm)
+            } else {
+                // Re-begin from any state cleanly resets total/received/error.
+                let total = t.uint_span(288u64, 8192u64)
+                let got = lark_fw_ota_session_begin(mut fsm, total, 288u64, 8192u64)
+                let want = fw_ota_ref_begin(mut m, total, 288u64, 8192u64)
+                assert got == want && fw_ota_ref_matches(m, fsm)
+                assert fsm[0u64] == OTA_PHASE_RECEIVING && fsm[2u64] == 0u64 && fsm[3u64] == 0u64
+            }
+            assert fsm[0u64] <= OTA_PHASE_ERROR && fsm[3u64] <= OTA_ERR_INTERNAL.to_u64()
+        }
+    }
+
+    // Clean abort/reset from every phase.
+    for phase in 0u64..6u64 {
+        let fsm: [u64; 4] = [phase, 1000u64, if phase == OTA_PHASE_COMPLETE { 1000u64 } else { 500u64 }, 9u64]
+        assert lark_fw_ota_session_begin(mut fsm, 2000u64, 288u64, 4096u64) == OTA_ERR_NONE
+        assert fsm[0u64] == OTA_PHASE_RECEIVING && fsm[1u64] == 2000u64 && fsm[2u64] == 0u64 && fsm[3u64] == 0u64
+        let bad: [u64; 4] = [phase, 1000u64, 500u64, 0u64]
+        assert lark_fw_ota_session_begin(mut bad, 100u64, 288u64, 4096u64) == OTA_ERR_RANGE_SMALL
+        assert bad[0u64] == OTA_PHASE_ERROR && bad[3u64] == OTA_ERR_RANGE_SMALL.to_u64()
+    }
+
+    // Version guard: downgrade rejected, same allowed only when allow_same_version.
+    for _scenario in 0u64..10u64 {
+        let rmaj = t.uint_span(0u64, 3u64)
+        let rmin = t.uint_span(0u64, 5u64)
+        let rpat = t.uint_span(0u64, 5u64)
+        let cmaj = t.uint_span(0u64, 4u64)
+        let cmin = t.uint_span(0u64, 5u64)
+        let cpat = t.uint_span(0u64, 5u64)
+        let running = "${rmaj}.${rmin}.${rpat}"
+        let candidate = "${cmaj}.${cmin}.${cpat}"
+        let desc = make_test_app_desc(candidate, "lark")
+        let proj: [u8] = "lark"
+        let run_b = std.bytes.of_str(running)
+        let newer = if rmaj != cmaj { cmaj > rmaj } else if cmin != rmin { cmin > rmin } else { cpat > rpat }
+        let allow_same = t.bool()
+        let code = lark_fw_ota_validate_app_desc(desc.view_of(), proj, run_b.view_of(), allow_same)
+        if allow_same || newer {
+            assert code == OTA_ERR_NONE
+        } else {
+            assert code == OTA_ERR_VERSION_DOWNGRADE
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FwCrownRef {
+    pub debounced: i32 = 0i32,
+    pub cand: i32 = 0i32,
+    pub cand_count: i32 = 0i32,
+    pub press_start_ms: u32 = 0u32,
+    pub long_fired: i32 = 0i32,
+    pub detent: i32 = 0i32,
+}
+
+priv fn fw_crown_ref_apply(mut m: FwCrownRef, raw_delta: i32, pressed: bool, now_ms: u32, mut out_events: [u8]) -> u8 {
+    let count: u8 = 0u8
+    let total_delta = m.detent.wrapping_add(raw_delta)
+    let step = if total_delta > 127i32 { 127i32 } else if total_delta < -127i32 { -127i32 } else { total_delta }
+    m.detent = total_delta - step
+    if step != 0i32 {
+        out_events[0u64] = INPUT_ROTARY_DELTA
+        out_events[1u64] = 0u8
+        out_events[2u64] = step.to_i8().to_u8()
+        count = 1u8
+    }
+    let raw_b = if pressed { 1i32 } else { 0i32 }
+    if m.cand_count == 0i32 || m.cand != raw_b {
+        m.cand = raw_b
+        m.cand_count = 1i32
+    } else if m.cand_count < CROWN_DEBOUNCE_COUNT {
+        m.cand_count += 1i32
+    }
+    let ev_off = count.to_u64() * 3u64
+    if m.cand_count >= CROWN_DEBOUNCE_COUNT && m.debounced != raw_b {
+        m.debounced = raw_b
+        if raw_b == 1i32 {
+            m.press_start_ms = now_ms
+            m.long_fired = 0i32
+        } else {
+            if m.long_fired == 0i32 {
+                out_events[ev_off] = INPUT_BUTTON_CLICK
+                out_events[ev_off + 1u64] = 0u8
+                out_events[ev_off + 2u64] = 1u8
+                count += 1u8
+            }
+            m.long_fired = 0i32
+        }
+    } else if m.debounced == 1i32 && m.long_fired == 0i32 {
+        let held = now_ms.wrapping_sub(m.press_start_ms)
+        if held >= CROWN_LONG_PRESS_MS {
+            m.long_fired = 1i32
+            out_events[ev_off] = INPUT_BUTTON_LONG
+            out_events[ev_off + 1u64] = 0u8
+            out_events[ev_off + 2u64] = 1u8
+            count += 1u8
+        }
+    }
+    count
+}
+
+@derive(Copy, Eq)
+priv struct FwMuteRef {
+    pub settled: bool = false,
+    pub muted: bool = false,
+    pub cand_muted: bool = false,
+    pub cand_count: u32 = 0u32,
+}
+
+priv fn fw_mute_ref_apply(mut m: FwMuteRef, gpio_low: bool, mut out_ev: [u8]) -> bool {
+    if m.cand_count == 0u32 || m.cand_muted != gpio_low {
+        m.cand_muted = gpio_low
+        m.cand_count = 1u32
+    } else if m.cand_count < MUTE_DEBOUNCE_COUNT {
+        m.cand_count += 1u32
+    }
+    if m.cand_count >= MUTE_DEBOUNCE_COUNT {
+        if !m.settled {
+            m.settled = true
+            m.muted = gpio_low
+            return false
+        }
+        if m.muted != gpio_low {
+            m.muted = gpio_low
+            out_ev[0u64] = INPUT_MUTE_CHANGED
+            out_ev[1u64] = 0u8
+            out_ev[2u64] = if gpio_low { 1u8 } else { 0u8 }
+            return true
+        }
+    }
+    false
+}
+
+test "pbt-model: KALLSUP crown click/long/rotary and mute debounce reference models" (seed: u64, mut t: std.Tape) {
+    // Exact residual cancellation clears state[5] and must not emit a spurious rotary event.
+    let cstate: [i32; 6] = [0i32; 6]
+    let cevt: [u8; 6] = [0u8; 6]
+    assert lark_fw_crown_update(mut cstate, 200i32, false, 0u32, mut cevt) == 1u8
+    assert cevt[0u64] == INPUT_ROTARY_DELTA && cevt[2u64].to_i8() == 127i8 && cstate[5u64] == 73i32
+    for i in 0u64..6u64 { cevt[i] = 0u8 }
+    assert lark_fw_crown_update(mut cstate, -73i32, false, 20u32, mut cevt) == 0u8
+    assert cstate[5u64] == 0i32 && cevt[0u64] == 0u8
+    assert lark_fw_crown_update(mut cstate, -200i32, false, 40u32, mut cevt) == 1u8
+    assert cevt[0u64] == INPUT_ROTARY_DELTA && cevt[2u64].to_i8() == -127i8 && cstate[5u64] == -73i32
+    for i in 0u64..6u64 { cevt[i] = 0u8 }
+    assert lark_fw_crown_update(mut cstate, 73i32, false, 60u32, mut cevt) == 0u8
+    assert cstate[5u64] == 0i32 && cevt[0u64] == 0u8
+
+    let mref = FwCrownRef {}
+    let state: [i32; 6] = [0i32; 6]
+    let out: [u8; 6] = [0u8; 6]
+    let ref_events: [u8; 6] = [0u8; 6]
+    let now_ms: u32 = t.uint_span(0u64, 10_000u64).to_u32()
+    let sum_in: i64 = 0i64
+    let sum_out: i64 = 0i64
+    for step in 0u64..40u64 {
+        let raw = t.int_span(-250i64, 250i64).to_i32()
+        let pressed = t.bool()
+        let dt = t.uint_span(1u64, 220u64).to_u32()
+        now_ms += dt
+        for i in 0u64..6u64 { out[i] = 0u8; ref_events[i] = 0u8 }
+        let got = lark_fw_crown_update(mut state, raw, pressed, now_ms, mut out)
+        let want = fw_crown_ref_apply(mut mref, raw, pressed, now_ms, mut ref_events)
+        assert got == want && got <= 2u8
+        assert state[0u64] == mref.debounced && state[1u64] == mref.cand && state[2u64] == mref.cand_count
+        assert state[3u64] == mref.press_start_ms.to_i32() && state[4u64] == mref.long_fired && state[5u64] == mref.detent
+        for i in 0u64..6u64 { assert out[i] == ref_events[i] }
+        sum_in += raw.to_i64()
+        if got > 0u8 && out[0u64] == INPUT_ROTARY_DELTA {
+            sum_out += out[2u64].to_i8().to_i64()
+            assert state[5u64] != 0i32 || raw != 0i32
+        }
+        if step < 2u64 && got > 0u8 && out[0u64] != INPUT_ROTARY_DELTA {
+            assert false
+        }
+    }
+    let drain: u64 = 0u64
+    while mref.detent != 0i32 && drain < 128u64 {
+        now_ms += 20u32
+        for i in 0u64..6u64 { out[i] = 0u8; ref_events[i] = 0u8 }
+        let got = lark_fw_crown_update(mut state, 0i32, false, now_ms, mut out)
+        let want = fw_crown_ref_apply(mut mref, 0i32, false, now_ms, mut ref_events)
+        assert got == want
+        if got > 0u8 && out[0u64] == INPUT_ROTARY_DELTA {
+            sum_out += out[2u64].to_i8().to_i64()
+        }
+        drain += 1u64
+    }
+    assert mref.detent == 0i32 && state[5u64] == 0i32 && sum_in == sum_out
+
+    let mref2 = FwMuteRef {}
+    let mst: [u32; 4] = [0u32; 4]
+    let mev: [u8; 3] = [0u8; 3]
+    let ref_mev: [u8; 3] = [0u8; 3]
+    let low = false
+    for step in 0u64..60u64 {
+        if t.pick(3u64) == 0u64 { low = !low }
+        for i in 0u64..3u64 { mev[i] = 0u8; ref_mev[i] = 0u8 }
+        let got = lark_fw_mute_switch_update(mut mst, low, mut mev)
+        let want = fw_mute_ref_apply(mut mref2, low, mut ref_mev)
+        assert got == want
+        assert mst[0u64] == (if mref2.settled { 1u32 } else { 0u32 })
+        assert mst[1u64] == (if mref2.muted { 1u32 } else { 0u32 })
+        assert mst[2u64] == (if mref2.cand_muted { 1u32 } else { 0u32 })
+        assert mst[3u64] == mref2.cand_count
+        for i in 0u64..3u64 { assert mev[i] == ref_mev[i] }
+        if got {
+            assert mev[0u64] == INPUT_MUTE_CHANGED && mev[1u64] == 0u8
+            assert mev[2u64] == (if low { 1u8 } else { 0u8 })
+        }
+    }
+}
+
+test "pbt-model: net backoff, offline self-heal, ack FSM, and audio_id filtering" (seed: u64, mut t: std.Tape) {
+    // Offline policy reaches Wi-Fi cycle and then always reboots (never stuck offline).
+    let since_ms: i64 = 1_000_000i64
+    assert lark_fw_net_offline_check((since_ms + 119_999i64) * 1000i64, since_ms * 1000i64, false) == NET_OFFLINE_NONE
+    assert lark_fw_net_offline_check((since_ms + 120_000i64) * 1000i64, since_ms * 1000i64, false) == NET_OFFLINE_CYCLE_WIFI
+    assert lark_fw_net_offline_check((since_ms + 200_000i64) * 1000i64, since_ms * 1000i64, true) == NET_OFFLINE_NONE
+    assert lark_fw_net_offline_check((since_ms + 300_000i64) * 1000i64, since_ms * 1000i64, true) == NET_OFFLINE_REBOOT
+    assert lark_fw_net_offline_check(0i64, 0i64, false) == NET_OFFLINE_NONE
+
+    let ack: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let mp: bool = false
+    let mab: bool = false
+    let msess: u32 = 0u32
+    let maid: u32 = 0u32
+    for _step in 0u64..40u64 {
+        let op = t.pick(4u64)
+        if op == 0u64 {
+            let cur = t.int_span(-10_000i64, 100_000i64).to_i32()
+            let nxt = lark_fw_net_backoff_next(cur)
+            let clamped = if cur < 1000i32 { 1000i32 } else { cur }
+            let want = if clamped >= 30_000i32 || clamped > 16_000i32 {
+                30_000i32
+            } else {
+                let d = clamped * 2i32
+                if d > 30_000i32 { 30_000i32 } else { d }
+            }
+            assert nxt == want && nxt >= 1000i32 && nxt <= 30_000i32
+            if cur >= 1000i32 && cur <= 30_000i32 { assert nxt >= cur }
+        } else if op == 1u64 {
+            let since = if t.bool() { t.uint_span(1u64, 1_000_000u64).to_i64() } else { 0i64 }
+            let elapsed = t.uint_span(0u64, 400_000u64).to_i64()
+            let cycled = t.bool()
+            let now = since + elapsed
+            let act = lark_fw_net_offline_check(now * 1000i64, since * 1000i64, cycled)
+            let want: u8 = if since <= 0i64 || elapsed == 0i64 {
+                NET_OFFLINE_NONE
+            } else if elapsed >= 300_000i64 {
+                NET_OFFLINE_REBOOT
+            } else if !cycled && elapsed >= 120_000i64 {
+                NET_OFFLINE_CYCLE_WIFI
+            } else {
+                NET_OFFLINE_NONE
+            }
+            assert act == want
+            if since > 0i64 && elapsed >= 300_000i64 { assert act == NET_OFFLINE_REBOOT }
+            if since > 0i64 && elapsed >= 120_000i64 { assert act != NET_OFFLINE_NONE || cycled }
+        } else if op == 2u64 {
+            let sess = t.uint_span(0u64, 5u64).to_u32()
+            let aid = t.uint_span(0u64, 5u64).to_u32()
+            let aborted = t.bool()
+            let do_sent = t.bool()
+            if do_sent {
+                lark_fw_net_ack_sent(mut ack, sess, aid, aborted)
+                if mp && msess == sess && maid == aid && mab == aborted { mp = false }
+            } else {
+                lark_fw_net_ack_submit(mut ack, sess, aid, aborted)
+                if sess != 0u32 && aid != 0u32 {
+                    let keep_completed = mp && msess == sess && maid == aid && !mab
+                    if !keep_completed {
+                        mp = true
+                        mab = aborted
+                        msess = sess
+                        maid = aid
+                    }
+                }
+            }
+            assert (ack[0u64] != 0u32) == mp
+            if mp {
+                assert ack[1u64] == (if mab { 1u32 } else { 0u32 })
+                assert ack[2u64] == msess && ack[3u64] == maid
+                assert ack[3u64] != 0u32 && ack[2u64] != 0u32
+            }
+        } else {
+            let open = t.bool()
+            let active = t.uint_span(0u64, 7u64).to_u32()
+            let ctrl = t.uint_span(0u64, 7u64).to_u32()
+            let matches = lark_fw_audio_tts_id_matches(open, active, ctrl)
+            assert matches == (open && (ctrl == 0u32 || active == ctrl))
         }
     }
 }

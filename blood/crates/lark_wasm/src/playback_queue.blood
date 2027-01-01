@@ -11,13 +11,13 @@ priv fn playback_err_msg(err: str, msg: str, fallback: str) -> str {
 
 priv fn handle_playback_queue_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.pb_queue_busy = false
-    let rep = decode_reply<PlaybackQueueReplyView>(reply) ?? PlaybackQueueReplyView {}
+    let rep = decode_reply<lark_api.PlaybackQueueReply>(reply) ?? lark_api.PlaybackQueueReply {}
     if reply.status < 200u32 || reply.status >= 300u32 || !rep.ok {
         s.pb_queue_status = playback_err_msg(rep.error, rep.message, "Queue update failed")
         return true
     }
     s.playback_queue = std.arena.Arena.from_vec(move rep.queue)
-    if !rep.playbacks.is_empty() { s.snapshot.media_playback = rep.playbacks }
+    if rep.playbacks is .Some(pbs) && !pbs.is_empty() { s.snapshot.media_playback = pbs }
     if rep.outcome is .Some(out) {
         s.pb_queue_status = "Playing next: ${out.title} on ${out.target_name}"
         if out.listen is .Some(lp) { load_listen_browser_playback(mut s, lp, mut cmds) }
@@ -27,7 +27,7 @@ priv fn handle_playback_queue_reply(mut s: State, reply: web.FetchReply, mut cmd
 
 priv fn handle_playback_handoff_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.ctrl_busy = false
-    let rep = decode_reply<PlaybackHandoffReplyView>(reply) ?? PlaybackHandoffReplyView {}
+    let rep = decode_reply<lark_api.PlaybackHandoffReply>(reply) ?? lark_api.PlaybackHandoffReply {}
     if reply.status < 200u32 || reply.status >= 300u32 || !rep.ok {
         return set_media_msg(mut s, playback_err_msg(rep.error, rep.message, "Transfer failed"), true, "")
     }

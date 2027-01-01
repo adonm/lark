@@ -659,3 +659,253 @@ test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving 
         assert std.sync.Shared.with(done_flag) { f => f.load(.Acquire) }
     }
 }
+
+// ---- pkg/verify TerminalTable arena model & TtsPacer lead-budget PBT -------
+
+@derive(Copy, Eq, Hash)
+priv struct TerminalRefState {
+    pub used: u8 = 0u8,
+    pub slots: [u8; 4] = [0u8; 4],
+    pub free_len: u8 = 0u8,
+    pub free: [u8; 4] = [0u8; 4],
+}
+
+@derive(Copy, Eq)
+priv enum TerminalRefAction {
+    Insert(u8),
+    Remove(u8),
+    Reattach(u8),
+}
+
+@derive(Copy)
+priv struct TerminalRefModel {}
+
+priv fn terminal_ref_find(s: TerminalRefState, id: u8) -> i64 {
+    for i in 0u64..s.used.to_u64() {
+        if s.slots[i] == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn terminal_ref_step(s: TerminalRefState, a: TerminalRefAction) -> Option<TerminalRefState> {
+    let next = s
+    match a {
+        .Insert(id) | .Reattach(id) => {
+            if id == 0u8 || id > 3u8 { return .None }
+            let idx = terminal_ref_find(s, id)
+            if idx >= 0i64 {
+                // Reattach/insert of an existing id keeps its slot ordinal.
+                .Some(next)
+            } else {
+                if a is .Reattach(_) { return .None }
+                let slot: u8 = if s.free_len > 0u8 {
+                    let fl = s.free_len - 1u8
+                    next.free_len = fl
+                    s.free[fl.to_u64()]
+                } else {
+                    if s.used >= 4u8 { return .None }
+                    let u = s.used
+                    next.used = u + 1u8
+                    u
+                }
+                next.slots[slot.to_u64()] = id
+                .Some(next)
+            }
+        }
+        .Remove(id) => {
+            let idx = terminal_ref_find(s, id)
+            if idx < 0i64 { return .None }
+            let slot = idx.to_u8()
+            next.slots[slot.to_u64()] = 0u8
+            if s.free_len >= 4u8 { return .None }
+            next.free[s.free_len.to_u64()] = slot
+            next.free_len = s.free_len + 1u8
+            .Some(next)
+        }
+    }
+}
+
+impl verify.Model<TerminalRefState, TerminalRefAction> for TerminalRefModel {
+    fn init(_m: TerminalRefModel, mut out: Vec<TerminalRefState>) {
+        out.push(TerminalRefState {})
+    }
+    fn actions(_m: TerminalRefModel, s: TerminalRefState, mut out: Vec<TerminalRefAction>) {
+        for id in 1u8..=3u8 {
+            out.push(.Insert(id))
+            if terminal_ref_find(s, id) >= 0i64 {
+                out.push(.Reattach(id))
+                out.push(.Remove(id))
+            }
+        }
+    }
+    fn step(_m: TerminalRefModel, s: TerminalRefState, a: TerminalRefAction) -> Option<TerminalRefState> {
+        terminal_ref_step(s, a)
+    }
+    fn check(_m: TerminalRefModel, s: TerminalRefState, mut broken: Vec<verify.FailureId>) {
+        if s.used > 4u8 || s.free_len > s.used {
+            broken.push(verify.FailureId.invariant("terminal_table", .Custom("arena-bounds")))
+        }
+        let live: u8 = 0u8
+        for i in 0u64..4u64 {
+            let in_used = i < s.used.to_u64()
+            let id = s.slots[i]
+            if !in_used && id != 0u8 {
+                broken.push(verify.FailureId.invariant("terminal_table", .Custom("slot-outside-arena")))
+            }
+            if id != 0u8 {
+                live = live + 1u8
+                if id > 3u8 {
+                    broken.push(verify.FailureId.invariant("terminal_table", .Custom("id-domain")))
+                }
+                for j in (i + 1u64)..4u64 {
+                    if s.slots[j] == id {
+                        broken.push(verify.FailureId.invariant("terminal_table", .Custom("duplicate-id")))
+                    }
+                }
+            }
+            let is_free = false
+            for k in 0u64..s.free_len.to_u64() {
+                if s.free[k] == i.to_u8() { is_free = true }
+            }
+            if in_used && id == 0u8 && !is_free {
+                broken.push(verify.FailureId.invariant("terminal_table", .Custom("dense-slot")))
+            }
+            if is_free && id != 0u8 {
+                broken.push(verify.FailureId.invariant("terminal_table", .Custom("free-live-overlap")))
+            }
+            for k in (i + 1u64)..4u64 {
+                if k < s.free_len.to_u64() && s.free[i] == s.free[k] {
+                    broken.push(verify.FailureId.invariant("terminal_table", .Custom("duplicate-free")))
+                }
+            }
+        }
+        if live + s.free_len != s.used {
+            broken.push(verify.FailureId.invariant("terminal_table", .Custom("accounting")))
+        }
+    }
+}
+
+priv fn terminal_ref_slot(s: TerminalRefState, id: u8) -> Option<u32> {
+    let idx = terminal_ref_find(s, id)
+    if idx < 0i64 { .None } else { .Some(idx.to_u32()) }
+}
+
+test "verify: TerminalTable dense arena reference model exhaustive proof" {
+    let sp = verify.spec<TerminalRefModel, TerminalRefState, TerminalRefAction>(TerminalRefModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(4096u64), max_depth: .Some(64u64), deadlock: true })
+}
+
+priv fn terminal_table_trial(mut t: std.Tape) -> bool {
+    let tbl = TerminalTable.new()
+    let state = TerminalRefState {}
+    let conn: u64 = 1u64
+    for _step in 0u64..18u64 {
+        let op = t.pick(3u64)
+        let id = t.uint_span(1u64, 3u64).to_u8()
+        let action: TerminalRefAction = if op == 0u64 {
+            .Insert(id)
+        } else if op == 1u64 {
+            .Reattach(id)
+        } else {
+            .Remove(id)
+        }
+        let next_opt = terminal_ref_step(state, action)
+        let real_ok = match action {
+            .Insert(i) => {
+                tbl.insert("term${i}", make_test_terminal_state("term${i}", conn))
+                true
+            }
+            .Reattach(i) => {
+                if terminal_ref_find(state, i) < 0i64 {
+                    false
+                } else {
+                    let info = make_test_terminal_state("term${i}", conn + 10u64)
+                    tbl.insert("term${i}", info)
+                    true
+                }
+            }
+            .Remove(i) => tbl.remove("term${i}").is_some(),
+        }
+        if real_ok != (next_opt is .Some) { return false }
+        if next_opt is .Some(ns) { state = ns }
+        for i in 1u8..=3u8 {
+            let want = terminal_ref_slot(state, i)
+            let got = tbl.slot_of("term${i}")
+            match (want, got) {
+                (.None, .None) => (),
+                (.Some(w), .Some(g)) => if w != g.raw { return false },
+                _ => return false,
+            }
+            if want is .Some(_) {
+                if tbl.stream_info("term${i}", 0u32) is .Err(_) { return false }
+            } else {
+                if tbl.stream_info("term${i}", 0u32) is .Ok(_) { return false }
+            }
+        }
+    }
+    true
+}
+
+test "property: TerminalTable register/remove/reattach sequences keep dense slots and freed reuse" {
+    verify.property(seed: 0x7e12_71abu64, trials: 64u64) { mut t => terminal_table_trial(mut t) }
+}
+
+priv fn tts_pacer_trial_body(mut t: std.Tape) -> bool needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let max_lead_req = t.uint_span(1u64, 12_000u64)
+    let sample_rate = match t.pick(3u64) { 0u64 => 16_000u32, 1u64 => 8_000u32, _ => 44_100u32 }
+    let pacer = TtsPacer.with_sample_rate(max_lead_req, sample_rate)
+    let max_lead = if max_lead_req > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_req }
+    let t0 = std.sys.Clock.now()
+    let now_ms = t0 / 1_000_000u64
+    let advanced_ms: u64 = 0u64
+    let play_until_ms: u64 = 0u64
+
+    // Monotonic plan_delay check between commits.
+    let steps = 14u64
+    for _step in 0u64..steps {
+        let idle_ms = t.uint_span(0u64, 3_000u64)
+        std.sys.Clock.Test.advance(std.time.millis(idle_ms.to_i64()))
+        advanced_ms += idle_ms
+        now_ms = t0 / 1_000_000u64 + advanced_ms
+        let cur_now = std.sys.Clock.now() / 1_000_000u64
+        if cur_now < now_ms { return false }
+
+        let lead = if play_until_ms > cur_now { play_until_ms - cur_now } else { 0u64 }
+        let want_delay = if max_lead == 0u64 || lead <= max_lead { 0u64 } else { lead - max_lead }
+        let delay = pacer.plan_delay_ms(cur_now)
+        if delay != want_delay { return false }
+        if delay > 0u64 {
+            std.sys.Clock.Test.advance(std.time.millis(delay.to_i64()))
+            advanced_ms += delay
+            now_ms = t0 / 1_000_000u64 + advanced_ms
+        }
+        let cur_now2 = std.sys.Clock.now() / 1_000_000u64
+        if pacer.plan_delay_ms(cur_now2) != 0u64 { return false }
+        if pacer.plan_delay_ms(cur_now2 + 1_000u64) != 0u64 { return false }
+
+        let pcm_bytes = if t.bool() { t.uint_span(0u64, 6_400u64) } else { t.uint_span(1u64, 1_280u64) }
+        let dur_ms = pcm16_duration_ms(pcm_bytes, sample_rate)
+        pacer.commit_bytes(cur_now2, pcm_bytes)
+        if pcm_bytes > 0u64 {
+            if play_until_ms < cur_now2 { play_until_ms = cur_now2 }
+            play_until_ms += dur_ms
+        }
+        let after_delay = pacer.plan_delay_ms(cur_now2)
+        let lead_after = if play_until_ms > cur_now2 { play_until_ms - cur_now2 } else { 0u64 }
+        let want_after = if max_lead == 0u64 || lead_after <= max_lead { 0u64 } else { lead_after - max_lead }
+        if after_delay != want_after { return false }
+        // Waiting out the lead budget before each chunk bounds overshoot to at most one chunk.
+        if after_delay > dur_ms { return false }
+    }
+    let elapsed_ns = std.sys.Clock.now() - t0
+    if elapsed_ns != advanced_ms * 1_000_000u64 { return false }
+    true
+}
+
+priv fn tts_pacer_trial(mut t: std.Tape) -> bool {
+    provide { std.sys.Clock.Test } { tts_pacer_trial_body(mut t) }
+}
+
+test "property: TtsPacer lead budget is never exceeded across chunk/idle sequences" {
+    verify.property(seed: 0x7715_9aceu64, trials: 64u64) { mut t => tts_pacer_trial(mut t) }
+}

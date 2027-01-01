@@ -15,7 +15,10 @@ priv fn encode_note_set(key: str, val_trim: str) -> str {
         w.end_object()
         return w.finish()
     }
-    std.json.encode(NoteActionPayload { op: "set", scope: "shared", key: key.clone(), value: val_trim.clone() })
+    std.json.encode(lark_api.MemoryPostRequest {
+        op: .Some("set"), scope: .Some("shared"), key: key.clone(),
+        value: std.json.Value.Str { value: val_trim.clone() },
+    })
 }
 
 priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
@@ -40,7 +43,7 @@ priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
             if title.is_empty() || date.is_empty() { return set_flash(mut s, "error", "Event title and date are required.") }
             s.ui_busy = true
-            let payload = CalAddPayload {
+            let payload = lark_api.CalendarEventRequest {
                 title, start_date: date, start_time: s.cal_time.trim(),
                 r#recur: s.cal_recur.trim(), who: s.cal_who.trim(), location: s.cal_loc.trim(),
             }
@@ -106,7 +109,10 @@ priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             if item.is_empty() { return false }
             set_draft_str(mut s.note_append_drafts, m.key.clone(), "")
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", NoteActionPayload { op: "append", scope: note_scope(m), key: m.key, value: item })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+                op: .Some("append"), scope: .Some(note_scope(m)), key: m.key,
+                value: std.json.Value.Str { value: item },
+            })
             true
         }
         .NoteRemoveItem(m_idx, item_idx) => {
@@ -117,8 +123,9 @@ priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, 
             if !m.value.is_array() { return false }
             let .Some(elem) = m.value.at_view(item_idx.to_u64()) else { return false }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", NoteActionPayload {
-                op: "remove", scope: note_scope(m), key: m.key, value: elem.as_str() ?? elem.encode(),
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+                op: .Some("remove"), scope: .Some(note_scope(m)), key: m.key,
+                value: std.json.Value.Str { value: elem.as_str() ?? elem.encode() },
             })
             true
         }

@@ -179,7 +179,7 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
         out.push(WireEnvelope {
             msg_type: view[pos + 1],
             seq: std.bytes.load_u16_le(view, pos + 2),
-            payload: copy_bytes(view[start..start + payload_len]),
+            payload: view[start..start + payload_len].to_vec(),
         })
         pos += total
     }
@@ -187,8 +187,4 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
 }
 
 /// Copies a borrowed byte slice into a freshly allocated `Vec<u8>`.
-pub fn copy_bytes(src: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(src.len())
-    b.push_bytes(src)
-    std.bytes.Bytes.into_vec(move b)
-}
+pub fn copy_bytes(src: [u8]) -> Vec<u8> { src.to_vec() }

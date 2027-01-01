@@ -10,7 +10,7 @@ pub struct ListenState {
     pub status: str = "", pub results: Vec<lark_api.ListenSearchItem> = [],
     pub history: Vec<lark_api.ListenHistoryItem> = [], pub history_error: str = "",
     pub episodes_feed_url: str = "", pub episodes_title: str = "", pub episodes_artwork: str = "",
-    pub episodes: Vec<ListenEpisodeView> = [],
+    pub episodes: Vec<lark_api.ListenEpisode> = [],
     pub queue: Option<lark_api.ListenPlayback> = .None,
     pub now_title: str = "Nothing playing in browser",
     pub playing: bool = false, pub rate: f64 = 1.0, pub sleep_mins: u32 = 0u32, pub sleep_remaining_secs: i64 = 0i64,
@@ -144,7 +144,7 @@ priv fn send_listen_progress(mut s: State, mut cmds: web.Cmds<Msg>, mode: Listen
     if q.media_key.is_empty() { return }
     let dur = if s.listen.duration_secs > 0.0 { s.listen.duration_secs } else { q.duration_secs }
     let pos = if s.listen.current_time_secs > 0.0 { s.listen.current_time_secs } else { 0.0 }
-    let payload = std.json.encode(ListenProgressPayload {
+    let payload = std.json.encode(lark_api.ListenProgressRequest {
         media_key: q.media_key.clone(), file_index: q.index.to_i64(),
         position_secs: pos, duration_secs: dur, finished: mode is .Finished,
     })
@@ -154,7 +154,7 @@ priv fn send_listen_progress(mut s: State, mut cmds: web.Cmds<Msg>, mode: Listen
 priv fn start_listen_play_podcast(mut s: State, mut cmds: web.Cmds<Msg>, query: str, mode: str) {
     s.listen.status = listen_device_status(s.listen.device)
     if s.listen.device != "browser" { cmds.port("remote-hook", "listen-pause") }
-    let payload = std.json.encode(ListenPlayPodcastPayload {
+    let payload = std.json.encode(lark_api.ListenPlayPodcastRequest {
         query: query.clone(), mode: mode.clone(), device: s.listen.device.clone(), target: s.listen.target.clone(),
     })
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/play_podcast", payload)
@@ -166,7 +166,7 @@ priv fn start_listen_handoff(mut s: State, mut cmds: web.Cmds<Msg>, media_key: s
         cmds.port("remote-hook", "listen-pause")
         s.listen.playing = false
     }
-    let payload = std.json.encode(ListenHandoffPayload {
+    let payload = std.json.encode(lark_api.ListenHandoffRequest {
         media_key: media_key.clone(), device: s.listen.device.clone(), target: s.listen.target.clone(),
     })
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/handoff", payload)
@@ -183,7 +183,7 @@ priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         return true
     }
     s.listen.status = "Searching podcasts…"
-    let _ = start_fetch(mut s, mut cmds, .ListenSearch, "POST", "/remote/api/listen/search", std.json.encode(ListenSearchPayload { query: q }))
+    let _ = start_fetch(mut s, mut cmds, .ListenSearch, "POST", "/remote/api/listen/search", std.json.encode(lark_api.ListenSearchRequest { query: q }))
     true
 }
 
@@ -323,7 +323,7 @@ priv fn listen_reply_ok(mut s: State, status: u32, ok: bool, error: str, message
 }
 
 priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let .Some(rep) = decode_reply<ListenSearchReplyView>(reply) else {
+    let .Some(rep) = decode_reply<lark_api.ListenSearchReply>(reply) else {
         s.listen.results = []
         s.listen.status = "Listening request failed (HTTP ${reply.status})."
         return true
@@ -336,12 +336,12 @@ priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool 
 }
 
 priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
-    let .Some(rep) = decode_reply<ListenPlayReplyView>(reply) else {
+    let .Some(rep) = decode_reply<lark_api.ListenPlayReply>(reply) else {
         s.listen.status = "Listening request failed (HTTP ${reply.status})."
         return true
     }
     if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
-    let ListenPlayReplyView { browser, playback, tv, playbacks, history, listen_history, .. } = rep
+    let lark_api.ListenPlayReply { browser, playback, tv, playbacks, history, listen_history, .. } = rep
     if browser && playback is .Some(pb) {
         load_listen_browser_playback(mut s, pb.clone(), mut cmds)
     } else if tv is .Some(tv_pb) {
@@ -361,7 +361,7 @@ priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: 
 }
 
 priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let .Some(rep) = decode_reply<ListenHistoryReplyView>(reply) else {
+    let .Some(rep) = decode_reply<lark_api.ListenHistoryReply>(reply) else {
         s.listen.history_error = "Listening request failed (HTTP ${reply.status})."
         return true
     }
@@ -374,7 +374,7 @@ priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool
 }
 
 priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let .Some(rep) = decode_reply<ListenEpisodesReplyView>(reply) else {
+    let .Some(rep) = decode_reply<lark_api.ListenEpisodesReply>(reply) else {
         s.listen.status = "Failed to load episodes (HTTP ${reply.status})."
         return true
     }
@@ -389,7 +389,7 @@ priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> boo
 }
 
 priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let .Some(rep) = decode_reply<ListenProgressReplyView>(reply) else { return false }
+    let .Some(rep) = decode_reply<lark_api.ListenProgressReply>(reply) else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
     if rep.listen_history is .Some(lh) {
         apply_listen_history(mut s, move lh)
@@ -399,7 +399,7 @@ priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> boo
 }
 
 priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool {
-    let .Some(rep) = decode_reply<ListenRemoveReplyView>(reply) else {
+    let .Some(rep) = decode_reply<lark_api.ListenRemoveReply>(reply) else {
         s.listen.status = "Listening request failed (HTTP ${reply.status})."
         return true
     }

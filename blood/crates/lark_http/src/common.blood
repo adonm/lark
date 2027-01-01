@@ -52,6 +52,22 @@ pub struct HttpRequest {
     pub query_raw: str,
     pub headers: Vec<HttpHeader> = [],
     pub body: Vec<u8> = [],
+    pub route_id: u32 = http.NO_ROUTE,
+    pub params: Vec<str> = [],
+}
+
+/// Matched route identifier (`http.NO_ROUTE` when the request was built directly).
+pub fn HttpRequest.route_id(req: HttpRequest) -> u32 { req.route_id }
+/// Captured raw route parameter at positional slot `idx`, if present.
+pub fn HttpRequest.param(req: HttpRequest, idx: u64) -> Option<str> {
+    if idx < req.params.len() { .Some(req.params[idx].clone()) } else { .None }
+}
+/// Percent-decoded route parameter, rejecting encoded slashes and malformed escapes.
+pub fn HttpRequest.path_param(req: HttpRequest, idx: u64, err_msg: str) -> str fails { HttpError } {
+    let .Some(raw) = req.param(idx) else { fail http_error(400u16, err_msg) }
+    let id = percent_decode(raw)?
+    if id.is_empty() || id.contains("/") { fail http_error(400u16, err_msg) }
+    id
 }
 
 /// HTTP response: either a regular buffered response or a live SSE event stream.
@@ -139,10 +155,10 @@ pub fn token_matches(got: str, expected: str) -> bool {
     std.crypto.ct_eq(std.crypto.sha256(got), std.crypto.sha256(expected))
 }
 
-/// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set via `std.enc`).
+/// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set).
 pub fn percent_encode(raw: str) -> str {
     let out: str = ""
-    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    std.url.encode_component(mut out, raw)
     out
 }
 
@@ -162,33 +178,19 @@ pub fn percent_decode_query(raw: str) -> str fails { HttpError } {
 
 /// Parses an HTTP query string (`a=1&b=two`) into percent-decoded `(key, value)` pairs.
 pub fn parse_query_params(query: str) -> Vec<(str, str)> {
-    let trimmed = if query.starts_with("?") { let t: view str = query[1u64..query.len()]; t.to_owned() } else { query.clone() }
-    let out: Vec<(str, str)> = []
-    if trimmed.is_empty() { return out }
-    for part in trimmed.split("&") {
-        if part.is_empty() { continue }
-        match (try std.text.split_once(part, "=")) {
-            .Ok(p) => out.push(((try percent_decode_query(p.before)).ok() ?? p.before, (try percent_decode_query(p.after)).ok() ?? p.after)),
-            .Err(_) => out.push(((try percent_decode_query(part)).ok() ?? part.clone(), "")),
-        }
-    }
-    out
+    if query.starts_with("?") { let t: view str = query[1u64..query.len()]; http.Form.parse(t) }
+    else { http.Form.parse(query) }
 }
 
 /// Returns the first decoded value for query parameter `name`.
 pub fn query_param(query: str, name: str) -> Option<str> {
-    for (k, v) in parse_query_params(query) { if k == name { return .Some(v.clone()) } }
-    .None
+    http.Form.get_cloned(parse_query_params(query), name)
 }
 
 /// Parses a `Cookie` header and returns the percent-decoded value of cookie `name`.
 pub fn parse_cookie_value(cookie_header: str, name: str) -> Option<str> {
-    for part in cookie_header.split(";") {
-        let .Ok(pair) = (try std.text.split_once(part, "=")) else { continue }
-        if pair.before.trim() != name { continue }
-        return (try percent_decode(pair.after.trim())).ok()
-    }
-    .None
+    let raw = http.Cookie.get(cookie_header, name)?
+    (try percent_decode(raw)).ok()
 }
 
 // ---- Strict Content-Type & JSON DTO decoding --------------------------------
@@ -227,12 +229,6 @@ priv fn opt_str(raw: Option<str>, max_len: u64, key: str) -> Option<str> fails {
 priv fn bound_str(raw: str, max_len: u64, key: str) -> str fails { HttpError } {
     if raw.len() > max_len { fail http_error(400u16, "${key} is too long") }
     raw.clone()
-}
-
-priv fn decode_path_id(raw: str, err_msg: str) -> str fails { HttpError } {
-    let id = percent_decode(raw)?
-    if id.is_empty() || id.contains("/") { fail http_error(400u16, err_msg) }
-    id
 }
 
 priv fn parse_clamped_i64(raw: Option<str>, def: i64, lo: i64, hi: i64) -> i64 {
@@ -425,9 +421,6 @@ priv fn update_household_weather(
     }
 }
 
-@derive(std.Json)
-priv struct IntercomBody { text: str = "", to: Option<str> = .None, from: Option<str> = .None }
-
 priv fn run_intercom(
     router: lark_core.Router, message: str, to_raw: Option<str>, from_label: str,
 ) -> (str, lark_core.IntercomResult) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
@@ -443,14 +436,7 @@ priv fn run_intercom(
     (to, res)
 }
 
-@derive(std.Json)
-priv struct TimerEditReq {
-    station_id: Option<str> = .None, in_seconds: Option<f64> = .None, at: Option<str> = .None,
-    label: Option<str> = .None, say: Option<str> = .None, chime: Option<str> = .None,
-    wake_agent: Option<bool> = .None, notes: Option<std.json.Value> = .None, r#recur: Option<str> = .None,
-}
-
-priv fn parse_timer_edit(b: TimerEditReq) -> lark_core.TimerEdit fails { HttpError } {
+priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_core.TimerEdit fails { HttpError } {
     let notes: Option<Vec<str>> = .None
     let notes_raw: Option<str> = .None
     if b.notes is .Some(nv) {
@@ -473,7 +459,7 @@ priv fn parse_timer_edit(b: TimerEditReq) -> lark_core.TimerEdit fails { HttpErr
     }
 }
 
-priv fn create_timer(router: lark_core.Router, b: TimerEditReq) -> lark_core.TimerState
+priv fn create_timer(router: lark_core.Router, b: lark_api.TimerEditRequest) -> lark_core.TimerState
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpError } {
     let sid = match opt_str(b.station_id, 64u64, "station_id")? {
         .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?,
@@ -483,14 +469,8 @@ priv fn create_timer(router: lark_core.Router, b: TimerEditReq) -> lark_core.Tim
     router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_timer_error(e) }
 }
 
-@derive(std.Json)
-priv struct MemoryPostReq {
-    scope: Option<str> = .None, key: str = "", value: std.json.Value,
-    op: Option<str> = .None, expected_version: Option<i64> = .None, updated_by: Option<str> = .None,
-}
-
 priv fn execute_memory_post(
-    router: lark_core.Router, b: MemoryPostReq, move updated_by: str, include_remote_state: bool,
+    router: lark_core.Router, b: lark_api.MemoryPostRequest, move updated_by: str, include_remote_state: bool,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let resolved_scope = normalize_memory_scope((opt_str(b.scope, 64u64, "scope")? ?? "shared").trim(), "")
     let key = req_str(b.key, 128u64, "Key is required")?
@@ -532,11 +512,10 @@ priv fn execute_memory_post(
     HttpResponse.json(200u16, w.finish())
 }
 
-priv fn delete_memory_by_path_tail(router: lark_core.Router, rest: str) needs { std.sys.Fs } fails { HttpError } {
-    let pair = std.text.split_once(rest, "/") catch { _ => fail http_error(400u16, "Expected scope and key") }
-    if pair.before.is_empty() || pair.after.is_empty() { fail http_error(400u16, "Expected scope and key") }
-    let key = percent_decode(pair.after)?
+priv fn delete_memory_by_params(router: lark_core.Router, raw_scope: str, raw_key: str) needs { std.sys.Fs } fails { HttpError } {
+    if raw_scope.is_empty() || raw_key.is_empty() { fail http_error(400u16, "Expected scope and key") }
+    let key = percent_decode(raw_key)?
     if key.trim().is_empty() { fail http_error(400u16, "Key is required") }
-    let resolved_scope = normalize_memory_scope(percent_decode(pair.before)?, "")
+    let resolved_scope = normalize_memory_scope(percent_decode(raw_scope)?, "")
     router.delete_memory(resolved_scope, key) catch { e => fail map_db_error(e) }
 }

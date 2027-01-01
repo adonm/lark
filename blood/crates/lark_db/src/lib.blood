@@ -329,37 +329,31 @@ priv fn val_bool(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(if b { 1i64
 
 priv fn col_str(row: bsqlite.OutRow, idx: u64) -> str {
     if idx >= row.vals.len() { return "" }
-    match row.vals[idx] {
-        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
-        .Int(n) => "${n}",
-        .Real(f) => std.text.show(f),
-        .Blob(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
-        .Null => "",
-    }
+    if row.vals[idx].as_str() is .Some(s) { return s }
+    if row.vals[idx].as_i64() is .Some(n) { return "${n}" }
+    if row.vals[idx].as_f64() is .Some(f) { return std.text.show(f) }
+    if row.vals[idx].as_blob() is .Some(b) { return std.text.from_utf8_slice(b) ?? "" }
+    ""
 }
 
 priv fn col_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
-    if idx >= row.vals.len() || row.vals[idx] is .Null { .None } else { .Some(col_str(row, idx)) }
+    if idx >= row.vals.len() || row.vals[idx].is_null() { .None } else { .Some(col_str(row, idx)) }
 }
 
 priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
     if idx >= row.vals.len() { return 0i64 }
-    match row.vals[idx] {
-        .Int(n) => n,
-        .Real(f) => f.to_i64(),
-        .Text(b) => try { std.num.parse_i64(std.text.from_utf8_slice(b.view_of()) ?? "")? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
-        _ => 0i64,
-    }
+    if row.vals[idx].as_i64() is .Some(n) { return n }
+    if row.vals[idx].as_f64() is .Some(f) { return f.to_i64() }
+    if row.vals[idx].as_str() is .Some(s) { return (try std.num.parse_i64(s)).ok() ?? 0i64 }
+    0i64
 }
 
 priv fn col_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
     if idx >= row.vals.len() { return 0.0 }
-    match row.vals[idx] {
-        .Real(f) => f,
-        .Int(n) => n.to_f64(),
-        .Text(b) => try { std.num.parse_f64(std.text.from_utf8_slice(b.view_of()) ?? "")? } catch { std.Malformed { .. } => 0.0 },
-        _ => 0.0,
-    }
+    if row.vals[idx].as_f64() is .Some(f) { return f }
+    if row.vals[idx].as_i64() is .Some(n) { return n.to_f64() }
+    if row.vals[idx].as_str() is .Some(s) { return (try std.num.parse_f64(s)).ok() ?? 0.0 }
+    0.0
 }
 
 priv fn col_bool(row: bsqlite.OutRow, idx: u64) -> bool { col_i64(row, idx) != 0i64 }
@@ -413,11 +407,7 @@ pub fn LarkDb.transaction<T>(
 ) -> T needs { std.sys.Fs } fails { DbError, E } {
     db_exec(mut ldb, "BEGIN IMMEDIATE")?
     let committed = false
-    defer {
-        if !committed && ldb.db.is_in_transaction() {
-            let _ = try ldb.db.exec("ROLLBACK")
-        }
-    }
+    defer { if !committed && ldb.db.is_in_transaction() { let _ = try ldb.db.exec("ROLLBACK") } }
     let val = body(mut ldb)?
     db_exec(mut ldb, "COMMIT")?
     committed = true

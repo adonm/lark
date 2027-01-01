@@ -36,56 +36,26 @@ priv fn log_daemon_err(msg: str) needs { std.Log } { std.Log.error("larkd: ${msg
 
 // ---- Shared lifecycle flags & DaemonHandle ----------------------------------
 
-priv struct SyncSignal {
-    flag: std.sync.Atomic<bool>,
-    wait: std.sync.WaitFlag,
-}
-
-priv fn SyncSignal.new() -> SyncSignal {
-    SyncSignal { flag: std.sync.Atomic.new(false), wait: std.sync.WaitFlag.new() }
-}
-priv fn SyncSignal.is_set(s: SyncSignal) -> bool { s.flag.load(.Acquire) }
-priv fn SyncSignal.signal(s: SyncSignal) { s.flag.store(true, .Release); s.wait.notify_all() }
-priv fn SyncSignal.wait(s: SyncSignal, timeout_ns: u64) -> bool {
-    if s.flag.load(.Acquire) { return true }
-    let _ = s.wait.wait_timeout(timeout_ns)
-    s.flag.load(.Acquire)
-}
-priv fn SyncSignal.close(move s: SyncSignal) {
-    let SyncSignal { wait, .. } = move s
-    std.sync.WaitFlag.close(move wait)
-}
-
 priv struct DaemonFlags {
     http_port: u16,
     edge_port: u16,
-    stop: SyncSignal,
-    ready: SyncSignal,
-    done: SyncSignal,
+    stop: std.sync.WaitFlag,
+    ready: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
 }
 
 priv fn release_daemon_flags_shared(move flags: Shared<DaemonFlags>) {
     Shared.release_with(move flags) { move f =>
         let DaemonFlags { stop, ready, done, .. } = move f
-        SyncSignal.close(move stop)
-        SyncSignal.close(move ready)
-        SyncSignal.close(move done)
+        std.sync.WaitFlag.close(move stop)
+        std.sync.WaitFlag.close(move ready)
+        std.sync.WaitFlag.close(move done)
     }
 }
 
 priv fn flags_stopping(flags: view Shared<DaemonFlags>) -> bool { Shared.with(flags) { f => f.stop.is_set() } }
 priv fn wait_stop_slice(flags: view Shared<DaemonFlags>, timeout_ns: u64) -> bool {
-    Shared.with(flags) { f => f.stop.wait(timeout_ns) }
-}
-
-priv fn wait_stop_for(flags: view Shared<DaemonFlags>, total_ns: u64) -> bool needs { std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + total_ns
-    loop {
-        if flags_stopping(flags) { return true }
-        let now = std.sys.Clock.now()
-        if now >= deadline { return false }
-        if wait_stop_slice(flags, deadline - now) { return true }
-    }
+    Shared.with(flags) { f => f.stop.wait_timeout(timeout_ns) }
 }
 
 priv fn wait_scheduled_stop(
@@ -136,18 +106,18 @@ pub fn DaemonHandle.is_stopping(h: DaemonHandle) -> bool { flags_stopping(h.flag
 pub fn DaemonHandle.is_done(h: DaemonHandle) -> bool { Shared.with(h.flags) { f => f.done.is_set() } }
 /// Waits up to `timeout_ns` until the daemon marks itself ready.
 pub fn DaemonHandle.wait_ready(h: DaemonHandle, timeout_ns: u64 = 5_000_000_000u64) -> bool {
-    Shared.with(h.flags) { f => f.ready.wait(timeout_ns) }
+    Shared.with(h.flags) { f => f.ready.wait_timeout(timeout_ns) }
 }
 /// Blocks up to `timeout_ns` until `Daemon.run()` finishes teardown.
 pub fn DaemonHandle.wait_timeout(h: DaemonHandle, timeout_ns: u64) -> bool {
-    Shared.with(h.flags) { f => f.done.wait(timeout_ns) }
+    Shared.with(h.flags) { f => f.done.wait_timeout(timeout_ns) }
 }
 /// Blocks until `Daemon.run()` completes full teardown.
 pub fn DaemonHandle.wait(h: DaemonHandle) { while !h.wait_timeout(1_000_000_000u64) {} }
 
 /// Triggers clean graceful shutdown across HTTP/SSE, LAN media proxy, Edge TCP v2, timers, speech, and Delta Chat.
 pub fn DaemonHandle.shutdown(h: DaemonHandle) {
-    Shared.with(h.flags) { f => f.stop.signal() }
+    Shared.with(h.flags) { f => f.stop.notify_all() }
     h.http_handle.shutdown()
     h.proxy_handle.shutdown()
     h.router.close()
@@ -165,7 +135,7 @@ pub fn DaemonHandle.release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Ne
 }
 
 priv fn mark_daemon_done_and_release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Net } {
-    Shared.with(h.flags) { f => f.done.signal() }
+    Shared.with(h.flags) { f => f.done.notify_all() }
     DaemonHandle.release(move h)
 }
 
@@ -321,7 +291,7 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     }
     let http_port = http_srv.bound_port()
     let http_handle = http_srv.handle()
-    let req_proxy_port = if cfg.port == 0u16 && cfg.media_proxy_port == DEFAULT_MEDIA_PROXY_PORT { 0u16 } else { cfg.media_proxy_port }
+    let req_proxy_port = if cfg.port == 0u16 && cfg.media_proxy_port == 8767u16 { 0u16 } else { cfg.media_proxy_port }
     let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), .None)) {
         .Ok(p) => move p,
         .Err(std.sys.IoError { kind, .. }) => {
@@ -339,7 +309,7 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
         config: cfg.clone(),
         handle: DaemonHandle {
             flags: Shared.new(DaemonFlags {
-                http_port, edge_port, stop: SyncSignal.new(), ready: SyncSignal.new(), done: SyncSignal.new(),
+                http_port, edge_port, stop: std.sync.WaitFlag.new(), ready: std.sync.WaitFlag.new(), done: std.sync.WaitFlag.new(),
             }),
             http_handle: move http_handle, proxy_handle: move proxy_handle, router: move router, edge: move edge,
         },
@@ -406,7 +376,7 @@ priv fn execute_turn_job(job: TurnJob, router: lark_core.Router, flags: view Sha
         }
         .DelayedRec { terminal_id, follow_up, expected_gen } => router.complete_delayed_rec(terminal_id, follow_up, expected_gen),
         .ScheduleFollowUp { terminal_id, expected_gen } => {
-            if wait_stop_for(flags, lark_core.FOLLOW_UP_SETTLE_MS * 1_000_000u64) { return }
+            if wait_stop_slice(flags, lark_core.FOLLOW_UP_SETTLE_MS * 1_000_000u64) { return }
             let opened = router.try_begin_follow_up(terminal_id, expected_gen)
             log_daemon("follow_up: ${terminal_id} opened=${opened} gen=${expected_gen}")
         }
@@ -810,7 +780,7 @@ pub fn Daemon.run(move d: Daemon)
         tasks.push_linear(fork { run_speech_warmup(config.clone(), ctx.share()) })
 
         let _ = handle.http_handle.wait_ready(5_000_000_000u64)
-        Shared.with(handle.flags) { f => f.ready.signal() }
+        Shared.with(handle.flags) { f => f.ready.notify_all() }
 
         let ka_ticks: u64 = 0u64
         while !flags_stopping(handle.flags) && !handle.http_handle.is_done() {

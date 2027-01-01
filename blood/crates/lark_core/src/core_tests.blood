@@ -1321,3 +1321,509 @@ test "core: std.sys.Clock.Test advances virtual time deterministically with zero
         assert (std.sys.Clock.now() - t0) == 600_000_000_000u64
     }
 }
+
+// ---- pkg/verify timer scheduler model, recurrence, ICS, and playback props --
+
+@derive(Copy, Eq, Hash)
+priv struct TimerRefEntry {
+    pub active: bool = false,
+    pub fire: u8 = 0u8,
+    pub rk: u8 = 0u8,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TimerRefState {
+    pub now: u8 = 0u8,
+    pub post_claim: bool = false,
+    pub post_restore: bool = false,
+    pub entries: [TimerRefEntry; 2] = [TimerRefEntry {}, TimerRefEntry {}],
+}
+
+@derive(Copy, Eq)
+priv enum TimerRefAction {
+    Set(u8, u8),
+    Update(u8, u8, u8),
+    Cancel(u8),
+    Advance(u8),
+    Claim,
+    Restore,
+}
+
+@derive(Copy)
+priv struct TimerRefModel {}
+
+priv fn timer_ref_delay(code: u8) -> u8 {
+    if code == 0u8 { 1u8 } else { 4u8 }
+}
+
+priv fn timer_ref_abs_diff(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn timer_ref_active_count(s: TimerRefState) -> u8 {
+    let n: u8 = 0u8
+    for i in 0u64..2u64 { if s.entries[i].active { n = n + 1u8 } }
+    n
+}
+
+priv fn timer_ref_step(s: TimerRefState, a: TimerRefAction) -> Option<TimerRefState> {
+    let next = s
+    match a {
+        .Set(delay_code, rk) => {
+            if rk >= 2u8 { return .None }
+            let fire = s.now + timer_ref_delay(delay_code)
+            if fire > 6u8 { return .None }
+            let match_slot: i64 = -1i64
+            for i in 0u64..2u64 {
+                let e = s.entries[i]
+                if e.active && timer_ref_abs_diff(e.fire, fire) <= 2u8 && match_slot < 0i64 {
+                    match_slot = i.to_i64()
+                }
+            }
+            if match_slot >= 0i64 {
+                let e = next.entries[match_slot.to_u64()]
+                e.fire = fire
+                e.rk = rk
+                next.entries[match_slot.to_u64()] = e
+            } else {
+                if timer_ref_active_count(s) >= 2u8 { return .None }
+                let slot = 0u64
+                while slot < 2u64 && next.entries[slot].active { slot += 1u64 }
+                if slot >= 2u64 { return .None }
+                next.entries[slot] = TimerRefEntry { active: true, fire, rk }
+            }
+            next.post_claim = false
+            next.post_restore = false
+        }
+        .Update(slot, delay_code, rk) => {
+            if slot >= 2u8 || !s.entries[slot].active || rk >= 2u8 { return .None }
+            let fire = s.now + timer_ref_delay(delay_code)
+            if fire > 6u8 { return .None }
+            let e = next.entries[slot]
+            e.fire = fire
+            e.rk = rk
+            next.entries[slot] = e
+            next.post_claim = false
+            next.post_restore = false
+        }
+        .Cancel(slot) => {
+            if slot >= 2u8 || !s.entries[slot].active { return .None }
+            next.entries[slot] = TimerRefEntry {}
+            next.post_claim = false
+            next.post_restore = false
+        }
+        .Advance(dt) => {
+            if dt == 0u8 || s.now + dt > 6u8 { return .None }
+            next.now = s.now + dt
+            next.post_claim = false
+            next.post_restore = false
+        }
+        .Claim => {
+            for i in 0u64..2u64 {
+                let e = next.entries[i]
+                if e.active && e.fire <= s.now {
+                    if e.rk != 0u8 {
+                        e.fire = s.now + 8u8 + e.rk
+                        next.entries[i] = e
+                    } else {
+                        next.entries[i] = TimerRefEntry {}
+                    }
+                }
+            }
+            next.post_claim = true
+            next.post_restore = false
+        }
+        .Restore => {
+            for i in 0u64..2u64 {
+                let e = next.entries[i]
+                if e.active && e.fire + 2u8 < s.now {
+                    if e.rk != 0u8 {
+                        e.fire = s.now + 8u8 + e.rk
+                        next.entries[i] = e
+                    } else {
+                        next.entries[i] = TimerRefEntry {}
+                    }
+                }
+            }
+            next.post_restore = true
+            next.post_claim = false
+        }
+    }
+    .Some(next)
+}
+
+impl verify.Model<TimerRefState, TimerRefAction> for TimerRefModel {
+    fn init(_m: TimerRefModel, mut out: Vec<TimerRefState>) {
+        out.push(TimerRefState {})
+    }
+    fn actions(_m: TimerRefModel, s: TimerRefState, mut out: Vec<TimerRefAction>) {
+        for dc in 0u8..2u8 {
+            for rc in 0u8..2u8 {
+                let a = TimerRefAction.Set(dc, rc)
+                if timer_ref_step(s, a) is .Some(_) { out.push(a) }
+            }
+        }
+        for slot in 0u8..2u8 {
+            for dc in 0u8..2u8 {
+                for rc in 0u8..2u8 {
+                    let a = TimerRefAction.Update(slot, dc, rc)
+                    if timer_ref_step(s, a) is .Some(_) { out.push(a) }
+                }
+            }
+            let a = TimerRefAction.Cancel(slot)
+            if timer_ref_step(s, a) is .Some(_) { out.push(a) }
+        }
+        for dt in 1u8..3u8 {
+            let a = TimerRefAction.Advance(dt)
+            if timer_ref_step(s, a) is .Some(_) { out.push(a) }
+        }
+        out.push(.Claim)
+        out.push(.Restore)
+    }
+    fn step(_m: TimerRefModel, s: TimerRefState, a: TimerRefAction) -> Option<TimerRefState> {
+        timer_ref_step(s, a)
+    }
+    fn check(_m: TimerRefModel, s: TimerRefState, mut broken: Vec<verify.FailureId>) {
+        let total: u8 = 0u8
+        for i in 0u64..2u64 {
+            let e = s.entries[i]
+            if !e.active { continue }
+            total = total + 1u8
+            if e.rk >= 2u8 {
+                broken.push(verify.FailureId.invariant("timers", .Custom("entry-domain")))
+            }
+            if s.post_claim && !(e.fire > s.now) {
+                broken.push(verify.FailureId.invariant("timers", .Custom("post-claim-future")))
+            }
+            if s.post_restore && e.fire + 2u8 < s.now {
+                broken.push(verify.FailureId.invariant("timers", .Custom("post-restore-expired")))
+            }
+        }
+        if total > 2u8 {
+            broken.push(verify.FailureId.invariant("timers", .Custom("capacity")))
+        }
+    }
+}
+
+test "verify: timer scheduler reference model exhaustive proof" {
+    let sp = verify.spec<TimerRefModel, TimerRefState, TimerRefAction>(TimerRefModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(200_000u64), max_depth: .Some(64u64), deadlock: true })
+}
+
+priv fn timer_norm_label(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+priv fn timer_list_ok(mut db: lark_db.LarkDb) -> bool needs { std.sys.Fs } {
+    let rows = match (try db.list_timers(.None)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let kitchen: u64 = 0u64
+    let office: u64 = 0u64
+    for row in rows {
+        if row.station_id == "kitchen" { kitchen += 1u64 }
+        else if row.station_id == "office" { office += 1u64 }
+    }
+    rows.len() <= 32u64 && kitchen <= 8u64 && office <= 8u64
+}
+
+priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { lark_db.DbError, TimerError } {
+    let db = lark_db.LarkDb.open_memory()?
+    defer lark_db.LarkDb.close(move db)
+    let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
+    let now: i64 = 1_795_651_200_000i64
+    for step in 0u64..12u64 {
+        let op = t.pick(5u64)
+        if op == 0u64 {
+            let station = if t.bool() { "kitchen" } else { "office" }
+            let label = match t.pick(3u64) { 0u64 => "Tea", 1u64 => "tea", _ => "Eggs" }
+            let delay_s = match t.pick(4u64) { 0u64 => 30u64, 1u64 => 60u64, 2u64 => 75u64, _ => 240u64 }
+            let rk = match t.pick(4u64) { 0u64 => "", 1u64 => "daily", 2u64 => "weekdays", _ => "weekends" }
+            let target_fire = now + delay_s.to_i64() * 1000i64
+            let before_ids: Vec<str> = []
+            let matched_id: Option<str> = .None
+            let before_list = sched.list(mut db, .None, now)?
+            for st in before_list {
+                before_ids.push(st.id.clone())
+                let .Some(old) = sched.get(mut db, st.id)? else { return false }
+                if timer_norm_label(old.label) == timer_norm_label(label) {
+                    let diff = if old.fire_at_ms >= target_fire { old.fire_at_ms - target_fire } else { target_fire - old.fire_at_ms }
+                    if diff <= TIMER_DEDUP_WINDOW_MS && matched_id is .None { matched_id = .Some(old.id.clone()) }
+                }
+            }
+            let res = try sched.set(mut db, SetTimerInput {
+                station_id: station.clone(),
+                edit: TimerEdit { in_seconds: .Some(delay_s.to_f64()), label: .Some(label.clone()), say: .Some("say-${step}"), r#recur: .Some(rk.clone()) },
+            }, now)
+            match res {
+                .Ok(state) => {
+                    let after = sched.list(mut db, .None, now)?
+                    match matched_id {
+                        .Some(mid) => {
+                            if state.id != mid || after.len() != before_ids.len() { return false }
+                        }
+                        .None => {
+                            if before_ids.contains(state.id) || after.len() != before_ids.len() + 1u64 { return false }
+                        }
+                    }
+                    if state.label != label.trim() { return false }
+                    if !rk.is_empty() && state.r#recur != .Some(rk) { return false }
+                    if state.remaining_s <= 0i64 { return false }
+                }
+                .Err(e) => {
+                    if e.status != 409u16 || matched_id is .Some { return false }
+                    let rows = match (try db.list_timers(.None)) { .Ok(r) => r, .Err(_) => return false }
+                    let station_count: u64 = 0u64
+                    for row in rows { if row.station_id == station { station_count += 1u64 } }
+                    if rows.len() < 32u64 && station_count < 8u64 { return false }
+                }
+            }
+        } else if op == 1u64 {
+            let items = sched.list(mut db, .None, now)?
+            if !items.is_empty() {
+                let pick = t.uint_span(0u64, items.len() - 1u64)
+                let id = items[pick].id.clone()
+                let delay_s = if t.bool() { 45u64 } else { 300u64 }
+                let updated = sched.update(mut db, id.clone(), "kitchen", TimerEdit {
+                    in_seconds: .Some(delay_s.to_f64()), label: .Some("Upd${step}"), r#recur: .Some(if t.bool() { "daily" } else { "" }),
+                }, now)?
+                if updated.id != id || updated.remaining_s <= 0i64 { return false }
+                let after = sched.list(mut db, .None, now)?
+                if after.len() != items.len() { return false }
+            }
+        } else if op == 2u64 {
+            let items = sched.list(mut db, .None, now)?
+            if !items.is_empty() && t.bool() {
+                let pick = t.uint_span(0u64, items.len() - 1u64)
+                let id = items[pick].id.clone()
+                let removed = sched.cancel(mut db, "kitchen", .Some(id.clone()), false, now)?
+                if removed.len() != 1u64 || removed[0u64] != id || sched.get(mut db, id)?.is_some() { return false }
+            } else if t.bool() {
+                let removed = sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, now)?
+                let after = sched.list(mut db, .None, now)?
+                if removed.len() != items.len() || !after.is_empty() { return false }
+            }
+        } else if op == 3u64 {
+            now += t.uint_span(0u64, 600u64).to_i64() * 1000i64
+            let fired = sched.tick_due(mut db, now)?
+            for f in fired {
+                let still = sched.get(mut db, f.id)?
+                if f.r#recur.is_empty() {
+                    if still is .Some { return false }
+                } else {
+                    match still {
+                        .Some(t2) => if !(t2.fire_at_ms > now && t2.fire_at_ms > f.fire_at_ms) { return false }
+                        .None => return false,
+                    }
+                }
+            }
+            let remaining = sched.list(mut db, .None, now)?
+            for st in remaining {
+                let .Some(t2) = sched.get(mut db, st.id)? else { return false }
+                if t2.fire_at_ms <= now { return false }
+            }
+        } else {
+            now += t.uint_span(0u64, 300u64).to_i64() * 1000i64
+            let old: Vec<Timer> = []
+            let pre = sched.list(mut db, .None, now)?
+            for st in pre {
+                let .Some(tr) = sched.get(mut db, st.id)? else { return false }
+                old.push(tr)
+            }
+            let active = sched.restore(mut db, now)?
+            let after = sched.list(mut db, .None, now)?
+            if after.len() != active { return false }
+            for tr in old {
+                let expired = tr.fire_at_ms - now < -TIMER_EXPIRY_MS
+                let cur = sched.get(mut db, tr.id)?
+                if expired {
+                    if tr.r#recur.is_empty() {
+                        if cur is .Some { return false }
+                    } else {
+                        match cur {
+                            .Some(t2) => if !(t2.fire_at_ms > now && t2.fire_at_ms > tr.fire_at_ms) { return false }
+                            .None => return false,
+                        }
+                    }
+                } else {
+                    match cur {
+                        .Some(t2) => if t2.fire_at_ms != tr.fire_at_ms { return false }
+                        .None => return false,
+                    }
+                }
+            }
+        }
+        if !timer_list_ok(mut db) { return false }
+    }
+    true
+}
+
+priv layer CounterRandom(ctr: Shared<Mutex<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let idx: u64 = Shared.with_mutex(ctr) { mut st =>
+            let v = st
+            st = st + 1u64
+            v
+        }
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            out.push(((idx * 37u64 + i * 17u64 + 1u64) & 0xffu64).to_u8())
+        }
+        out
+    }
+}
+
+priv fn timer_scheduler_trial(mut t: std.Tape) -> bool {
+    let ctr: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move ctr)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, CounterRandom(ctr) } {
+        let ok: bool = try {
+            timer_scheduler_trial_body(mut t)?
+        } catch {
+            lark_db.DbError.Sql { .. } | lark_db.DbError.VersionConflict { .. } | lark_db.DbError.SizeExceeded { .. } | lark_db.DbError.InvalidJson { .. } => false,
+            TimerError { .. } => false,
+        }
+        ok
+    }
+}
+
+test "property: timer scheduler dedup, caps, recurring claims, and restore pruning" {
+    verify.property(seed: 0x7213_e25u64, trials: 40u64) { mut t => timer_scheduler_trial(mut t) }
+}
+
+priv fn next_recurring_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let day_ms: i64 = 86_400_000i64
+    let base: i64 = 1_795_651_200_000i64 + t.uint_span(0u64, 365u64).to_i64() * day_ms
+    let prev = base - t.uint_span(0u64, 300u64).to_i64() * 60_000i64
+    let now = base + t.uint_span(0u64, 200u64).to_i64() * 60_000i64
+    let rk = match t.pick(3u64) { 0u64 => "daily", 1u64 => "weekdays", _ => "weekends" }
+    let max_gap = match rk { "daily" => day_ms, "weekdays" => 3i64 * day_ms, _ => 6i64 * day_ms }
+    let next = next_recurring_fire_at(prev, rk, now, .Some(0i32), .Some("UTC"))
+    if next <= now || next <= prev || next - now > max_gap { return false }
+    let next2 = next_recurring_fire_at(next, rk, next, .Some(0i32), .Some("UTC"))
+    if next2 <= next || next2 - next > max_gap { return false }
+    true
+}
+
+test "property: recurring timers strictly advance within recurrence bound" {
+    verify.property(seed: 0x2ec0_22u64, trials: 64u64) { mut t =>
+        provide { std.sys.Host } { next_recurring_trial(mut t) }
+    }
+}
+priv fn ics_recurrence_trial(mut t: std.Tape) -> bool {
+    let base_day = date.ymd_to_days(2026i64, 4i64, 1i64)
+    let span = t.uint_span(1u64, 14u64)
+    let start_day = base_day + t.uint_span(0u64, 10u64).to_i64()
+    let (by, bm, bd) = date.days_to_ymd(base_day)
+    let from_ymd = date.format_ymd(by, bm, bd)
+    let (sy, sm, sd) = date.days_to_ymd(start_day)
+    let start_ymd = date.format_ymd(sy, sm, sd)
+    let compact = start_ymd.replace("-", "")
+    let tag = t.uint_span(0u64, 9999u64)
+    let style = t.pick(4u64)
+    let day_codes: [str; 7] = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+    let by_mask = t.uint_span(1u64, 127u64)
+    let by_upper = ""
+    if style == 2u64 {
+        for i in 0u64..7u64 {
+            if ((by_mask >> i) & 1u64) != 0u64 {
+                if !by_upper.is_empty() { by_upper.push(",") }
+                by_upper.push(day_codes[i])
+            }
+        }
+    }
+    let rrule = if style == 1u64 {
+        "RRULE:FREQ=DAILY\r\n"
+    } else if style == 2u64 {
+        "RRULE:FREQ=WEEKLY;BYDAY=${by_upper}\r\n"
+    } else if style == 3u64 {
+        "RRULE:FREQ=WEEKLY\r\n"
+    } else {
+        ""
+    }
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Ev ${tag}\r\nDTSTART:${compact}T093000Z\r\n${rrule}END:VEVENT\r\nEND:VCALENDAR\r\n"
+    let parsed = parse_ics_calendar(ics)
+    if parsed.len() != 1u64 { return false }
+    let ev = parsed[0u64]
+    if ev.title != "Ev ${tag}" || ev.start_date != start_ymd || ev.start_time != "09:30" { return false }
+    if style == 0u64 {
+        if ev.r#recur != "none" { return false }
+    } else if style == 1u64 {
+        if ev.r#recur != "daily" { return false }
+    } else if style == 2u64 {
+        if ev.r#recur != "weekly" || ev.recur_days != std.text.ascii_lower_str(by_upper) { return false }
+    } else if ev.r#recur != "weekly" || !ev.recur_days.is_empty() {
+        return false
+    }
+    let expected_dates: Vec<str> = []
+    for off in 0u64..span {
+        let day = base_day + off.to_i64()
+        let dow = date.days_to_dow(day)
+        let (y, m, d) = date.days_to_ymd(day)
+        let occurs = if day < start_day {
+            false
+        } else if style == 1u64 {
+            true
+        } else if style == 2u64 {
+            let bit_idx = if dow == 0i64 { 6u64 } else { (dow - 1i64).to_u64() }
+            ((by_mask >> bit_idx) & 1u64) != 0u64
+        } else if style == 3u64 {
+            dow == date.days_to_dow(start_day)
+        } else {
+            day == start_day
+        }
+        if occurs { expected_dates.push(date.format_ymd(y, m, d)) }
+    }
+    let occs = lark_db.expand_calendar_occurrences(parsed.view_of(), from_ymd, span.to_i64())
+    if occs.len() != expected_dates.len() { return false }
+    for i in 0u64..occs.len() {
+        if occs[i].date != expected_dates[i] || occs[i].title != ev.title { return false }
+        let (dow_y, dow_m, dow_d) = date.parse_ymd(occs[i].date) ?? (0i64, 0i64, 0i64)
+        let day_num = date.ymd_to_days(dow_y, dow_m, dow_d)
+        if occs[i].weekday != date.dow_short(date.days_to_dow(day_num)) { return false }
+    }
+    true
+}
+
+test "property: ICS RRULE parsing and calendar recurrence expansion" {
+    verify.property(seed: 0x1c5_eec0u64, trials: 80u64) { mut t => ics_recurrence_trial(mut t) }
+}
+
+priv fn playback_key_trial(mut t: std.Tape) -> bool {
+    let imdb = if t.bool() { "tt${t.uint_span(1u64, 9_999_999u64)}" } else { "" }
+    let season = t.uint_span(0u64, 12u64).to_u32()
+    let episode = t.uint_span(0u64, 30u64).to_u32()
+    let kind = t.ascii(12u64)
+    let title = t.ascii(24u64)
+    let url_base = if t.bool() { "https://cdn.example/${t.uint_span(0u64, 9999u64)}/video.mp4" } else { "" }
+    let noise = if t.bool() { "?token=${t.uint_span(0u64, 9999u64)}#t=${t.uint_span(0u64, 999u64)}" } else if t.bool() { "#frag" } else { "" }
+    let url = "${url_base}${noise}"
+    let imdb_trim = imdb.trim()
+    let title_norm = std.text.ascii_lower_str(title.trim())
+    let expected: str = if !imdb_trim.is_empty() {
+        if season > 0u32 || episode > 0u32 { "imdb:${imdb_trim}:s${season}:e${episode}" } else { "imdb:${imdb_trim}" }
+    } else if !url_base.is_empty() {
+        "url:${url_base}"
+    } else if !title_norm.is_empty() {
+        "title:${title_norm}"
+    } else {
+        ""
+    }
+    let k1 = playback_media_key(kind, imdb, season, episode, url, title)
+    if k1 != expected { return false }
+    let k2 = playback_media_key(kind, imdb, season, episode, "  ${url_base}?other=${t.uint_span(0u64, 99u64)}#frag  ", title)
+    if k2 != expected { return false }
+    let k3 = playback_media_key(kind, " ${imdb_trim} ", season, episode, url, title)
+    if k3 != expected { return false }
+
+    let dur = t.uint_span(0u64, 500u64).to_f64() / 10.0
+    let pos = t.uint_span(0u64, 600u64).to_f64() / 10.0
+    let fin = playback_is_finished(pos, dur)
+    if dur <= 0.0 && fin { return false }
+    if fin && !playback_is_finished(pos + 1.0, dur) { return false }
+    if pos > 0.0 && playback_is_finished(pos - 1.0, dur) && !fin { return false }
+    true
+}
+
+test "property: normalize_playback_key canonicalizes URLs and is idempotent" {
+    verify.property(seed: 0x9ab_cdefu64, trials: 80u64) { mut t => playback_key_trial(mut t) }
+}

@@ -70,7 +70,7 @@ priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         .ListenHistoryRemove(idx) => {
             let i = idx.to_u64()
             if i >= s.listen.history.len() { return false }
-            post_json(mut s, mut cmds, .ListenRemove, "/remote/api/listen/history/remove", ListenHistoryRemovePayload {
+            post_json(mut s, mut cmds, .ListenRemove, "/remote/api/listen/history/remove", lark_api.MediaKeyRequest {
                 media_key: s.listen.history[i].media_key.clone(),
             })
             true
@@ -124,9 +124,9 @@ priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             s.pb_queue_busy = true
             s.pb_queue_status = "Starting next item in queue…"
             let payload = if s.active_tab == "listen" {
-                PlaybackQueueNextPayload { device: s.listen.device.clone(), target: s.listen.target.clone() }
+                lark_api.PlaybackTargetRequest { device: s.listen.device.clone(), target: s.listen.target.clone() }
             } else {
-                PlaybackQueueNextPayload { device: "tv", target: s.watch_target.clone() }
+                lark_api.PlaybackTargetRequest { device: "tv", target: s.watch_target.clone() }
             }
             post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/next", payload)
             true
@@ -143,7 +143,7 @@ priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             let .Some(item) = s.playback_queue.get_view(idx) else { return false }
             let id = item.id.clone()
             s.pb_queue_busy = true
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/remove", PlaybackQueueIdPayload { id })
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/remove", lark_api.PlaybackQueueIdRequest { id })
             true
         }
         .PlaybackQueueMove(idx, delta) => {
@@ -151,7 +151,7 @@ priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             let .Some(item) = s.playback_queue.get_view(idx) else { return false }
             let id = item.id.clone()
             s.pb_queue_busy = true
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/move", PlaybackQueueMovePayload { id, delta: delta.to_i64() })
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/move", lark_api.PlaybackQueueMoveRequest { id, delta: delta.to_i64() })
             true
         }
         .PlaybackQueueAddWatchHistory(idx) => {
@@ -161,9 +161,10 @@ priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             let e = s.snapshot.media_history[i]
             s.pb_queue_busy = true
             s.pb_queue_status = "Queued '${e.title}'."
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/add", PlaybackQueueAddPayload {
+            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/add", lark_api.PlaybackItemRequest {
                 kind: e.kind.clone(), media_key: e.media_key.clone(), title: e.title.clone(),
-                imdb_id: e.imdb_id.clone(), season: e.season, episode: e.episode, duration_secs: e.duration_secs,
+                imdb_id: e.imdb_id.clone(), season: e.season.to_i64(), episode: e.episode.to_i64(),
+                duration_secs: e.duration_secs,
             })
             true
         }

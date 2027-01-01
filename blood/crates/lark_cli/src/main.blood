@@ -54,13 +54,12 @@ priv fn parse_models_args(args: [str]) -> CliCommand fails { CliError } {
     if args[1] == "reset" && args.len() == 2u64 { return .ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true } }
     if args[1] != "set" { fail CliError.Usage { msg: usage.clone() } }
     if args.len() == 4u64 && (args[2] == "primary" || args[2] == "fallback" || args[2] == "deep") {
-        let r = args[2]; let s = args[3].clone()
-        return .ModelsSet {
-            primary: if r == "primary" { .Some(s.clone()) } else { .None },
-            fallback: if r == "fallback" { .Some(s.clone()) } else { .None },
-            deep: if r == "deep" { .Some(s) } else { .None },
-            reset: false,
+        let (p, f, d): (Option<str>, Option<str>, Option<str>) = match args[2] {
+            "primary" => (.Some(args[3].clone()), .None, .None),
+            "fallback" => (.None, .Some(args[3].clone()), .None),
+            _ => (.None, .None, .Some(args[3].clone())),
         }
+        return .ModelsSet { primary: p, fallback: f, deep: d, reset: false }
     }
     let primary: Option<str> = .None; let fallback: Option<str> = .None; let deep: Option<str> = .None
     let i: u64 = 2u64
@@ -99,12 +98,11 @@ priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
         "list" => .TimersList { station: if args.len() >= 3u64 { args[2].clone() } else { "" } },
         "add" if args.len() >= 3u64 => {
             let parsed_secs: Option<u64> = try std.num.parse_u64(args[2])
-            let (station, secs, idx): (str, u64, u64) = match parsed_secs {
-                .Some(s) => ("", s, 3u64),
-                .None => {
-                    if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
-                    (args[2].clone(), parse_u64_arg(args[3], "seconds")?, 4u64)
-                },
+            let (station, secs, idx): (str, u64, u64) = if parsed_secs is .Some(s) {
+                ("", s, 3u64)
+            } else {
+                if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
+                (args[2].clone(), parse_u64_arg(args[3], "seconds")?, 4u64)
             }
             if secs == 0u64 { fail CliError.Usage { msg: "seconds must be greater than 0" } }
             .TimersAdd { station, seconds: secs, label: if args.len() > idx { join_args(args, idx) } else { "" } }
@@ -125,12 +123,12 @@ priv fn parse_ota_args(args: [str]) -> CliCommand fails { CliError } {
         "push" => {
             let bin_path: str = ""; let targets: Vec<str> = []; let i: u64 = 2u64
             while i < args.len() {
-                if args[i] == "--bin" {
-                    if i + 1u64 >= args.len() { fail CliError.Usage { msg: usage } }
-                    bin_path = args[i + 1u64].clone(); i += 2u64
-                } else if args[i] == "--all" { i += 1u64 }
-                else if args[i].starts_with("-") { fail CliError.Usage { msg: usage } }
-                else { targets.push(args[i].clone()); i += 1u64 }
+                match args[i] {
+                    "--bin" if i + 1u64 < args.len() => { bin_path = args[i + 1u64].clone(); i += 2u64 }
+                    "--all" => i += 1u64,
+                    a if a.starts_with("-") => fail CliError.Usage { msg: usage },
+                    a => { targets.push(a.clone()); i += 1u64 }
+                }
             }
             .OtaPush { bin_path, targets }
         },
@@ -183,8 +181,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         "auth" => {
             if args.len() <= 1u64 || args[1] == "status" { return .Auth }
             if args[1] == "login" {
-                let extra: Vec<str> = []
-                for i in 2u64..args.len() { extra.push(args[i].clone()) }
+                let extra: Vec<str> = args[2u64..args.len()].to_vec()
                 return .AuthLogin { extra_args: move extra }
             }
             fail CliError.Usage { msg: "Usage: lark auth [status | login [provider] [--key <k>]]" }

@@ -212,7 +212,8 @@ priv fn ticker_scroll_for_width(
     if text_w <= view_w.to_u32() || speed_px_s == 0u16 || elapsed_ms <= hold_ms.to_u64() { return 0u32 }
     let period = text_w.to_u64() + gap_px.to_u64()
     if period == 0u64 { return 0u32 }
-    ((((elapsed_ms - hold_ms.to_u64()) * speed_px_s.to_u64()) / 1000u64) % period).to_u32()
+    let d = (elapsed_ms - hold_ms.to_u64()) % (period * 1000u64)
+    (((d * speed_px_s.to_u64()) / 1000u64) % period).to_u32()
 }
 
 /// Zero-allocation 60 FPS ticker renderer directly over UTF-8 bytes `[u8]`.

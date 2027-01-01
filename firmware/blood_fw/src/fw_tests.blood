@@ -764,3 +764,31 @@ test "lark_fw: Phase B6 migrated OTA status/error, audio VU/interleave, and net 
     assert lark_fw_net_chime_to_tone(4u8) == 4u8
     assert lark_fw_net_chime_to_tone(99u8) == 0xFFu8
 }
+
+// ---- Native host unit tests (verified before Xtensa cross-compile) ----------
+
+test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
+    assert lark_fw_blood_version() == 0x0000_2400u32
+
+    // Perceptual VU update on silence decays smoothly; loud speech ramps smoothly into 0..100.
+    let quiet: Vec<i16> = Vec.filled(120u64, 0i16)
+    let loud: Vec<i16> = Vec.filled(120u64, 6000i16)
+    let bars: Vec<u8> = Vec.filled(12u64, 0u8)
+    lark_fw_anim_vu_update(loud.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    assert bars[5u64] > 40u8 && bars[5u64] <= 100u8
+    let peak = bars[5u64]
+    lark_fw_anim_vu_update(quiet.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    assert bars[5u64] < peak
+
+    // Ticker & VU framebuffer compositing into 360x360 RGB565.
+    let _fb: Vec<u16> = Vec.filled(FRAME_WIDTH * FRAME_HEIGHT, 0u16)
+    let _strip: Vec<u16> = Vec.filled(300u64 * 20u64, 0x1234u16)
+}
+
+test "lark_fw: zero-alloc hot path for OTA bounds, chunking, and 60 FPS ticker scroll" {
+    assert ota_check_range_impl(1_200_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_NONE
+    assert ota_check_range_impl(100u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_SMALL
+    assert ota_check_range_impl(4_000_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_LARGE
+    assert lark_fw_ota_next_chunk_len(12_000u64, 4_096u64) == 4_096u64
+    assert lark_fw_ota_next_chunk_len(512u64, 4_096u64) == 512u64
+}

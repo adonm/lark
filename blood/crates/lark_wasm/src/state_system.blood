@@ -47,7 +47,7 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             let loc = s.weather_draft.trim()
             if loc.is_empty() { return set_flash(mut s, "error", "Enter a city or coordinates.") }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", WeatherUpdatePayload { weather_location: loc })
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) })
             true
         }
         .RevokeClick => {

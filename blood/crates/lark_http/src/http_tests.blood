@@ -9,31 +9,10 @@ priv fn ensure(cond: bool, msg: str) fails { HttpError } {
     if !cond { fail http_error(500u16, msg) }
 }
 
-priv fn resp_text(resp: http.ClientResponse) -> str { std.text.from_utf8_lossy(resp.bytes()) }
+priv fn resp_text(resp: http.TestRes) -> str { std.text.from_utf8_lossy(resp.body.view_of()) }
 
-priv fn do_http(
-    method: http.Method,
-    url: str,
-    headers: [(str, str)],
-    body_opt: Option<str> = .None,
-) -> http.ClientResponse
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { HttpError } {
-    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
-        let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
-            connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64,
-        })
-        for i in 0u64..headers.len() {
-            let (k, v) = headers[i]
-            req = req.with_header(k, v) catch { e => fail http_error(500u16, "header error: ${std.text.show(e)}") }
-        }
-        if body_opt is .Some(payload) { req = req.with_bytes_body(std.bytes.of_str(payload)) }
-        http.Client.execute(req) catch { e => fail http_error(500u16, "client error: ${std.text.show(e)}") }
-    }
-}
-
-priv fn parse_json_body(resp: http.ClientResponse) -> std.json.Value fails { HttpError } {
-    std.json.Value.parse_bytes(resp.bytes()) catch { e => fail http_error(500u16, "json parse error: ${std.text.show(e)}") }
+priv fn parse_json_body(resp: http.TestRes) -> std.json.Value fails { HttpError } {
+    std.json.Value.parse_bytes(resp.body.view_of()) catch { e => fail http_error(500u16, "json parse error: ${std.text.show(e)}") }
 }
 
 priv fn jstr(v: view std.json.Value, k: str) -> str {
@@ -94,35 +73,111 @@ priv fn test_remote_asset_tag(data_dir: str, filename: str) -> str needs { std.s
     std.enc.hex_str(dig[0u64..6u64])
 }
 
-priv fn run_loopback_test(
+
+priv struct TestClient {
+    priv config: HttpConfig,
+    priv server: http.TestServer,
+    priv router_box: Shared<Mutex<lark_core.Router>>,
+    priv limiters: Shared<ApiLimiters>,
+    priv streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    priv asset_cache: Shared<Mutex<RemoteAssetCache>>,
+    priv sse_cache: Shared<Mutex<SseRenderCache>>,
+}
+
+priv layer TestLarkExchange(
+    config: HttpConfig,
+    router_box: Shared<Mutex<lark_core.Router>>,
+    limiters: Shared<ApiLimiters>,
+    streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    asset_cache: Shared<Mutex<RemoteAssetCache>>,
+): http.Exchange
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req)
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = Shared.with_mutex(streams) { mut m => m.remove(meta.conn_id.raw()) }
+    }
+}
+
+priv layer TestRoutesExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(500u16))
+    }
+}
+
+priv fn make_test_server() -> http.TestServer fails { HttpError } {
+    provide { TestRoutesExchange } {
+        http.TestServer.new() catch { e => fail http_error(500u16, "route conflict: ${std.text.show(e)}") }
+    }
+}
+
+priv fn TestClient.call(client: TestClient, req: http.TestReq) -> http.TestRes
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    provide {
+        TestLarkExchange(client.config, client.router_box, client.limiters, client.streams, client.asset_cache),
+        tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null,
+        lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel,
+    } {
+        client.server.call(req)
+    }
+}
+
+priv fn TestClient.close(move client: TestClient) needs { std.sys.Fs, std.sys.Net } {
+    let TestClient { router_box, limiters, streams, asset_cache, sse_cache, .. } = move client
+    Shared.release_mutex_with(move router_box) { move r => { lark_core.Router.close(r); lark_core.Router.release(move r) } }
+    Shared.release(move limiters)
+    Shared.release_mutex(move streams)
+    Shared.release_mutex(move asset_cache)
+    Shared.release_mutex(move sse_cache)
+}
+
+priv fn do_call(
+    client: TestClient,
+    method: http.Method,
+    target: str,
+    headers: [(str, str)],
+    body_opt: Option<str> = .None,
+) -> std.Result<http.TestRes, HttpError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let req = http.TestReq.new(method, target)
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        req = req.header(k, v)
+    }
+    if body_opt is .Some(payload) { req = req.body_text(payload) }
+    .Ok(client.call(req))
+}
+
+priv fn run_inprocess_test(
     prefix: str,
     admin_rate: u64 = 30u64,
     admin_burst: u64 = 120u64,
     seed_media: bool = false,
-    check: (str, str, str) -> std.Result<(), HttpError>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    check: (TestClient, str, str) -> std.Result<(), HttpError>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random }
   fails { std.sys.IoError, lark_db.DbError, lark_core.RemoteError, HttpError } {
-    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
-        let tmp = std.test.TempDir.with_prefix(prefix)?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let (router, tok) = build_test_router(tmp.path(), seed_media)?
-        let cfg = HttpConfig {
-            host: "127.0.0.1", port: 0u16, admin_token: "admin-secret", data_dir: tmp.path().clone(),
-            admin_rate_per_sec: admin_rate, admin_burst,
-        }
-        let srv = HttpServer.start(cfg, move router)?
-        let base = "http://127.0.0.1:${srv.bound_port()}"
-        let handle = srv.handle()
-        defer HttpHandle.release(move handle)
-        let slot = srv.into_slot()
-        defer release_slot(move slot)
-        scope {
-            let t_srv = fork { serve_slot(slot.share()) }
-            defer { handle.shutdown(); std.tasks.Task.join_ok(move t_srv) }
-            assert handle.wait_ready(5_000_000_000u64)
-            match check(base, tok, tmp.path().clone()) { .Ok(()) => (), .Err(e) => fail e }
-        }
+    let server = make_test_server()?
+    let tmp = std.test.TempDir.with_prefix(prefix)?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let (router, tok) = build_test_router(tmp.path(), seed_media)?
+    let cfg = HttpConfig {
+        host: "127.0.0.1", port: 0u16, admin_token: "admin-secret", data_dir: tmp.path().clone(),
+        admin_rate_per_sec: admin_rate, admin_burst,
     }
+    let router_box = Shared.new_mutex(router)
+    let limiters = Shared.new(ApiLimiters {
+        admin: make_limiter(cfg.admin_rate_per_sec, cfg.admin_burst),
+        remote: make_limiter(cfg.remote_rate_per_sec, cfg.remote_burst),
+    })
+    let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new())
+    let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
+    let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0u64, state_json: "", ui_states_json: "" })
+    let client = TestClient { config: cfg, server, router_box, limiters, streams, asset_cache, sse_cache }
+    defer TestClient.close(move client)
+    match check(client, tok, tmp.path().clone()) { .Ok(()) => (), .Err(e) => fail e }
 }
 
 test "common: constant-time token compare, query, cookie, percent codec, and JSON CT" {
@@ -139,105 +194,105 @@ test "common: constant-time token compare, query, cookie, percent codec, and JSO
 
 @tag("slow")
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-test") { base, remote_tok, _dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-test") { client, remote_tok, _dir => try {
         let hdr_bearer = [("Authorization", "Bearer admin-secret")]
         let hdr_json = [("Authorization", "Bearer admin-secret"), ("Content-Type", "application/json")]
         let hdr_rem = [("X-Lark-Remote-Token", remote_tok.clone()), ("Content-Type", "application/json")]
 
         // 1. /health reports stations count
-        let h_resp = do_http(.Get, "${base}/health", [])?
+        let h_resp = do_call(client, .Get, "/health", [])?
         let hj = parse_json_body(h_resp)?
         ensure(h_resp.status == 200u16 && match hj.get_view("stations") { .Some(v) => v.as_u64() == .Some(2u64), .None => false }, "health stations != 2")?
 
         // 2. Auth enforcement
-        ensure(do_http(.Get, "${base}/api/stations", [])?.status == 401u16, "missing admin token must be 401")?
+        ensure(do_call(client, .Get, "/api/stations", [])?.status == 401u16, "missing admin token must be 401")?
 
         // 3. Household & Stations CRUD
-        let hh_resp = do_http(.Get, "${base}/api/household", hdr_bearer)?
+        let hh_resp = do_call(client, .Get, "/api/household", hdr_bearer)?
         ensure(hh_resp.status == 200u16 && jstr(parse_json_body(hh_resp)?, "voice") == "edwin", "GET /api/household")?
-        let create_st = do_http(.Post, "${base}/api/stations", hdr_json, .Some("{\"name\":\"Bedroom\",\"owner_name\":\"Lee\"}"))?
+        let create_st = do_call(client, .Post, "/api/stations", hdr_json, .Some("{\"name\":\"Bedroom\",\"owner_name\":\"Lee\"}"))?
         ensure(create_st.status == 201u16 && jstr(parse_json_body(create_st)?, "id") == "bedroom", "POST /api/stations")?
-        let patch_st = do_http(.Patch, "${base}/api/stations/kitchen", hdr_json, .Some("{\"name\":\"Main Kitchen\",\"auto_listen\":false}"))?
+        let patch_st = do_call(client, .Patch, "/api/stations/kitchen", hdr_json, .Some("{\"name\":\"Main Kitchen\",\"auto_listen\":false}"))?
         let psj = parse_json_body(patch_st)?
         let al_false = match psj.get_view("auto_listen") { .Some(v) => v.as_bool() == .Some(false), .None => false }
         ensure(patch_st.status == 200u16 && jstr(psj, "name") == "Main Kitchen" && al_false, "PATCH station")?
-        ensure(do_http(.Delete, "${base}/api/stations/bedroom", hdr_bearer)?.status == 204u16, "DELETE station")?
+        ensure(do_call(client, .Delete, "/api/stations/bedroom", hdr_bearer)?.status == 204u16, "DELETE station")?
 
         // 4. Terminals, Timers & Memories
-        ensure(do_http(.Post, "${base}/api/terminals/vocat-1/volume", hdr_json, .Some("{\"volume\":60}"))?.status == 200u16, "POST volume")?
-        ensure(do_http(.Post, "${base}/api/timers", hdr_json, .Some("{\"station_id\":\"kitchen\",\"in_seconds\":300,\"label\":\"Tea\"}"))?.status == 200u16, "POST timers")?
-        ensure(do_http(.Post, "${base}/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"key\":\"wifi\",\"value\":\"guest42\"}"))?.status == 200u16, "POST memories")?
+        ensure(do_call(client, .Post, "/api/terminals/vocat-1/volume", hdr_json, .Some("{\"volume\":60}"))?.status == 200u16, "POST volume")?
+        ensure(do_call(client, .Post, "/api/timers", hdr_json, .Some("{\"station_id\":\"kitchen\",\"in_seconds\":300,\"label\":\"Tea\"}"))?.status == 200u16, "POST timers")?
+        ensure(do_call(client, .Post, "/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"key\":\"wifi\",\"value\":\"guest42\"}"))?.status == 200u16, "POST memories")?
 
         // 5. /remote SSR page + assets + CSRF guard + removed /remote/action
-        let page = do_http(.Get, "${base}/remote?token=${remote_tok}", [])?
+        let page = do_call(client, .Get, "/remote?token=${remote_tok}", [])?
         let html = resp_text(page)
         ensure(page.status == 200u16 && html.contains("Lark Household") && html.contains("Main Kitchen"), "/remote HTML")?
-        ensure(do_http(.Get, "${base}/remote/page.css", [])?.status == 200u16, "GET /remote/page.css")?
-        ensure(do_http(.Post, "${base}/remote/api/memories", [("Cookie", "lark_remote=${remote_tok}"), ("Content-Type", "application/json")], .Some("{\"key\":\"x\",\"value\":\"y\"}"))?.status == 401u16, "cookie-only 401")?
-        ensure(do_http(.Post, "${base}/remote/api/memories", [("X-Lark-Remote-Token", remote_tok.clone()), ("Content-Type", "text/plain")], .Some("{\"key\":\"x\",\"value\":\"y\"}"))?.status == 415u16, "non-JSON 415")?
-        ensure(do_http(.Post, "${base}/remote/api/memories", hdr_rem, .Some("{\"scope\":\"shared\",\"key\":\"milk\",\"value\":\"2L\"}"))?.status == 200u16, "valid remote mutation")?
-        ensure(do_http(.Post, "${base}/remote/action", [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "same-origin")], .Some("csrf_token=${remote_tok}&action=timer_add"))?.status == 404u16, "removed /remote/action 404")?
+        ensure(do_call(client, .Get, "/remote/page.css", [])?.status == 200u16, "GET /remote/page.css")?
+        ensure(do_call(client, .Post, "/remote/api/memories", [("Cookie", "lark_remote=${remote_tok}"), ("Content-Type", "application/json")], .Some("{\"key\":\"x\",\"value\":\"y\"}"))?.status == 401u16, "cookie-only 401")?
+        ensure(do_call(client, .Post, "/remote/api/memories", [("X-Lark-Remote-Token", remote_tok.clone()), ("Content-Type", "text/plain")], .Some("{\"key\":\"x\",\"value\":\"y\"}"))?.status == 415u16, "non-JSON 415")?
+        ensure(do_call(client, .Post, "/remote/api/memories", hdr_rem, .Some("{\"scope\":\"shared\",\"key\":\"milk\",\"value\":\"2L\"}"))?.status == 200u16, "valid remote mutation")?
+        ensure(do_call(client, .Post, "/remote/action", [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "same-origin")], .Some("csrf_token=${remote_tok}&action=timer_add"))?.status == 404u16, "removed /remote/action 404")?
     } }? }
 }
 
 @tag("slow")
 test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-rl", 1u64, 2u64) { base, _tok, _dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-rl", 1u64, 2u64) { client, _tok, _dir => try {
         let hdr = [("Authorization", "Bearer admin-secret")]
-        ensure(do_http(.Get, "${base}/api/stations", hdr)?.status == 200u16, "req 1")?
-        ensure(do_http(.Get, "${base}/api/stations", hdr)?.status == 200u16, "req 2")?
-        let r3 = do_http(.Get, "${base}/api/stations", hdr)?
-        ensure(r3.status == 429u16 && r3.headers.get("retry-after").is_some(), "req 3 429 + retry-after")?
+        ensure(do_call(client, .Get, "/api/stations", hdr)?.status == 200u16, "req 1")?
+        ensure(do_call(client, .Get, "/api/stations", hdr)?.status == 200u16, "req 2")?
+        let r3 = do_call(client, .Get, "/api/stations", hdr)?
+        ensure(r3.status == 429u16 && r3.header("retry-after").is_some(), "req 3 429 + retry-after")?
     } }? }
 }
 
 @tag("slow")
 test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-metrics") { base, _tok, _dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-metrics") { client, _tok, _dir => try {
         let hdr = [("Authorization", "Bearer admin-secret")]
-        ensure(do_http(.Get, "${base}/api/metrics", [])?.status == 401u16, "401 unauth")?
-        let m_json = do_http(.Get, "${base}/api/metrics", hdr)?
+        ensure(do_call(client, .Get, "/api/metrics", [])?.status == 401u16, "401 unauth")?
+        let m_json = do_call(client, .Get, "/api/metrics", hdr)?
         let mj = resp_text(m_json)
         ensure(m_json.status == 200u16 && mj.contains("\"turns_total\":") && mj.contains("\"llm_turn_ms\":"), "metrics json")?
-        let m_prom = do_http(.Get, "${base}/api/metrics?format=prometheus", hdr)?
+        let m_prom = do_call(client, .Get, "/api/metrics?format=prometheus", hdr)?
         ensure(m_prom.status == 200u16 && resp_text(m_prom).contains("# TYPE lark_turns_total counter"), "metrics prom")?
-        let auth_r = do_http(.Get, "${base}/api/auth", hdr)?
+        let auth_r = do_call(client, .Get, "/api/auth", hdr)?
         ensure(auth_r.status == 200u16 && resp_text(auth_r).contains("\"providers\":"), "/api/auth")?
-        ensure(do_http(.Post, "${base}/api/memories", [("Authorization", "Bearer admin-secret"), ("Content-Type", "text/plain")], .Some("hello"))?.status == 415u16, "415 bad ct")?
-        ensure(do_http(.Get, "${base}/api/nonexistent", hdr)?.status == 404u16, "404 unknown")?
+        ensure(do_call(client, .Post, "/api/memories", [("Authorization", "Bearer admin-secret"), ("Content-Type", "text/plain")], .Some("hello"))?.status == 415u16, "415 bad ct")?
+        ensure(do_call(client, .Get, "/api/nonexistent", hdr)?.status == 404u16, "404 unknown")?
     } }? }
 }
 
 @tag("slow")
 test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection, import, and delete" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-cal") { base, tok, _dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-cal") { client, tok, _dir => try {
         let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
         let hdr_post = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
-        let page_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get)?
+        let page_r = do_call(client, .Get, "/remote?tab=plan", hdr_get)?
         ensure(page_r.status == 200u16 && resp_text(page_r).contains("Calendar"), "plan SSR")?
-        let imp = do_http(.Post, "${base}/remote/api/calendar/import", hdr_post, .Some(
+        let imp = do_call(client, .Post, "/remote/api/calendar/import", hdr_post, .Some(
             r#"{"events":[{"title":"Soccer","start_date":"2026-05-03","start_time":"09:00","recur":"weekly"},{"title":"Dentist","start_date":"2026-05-04","start_time":"14:30"}]}"#,
         ))?
         ensure(imp.status == 200u16 && resp_text(imp).contains("\"saved\":2"), "calendar import")?
-        let list_r = do_http(.Get, "${base}/remote/api/calendar", hdr_get)?
+        let list_r = do_call(client, .Get, "/remote/api/calendar", hdr_get)?
         let list_txt = resp_text(list_r)
         let first_id = match parse_json_body(list_r)?.get_view("events") {
             .Some(arr) => match arr.at_view(0u64) { .Some(ev) => jstr(ev, "id"), .None => "" },
             .None => "",
         }
         ensure(list_r.status == 200u16 && list_txt.contains("Dentist") && !first_id.is_empty(), "calendar list")?
-        ensure(do_http(.Delete, "${base}/remote/api/calendar/${first_id}", hdr_get)?.status == 200u16, "calendar delete")?
+        ensure(do_call(client, .Delete, "/remote/api/calendar/${first_id}", hdr_get)?.status == 200u16, "calendar delete")?
     } }? }
 }
 
 @tag("slow")
 test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat tap state machine, and voice guard" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-blood-web-wasm") { base, tok, data_dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-blood-web-wasm") { client, tok, data_dir => try {
         let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
         let hdr_json = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
 
         // 1. SSR island shell & strict CSP checks
-        let page_r = do_http(.Get, "${base}/remote", hdr_get)?
+        let page_r = do_call(client, .Get, "/remote", hdr_get)?
         let page_html = resp_text(page_r)
         ensure(page_r.status == 200u16 && page_html.contains("data-bw-island=\"lark-remote\"") && page_html.contains("data-bw-src=\"/remote/vocat.wasm"), "island shell")?
         ensure(page_html.contains("data-bw-hook=\"lark-remote\"") && page_html.contains("id=\"remote-hook\"") && page_html.contains("id=\"vocat-dock\""), "hook + dock")?
@@ -246,33 +301,33 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
 
         // 2. Static assets + ETag/304 + WASM magic
         let css_tag = test_remote_asset_tag(data_dir, "page.css")
-        let css_r = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [])?
-        let css_304 = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")])?
+        let css_r = do_call(client, .Get, "/remote/page.css?v=${css_tag}", [])?
+        let css_304 = do_call(client, .Get, "/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")])?
         ensure(!css_tag.is_empty() && css_r.status == 200u16 && css_304.status == 304u16, "css 200/304")?
-        ensure(do_http(.Get, "${base}/remote/voice-worklet.js", [])?.body.len() >= 500u64, "worklet.js")?
-        ensure(do_http(.Get, "${base}/remote/blood-dom.js", [])?.body.len() >= 10_000u64, "blood-dom.js")?
-        ensure(do_http(.Get, "${base}/remote/blood-canvas2d.js", [])?.body.len() >= 1_000u64, "blood-canvas2d.js")?
-        ensure(do_http(.Get, "${base}/remote/remote-hook.js", [])?.body.len() >= 1_000u64, "remote-hook.js")?
-        let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [])?
+        ensure(do_call(client, .Get, "/remote/voice-worklet.js", [])?.body.len() >= 500u64, "worklet.js")?
+        ensure(do_call(client, .Get, "/remote/blood-dom.js", [])?.body.len() >= 10_000u64, "blood-dom.js")?
+        ensure(do_call(client, .Get, "/remote/blood-canvas2d.js", [])?.body.len() >= 1_000u64, "blood-canvas2d.js")?
+        ensure(do_call(client, .Get, "/remote/remote-hook.js", [])?.body.len() >= 1_000u64, "remote-hook.js")?
+        let wasm_r = do_call(client, .Get, "/remote/vocat.wasm", [])?
         ensure(wasm_r.status == 200u16 && wasm_r.body.len() > 1000u64 && wasm_r.body[0] == 0x00u8 && wasm_r.body[1] == 0x61u8 && wasm_r.body[2] == 0x73u8 && wasm_r.body[3] == 0x6du8, "vocat.wasm magic")?
 
         // 3. System & Plan tabs + JSON API timers/station rename/removed models
-        let settings_r = do_http(.Get, "${base}/remote?tab=system", hdr_get)?
+        let settings_r = do_call(client, .Get, "/remote?tab=system", hdr_get)?
         let sh = resp_text(settings_r)
         ensure(settings_r.status == 200u16 && sh.contains("Voice Latency Waterfall") && sh.contains("Weather Location"), "system tab content")?
         ensure(!sh.contains("Default Voice") && !sh.contains("Model Roles") && !sh.contains("models_save") && !sh.contains("models_reset"), "system tab omits editors")?
         ensure(sh.contains("id=\"log-jump-latest\"") && sh.contains("id=\"log-latest\"") && sh.contains("Newest first"), "history newest-first")?
-        let tab_r = do_http(.Get, "${base}/remote?tab=plan", hdr_get)?
+        let tab_r = do_call(client, .Get, "/remote?tab=plan", hdr_get)?
         let th = resp_text(tab_r)
         ensure(tab_r.status == 200u16 && th.contains("data-bw-island=\"lark-remote\"") && th.contains("id=\"panel-notes\"") && !th.contains("hx-partial"), "plan tab shell")?
-        ensure(do_http(.Post, "${base}/remote/api/timers", hdr_json, .Some(r#"{"station_id":"kitchen","label":"Tea","in_seconds":240}"#))?.status == 200u16, "remote timers")?
-        ensure(do_http(.Post, "${base}/remote/api/station", hdr_json, .Some(r#"{"station_id":"kitchen","name":"Chef Kitchen"}"#))?.status == 200u16, "station rename")?
-        let st_after = resp_text(do_http(.Get, "${base}/remote/api/state", hdr_get)?)
+        ensure(do_call(client, .Post, "/remote/api/timers", hdr_json, .Some(r#"{"station_id":"kitchen","label":"Tea","in_seconds":240}"#))?.status == 200u16, "remote timers")?
+        ensure(do_call(client, .Post, "/remote/api/station", hdr_json, .Some(r#"{"station_id":"kitchen","name":"Chef Kitchen"}"#))?.status == 200u16, "station rename")?
+        let st_after = resp_text(do_call(client, .Get, "/remote/api/state", hdr_get)?)
         ensure(st_after.contains("\"name\":\"Chef Kitchen\"") && st_after.contains("\"auto_listen\":true"), "rename preserves auto_listen")?
-        ensure(do_http(.Post, "${base}/remote/api/models", hdr_json, .Some(r#"{"reset":true}"#))?.status == 404u16, "removed /remote/api/models 404")?
+        ensure(do_call(client, .Post, "/remote/api/models", hdr_json, .Some(r#"{"reset":true}"#))?.status == 404u16, "removed /remote/api/models 404")?
 
         // 4. VoCat state, tap state machine (home -> menu -> home), and voice guards
-        let voc_r = do_http(.Get, "${base}/remote/api/vocat/state", hdr_get)?
+        let voc_r = do_call(client, .Get, "/remote/api/vocat/state", hdr_get)?
         let voc_txt = resp_text(voc_r)
         ensure(voc_r.status == 200u16 && voc_txt.contains("\"virtual\":"), "vocat/state")?
         let virt_b64 = match parse_json_body(voc_r)?.get_view("stations") {
@@ -280,14 +335,14 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
             .None => "",
         }
         ensure(match decode_b64_ui(virt_b64) { .Some(ui) => ui.volume == 100u8, .None => false }, "virtual volume 100")?
-        let tap_menu = do_http(.Post, "${base}/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-open","arg":"menu"}"#))?
+        let tap_menu = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-open","arg":"menu"}"#))?
         let menu_b64 = match parse_json_body(tap_menu)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
         ensure(tap_menu.status == 200u16 && match decode_b64_ui(menu_b64) { .Some(ui) => ui.screen == "menu" && !ui.items.is_empty(), .None => false }, "tap menu")?
-        let tap_back = do_http(.Post, "${base}/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-back","arg":""}"#))?
+        let tap_back = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-back","arg":""}"#))?
         let back_b64 = match parse_json_body(tap_back)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
         ensure(tap_back.status == 200u16 && match decode_b64_ui(back_b64) { .Some(ui) => ui.screen == "home", .None => false }, "tap back")?
-        ensure(do_http(.Post, "${base}/remote/api/vocat/voice", [("Content-Type", "application/json")], .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 401u16, "voice 401")?
-        ensure(do_http(.Post, "${base}/remote/api/vocat/voice", hdr_json, .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 400u16, "voice 400")?
+        ensure(do_call(client, .Post, "/remote/api/vocat/voice", [("Content-Type", "application/json")], .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 401u16, "voice 401")?
+        ensure(do_call(client, .Post, "/remote/api/vocat/voice", hdr_json, .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 400u16, "voice 400")?
     } }? }
 }
 
@@ -305,33 +360,33 @@ test "http: /remote station cards render inline SVG battery icon with state and 
 
 @tag("slow")
 test "http: /remote Watch tab SSR, /remote/api/media redaction, Listen & Playback Queue endpoints" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run_loopback_test("lark-http-media", 30u64, 120u64, true) { base, tok, _dir => try {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-media", 30u64, 120u64, true) { client, tok, _dir => try {
         let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
         let hdr_json = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
 
-        let r_get = do_http(.Get, "${base}/remote/api/media", hdr_get)?
+        let r_get = do_call(client, .Get, "/remote/api/media", hdr_get)?
         let gt = resp_text(r_get)
         ensure(r_get.status == 200u16 && !gt.contains("secret_pm_5555") && !gt.contains("secret_tb_6666") && gt.contains("••••5555"), "media redaction")?
 
-        let r_html = do_http(.Get, "${base}/remote?tab=watch&token=${tok}", [])?
+        let r_html = do_call(client, .Get, "/remote?tab=watch&token=${tok}", [])?
         let ht = resp_text(r_html)
         ensure(r_html.status == 200u16 && ht.contains("Active Target TV") && !ht.contains("secret_pm_5555") && ht.contains("Listen"), "watch SSR")?
 
-        let r_lh = do_http(.Get, "${base}/remote/api/listen/history", hdr_get)?
+        let r_lh = do_call(client, .Get, "/remote/api/listen/history", hdr_get)?
         ensure(r_lh.status == 200u16 && resp_text(r_lh).contains(r#""ok":true"#) && resp_text(r_lh).contains(r#""history":[]"#), "listen history")?
-        let r_ls = do_http(.Post, "${base}/remote/api/listen/search", hdr_json, .Some(r#"{"query":"Dune"}"#))?
+        let r_ls = do_call(client, .Post, "/remote/api/listen/search", hdr_json, .Some(r#"{"query":"Dune"}"#))?
         ensure(r_ls.status == 200u16 && resp_text(r_ls).contains(r#""ok":true"#) && resp_text(r_ls).contains(r#""items":[]"#), "listen search")?
-        let r_lp = do_http(.Post, "${base}/remote/api/listen/progress", hdr_json, .Some(r#"{"media_key":"missing","file_index":0,"position_secs":1.0,"duration_secs":2.0,"finished":false}"#))?
+        let r_lp = do_call(client, .Post, "/remote/api/listen/progress", hdr_json, .Some(r#"{"media_key":"missing","file_index":0,"position_secs":1.0,"duration_secs":2.0,"finished":false}"#))?
         ensure(r_lp.status == 200u16 && resp_text(r_lp).contains(r#""saved":false"#), "listen progress")?
-        ensure(do_http(.Post, "${base}/remote/api/listen/search", [("Content-Type", "application/json")], .Some(r#"{"query":"Dune"}"#))?.status == 401u16, "listen 401")?
+        ensure(do_call(client, .Post, "/remote/api/listen/search", [("Content-Type", "application/json")], .Some(r#"{"query":"Dune"}"#))?.status == 401u16, "listen 401")?
 
-        let r_ph = do_http(.Get, "${base}/remote/api/playback/history", hdr_get)?
+        let r_ph = do_call(client, .Get, "/remote/api/playback/history", hdr_get)?
         ensure(r_ph.status == 200u16 && resp_text(r_ph).contains(r#""ok":true"#), "playback history")?
-        let r_add = do_http(.Post, "${base}/remote/api/playback/queue/add", hdr_json, .Some(r#"{"id":"tq1","kind":"movie","title":"Arrival","imdb_id":"tt2543164"}"#))?
+        let r_add = do_call(client, .Post, "/remote/api/playback/queue/add", hdr_json, .Some(r#"{"id":"tq1","kind":"movie","title":"Arrival","imdb_id":"tt2543164"}"#))?
         ensure(r_add.status == 200u16 && resp_text(r_add).contains("Arrival"), "queue add")?
-        let r_qg = do_http(.Get, "${base}/remote/api/playback/queue", hdr_get)?
+        let r_qg = do_call(client, .Get, "/remote/api/playback/queue", hdr_get)?
         ensure(r_qg.status == 200u16 && resp_text(r_qg).contains("tq1"), "queue get")?
-        let r_qc = do_http(.Post, "${base}/remote/api/playback/queue/clear", hdr_json, .Some("{}"))?
+        let r_qc = do_call(client, .Post, "/remote/api/playback/queue/clear", hdr_json, .Some("{}"))?
         ensure(r_qc.status == 200u16 && resp_text(r_qc).contains(r#""cleared":1"#), "queue clear")?
     } }? }
 }
@@ -385,7 +440,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
         defer Shared.release_mutex(move asset_cache)
 
         // 1. SSR HTML modulepreload & &since=<ver>
-        let r_html = handle_remote(cfg, router, asset_cache, HttpRequest { method: "GET", raw_target: "/remote?token=${tok}", path: "/remote", query_raw: "token=${tok}" })?
+        let r_html = handle_remote(cfg, router, asset_cache, HttpRequest { method: "GET", raw_target: "/remote?token=${tok}", path: "/remote", query_raw: "token=${tok}", route_id: 60u32 })?
         let html_str = match move r_html { .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()), _ => "" }
         assert html_str.contains("rel=\"modulepreload\"") && (html_str.contains("&amp;since=") || html_str.contains("&since="))
 
@@ -393,7 +448,7 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
         let tag = test_remote_asset_tag(tmp.path(), "page.css")
         let r_gz = handle_remote(cfg, router, asset_cache, HttpRequest {
             method: "GET", raw_target: "/remote/page.css?v=${tag}", path: "/remote/page.css", query_raw: "v=${tag}",
-            headers: [HttpHeader { name: "Accept-Encoding", value: "gzip, deflate" }],
+            headers: [HttpHeader { name: "Accept-Encoding", value: "gzip, deflate" }], route_id: 66u32, params: ["page.css"],
         })?
         match move r_gz {
             .Regular { status, headers, body, .. } => {
@@ -406,13 +461,13 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
         // 3. Conditional 304
         let r_304 = handle_remote(cfg, router, asset_cache, HttpRequest {
             method: "GET", raw_target: "/remote/page.css?v=${tag}", path: "/remote/page.css", query_raw: "v=${tag}",
-            headers: [HttpHeader { name: "If-None-Match", value: "\"${tag}\"" }],
+            headers: [HttpHeader { name: "If-None-Match", value: "\"${tag}\"" }], route_id: 66u32, params: ["page.css"],
         })?
         assert match move r_304 { .Regular { status, .. } => status == 304u16, _ => false }
 
         // 4. PWA icon public Cache-Control
         let r_ico = handle_remote(cfg, router, asset_cache, HttpRequest {
-            method: "GET", raw_target: "/remote/pwa/icon.svg?token=${tok}", path: "/remote/pwa/icon.svg", query_raw: "token=${tok}",
+            method: "GET", raw_target: "/remote/pwa/icon.svg?token=${tok}", path: "/remote/pwa/icon.svg", query_raw: "token=${tok}", route_id: 65u32,
         })?
         assert match move r_ico { .Regular { status, headers, .. } => status == 200u16 && has_header_containing(headers.view_of(), "cache-control", "max-age="), _ => false }
     }
@@ -474,7 +529,7 @@ test "lark_http: dispatch_request logs 5xx errors via std.Log" {
         defer Shared.release_mutex(move asset_cache)
         let req_qr = HttpRequest {
             method: "GET", raw_target: "/api/household/pair", path: "/api/household/pair", query_raw: "",
-            headers: [HttpHeader { name: "authorization", value: "Bearer test-admin" }],
+            headers: [HttpHeader { name: "authorization", value: "Bearer test-admin" }], route_id: 25u32,
         }
         let resp_qr = dispatch_request(HttpConfig { admin_token: "test-admin" }, router, asset_cache, req_qr)
         assert match resp_qr { .Regular { status, .. } => status >= 500u16, _ => false }
@@ -491,5 +546,315 @@ test "http: pkg/ratelimit GCRA limiter replenishes deterministically under std.s
         std.sys.Clock.Test.advance(std.time.seconds(2i64))
         let t1 = std.sys.Clock.now()
         assert t1 > t0 && lim.check(t1) is .Allowed && lim.check(t1) is .Allowed && lim.check(t1) is .Denied { .. }
+    }
+}
+
+// ---- Property-based tests --------------------------------------------------
+
+priv fn codec_tape_ok(mut t: std.Tape) -> bool {
+    let s = t.utf8(64u64)
+        let encoded = percent_encode(s)
+        let path_rt = match (try percent_decode(encoded)) { .Ok(v) => v == s, .Err(_) => false }
+        let q = "?q=${encoded}"
+        let query_rt = query_param(q, "q") == .Some(s.clone()) && parse_query_params(q).len() == 1u64
+        let pairs = parse_query_params("a=1&q=mars+rovers&empty=&flag")
+        let query_multi = pairs.len() == 4u64 && pairs[1u64].1 == "mars rovers" && pairs[2u64].1 == "" && pairs[3u64].1 == ""
+        let cookie_header = "foo=bar; ${REMOTE_COOKIE}=${encoded}; tail=1"
+        let cookie_rt = parse_cookie_value(cookie_header, REMOTE_COOKIE) == .Some(s.clone())
+        let missing_cookie = parse_cookie_value("foo=bar; other=1", REMOTE_COOKIE) == .None
+        let a = t.utf8(32u64)
+        let b = t.utf8(32u64)
+        let ct_ok = token_matches(a, b) == ((a == b) && !a.is_empty())
+        let ct_empty = !token_matches("", "") && !token_matches("", s.clone())
+        path_rt && query_rt && query_multi && cookie_rt && missing_cookie && ct_ok && ct_empty
+}
+
+test "property: percent codec, query-string parser, cookie parser, and constant-time token compare" {
+    verify.property(seed: 0x4849_5454u64, trials: 64u64) { mut t => codec_tape_ok(mut t) }
+}
+
+test "property: codec tape fuzz" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..4u64 {
+        assert codec_tape_ok(mut t)
+    }
+}
+
+test "property: /remote CSRF guard rejects missing/mismatched tokens and non-JSON content types" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-csrf-prop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (router, tok) = build_test_router(tmp.path())?
+        defer lark_core.Router.release(move router)
+        verify.property(seed: 0x4353_5246u64, trials: 64u64) { mut t =>
+            let raw_guess = t.utf8(40u64)
+            let guess = if raw_guess == tok { "${raw_guess}!mismatch" } else { raw_guess }
+            let req_missing = HttpRequest {
+                method: "POST", raw_target: "/remote/api/memories", path: "/remote/api/memories", query_raw: "",
+                route_id: 88u32,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+            }
+            let missing_ok = match (try enforce_remote_mutation(router, req_missing)) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 401u16,
+            }
+            let req_bad = HttpRequest {
+                method: "POST", raw_target: "/remote/api/memories", path: "/remote/api/memories", query_raw: "",
+                route_id: 88u32,
+                headers: [
+                    HttpHeader { name: "X-Lark-Remote-Token", value: guess.clone() },
+                    HttpHeader { name: "Content-Type", value: "application/json" },
+                ],
+            }
+            let bad_ok = match (try enforce_remote_mutation(router, req_bad)) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 401u16,
+            }
+            let req_cookie_only = HttpRequest {
+                method: "POST", raw_target: "/remote/api/memories", path: "/remote/api/memories",
+                query_raw: "token=${percent_encode(guess)}", route_id: 88u32,
+                headers: [
+                    HttpHeader { name: "Cookie", value: "${REMOTE_COOKIE}=${percent_encode(guess)}" },
+                    HttpHeader { name: "Content-Type", value: "application/json" },
+                ],
+            }
+            let cookie_ok = match (try enforce_remote_mutation(router, req_cookie_only)) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 401u16,
+            }
+            let req_ct = HttpRequest {
+                method: "POST", raw_target: "/remote/api/memories", path: "/remote/api/memories", query_raw: "",
+                route_id: 88u32,
+                headers: [
+                    HttpHeader { name: "X-Lark-Remote-Token", value: tok.clone() },
+                    HttpHeader { name: "Content-Type", value: "text/plain" },
+                ],
+            }
+            let ct_ok = match (try enforce_remote_mutation(router, req_ct)) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 415u16,
+            }
+            let req_ok = HttpRequest {
+                method: "POST", raw_target: "/remote/api/memories", path: "/remote/api/memories", query_raw: "",
+                route_id: 88u32,
+                headers: [
+                    HttpHeader { name: "X-Lark-Remote-Token", value: tok.clone() },
+                    HttpHeader { name: "Content-Type", value: "application/json" },
+                ],
+            }
+            let valid_ok = match (try enforce_remote_mutation(router, req_ok)) {
+                .Ok(scope) => !scope.contact.is_empty(),
+                .Err(_) => false,
+            }
+            missing_ok && bad_ok && cookie_ok && ct_ok && valid_ok
+        }
+    }
+}
+
+priv fn make_secret_test_request(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { return .None }
+    .Some(http.Request.from_wire(req, move rx))
+}
+
+test "property: LAN media proxy rejects every mismatched secret prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient } {
+        let db = lark_db.LarkDb.open("/mem/http_media_proxy_prop.db")?
+        let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
+        defer lark_core.Router.release(move router)
+        let secret = "0123456789abcdef0123456789abcdef"
+        router.configure_media_proxy(8767u16, secret)
+        verify.property(seed: 0x5052_4f58u64, trials: 64u64) { mut t =>
+            let raw_hex = std.enc.hex_str(t.bytes(18u64).view_of())
+            let guess = if raw_hex == secret { "ffffffffffffffffffffffffffffffff" } else { raw_hex }
+            let .Some(req_bad) = make_secret_test_request("GET /s/${guess}/bloodstream/media/m1/video.mkv HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
+                t.reject()
+                return true
+            }
+            let resp = handle_media_proxy_http_request(router, req_bad)
+            let wrong_ok = resp.status == 404u16
+            let .Some(req_missing) = make_secret_test_request("GET /s/bloodstream/media/m1/video.mkv HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
+                t.reject()
+                return true
+            }
+            let resp_missing = handle_media_proxy_http_request(router, req_missing)
+            wrong_ok && resp_missing.status == 404u16
+        }
+    }
+}
+
+test "http: OTA wildcard route serves contained firmware file through route param" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run_inprocess_test("lark-http-ota") { client, _tok, data_dir => try {
+        let ota_dir = std.path.join(data_dir, "ota")
+        std.sys.Fs.make_dir_all(ota_dir) catch { _ => fail http_error(500u16, "mkdir failed") }
+        std.sys.Fs.write(std.path.join(ota_dir, "fw.bin"), std.bytes.of_str("firmware")) catch { _ => fail http_error(500u16, "write failed") }
+        let hdr = [("Authorization", "Bearer admin-secret")]
+        let r = do_call(client, .Get, "/ota/fw.bin", hdr)?
+        ensure(r.status == 200u16 && resp_text(r) == "firmware", "GET /ota/fw.bin")?
+        ensure(do_call(client, .Get, "/ota/../lark.db", hdr)?.status == 404u16, "OTA traversal refused")?
+        ensure(do_call(client, .Get, "/ota/fw.bin", [])?.status == 401u16, "OTA admin auth")?
+    } }? }
+}
+
+// ---- Live TCP / SSE regression tests ---------------------------------------
+
+priv fn live_connect(port: u16, label: str) -> std.os.Fd needs { std.sys.Net } fails { HttpError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail http_error(500u16, "${label} connect failed: ${e.kind.message()}"),
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail http_error(500u16, "${label} set_nonblocking failed")
+        }
+    }
+    move fd
+}
+
+priv fn live_read_until(
+    fd: view std.os.Fd, mut buf: std.bytes.Bytes, needle: str, timeout_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return .None }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return .None
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains(needle) { return .Some(cur) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        match (try std.sys.Net.recv_upto(fd, mut buf, 8_192u64)) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => continue,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return .None }
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn live_wait_closed(fd: view std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return false }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return false
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while std.sys.Clock.now() < deadline {
+        rx.clear()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 1024u64)) {
+            .Ok(0u64) => return true,
+            .Ok(_) => continue,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return false }
+            }
+            .Err(_) => return true,
+        }
+    }
+    false
+}
+
+priv fn live_http_call(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body_opt: Option<str> = .None,
+) -> http.ClientResponse
+    needs { http.Client }
+    fails { HttpError } {
+    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
+        connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64,
+    })
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v) catch { e => fail http_error(500u16, "header error: ${std.text.show(e)}") }
+    }
+    if body_opt is .Some(payload) { req = req.with_bytes_body(std.bytes.of_str(payload)) }
+    http.Client.execute(req) catch { e => fail http_error(500u16, "client error: ${std.text.show(e)}") }
+}
+
+priv fn extract_since_param(html: view str) -> u64 {
+    let at = match (try html.find("since=")) { .Ok(v) => v, .Err(_) => return 0u64 }
+    let rest = html[at + 6u64..]
+    let end = 0u64
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b >= '0' && b <= '9' { end += 1u64 } else { break }
+    }
+    if end == 0u64 { return 0u64 }
+    (try std.num.parse_u64(rest[0u64..end].clone())).ok() ?? 0u64
+}
+
+@tag("slow")
+test "http: live TCP /remote/events SSE re-verifies token and honors per-client since dedup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()),
+            std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel,
+        } {
+            let tmp = std.test.TempDir.with_prefix("lark-http-live-sse")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let (router, tok) = build_test_router(tmp.path())?
+            let cfg = HttpConfig {
+                host: "127.0.0.1", port: 0u16, admin_token: "admin-secret", data_dir: tmp.path().clone(),
+            }
+            let srv = HttpServer.start(cfg, move router)?
+            let port = srv.bound_port()
+            let base = "http://127.0.0.1:${port}"
+            let handle = srv.handle()
+            defer HttpHandle.release(move handle)
+            let slot = srv.into_slot()
+            defer release_slot(move slot)
+            scope {
+                let t_srv = fork { serve_slot(slot.share()) }
+                defer { handle.shutdown(); std.tasks.Task.join_ok(move t_srv) }
+                assert handle.wait_ready(5_000_000_000u64)
+
+                let enc_tok = percent_encode(tok)
+                let sse_path = "/remote/events?token=${enc_tok}"
+                let fd = live_connect(port, "SSE")?
+                defer std.sys.Net.close_quiet(move fd)
+                let req = "GET ${sse_path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\n\r\n"
+                std.sys.Net.send(fd, req) catch { _ => fail http_error(500u16, "SSE write failed") }
+                let rx = std.bytes.Bytes.with_capacity(8_192u64)
+                let init = live_read_until(fd, mut rx, "event: state", 5_000_000_000u64) ?? ""
+                ensure(init.contains("HTTP/1.1 200") && init.contains("text/event-stream") && init.contains("retry: 2000"), "SSE initial head/retry")?
+                ensure(init.contains("event: state\ndata:") && init.contains("event: ui_state\ndata:"), "SSE initial state+ui_state")?
+
+                let hdr_admin = [("Authorization", "Bearer admin-secret"), ("Content-Type", "application/json")]
+                let post_mem = live_http_call(.Post, "${base}/api/memories", hdr_admin, .Some("{\"scope\":\"shared\",\"key\":\"sse\",\"value\":\"live\"}"))?
+                ensure(post_mem.status == 200u16, "live memory mutation")?
+                rx.clear()
+                let pushed = live_read_until(fd, mut rx, "live", 5_000_000_000u64) ?? ""
+                ensure(pushed.contains("event: state\ndata:") && pushed.contains("\"key\":\"sse\""), "SSE live state push")?
+
+                // Per-client since=<current_version> skips the initial duplicate state/ui_state frames.
+                let page = live_http_call(.Get, "${base}/remote?token=${enc_tok}", [])?
+                let page_body = std.text.from_utf8_lossy(page.bytes())
+                let ver = extract_since_param(page_body)
+                ensure(ver > 0u64, "SSR state has since=<ver>")?
+                let fd_dedup = live_connect(port, "SSE dedup")?
+                defer std.sys.Net.close_quiet(move fd_dedup)
+                let dedup_req = "GET /remote/events?token=${enc_tok}&since=${ver} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\n\r\n"
+                std.sys.Net.send(fd_dedup, dedup_req) catch { _ => fail http_error(500u16, "SSE dedup write failed") }
+                let rx_dedup = std.bytes.Bytes.with_capacity(8_192u64)
+                let dedup_head = live_read_until(fd_dedup, mut rx_dedup, "retry: 2000", 5_000_000_000u64) ?? ""
+                ensure(dedup_head.contains("HTTP/1.1 200") && !dedup_head.contains("event: state") && !dedup_head.contains("event: ui_state"), "SSE since dedup")?
+
+                // Revoking the token closes the live stream on its next pull (per-token re-verification).
+                let hdr_rem = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
+                let revoke = live_http_call(.Post, "${base}/remote/api/revoke", hdr_rem, .Some("{}"))?
+                ensure(revoke.status == 200u16, "live revoke")?
+                let _ = live_http_call(.Post, "${base}/api/memories", hdr_admin, .Some("{\"scope\":\"shared\",\"key\":\"sse2\",\"value\":\"after\"}"))?
+                ensure(live_wait_closed(fd, 5_000_000_000u64), "revoked SSE stream closes")?
+            }
+        }
     }
 }

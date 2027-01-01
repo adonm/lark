@@ -230,6 +230,9 @@ priv fn parse_headers_from_span(rx: [u8], span: std.bytes.Span) -> Vec<HttpHeade
 }
 
 priv fn from_pkg_request(req: http.Request) -> HttpRequest {
+    let route_id = req.route_id()
+    let params: Vec<str> = Vec.with_capacity(req.param_count.to_u64())
+    for i in 0u64..req.param_count.to_u64() { params.push(req.param(i) ?? "") }
     let rx = req.rx.view_of()
     let head = req.head
     let t_start = head.target.off.to_u64()
@@ -242,6 +245,7 @@ priv fn from_pkg_request(req: http.Request) -> HttpRequest {
     HttpRequest {
         method: http.method_name(head.method), raw_target, path, query_raw,
         headers: parse_headers_from_span(rx, head.headers), body: std.bytes.Bytes.into_vec(move body_buf),
+        route_id, params,
     }
 }
 
@@ -337,6 +341,40 @@ priv fn step_sse_stream(
     http.PullStep.Wait
 }
 
+priv fn exchange_handle_request(
+    config: HttpConfig,
+    router_box: Shared<Mutex<lark_core.Router>>,
+    limiters: Shared<ApiLimiters>,
+    streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    asset_cache: Shared<Mutex<RemoteAssetCache>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    let lark_req = from_pkg_request(req)
+    let allow_gz = accepts_gzip(lark_req)
+    if check_api_rate_limit(limiters, lark_req.path, std.sys.Clock.now()) is .Some(retry_s) {
+        let limited = HttpResponse.json_with_headers(429u16, "{\"error\":\"Too many requests\"}", [HttpHeader { name: "Retry-After", value: "${retry_s}" }])
+        return http.Outcome.Reply(to_pkg_response(move limited, false))
+    }
+    let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
+    defer lark_core.Router.release(move r)
+    let init_since: Option<u64> = match lark_req.query_param("since") { .Some(raw) => (try std.num.parse_u64(raw.trim())).ok(), .None => .None }
+    match dispatch_request(config, r, asset_cache, lark_req) {
+        .Sse { scope_id, raw_token } => {
+            let fid = meta.conn_id.raw()
+            Shared.with_mutex(streams) { mut m =>
+                m.insert(fid, SseStreamState {
+                    scope_id, raw_token, sent_init: false, init_since, last_version: 0u64,
+                    last_state: "", last_ui_states: "", last_activity_ms: std.sys.Clock.now() / 1_000_000u64,
+                })
+            }
+            http.Outcome.Pull { head: make_sse_head(), flight: http.FlightId.new(fid) }
+        }
+        other => http.Outcome.Reply(to_pkg_response(move other, allow_gz)),
+    }
+}
+
 priv layer LarkExchange(
     config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>,
     ctrl: http.ServerHandle, streams: Shared<Mutex<Map<u64, SseStreamState>>>,
@@ -345,28 +383,7 @@ priv layer LarkExchange(
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let lark_req = from_pkg_request(req)
-        let allow_gz = accepts_gzip(lark_req)
-        if check_api_rate_limit(limiters, lark_req.path, std.sys.Clock.now()) is .Some(retry_s) {
-            let limited = HttpResponse.json_with_headers(429u16, "{\"error\":\"Too many requests\"}", [HttpHeader { name: "Retry-After", value: "${retry_s}" }])
-            return http.Outcome.Reply(to_pkg_response(move limited, false))
-        }
-        let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
-        defer lark_core.Router.release(move r)
-        let init_since: Option<u64> = match lark_req.query_param("since") { .Some(raw) => (try std.num.parse_u64(raw.trim())).ok(), .None => .None }
-        match dispatch_request(config, r, asset_cache, lark_req) {
-            .Sse { scope_id, raw_token } => {
-                let fid = meta.conn_id.raw()
-                Shared.with_mutex(streams) { mut m =>
-                    m.insert(fid, SseStreamState {
-                        scope_id, raw_token, sent_init: false, init_since, last_version: 0u64,
-                        last_state: "", last_ui_states: "", last_activity_ms: std.sys.Clock.now() / 1_000_000u64,
-                    })
-                }
-                http.Outcome.Pull { head: make_sse_head(), flight: http.FlightId.new(fid) }
-            }
-            other => http.Outcome.Reply(to_pkg_response(move other, allow_gz)),
-        }
+        exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req)
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let fid = flight.raw()

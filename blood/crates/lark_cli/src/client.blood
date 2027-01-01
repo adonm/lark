@@ -104,7 +104,6 @@ pub fn MemoryItem.display_value(m: MemoryItem) -> str {
 
 // ---- URL, JSON & HTTP client helpers --------------------------------------
 
-// bandage-ignore-next-line duplicate-function -- lark_cli intentionally does not depend on daemon/server crates
 pub fn percent_encode(s: str) -> str {
     let out: str = ""
     std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
@@ -113,12 +112,8 @@ pub fn percent_encode(s: str) -> str {
 
 priv fn decode_json_or<T: std.Json>(bytes: [u8], move fallback: T) -> T fails { CliError } {
     if bytes.is_empty() { return fallback }
-    let text = try { std.text.from_utf8_slice(bytes)? } catch {
-        std.Malformed { .. } => fail CliError.Json { msg: "invalid UTF-8 in JSON response" },
-    }
-    try { std.json.decode<T>(text)? } catch {
-        err => fail CliError.Json { msg: "invalid JSON response: ${std.text.show(err)}" },
-    }
+    let _ = std.bytes.validate_utf8(bytes) catch { _ => fail CliError.Json { msg: "invalid UTF-8 in JSON response" } }
+    std.json.decode_bytes<T>(bytes) catch { err => fail CliError.Json { msg: "invalid JSON response: ${std.text.show(err)}" } }
 }
 
 pub fn loopback_fetch_config() -> http.ClientFetchConfig {
@@ -197,11 +192,11 @@ pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client
 }
 
 pub fn LarkClient.get_auth(c: LarkClient) -> AuthInfo needs { http.Client } fails { CliError } {
-    c.get_json<AuthInfo>("/api/auth", move AuthInfo {})?
+    decode_json_or<AuthInfo>(c.request_bytes(.Get, "/api/auth", .None)?.view_of(), move AuthInfo {})?
 }
 
 pub fn LarkClient.get_household(c: LarkClient) -> HouseholdInfo needs { http.Client } fails { CliError } {
-    c.get_json<HouseholdInfo>("/api/household", move HouseholdInfo {})?
+    decode_json_or<HouseholdInfo>(c.request_bytes(.Get, "/api/household", .None)?.view_of(), move HouseholdInfo {})?
 }
 
 pub fn LarkClient.set_household(c: LarkClient, voice: Option<str>, weather_location: Option<str>) -> HouseholdInfo
@@ -213,7 +208,7 @@ pub fn LarkClient.set_household(c: LarkClient, voice: Option<str>, weather_locat
 }
 
 pub fn LarkClient.get_pair_qr(c: LarkClient) -> PairInfo needs { http.Client } fails { CliError } {
-    c.get_json<PairInfo>("/api/household/pair", move PairInfo {})?
+    decode_json_or<PairInfo>(c.request_bytes(.Get, "/api/household/pair", .None)?.view_of(), move PairInfo {})?
 }
 
 pub fn LarkClient.list_stations(c: LarkClient) -> Vec<StationInfo> needs { http.Client } fails { CliError } {
@@ -277,7 +272,7 @@ pub fn LarkClient.set_owner(c: LarkClient, station: str, owner_name: str) -> Sta
 }
 
 pub fn LarkClient.get_models(c: LarkClient) -> ModelsInfo needs { http.Client } fails { CliError } {
-    c.get_json<ModelsInfo>("/api/models", move ModelsInfo {})?
+    decode_json_or<ModelsInfo>(c.request_bytes(.Get, "/api/models", .None)?.view_of(), move ModelsInfo {})?
 }
 
 pub fn LarkClient.set_models(c: LarkClient, primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool) -> ModelsInfo

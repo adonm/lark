@@ -3,18 +3,6 @@ namespace lark_daemon
 
 /// Semantic version reported by `larkd --version`.
 pub const DAEMON_VERSION: str = "0.1.0"
-/// Default HTTP/SSE listen host (matches `lark.service` & container host binding).
-pub const DEFAULT_HTTP_HOST: str = "0.0.0.0"
-/// Default HTTP/SSE listen port.
-pub const DEFAULT_HTTP_PORT: u16 = 8765u16
-/// Default ESP32-S3 TCP v2 listen host.
-pub const DEFAULT_EDGE_HOST: str = "0.0.0.0"
-/// Default ESP32-S3 TCP v2 listen port.
-pub const DEFAULT_EDGE_PORT: u16 = lark_edge.DEFAULT_DEVICE_PORT
-/// Default dedicated LAN-only media proxy HTTP port (not exposed via opentunnel).
-pub const DEFAULT_MEDIA_PROXY_PORT: u16 = 8767u16
-/// Default Delta Chat chatmail relay.
-pub const DEFAULT_CHATMAIL_RELAY: str = lark_core.DEFAULT_CHATMAIL_RELAY
 
 /// Structured configuration or CLI parsing error.
 @derive(std.Eq, std.Show)
@@ -30,12 +18,12 @@ pub struct RuntimeConfig {
     pub stt_models_dir: str = "",
     pub admin_token: str = "",
     pub device_token: str = "",
-    pub host: str = DEFAULT_HTTP_HOST,
-    pub port: u16 = DEFAULT_HTTP_PORT,
-    pub edge_host: str = DEFAULT_EDGE_HOST,
-    pub edge_port: u16 = DEFAULT_EDGE_PORT,
-    pub media_proxy_port: u16 = DEFAULT_MEDIA_PROXY_PORT,
-    pub relay: str = DEFAULT_CHATMAIL_RELAY,
+    pub host: str = "0.0.0.0",
+    pub port: u16 = 8765u16,
+    pub edge_host: str = "0.0.0.0",
+    pub edge_port: u16 = lark_edge.DEFAULT_DEVICE_PORT,
+    pub media_proxy_port: u16 = 8767u16,
+    pub relay: str = lark_core.DEFAULT_CHATMAIL_RELAY,
     pub opentunnel_bin: Option<str> = .None,
     pub model_primary: Option<str> = .None,
     pub model_fallback: Option<str> = .None,
@@ -91,22 +79,38 @@ pub fn usage_text() -> str {
 
 // ---- Environment & file helpers ---------------------------------------------
 
-priv fn env_first(names: [str]) -> Option<str> needs { std.sys.Env } {
+priv fn load_env_snapshot() -> config.Snapshot needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = []
+    for key in [
+        "HOME", "LARK_REPO_DIR", "LARK_DIRECTORY", "LARK_DATA_DIR", "LARK_DB_PATH",
+        "LARK_AGENT_FILE", "LARK_STT_MODELS_DIR", "LARK_HOST", "LARK_PORT", "LARK_EDGE_HOST",
+        "LARK_DEVICE_PORT", "LARK_EDGE_PORT", "LARK_MEDIA_PROXY_PORT", "LARK_CHATMAIL_RELAY",
+        "LARK_OPENTUNNEL_BIN", "LARK_DISABLE_TUNNELS", "LARK_MODEL_PRIMARY",
+        "LARK_MODEL_FALLBACK", "LARK_MODEL_DEEP", "LARK_LLM_BASE_URL", "LARK_LLM_MODEL",
+        "LARK_WEATHER_LOCATION", "LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH", "LARK_SKIP_DC",
+        "LARK_DISABLE_DC", "OTEL_EXPORTER_OTLP_ENDPOINT", "LARK_OTEL_ENDPOINT",
+    ] {
+        if llm_auth.non_empty_env(key) is .Some(v) { pairs.push((key.clone(), v)) }
+    }
+    config.Snapshot.from_pairs(move pairs, "env")
+}
+
+priv fn env_first(env: config.Snapshot, names: [str]) -> Option<str> {
     for name in names {
-        if llm_auth.non_empty_env(name) is .Some(v) { return .Some(v) }
+        if env.get_str(name) is .Some(v) { return .Some(v.to_owned()) }
     }
     .None
 }
 
-priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
-    llm_auth.non_empty_env(name) ?? fallback
+priv fn env_str(env: config.Snapshot, name: str, fallback: str) -> str {
+    if env.get_str(name) is .Some(v) { v.to_owned() } else { fallback }
 }
 
-priv fn env_bool(names: [str]) -> bool needs { std.sys.Env } {
+priv fn env_bool(env: config.Snapshot, names: [str]) -> bool {
     for name in names {
-        if llm_auth.non_empty_env(name) is .Some(v) {
-            let low = std.text.ascii_lower_str(v.trim())
-            if low == "1" || low == "true" || low == "yes" || low == "on" { return true }
+        if env.get_str(name) is .Some(raw) {
+            let v = raw.to_owned()
+            if config.parse_bool(v) is .Some(true) || std.text.ascii_lower_str(v) == "on" { return true }
         }
     }
     false
@@ -114,42 +118,31 @@ priv fn env_bool(names: [str]) -> bool needs { std.sys.Env } {
 
 priv fn parse_port_str(raw: str, flag_name: str) -> u16 fails { ConfigError } {
     let trimmed = raw.trim()
-    let parsed: u64 = try { std.num.parse_u64(trimmed)? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail ConfigError { msg: "invalid ${flag_name} port: ${trimmed}" },
-    }
+    let parsed: u64 = std.num.parse_u64(trimmed) catch { _ => fail ConfigError { msg: "invalid ${flag_name} port: ${trimmed}" } }
     if parsed > 65535u64 { fail ConfigError { msg: "${flag_name} port out of range (0..=65535): ${trimmed}" } }
     parsed.to_u16()
 }
 
-priv fn env_u16(names: [str], fallback: u16) -> u16 needs { std.sys.Env } {
-    for name in names {
-        if llm_auth.non_empty_env(name) is .Some(raw) { return (try parse_port_str(raw, name)).ok() ?? fallback }
-    }
-    fallback
+priv fn env_u16(env: config.Snapshot, names: [str], fallback: u16) -> u16 {
+    let .Some(raw) = env_first(env, names) else { return fallback }
+    (try parse_port_str(raw, names[0u64])).ok() ?? fallback
 }
 
 priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None })
 }
 
 priv fn read_trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(s) = read_text_opt(path) else { return .None }
-    let trimmed = s.trim()
+    let trimmed = read_text_opt(path)?.trim()
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    !path.trim().is_empty() && ((try std.sys.Fs.exists(path)).ok() ?? false)
-}
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } { !path.trim().is_empty() && ((try std.sys.Fs.exists(path)).ok() ?? false) }
 
-priv fn resolve_abs_dir(raw: str) -> str needs { std.sys.Fs } {
-    (try std.sys.Fs.resolve(raw)).ok() ?? std.path.normalize(raw)
-}
+priv fn resolve_abs_dir(raw: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(raw)).ok() ?? std.path.normalize(raw) }
 
 priv fn ensure_config_dir(dir: str) needs { std.sys.Fs } fails { ConfigError } {
-    if (try std.sys.Fs.make_dir_all(dir)) is .Err(std.sys.IoError { kind, .. }) {
-        fail ConfigError { msg: "failed to create ${dir}: ${kind.message()}" }
-    }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail ConfigError { msg: "failed to create ${dir}: ${kind.message()}" } }
 }
 
 /// Extracts `key` from a dotenv-style `lark.env` file via Blood's `pkg/config`.
@@ -166,20 +159,14 @@ pub fn parse_env_file_value(content: str, key: str) -> Option<str> {
 priv fn read_lark_env_value(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let config_dir = match llm_auth.non_empty_env("XDG_CONFIG_HOME") {
         .Some(v) => v,
-        .None => match llm_auth.non_empty_env("HOME") {
-            .Some(home) => std.path.join(home, ".config"),
-            .None => return .None,
-        },
+        .None => std.path.join(llm_auth.non_empty_env("HOME")?, ".config"),
     }
-    match read_text_opt(std.path.join(config_dir, "lark/lark.env")) {
-        .Some(raw) => parse_env_file_value(raw, key),
-        .None => .None,
-    }
+    parse_env_file_value(read_text_opt(std.path.join(config_dir, "lark/lark.env"))?, key)
 }
 
-priv fn resolve_default_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    if llm_auth.non_empty_env("LARK_DATA_DIR") is .Some(d) { return resolve_abs_dir(d) }
-    if llm_auth.non_empty_env("HOME") is .Some(home) { return resolve_abs_dir(std.path.join(home, ".local/share/lark")) }
+priv fn resolve_default_data_dir(env: config.Snapshot) -> str needs { std.sys.Fs } {
+    if env_first(env, ["LARK_DATA_DIR"]) is .Some(d) { return resolve_abs_dir(d) }
+    if env_first(env, ["HOME"]) is .Some(home) { return resolve_abs_dir(std.path.join(home, ".local/share/lark")) }
     resolve_abs_dir(".lark-data")
 }
 
@@ -194,15 +181,11 @@ pub fn load_or_create_admin_token(data_dir: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { ConfigError } {
     if lookup_token(data_dir, "LARK_TOKEN", "token") is .Some(tok) { return tok }
-    let raw = try { std.sys.Random.bytes(32u64)? } catch {
-        std.os.Errno { code } => fail ConfigError { msg: "failed to generate random token (errno ${code})" },
-    }
+    let raw = std.sys.Random.bytes(32u64) catch { std.os.Errno { code } => fail ConfigError { msg: "failed to generate random token (errno ${code})" } }
     let generated = std.enc.hex_str(raw.view_of())
     ensure_config_dir(data_dir)?
     let token_path = std.path.join(data_dir, "token")
-    if (try std.sys.write_text(token_path, "${generated}\n")) is .Err(std.sys.IoError { kind, .. }) {
-        fail ConfigError { msg: "failed to write ${token_path}: ${kind.message()}" }
-    }
+    let _ = std.sys.write_text(token_path, "${generated}\n") catch { std.sys.IoError { kind, .. } => fail ConfigError { msg: "failed to write ${token_path}: ${kind.message()}" } }
     generated
 }
 
@@ -211,12 +194,12 @@ pub fn load_device_token(data_dir: str, admin_token: str) -> str needs { std.sys
     lookup_token(data_dir, "LARK_DEVICE_TOKEN", "device-token") ?? admin_token.clone()
 }
 
-priv fn resolve_opentunnel_bin(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if env_bool(["LARK_DISABLE_TUNNELS"]) { return .None }
-    if llm_auth.non_empty_env("LARK_OPENTUNNEL_BIN") is .Some(explicit) { return .Some(explicit) }
+priv fn resolve_opentunnel_bin(data_dir: str, env: config.Snapshot) -> Option<str> needs { std.sys.Fs } {
+    if env_bool(env, ["LARK_DISABLE_TUNNELS"]) { return .None }
+    if env_first(env, ["LARK_OPENTUNNEL_BIN"]) is .Some(explicit) { return .Some(explicit) }
     let in_data = std.path.join(data_dir, "bin/opentunnel")
     if path_exists(in_data) { return .Some(in_data) }
-    if llm_auth.non_empty_env("HOME") is .Some(home) {
+    if env_first(env, ["HOME"]) is .Some(home) {
         let local_ot = std.path.join(home, ".local/bin/opentunnel")
         if path_exists(local_ot) { return .Some(local_ot) }
     }
@@ -238,23 +221,23 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
     let i: u64 = 0u64
     while i < args.len() {
         let raw = args[i]
-        let is_bool = match raw {
-            "-h" | "--help" => { flags.show_help = true; true }
-            "-V" | "--version" => { flags.show_version = true; true }
-            "--print-openapi" => { flags.print_openapi = true; true }
-            "--skip-speech" => { flags.skip_speech = .Some(true); true }
-            "--skip-dc" => { flags.skip_dc = .Some(true); true }
-            _ => false,
+        i += 1u64
+        match raw {
+            "-h" | "--help" => { flags.show_help = true; continue }
+            "-V" | "--version" => { flags.show_version = true; continue }
+            "--print-openapi" => { flags.print_openapi = true; continue }
+            "--skip-speech" => { flags.skip_speech = .Some(true); continue }
+            "--skip-dc" => { flags.skip_dc = .Some(true); continue }
+            _ => (),
         }
-        if is_bool { i += 1u64; continue }
-
         let (opt_name, opt_val): (str, str) = match (try std.text.split_once(raw, "=")) {
             .Ok(pair) => (pair.before, pair.after),
             .Err(_) => {
                 if !raw.starts_with("-") { fail ConfigError { msg: "unexpected positional argument: ${raw}" } }
-                if i + 1u64 >= args.len() { fail ConfigError { msg: "missing value for option ${raw}" } }
+                if i >= args.len() { fail ConfigError { msg: "missing value for option ${raw}" } }
+                let val = args[i].clone()
                 i += 1u64
-                (raw.clone(), args[i].clone())
+                (raw.clone(), val)
             }
         }
         match opt_name {
@@ -266,7 +249,6 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
             "--db-path" => flags.db_path = .Some(require_non_empty(opt_val, opt_name)?),
             _ => fail ConfigError { msg: "unknown option: ${opt_name}" },
         }
-        i += 1u64
     }
     flags
 }
@@ -291,47 +273,41 @@ pub fn apply_cli_flags(config: RuntimeConfig, flags: CliFlags) -> RuntimeConfig 
 }
 
 /// Loads `RuntimeConfig` from process environment variables, config files, and optional CLI flags.
-pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
+pub fn load_runtime_config(flags: CliFlags = CliFlags {}) -> RuntimeConfig
     needs { std.sys.Env, std.sys.Fs, std.sys.Random }
     fails { ConfigError } {
-    let repo_dir = resolve_abs_dir(env_first(["LARK_REPO_DIR", "LARK_DIRECTORY"]) ?? ".")
-    let data_dir = match flags.data_dir { .Some(d) => resolve_abs_dir(d), .None => resolve_default_data_dir() }
+    let env = load_env_snapshot()
+    let repo_dir = resolve_abs_dir(env_first(env, ["LARK_REPO_DIR", "LARK_DIRECTORY"]) ?? ".")
+    let data_dir = match flags.data_dir { .Some(d) => resolve_abs_dir(d), .None => resolve_default_data_dir(env) }
     ensure_config_dir(data_dir)?
     let admin_token = load_or_create_admin_token(data_dir)?
     let device_token = load_device_token(data_dir, admin_token)
     RuntimeConfig {
         repo_dir: repo_dir.clone(),
         data_dir: data_dir.clone(),
-        db_path: flags.db_path.clone() ?? env_str("LARK_DB_PATH", std.path.join(data_dir, "lark.db")),
-        agent_file: env_str("LARK_AGENT_FILE", std.path.join(repo_dir, "agents/lark.md")),
-        stt_models_dir: env_str("LARK_STT_MODELS_DIR", std.path.join(data_dir, "stt-models")),
+        db_path: flags.db_path.clone() ?? env_str(env, "LARK_DB_PATH", std.path.join(data_dir, "lark.db")),
+        agent_file: env_str(env, "LARK_AGENT_FILE", std.path.join(repo_dir, "agents/lark.md")),
+        stt_models_dir: env_str(env, "LARK_STT_MODELS_DIR", std.path.join(data_dir, "stt-models")),
         admin_token,
         device_token,
-        host: flags.host.clone() ?? env_str("LARK_HOST", DEFAULT_HTTP_HOST),
-        port: flags.port ?? env_u16(["LARK_PORT"], DEFAULT_HTTP_PORT),
-        edge_host: flags.edge_host.clone() ?? env_str("LARK_EDGE_HOST", DEFAULT_EDGE_HOST),
-        edge_port: flags.edge_port ?? env_u16(["LARK_DEVICE_PORT", "LARK_EDGE_PORT"], DEFAULT_EDGE_PORT),
-        media_proxy_port: env_u16(["LARK_MEDIA_PROXY_PORT"], DEFAULT_MEDIA_PROXY_PORT),
-        relay: env_str("LARK_CHATMAIL_RELAY", DEFAULT_CHATMAIL_RELAY),
-        opentunnel_bin: resolve_opentunnel_bin(data_dir),
-        model_primary: llm_auth.non_empty_env("LARK_MODEL_PRIMARY"),
-        model_fallback: llm_auth.non_empty_env("LARK_MODEL_FALLBACK"),
-        model_deep: llm_auth.non_empty_env("LARK_MODEL_DEEP"),
-        llm_base_url: llm_auth.non_empty_env("LARK_LLM_BASE_URL"),
-        llm_model: llm_auth.non_empty_env("LARK_LLM_MODEL"),
-        weather_location: match llm_auth.non_empty_env("LARK_WEATHER_LOCATION") {
+        host: flags.host.clone() ?? env_str(env, "LARK_HOST", "0.0.0.0"),
+        port: flags.port ?? env_u16(env, ["LARK_PORT"], 8765u16),
+        edge_host: flags.edge_host.clone() ?? env_str(env, "LARK_EDGE_HOST", "0.0.0.0"),
+        edge_port: flags.edge_port ?? env_u16(env, ["LARK_DEVICE_PORT", "LARK_EDGE_PORT"], lark_edge.DEFAULT_DEVICE_PORT),
+        media_proxy_port: env_u16(env, ["LARK_MEDIA_PROXY_PORT"], 8767u16),
+        relay: env_str(env, "LARK_CHATMAIL_RELAY", lark_core.DEFAULT_CHATMAIL_RELAY),
+        opentunnel_bin: resolve_opentunnel_bin(data_dir, env),
+        model_primary: env_first(env, ["LARK_MODEL_PRIMARY"]),
+        model_fallback: env_first(env, ["LARK_MODEL_FALLBACK"]),
+        model_deep: env_first(env, ["LARK_MODEL_DEEP"]),
+        llm_base_url: env_first(env, ["LARK_LLM_BASE_URL"]),
+        llm_model: env_first(env, ["LARK_LLM_MODEL"]),
+        weather_location: match env_first(env, ["LARK_WEATHER_LOCATION"]) {
             .Some(v) => .Some(v),
             .None => read_lark_env_value("LARK_WEATHER_LOCATION"),
         },
-        skip_speech: flags.skip_speech ?? env_bool(["LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH"]),
-        skip_dc: flags.skip_dc ?? env_bool(["LARK_SKIP_DC", "LARK_DISABLE_DC"]),
-        otel_endpoint: env_first(["OTEL_EXPORTER_OTLP_ENDPOINT", "LARK_OTEL_ENDPOINT"]) ?? "",
+        skip_speech: flags.skip_speech ?? env_bool(env, ["LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH"]),
+        skip_dc: flags.skip_dc ?? env_bool(env, ["LARK_SKIP_DC", "LARK_DISABLE_DC"]),
+        otel_endpoint: env_first(env, ["OTEL_EXPORTER_OTLP_ENDPOINT", "LARK_OTEL_ENDPOINT"]) ?? "",
     }
-}
-
-/// Loads `RuntimeConfig` from environment variables and config files with default CLI flags.
-pub fn load_runtime_config() -> RuntimeConfig
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random }
-    fails { ConfigError } {
-    load_runtime_config_with_flags(CliFlags {})?
 }

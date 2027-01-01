@@ -53,3 +53,145 @@ test "lark_media: AudioTrack decodes in-memory PCM WAV via korotkoff" {
     assert buf.len() == 320u64
     assert buf[0] > 0.1f32 && buf[1] < -0.1f32
 }
+
+priv const SAMPLE_M4A_B64: str = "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"
+
+priv fn sample_m4a_bytes() -> Vec<u8> {
+    match (try std.enc.base64_decode_vec(std.bytes.of_str(SAMPLE_M4A_B64).view_of(), std.enc.Base64.Standard)) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
+priv fn m4a_remaining_frames(mut d: M4aDecoder, start_secs: f64) -> u64 {
+    d.seek(start_secs)
+    let out: Vec<f32> = []
+    let total: u64 = 0u64
+    loop {
+        let n = d.next_buffered(mut out)
+        if n == 0u64 { break }
+        total += n
+    }
+    total
+}
+
+test "lark_media: arbitrary box bytes never trap and box iteration stays bounded" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..6u64 {
+        let bytes = t.bytes(t.uint_span(0u64, 96u64))
+        let buf = bytes.view_of()
+        let p = t.uint_span(0u64, buf.len())
+        let end = t.uint_span(0u64, buf.len())
+        match m4a_parse_box_header(buf, p, end) {
+            .Some(h) => {
+                assert h.payload_start >= p && h.payload_start <= end
+                assert h.end >= p && h.end <= end
+            }
+            .None => ()
+        }
+        let boxes = m4a_boxes(buf, 0u64, buf.len())
+        assert boxes.len() <= buf.len() / 8u64 + 1u64
+        let cursor: u64 = 0u64
+        for b in boxes {
+            assert b.payload_start <= b.end && b.end <= buf.len()
+            assert b.end > cursor
+            cursor = b.end
+        }
+        let _ = m4a_find(buf, 0u64, buf.len(), "moov")
+    }
+}
+
+test "lark_media: box header edge sizes terminate and enforce end bounds" {
+    let zero: [u8] = [0u8, 0u8, 0u8, 0u8, 'f', 't', 'y', 'p', 1, 2, 3, 4]
+    let zb = m4a_boxes(zero, 0u64, zero.len())
+    assert zb.len() == 1u64 && zb[0u64].end == zero.len() && zb[0u64].payload_start == 8u64
+    let z0: [u8] = [0u8; 8]
+    assert m4a_parse_box_header(z0, 0u64, z0.len()) is .Some(h0) && h0.end == 8u64
+
+    let ext_big: [u8] = [0u8, 0u8, 0u8, 1u8, 'm', 'o', 'o', 'v', 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8]
+    let eb = m4a_parse_box_header(ext_big, 0u64, ext_big.len())
+    assert eb is .Some(he) && he.end == 16u64 && he.payload_start == 16u64
+    assert m4a_boxes(ext_big, 0u64, ext_big.len()).len() == 1u64
+
+    let ext_self: [u8] = [0u8, 0u8, 0u8, 1u8, 'f', 'r', 'e', 'e', 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    match m4a_parse_box_header(ext_self, 0u64, ext_self.len()) {
+        .Some(hs) => assert hs.end >= 0u64 && hs.end <= ext_self.len() && hs.payload_start <= ext_self.len(),
+        .None => ()
+    }
+    assert m4a_boxes(ext_self, 0u64, ext_self.len()).len() <= 2u64
+    let ext_overflow: [u8] = [
+        0u8, 0u8, 0u8, 8u8, 'f', 'r', 'e', 'e',
+        0u8, 0u8, 0u8, 1u8, 'm', 'o', 'o', 'v',
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    assert m4a_parse_box_header(ext_overflow, 8u64, ext_overflow.len()) is .None
+    let overflow_boxes = m4a_boxes(ext_overflow, 0u64, ext_overflow.len())
+    assert overflow_boxes.len() == 1u64 && overflow_boxes[0u64].end == 8u64
+    let ext_clamp: [u8] = [
+        0u8, 0u8, 0u8, 8u8, 'f', 'r', 'e', 'e',
+        0u8, 0u8, 0u8, 1u8, 'm', 'o', 'o', 'v',
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 17u8,
+    ]
+    let clamp_h = m4a_parse_box_header(ext_clamp, 8u64, ext_clamp.len())
+    assert clamp_h is .Some(hc) && hc.payload_start == ext_clamp.len() && hc.end == ext_clamp.len()
+    assert m4a_boxes(ext_clamp, 0u64, ext_clamp.len()).len() == 2u64
+    let ext_zero: [u8] = [
+        0u8, 0u8, 0u8, 8u8, 'f', 'r', 'e', 'e',
+        0u8, 0u8, 0u8, 1u8, 'm', 'o', 'o', 'v',
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert m4a_parse_box_header(ext_zero, 8u64, ext_zero.len()) is .None
+    let ob = m4a_boxes(ext_zero, 0u64, ext_zero.len())
+    assert ob.len() == 1u64 && ob[0u64].end == 8u64
+    let ext_self_tail: [u8] = [
+        0u8, 0u8, 0u8, 8u8, 'f', 'r', 'e', 'e',
+        0u8, 0u8, 0u8, 0u8, 'm', 'o', 'o', 'v',
+    ]
+    let sb = m4a_boxes(ext_self_tail, 0u64, ext_self_tail.len())
+    assert sb.len() == 2u64 && sb[0u64].end == 8u64 && sb[1u64].end == ext_self_tail.len()
+    let short: [u8] = [0u8, 0u8, 0u8, 4u8, 'f', 'r', 'e', 'e']
+    assert m4a_parse_box_header(short, 0u64, short.len()) is .None
+    assert m4a_parse_box_header(short, 0u64, 7u64) is .None
+}
+
+test "lark_media: arbitrary M4A bytes never trap and bounded boxes survive open" (seed: u64, mut t: std.Tape) {
+    for _scenario in 0u64..6u64 {
+        let bytes = t.bytes(t.uint_span(0u64, 160u64))
+        let start = (t.int_span(-500i64, 500i64).to_f64()) / 100.0
+        match M4aDecoder.open(move bytes, start) {
+            .Ok(dec) => {
+                let out: Vec<f32> = []
+                let n = dec.next_buffered(mut out)
+                assert n == 0u64 || out.len() >= n
+                dec.seek(start)
+            }
+            .Err(_) => { assert start >= -5.0 && start <= 5.0 }
+        }
+    }
+}
+
+test "lark_media: M4aDecoder seek clamps to valid range and is monotonic" (seed: u64, mut t: std.Tape) {
+    let base = sample_m4a_bytes()
+    assert !base.is_empty()
+    let .Ok(full_dec) = M4aDecoder.open(base.clone(), 0.0) else { assert false; return }
+    let total_all = m4a_remaining_frames(mut full_dec, 0.0)
+    assert total_all >= 10_000u64
+    let dur = full_dec.duration_secs
+    assert dur > 0.2 && dur < 0.5
+    let .Ok(seq_dec) = M4aDecoder.open(base.clone(), 0.0) else { assert false; return }
+    let at_zero = m4a_remaining_frames(mut seq_dec, 0.0)
+    assert at_zero == total_all
+    assert m4a_remaining_frames(mut seq_dec, -10.0) == at_zero
+    let at_end = m4a_remaining_frames(mut seq_dec, dur)
+    assert m4a_remaining_frames(mut seq_dec, dur + 10.0) == at_end
+    assert at_end <= at_zero
+    let dur_ms = (dur * 1000.0).to_u64()
+    let now_ms = 0u64
+    let prev_rem = at_zero
+    for _sample in 0u64..4u64 {
+        now_ms += t.uint_span(0u64, if dur_ms > 100u64 { 100u64 } else { dur_ms })
+        if now_ms > dur_ms { now_ms = dur_ms }
+        let rem = m4a_remaining_frames(mut seq_dec, now_ms.to_f64() / 1000.0)
+        assert rem <= prev_rem
+        prev_rem = rem
+    }
+}

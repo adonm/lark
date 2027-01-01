@@ -1,0 +1,385 @@
+/// Shared /remote JSON request/response DTOs across `lark_http` and `lark_wasm`.
+///
+/// Field order and defaults preserve the existing wire JSON byte-for-byte: optional superset
+/// fields are omitted when empty so the WASM island emits its historical compact payloads while
+/// HTTP endpoints accept the full request shape.
+namespace lark_api
+
+// ---- Nested init-state views ------------------------------------------------
+
+/// Static asset URLs embedded in the `/remote` island state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AssetUrls {
+    pub hook: str = "",
+    pub sse: str = "",
+    pub worklet: str = "",
+}
+
+/// Delta Chat pairing QR payload and address embedded in the `/remote` island state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PairView {
+    pub qr: str = "",
+    pub address: str = "",
+}
+
+/// One per-station base64 VoCat UI state entry embedded in the `/remote` island state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UiStateEntry {
+    pub id: str = "",
+    pub b64: str = "",
+}
+
+// ---- /remote request payloads ----------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VocatTapRequest {
+    pub station: str = "virtual",
+    pub action: str = "",
+    pub arg: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VocatVoiceRequest {
+    pub station: str = "virtual",
+    pub pcm16_b64: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IntercomRequest {
+    pub to: Option<str> = .None,
+    pub text: str = "",
+    @std.Json(omit_empty) pub from: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VolumeRequest {
+    pub terminal: str = "",
+    pub volume: Option<i64> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RenameStationRequest {
+    pub station_id: str = "",
+    pub name: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimerEditRequest {
+    @std.Json(omit_empty) pub label: Option<str> = .None,
+    @std.Json(omit_empty) pub in_seconds: Option<f64> = .None,
+    @std.Json(omit_empty) pub station_id: Option<str> = .None,
+    @std.Json(omit_empty) pub at: Option<str> = .None,
+    @std.Json(omit_empty) pub say: Option<str> = .None,
+    @std.Json(omit_empty) pub chime: Option<str> = .None,
+    @std.Json(omit_empty) pub wake_agent: Option<bool> = .None,
+    @std.Json(omit_empty) pub notes: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub r#recur: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CalendarEventRequest {
+    pub title: str = "",
+    pub start_date: str = "",
+    pub start_time: str = "",
+    pub r#recur: str = "",
+    pub who: str = "",
+    pub location: str = "",
+    @std.Json(omit_empty) pub id: str = "",
+    @std.Json(omit_empty) pub end_time: str = "",
+    @std.Json(omit_empty) pub recur_days: str = "",
+    @std.Json(omit_empty) pub until_date: str = "",
+    @std.Json(omit_empty) pub notes: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryPostRequest {
+    @std.Json(omit_empty) pub op: Option<str> = .None,
+    @std.Json(omit_empty) pub scope: Option<str> = .None,
+    pub key: str = "",
+    pub value: std.json.Value = std.json.Value.Null,
+    @std.Json(omit_empty) pub expected_version: Option<i64> = .None,
+    @std.Json(omit_empty) pub updated_by: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HouseholdPatchRequest {
+    pub weather_location: Option<str> = .None,
+    @std.Json(omit_empty) pub voice: Option<str> = .None,
+    @std.Json(omit_empty) pub weather_lat: Option<str> = .None,
+    @std.Json(omit_empty) pub weather_lon: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaSearchRequest {
+    pub query: str = "",
+    pub limit: i64 = 12i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaControlRequest {
+    pub target: str = "",
+    pub action: str = "",
+    pub value: f64 = 0.0,
+    @std.Json(omit_empty) pub station_id: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaPlayRequest {
+    pub query: str = "",
+    pub imdb_id: str = "",
+    pub kind: str = "",
+    pub title: str = "",
+    pub season: i64 = 0i64,
+    pub episode: i64 = 0i64,
+    pub target: str = "",
+    @std.Json(omit_empty) pub url: str = "",
+    @std.Json(omit_empty) pub subtitle_url: str = "",
+    @std.Json(omit_empty) pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+    @std.Json(omit_empty) pub restart: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaHistoryRequest {
+    pub media_key: str = "",
+    pub target: str = "",
+    @std.Json(omit_empty) pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenSearchRequest {
+    pub query: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenPlayPodcastRequest {
+    pub query: str = "",
+    pub mode: str = "latest",
+    pub device: str = "browser",
+    pub target: str = "",
+    @std.Json(omit_empty) pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenProgressRequest {
+    pub media_key: str = "",
+    pub file_index: i64 = 0i64,
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub finished: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenHandoffRequest {
+    pub media_key: str = "",
+    pub device: str = "tv",
+    pub target: str = "",
+    @std.Json(omit_empty) pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaKeyRequest {
+    pub media_key: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackItemRequest {
+    pub kind: str = "",
+    pub media_key: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub imdb_id: str = "",
+    pub season: i64 = 0i64,
+    pub episode: i64 = 0i64,
+    pub duration_secs: f64 = 0.0,
+    pub play_next: bool = false,
+    @std.Json(omit_empty) pub id: str = "",
+    @std.Json(omit_empty) pub source_url: str = "",
+    @std.Json(omit_empty) pub feed_url: str = "",
+    @std.Json(omit_empty) pub episode_guid: str = "",
+    @std.Json(omit_empty) pub artwork_url: str = "",
+    @std.Json(omit_empty) pub target_hint: str = "",
+    @std.Json(omit_empty) pub added_by: str = "",
+    @std.Json(omit_empty) pub device: str = "",
+    @std.Json(omit_empty) pub target: str = "",
+    @std.Json(omit_empty) pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackQueueIdRequest {
+    pub id: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackQueueMoveRequest {
+    pub id: str = "",
+    pub delta: i64 = 0i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackTargetRequest {
+    pub device: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHandoffRequest {
+    pub from_target_id: str = "",
+    pub media_key: str = "",
+    pub device: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+    @std.Json(omit_empty) pub protocol: str = "",
+}
+
+// ---- /remote response payloads ---------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VocatTapReply {
+    pub ok: bool = false,
+    pub message: str = "",
+    pub ui_state_b64: str = "",
+    @std.Json(omit_empty) pub error: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VocatVoiceReply {
+    pub ok: bool = false,
+    pub transcript: str = "",
+    pub reply: str = "",
+    pub audio_wav_b64: str = "",
+    pub audio_chunks_b64: Vec<str> = [],
+    pub ui_state_b64: str = "",
+    @std.Json(omit_empty) pub error: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaSearchReply {
+    pub ok: bool = false,
+    pub query: str = "",
+    pub parsed_title: str = "",
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub titles: Vec<MediaSearchTitle> = [],
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaPlayReply {
+    pub ok: bool = false,
+    pub message: str = "",
+    pub playback: Option<ActiveMediaPlayback> = .None,
+    pub playbacks: Vec<ActiveMediaPlayback> = [],
+    pub history: Option<Vec<MediaHistoryEntry>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaActionReply {
+    pub ok: bool = false,
+    pub message: str = "",
+    pub history: Option<Vec<MediaHistoryEntry>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenSearchReply {
+    pub ok: bool = false,
+    pub result: ListenSearchResult = ListenSearchResult {},
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenPlayReply {
+    pub ok: bool = false,
+    pub browser: bool = false,
+    @std.Json(omit_empty) pub playback: Option<ListenPlayback> = .None,
+    @std.Json(omit_empty) pub tv: Option<ActiveMediaPlayback> = .None,
+    @std.Json(omit_empty) pub playbacks: Option<Vec<ActiveMediaPlayback>> = .None,
+    @std.Json(omit_empty) pub history: Option<Vec<MediaHistoryEntry>> = .None,
+    @std.Json(omit_empty) pub listen_history: Option<Vec<ListenHistoryItem>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenProgressReply {
+    pub ok: bool = false,
+    pub saved: bool = false,
+    @std.Json(omit_empty) pub listen_history: Option<Vec<ListenHistoryItem>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenRemoveReply {
+    pub ok: bool = false,
+    pub removed: bool = false,
+    @std.Json(omit_empty) pub listen_history: Option<Vec<ListenHistoryItem>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenHistoryReply {
+    pub ok: bool = false,
+    pub history: Vec<ListenHistoryItem> = [],
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenEpisode {
+    pub guid: str = "",
+    pub title: str = "",
+    pub url: str = "",
+    pub mime: str = "",
+    pub size_bytes: u64 = 0u64,
+    pub published_epoch: i64 = 0i64,
+    pub duration_secs: f64 = 0.0,
+    pub episode_type: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListenEpisodesReply {
+    pub ok: bool = false,
+    pub feed_url: str = "",
+    pub title: str = "",
+    pub author: str = "",
+    pub artwork_url: str = "",
+    pub episodes: Vec<ListenEpisode> = [],
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackQueueReply {
+    pub ok: bool = false,
+    @std.Json(omit_empty) pub item: Option<PlaybackItem> = .None,
+    @std.Json(omit_empty) pub removed: Option<bool> = .None,
+    @std.Json(omit_empty) pub moved: Option<bool> = .None,
+    @std.Json(omit_empty) pub cleared: Option<i64> = .None,
+    @std.Json(omit_empty) pub outcome: Option<PlaybackPlayOutcome> = .None,
+    pub queue: Vec<PlaybackItem> = [],
+    @std.Json(omit_empty) pub playbacks: Option<Vec<ActiveMediaPlayback>> = .None,
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlaybackHandoffReply {
+    pub ok: bool = false,
+    pub outcome: Option<PlaybackHandoffOutcome> = .None,
+    pub playbacks: Vec<ActiveMediaPlayback> = [],
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+}

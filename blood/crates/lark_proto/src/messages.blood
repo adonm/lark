@@ -44,7 +44,7 @@ priv fn WireReader.str_n(mut w: WireReader, n: u64) -> str fails { ProtoError } 
 }
 priv fn WireReader.rest(w: WireReader) -> Vec<u8> {
     let full = w.r.view_of()
-    copy_bytes(full[w.r.pos()..full.len()])
+    full[w.r.pos()..full.len()].to_vec()
 }
 
 // ---- Terminal -> Edge message structs --------------------------------------
