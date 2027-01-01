@@ -2,8 +2,7 @@
 namespace lark_edge
 
 priv fn predict_smart_turn_tail(
-    smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
-    tail: [u8],
+    smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>, tail: [u8],
 ) -> Option<f32> {
     Shared.with_mutex(smart_turn) { mut eng_opt =>
         let .Some(eng) = std.mem.replace(mut eng_opt, .None) else { return .None }
@@ -12,11 +11,8 @@ priv fn predict_smart_turn_tail(
         res
     }
 }
-
 priv fn transcribe_with_stt_backend(
-    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
-    pcm16: [u8],
-    hotwords: [str],
+    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>, pcm16: [u8], hotwords: [str],
 ) -> str needs { std.tasks.Tasks } fails { EdgeError } {
     let norm = audio_dsp.normalize_pcm16_for_stt(pcm16)
     if norm.is_empty() { return "" }
@@ -25,24 +21,19 @@ priv fn transcribe_with_stt_backend(
     }
     let .Some(handle) = move handle_opt else { fail .Stt { msg: "STT engine not configured" } }
     defer release_stt_handle(move handle)
-
     let res: Result<str, EdgeError> = Shared.with(handle) { backend =>
         match backend {
             .Ears { engine } => match (try engine.transcribe_pcm16_biased(norm.view_of(), hotwords)) {
-                .Ok(t) => .Ok(t.trim())
-                .Err(e) => .Err(.Stt { msg: std.text.show(e) })
+                .Ok(t) => .Ok(t.trim()), .Err(e) => .Err(.Stt { msg: std.text.show(e) }),
             }
             .Synthetic { transcript } => .Ok(transcript.trim())
         }
     }
     unwrap_edge(move res)?
 }
-
 priv fn emit_final_transcribe(
-    job: FinalTranscribeJob,
-    reg: view Shared<Mutex<ServerRegistry>>,
-    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
-    events: view std.sync.Sink<EdgeEvent>,
+    job: FinalTranscribeJob, reg: view Shared<Mutex<ServerRegistry>>,
+    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>, events: view std.sync.Sink<EdgeEvent>,
 ) needs { std.tasks.Tasks } {
     let FinalTranscribeJob { terminal_id, pcm, speech_at_ms, audio_ms, turn_seq, had_speech, follow_up } = job
     let (stt_ready, hotwords) = Shared.with_mutex(reg) { mut r => (r.stt_status.state == "ready", r.stt_hotwords.clone()) }
@@ -55,14 +46,11 @@ priv fn emit_final_transcribe(
     }
     emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
 }
-
 priv fn run_capture_job(
-    job: CaptureJob,
-    reg: view Shared<Mutex<ServerRegistry>>,
+    job: CaptureJob, reg: view Shared<Mutex<ServerRegistry>>,
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    events: view std.sync.Sink<EdgeEvent>,
+    wakers: view Shared<Mutex<WakerTable>>, events: view std.sync.Sink<EdgeEvent>,
 ) needs { std.tasks.Tasks } {
     match job {
         .FinalTranscribe { job: j } => emit_final_transcribe(j, reg, stt, events)
@@ -77,18 +65,15 @@ priv fn run_capture_job(
                 let cap_opt = std.mem.replace(mut st.active_capture, .None)
                 let .Some(cap) = move cap_opt else { return .None }
                 if cap.session != session { st.active_capture = .Some(move cap); return .None }
-
                 cap.finish_quiet_probe(probed_voiced_at_ms)
                 if prob_opt is .Some(prob) { let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms) }
-
                 let post = cap.poll_silence(0)
                 if post.decision.stops() {
                     return .Some(finalize_capture_locked(
                         mut r, mut st, move cap, terminal_id, post.audio_ms, post.decision.discards(), true,
                     ))
                 }
-                st.active_capture = .Some(move cap)
-                .None
+                st.active_capture = .Some(move cap); .None
             }}
 
             if move done_opt is .Some((ev_opt, fb_opt)) {
@@ -99,14 +84,11 @@ priv fn run_capture_job(
         }
     }
 }
-
 priv fn capture_worker_shared(
-    move ch: Shared<std.sync.Channel<CaptureJob>>,
-    move reg: Shared<Mutex<ServerRegistry>>,
+    move ch: Shared<std.sync.Channel<CaptureJob>>, move reg: Shared<Mutex<ServerRegistry>>,
     move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
     move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
-    move wakers: Shared<Mutex<WakerTable>>,
-    move events: std.sync.Sink<EdgeEvent>,
+    move wakers: Shared<Mutex<WakerTable>>, move events: std.sync.Sink<EdgeEvent>,
     move cancel_src: std.tasks.CancelSource,
 ) needs { std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c => std.sync.Channel.close(c); std.sync.Channel.release(move c) }
@@ -126,11 +108,8 @@ priv fn capture_worker_shared(
         }
     }
 }
-
 priv fn conn_worker_shared(
-    move ch: Shared<std.sync.Channel<std.os.Fd>>,
-    move deps: ConnDeps,
-    move cancel_src: std.tasks.CancelSource,
+    move ch: Shared<std.sync.Channel<std.os.Fd>>, move deps: ConnDeps, move cancel_src: std.tasks.CancelSource,
 ) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close_drain(move c) { move fd => std.sys.Net.close_quiet(move fd) }

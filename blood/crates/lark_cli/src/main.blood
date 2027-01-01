@@ -34,14 +34,12 @@ priv fn parse_u64_arg(raw: str, name: str) -> u64 fails { CliError } {
         std.Overflow { .. } => fail CliError.Usage { msg: "$name is out of range" },
     }
 }
-
 priv fn parse_target_text(args: [str], usage: str) -> (str, str) fails { CliError } {
     if args.len() < 3u64 { fail CliError.Usage { msg: usage.clone() } }
     let text = join_args(args, 2u64)
     if text.is_empty() { fail CliError.Usage { msg: usage.clone() } }
     (args[1].clone(), text)
 }
-
 priv fn parse_opt_port(args: [str], usage: str) -> Option<str> fails { CliError } {
     if args.len() == 2u64 { return .None }
     if args.len() == 3u64 && !args[2].starts_with("-") { return .Some(args[2].clone()) }
@@ -98,9 +96,7 @@ priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
         "list" => .TimersList { station: if args.len() >= 3u64 { args[2].clone() } else { "" } },
         "add" if args.len() >= 3u64 => {
             let parsed_secs: Option<u64> = try std.num.parse_u64(args[2])
-            let (station, secs, idx): (str, u64, u64) = if parsed_secs is .Some(s) {
-                ("", s, 3u64)
-            } else {
+            let (station, secs, idx): (str, u64, u64) = if parsed_secs is .Some(s) { ("", s, 3u64) } else {
                 if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
                 (args[2].clone(), parse_u64_arg(args[3], "seconds")?, 4u64)
             }
@@ -124,10 +120,10 @@ priv fn parse_ota_args(args: [str]) -> CliCommand fails { CliError } {
             let bin_path: str = ""; let targets: Vec<str> = []; let i: u64 = 2u64
             while i < args.len() {
                 match args[i] {
-                    "--bin" if i + 1u64 < args.len() => { bin_path = args[i + 1u64].clone(); i += 2u64 }
+                    "--bin" if i + 1u64 < args.len() => { bin_path = args[i + 1u64].clone(); i += 2u64 },
                     "--all" => i += 1u64,
                     a if a.starts_with("-") => fail CliError.Usage { msg: usage },
-                    a => { targets.push(a.clone()); i += 1u64 }
+                    a => { targets.push(a.clone()); i += 1u64 },
                 }
             }
             .OtaPush { bin_path, targets }
@@ -172,82 +168,98 @@ priv fn parse_check_args(args: [str]) -> CliCommand fails { CliError } {
     .Check { scope, fast_ref: "" }
 }
 
+priv fn parse_auth_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() <= 1u64 || args[1] == "status" { return .Auth }
+    if args[1] == "login" {
+        let extra: Vec<str> = args[2u64..args.len()].to_vec()
+        return .AuthLogin { extra_args: move extra }
+    }
+    fail CliError.Usage { msg: "Usage: lark auth [status | login [provider] [--key <k>]]" }
+}
+priv fn parse_weather_args(args: [str]) -> CliCommand {
+    let loc = if args.len() > 1u64 { join_args(args, 1u64) } else { "" }
+    if loc.is_empty() { .WeatherGet } else { .WeatherSet { location: loc } }
+}
+priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
+    if args.len() <= 1u64 || (args[1] == "list" && args.len() == 2u64) { .TerminalsList }
+    else if args[1] == "attach" && args.len() == 4u64 { .TerminalsAttach { terminal: args[2].clone(), station: args[3].clone() } }
+    else if (args[1] == "rm" || args[1] == "remove" || args[1] == "delete") && args.len() == 3u64 { .TerminalsDelete { terminal: args[2].clone() } }
+    else { fail CliError.Usage { msg: usage } }
+}
+priv fn parse_ask_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage = "Usage: lark ask [--station <id>] <text...>"
+    if args.len() < 2u64 { fail CliError.Usage { msg: usage } }
+    let (station, start): (str, u64) = if args[1] == "--station" || args[1] == "-s" {
+        if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
+        (args[2].clone(), 3u64)
+    } else { ("", 1u64) }
+    let text = join_args(args, start)
+    if text.is_empty() { fail CliError.Usage { msg: usage } }
+    .Ask { station, text }
+}
+priv fn parse_voice_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 2u64 { .HouseholdVoice { voice: args[1].clone() } }
+    else if args.len() == 3u64 {
+        .StationVoice { station: args[1].clone(), voice: if args[2] == "default" || args[2] == "clear" { "" } else { args[2].clone() } }
+    } else { fail CliError.Usage { msg: "Usage: lark voice <voice> | lark voice <station> <voice|default>" } }
+}
+priv fn parse_volume_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage = "Usage: lark volume <terminal> <0-100>"
+    if args.len() != 3u64 { fail CliError.Usage { msg: usage } }
+    let level = parse_u64_arg(args[2], "volume")?
+    if level > 100u64 { fail CliError.Usage { msg: "volume must be between 0 and 100" } }
+    .Volume { terminal: args[1].clone(), level }
+}
+priv fn parse_hooks_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 2u64 && args[1] == "install" { .HooksInstall }
+    else { fail CliError.Usage { msg: "Usage: lark hooks install" } }
+}
+priv fn parse_host_cmd_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 2u64 && args[1] == "--models-only" { .Setup { models_only: true } }
+    else if args.len() != 1u64 { fail CliError.Usage { msg: "Usage: lark ${args[0]} [--models-only]" } }
+    else if args[0] == "deploy" { .Deploy } else { .Setup { models_only: false } }
+}
+priv fn parse_check_diagrams_args(args: [str]) -> CliCommand {
+    .CheckDiagrams { dir: if args.len() >= 2u64 { args[1].clone() } else { "docs/public/diagrams" } }
+}
+priv fn parse_check_repo_args(args: [str]) -> CliCommand {
+    let mode: RepoCheckMode = .All; let dir: str = "."
+    for i in 1u64..args.len() {
+        if args[i] == "--shims-only" { mode = .ShimsOnly }
+        else if args[i] != "--hygiene-only" { dir = args[i].clone() }
+    }
+    .CheckRepo { dir, mode }
+}
+
 /// Parses CLI arguments (excluding argv[0]) into a typed `CliCommand`.
 pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if args.is_empty() { return .Help }
     match args[0] {
         "--help" | "-h" | "help" => .Help,
         "status" => .Status,
-        "auth" => {
-            if args.len() <= 1u64 || args[1] == "status" { return .Auth }
-            if args[1] == "login" {
-                let extra: Vec<str> = args[2u64..args.len()].to_vec()
-                return .AuthLogin { extra_args: move extra }
-            }
-            fail CliError.Usage { msg: "Usage: lark auth [status | login [provider] [--key <k>]]" }
-        },
+        "auth" => parse_auth_args(args)?,
         "stations" | "station" => .Stations,
         "rename" => { let (station, name) = parse_target_text(args, "Usage: lark rename <station> <name...>")?; .Rename { station, name } },
-        "weather" => {
-            let loc = if args.len() > 1u64 { join_args(args, 1u64) } else { "" }
-            if loc.is_empty() { .WeatherGet } else { .WeatherSet { location: loc } }
-        },
+        "weather" => parse_weather_args(args),
         "pair" => .Pair,
-        "terminals" | "terminal" => {
-            let usage = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
-            if args.len() <= 1u64 || (args[1] == "list" && args.len() == 2u64) { .TerminalsList }
-            else if args[1] == "attach" && args.len() == 4u64 { .TerminalsAttach { terminal: args[2].clone(), station: args[3].clone() } }
-            else if (args[1] == "rm" || args[1] == "remove" || args[1] == "delete") && args.len() == 3u64 { .TerminalsDelete { terminal: args[2].clone() } }
-            else { fail CliError.Usage { msg: usage } }
-        },
+        "terminals" | "terminal" => parse_terminals_args(args)?,
         "say" => { let (station, text) = parse_target_text(args, "Usage: lark say <station> <text...>")?; .Say { station, text } },
-        "ask" => {
-            let usage = "Usage: lark ask [--station <id>] <text...>"
-            if args.len() < 2u64 { fail CliError.Usage { msg: usage } }
-            let (station, start): (str, u64) = if args[1] == "--station" || args[1] == "-s" {
-                if args.len() < 4u64 { fail CliError.Usage { msg: usage } }
-                (args[2].clone(), 3u64)
-            } else { ("", 1u64) }
-            let text = join_args(args, start)
-            if text.is_empty() { fail CliError.Usage { msg: usage } }
-            .Ask { station, text }
-        },
+        "ask" => parse_ask_args(args)?,
         "intercom" => { let (to, text) = parse_target_text(args, "Usage: lark intercom <to|all> <text...>")?; .Intercom { to, text } },
         "notes" | "note" | "memory" | "memories" => parse_memory_args(args)?,
         "timers" | "timer" => parse_timers_args(args)?,
         "models" => parse_models_args(args)?,
         "owner" => { let (station, name) = parse_target_text(args, "Usage: lark owner <station> <name>")?; .Owner { station, name } },
-        "voice" => {
-            if args.len() == 2u64 { .HouseholdVoice { voice: args[1].clone() } }
-            else if args.len() == 3u64 {
-                .StationVoice { station: args[1].clone(), voice: if args[2] == "default" || args[2] == "clear" { "" } else { args[2].clone() } }
-            } else { fail CliError.Usage { msg: "Usage: lark voice <voice> | lark voice <station> <voice|default>" } }
-        },
-        "volume" => {
-            if args.len() != 3u64 { fail CliError.Usage { msg: "Usage: lark volume <terminal> <0-100>" } }
-            let level = parse_u64_arg(args[2], "volume")?
-            if level > 100u64 { fail CliError.Usage { msg: "volume must be between 0 and 100" } }
-            .Volume { terminal: args[1].clone(), level }
-        },
+        "voice" => parse_voice_args(args)?,
+        "volume" => parse_volume_args(args)?,
         "ota" => parse_ota_args(args)?,
         "fw" | "firmware" => parse_fw_args(args)?,
         "check" => parse_check_args(args)?,
-        "hooks" if args.len() == 2u64 && args[1] == "install" => .HooksInstall,
-        "hooks" => fail CliError.Usage { msg: "Usage: lark hooks install" },
-        "deploy" | "setup" => {
-            if args.len() == 2u64 && args[1] == "--models-only" { .Setup { models_only: true } }
-            else if args.len() != 1u64 { fail CliError.Usage { msg: "Usage: lark ${args[0]} [--models-only]" } }
-            else if args[0] == "deploy" { .Deploy } else { .Setup { models_only: false } }
-        },
-        "check-diagrams" => .CheckDiagrams { dir: if args.len() >= 2u64 { args[1].clone() } else { "docs/public/diagrams" } },
-        "check-repo" => {
-            let mode: RepoCheckMode = .All; let dir: str = "."
-            for i in 1u64..args.len() {
-                if args[i] == "--shims-only" { mode = .ShimsOnly }
-                else if args[i] != "--hygiene-only" { dir = args[i].clone() }
-            }
-            .CheckRepo { dir, mode }
-        },
+        "hooks" => parse_hooks_args(args)?,
+        "deploy" | "setup" => parse_host_cmd_args(args)?,
+        "check-diagrams" => parse_check_diagrams_args(args),
+        "check-repo" => parse_check_repo_args(args),
         other => fail CliError.Usage { msg: "unknown command \"$other\" (run 'lark --help')" },
     }
 }
@@ -299,7 +311,6 @@ priv fn format_station_line(s: StationInfo) -> str {
     if !s.terminal_id.is_empty() { out.push("\tterm=${s.terminal_id}") }
     out
 }
-
 priv fn format_terminal_line(t: TerminalInfo) -> str {
     let out = "${t.id}\tstation=${t.station_id}\tonline=${t.online}"
     if !t.ip.is_empty() { out.push("\tip=${t.ip}") }

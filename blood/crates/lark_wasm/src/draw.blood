@@ -34,29 +34,24 @@ priv fn empty_p(mut v: web.View<Msg>, text: str) { v.p { v => v.class("empty"); 
 
 priv fn btn(mut v: web.View<Msg>, cls: str, label: str, msg: Msg, busy: bool = false, aria: str = "") {
     v.button { v =>
-        v.type_attr("button")
-        if !cls.is_empty() { v.class(cls) }
+        v.type_attr("button"); if !cls.is_empty() { v.class(cls) }
         if busy { v.disabled(true) }
         if !aria.is_empty() { v.aria_label(aria) }
-        v.on_click(msg)
-        v.text(label)
+        v.on_click(msg); v.text(label)
     }
 }
 
 priv fn submit_btn(mut v: web.View<Msg>, cls: str, label: str, busy: bool, aria: str = "") {
     v.button { v =>
-        v.type_attr("submit")
-        if !cls.is_empty() { v.class(cls) }
-        v.disabled(busy)
-        if !aria.is_empty() { v.aria_label(aria) }
+        v.type_attr("submit"); if !cls.is_empty() { v.class(cls) }
+        v.disabled(busy); if !aria.is_empty() { v.aria_label(aria) }
         v.text(label)
     }
 }
 
 priv fn field_group(mut v: web.View<Msg>, for_id: str, label: str, body: (mut web.View<Msg>) -> ()) {
     v.div { v =>
-        v.class("field-group")
-        v.label { v => v.class("field-label"); v.attr("for", for_id); v.text(label) }
+        v.class("field-group"); v.label { v => v.class("field-label"); v.attr("for", for_id); v.text(label) }
         body(mut v)
     }
 }
@@ -71,14 +66,10 @@ priv fn draw_tab_panel(mut v: web.View<Msg>, id: str, active: bool, body: (mut w
 
 priv fn draw_subtabs(mut v: web.View<Msg>, aria: str, first_active: bool, a_lbl: str, a_msg: Msg, b_lbl: str, b_msg: Msg) {
     v.div { v =>
-        v.class("subtabs-bar"); v.role("tablist"); v.aria_label(aria)
-        for (active, lbl, msg) in [(first_active, a_lbl.clone(), a_msg), (!first_active, b_lbl.clone(), b_msg)] {
+        v.class("subtabs-bar"); v.role("tablist"); v.aria_label(aria); for (active, lbl, msg) in [(first_active, a_lbl.clone(), a_msg), (!first_active, b_lbl.clone(), b_msg)] {
             v.button { v =>
-                v.type_attr("button")
-                v.class(if active { "subtab-btn is-active" } else { "subtab-btn" })
-                v.aria("selected", if active { "true" } else { "false" })
-                v.on_click(msg)
-                v.text(lbl)
+                v.type_attr("button"); v.class(if active { "subtab-btn is-active" } else { "subtab-btn" }); v.aria("selected", if active { "true" } else { "false" })
+                v.on_click(msg); v.text(lbl)
             }
         }
     }
@@ -123,8 +114,7 @@ priv fn talk_label(s: State) -> str {
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
     v.div { v =>
-        v.class("shell")
-        if s.revoked {
+        v.class("shell"); if s.revoked {
             v.main_el { v =>
                 card(mut v, "card") { v =>
                     v.h1 { v => v.class("card-title"); v.text("Remote Controls Off") }
@@ -133,34 +123,21 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             }
             return
         }
-        draw_header(s, mut v)
-        draw_tabs(s, mut v)
-        v.main_el { v =>
+        draw_header(s, mut v); draw_tabs(s, mut v); v.main_el { v =>
             v.div { v => v.id("flash-region"); v.hidden(s.flash_msg.is_empty()); draw_flash(s, mut v) }
-            draw_hook(s, mut v)
-            draw_vocat_dock(s, mut v)
-            v.div { v =>
-                v.id("remote-tab-body"); v.tabindex("-1")
-                draw_panel_stations(s, mut v)
-                draw_panel_listen(s, mut v)
-                draw_panel_media(s, mut v)
-                draw_panel_plan(s, mut v)
-                draw_panel_system(s, mut v)
+            draw_hook(s, mut v); draw_vocat_dock(s, mut v); v.div { v =>
+                v.id("remote-tab-body"); v.tabindex("-1"); draw_panel_stations(s, mut v); draw_panel_listen(s, mut v)
+                draw_panel_media(s, mut v); draw_panel_plan(s, mut v); draw_panel_system(s, mut v)
             }
         }
-        draw_listen_mini_player(s, mut v)
-        draw_footer(s, mut v)
+        draw_listen_mini_player(s, mut v); draw_footer(s, mut v)
     }
 }
 
 priv fn draw_hook(s: State, mut v: web.View<Msg>) {
     v.div { v =>
-        v.id("remote-hook"); v.hidden(true)
-        v.hook_src("lark-remote", s.assets.hook)
-        v.attr("data-sse-url", s.assets.sse)
-        v.attr("data-worklet-url", s.assets.worklet)
-        v.attr("data-listen-token", s.token)
-        if !s.listen.finished && s.listen.queue is .Some(q) && !q.media_key.is_empty() {
+        v.id("remote-hook"); v.hidden(true); v.hook_src("lark-remote", s.assets.hook); v.attr("data-sse-url", s.assets.sse)
+        v.attr("data-worklet-url", s.assets.worklet); v.attr("data-listen-token", s.token); if !s.listen.finished && s.listen.queue is .Some(q) && !q.media_key.is_empty() {
             let dur = if s.listen.duration_secs > 0.0 { s.listen.duration_secs } else { q.duration_secs }
             v.attr("data-listen-keepalive", std.json.encode(lark_api.ListenProgressRequest {
                 media_key: q.media_key.clone(), file_index: q.index.to_i64(),
@@ -172,16 +149,11 @@ priv fn draw_hook(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_header(s: State, mut v: web.View<Msg>) {
     v.memo(MEMO_HEADER, s.snapshot_rev) { v =>
-        let online = online_count(s.snapshot)
-        v.header { v =>
-            v.id("header-status"); v.class("top-header")
-            v.a("#remote-tab-body") { v => v.class("skip-link visually-hidden"); v.text("Skip to content") }
+        let online = online_count(s.snapshot); v.header { v =>
+            v.id("header-status"); v.class("top-header"); v.a("#remote-tab-body") { v => v.class("skip-link visually-hidden"); v.text("Skip to content") }
             v.div { v =>
-                v.class("brand-mark")
-                v.span { v =>
-                    v.class("led-dot")
-                    v.attr("data-online", if online > 0u64 { "true" } else { "false" })
-                    v.aria_hidden()
+                v.class("brand-mark"); v.span { v =>
+                    v.class("led-dot"); v.attr("data-online", if online > 0u64 { "true" } else { "false" }); v.aria_hidden()
                 }
                 v.h1 { v => v.id("main-heading"); v.tabindex("-1"); v.text("Lark Household") }
             }
@@ -192,12 +164,9 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
     v.nav { v =>
-        v.id("tabs-nav"); v.class("tabs-bar"); v.aria_label("Primary")
-        for (idx, label) in [(0u8, "Home"), (1u8, "Listen"), (2u8, "Watch"), (3u8, "Plan"), (4u8, "System")] {
-            let name = tab_name(idx)
-            v.a("/remote?tab=${name}") { v =>
-                v.class("tab-link"); v.on_click(.Tab(idx))
-                if s.active_tab == name { v.attr("aria-current", "page") }
+        v.id("tabs-nav"); v.class("tabs-bar"); v.aria_label("Primary"); for (idx, label) in [(0u8, "Home"), (1u8, "Listen"), (2u8, "Watch"), (3u8, "Plan"), (4u8, "System")] {
+            let name = tab_name(idx); v.a("/remote?tab=${name}") { v =>
+                v.class("tab-link"); v.on_click(.Tab(idx)); if s.active_tab == name { v.attr("aria-current", "page") }
                 v.text(label)
             }
         }
@@ -210,65 +179,46 @@ priv fn draw_flash(s: State, mut v: web.View<Msg>) {
     let role = if s.active_tab == "watch" && tone != "error" { "presentation" }
         else if tone == "error" { "alert" } else { "status" }
     v.div { v =>
-        v.class("status-banner"); v.attr("data-tone", tone); v.role(role)
-        v.span { v => v.class("status-banner-text"); v.text(s.flash_msg) }
+        v.class("status-banner"); v.attr("data-tone", tone); v.role(role); v.span { v => v.class("status-banner-text"); v.text(s.flash_msg) }
         btn(mut v, "btn-ghost btn-icon status-dismiss", "×", .DismissFlash, false, "Dismiss notice")
     }
 }
 
 priv fn draw_vocat_dock(s: State, mut v: web.View<Msg>) {
     v.section { v =>
-        v.id("vocat-dock"); v.class("vocat-dock card")
-        if s.dock_compact { v.attr("data-compact", "true") }
-        v.aria_label("Virtual VoCat Instrument")
-        v.div { v =>
-            v.class("vocat-layout")
-            v.div { v =>
-                v.class("vocat-bezel"); v.hidden(s.dock_compact)
-                v.canvas { v =>
-                    v.id("vocat-canvas"); v.class("vocat-canvas")
-                    v.width_attr("360"); v.height_attr("360"); v.tabindex("0"); v.role("application")
-                    v.aria_label("Interactive 360x360 VoCat display — press Enter or Space to talk")
-                    v.on_pointer_down(.PointerDown); v.on_pointer_up(.PointerUp)
-                    v.on_pointer_cancel(.PointerCancel); v.on_keydown(.CanvasKeyDown)
+        v.id("vocat-dock"); v.class("vocat-dock card"); if s.dock_compact { v.attr("data-compact", "true") }
+        v.aria_label("Virtual VoCat Instrument"); v.div { v =>
+            v.class("vocat-layout"); v.div { v =>
+                v.class("vocat-bezel"); v.hidden(s.dock_compact); v.canvas { v =>
+                    v.id("vocat-canvas"); v.class("vocat-canvas"); v.width_attr("360"); v.height_attr("360"); v.tabindex("0"); v.role("application"); v.aria_label("Interactive 360x360 VoCat display — press Enter or Space to talk")
+                    v.on_pointer_down(.PointerDown); v.on_pointer_up(.PointerUp); v.on_pointer_cancel(.PointerCancel); v.on_keydown(.CanvasKeyDown)
                 }
             }
             v.div { v =>
-                v.class("vocat-controls")
-                card_head(mut v, "Virtual VoCat") { v =>
+                v.class("vocat-controls"); card_head(mut v, "Virtual VoCat") { v =>
                     v.div { v =>
-                        v.class("vocat-head-right")
-                        v.span { v =>
-                            v.id("vocat-state-badge"); v.class("badge")
-                            v.attr("data-state", phase_badge_state(s)); v.text(phase_badge_text(s))
+                        v.class("vocat-head-right"); v.span { v =>
+                            v.id("vocat-state-badge"); v.class("badge"); v.attr("data-state", phase_badge_state(s)); v.text(phase_badge_text(s))
                         }
                         v.button { v =>
-                            v.id("vocat-compact-toggle"); v.type_attr("button"); v.class("btn-ghost btn-sm")
-                            v.aria("expanded", if s.dock_compact { "false" } else { "true" })
-                            v.on_click(.ToggleDock)
+                            v.id("vocat-compact-toggle"); v.type_attr("button"); v.class("btn-ghost btn-sm"); v.aria("expanded", if s.dock_compact { "false" } else { "true" }); v.on_click(.ToggleDock)
                             v.text(if s.dock_compact { "Show Dial" } else { "Compact" })
                         }
                     }
                 }
                 field_group(mut v, "vocat-target", "Instrument") { v =>
                     v.select { v =>
-                        v.id("vocat-target"); v.name_attr("vocat_target"); v.on_change(.TargetPick)
-                        opt(mut v, "virtual", s.target == "virtual", "This Device (Virtual Mic + Speaker)")
-                        for st in s.snapshot.stations {
+                        v.id("vocat-target"); v.name_attr("vocat_target"); v.on_change(.TargetPick); opt(mut v, "virtual", s.target == "virtual", "This Device (Virtual Mic + Speaker)"); for st in s.snapshot.stations {
                             opt(mut v, st.id.clone(), s.target == st.id, "${st.name}${if st.online { " (Live)" } else { " (Offline)" }}")
                         }
                     }
                 }
                 v.div { v =>
-                    v.class("vocat-actions")
-                    v.button { v =>
-                        v.id("vocat-talk-btn"); v.type_attr("button"); v.class("vocat-talk-btn")
-                        v.attr("data-active", s.phase.clone()); v.disabled(s.phase == "thinking")
-                        v.on_click(.Talk); v.text(talk_label(s))
+                    v.class("vocat-actions"); v.button { v =>
+                        v.id("vocat-talk-btn"); v.type_attr("button"); v.class("vocat-talk-btn"); v.attr("data-active", s.phase.clone()); v.disabled(s.phase == "thinking"); v.on_click(.Talk); v.text(talk_label(s))
                     }
                     v.button { v =>
-                        v.id("vocat-stop-btn"); v.type_attr("button"); v.class("btn-ghost")
-                        v.hidden(s.phase == "idle"); v.on_click(.Stop); v.text("Cancel")
+                        v.id("vocat-stop-btn"); v.type_attr("button"); v.class("btn-ghost"); v.hidden(s.phase == "idle"); v.on_click(.Stop); v.text("Cancel")
                     }
                 }
                 v.p { v => v.id("vocat-caption"); v.class("vocat-caption"); v.role("status"); v.aria("live", "polite"); v.text(s.caption) }
@@ -283,16 +233,14 @@ priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_panel_plan(s: State, mut v: web.View<Msg>) {
     draw_tab_panel(mut v, "panel-plan", s.active_tab == "plan") { v =>
-        draw_subtabs(mut v, "Plan sections", s.plan_sub == "calendar", "Calendar", .PlanSubTab(0u8), "Notes", .PlanSubTab(1u8))
-        v.div { v => v.id("panel-calendar"); v.hidden(s.plan_sub != "calendar"); draw_calendar_tab(s, mut v) }
+        draw_subtabs(mut v, "Plan sections", s.plan_sub == "calendar", "Calendar", .PlanSubTab(0u8), "Notes", .PlanSubTab(1u8)); v.div { v => v.id("panel-calendar"); v.hidden(s.plan_sub != "calendar"); draw_calendar_tab(s, mut v) }
         v.div { v => v.id("panel-notes"); v.hidden(s.plan_sub != "notes"); draw_notes_tab(s, mut v) }
     }
 }
 
 priv fn draw_panel_system(s: State, mut v: web.View<Msg>) {
     draw_tab_panel(mut v, "panel-system", s.active_tab == "system") { v =>
-        draw_subtabs(mut v, "System sections", s.sys_sub != "log", "Daemon & Voice", .SysSubTab(0u8), "Activity Log", .SysSubTab(1u8))
-        v.div { v => v.id("panel-settings"); v.hidden(s.sys_sub == "log"); draw_settings_tab(s, mut v) }
+        draw_subtabs(mut v, "System sections", s.sys_sub != "log", "Daemon & Voice", .SysSubTab(0u8), "Activity Log", .SysSubTab(1u8)); v.div { v => v.id("panel-settings"); v.hidden(s.sys_sub == "log"); draw_settings_tab(s, mut v) }
         v.div { v => v.id("panel-history"); v.hidden(s.sys_sub != "log"); draw_history_tab(s, mut v) }
     }
 }
@@ -300,12 +248,10 @@ priv fn draw_panel_system(s: State, mut v: web.View<Msg>) {
 priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
     let snap = s.snapshot
     v.div { v =>
-        v.class("stations-top-grid")
-        card(mut v, "card") { v =>
+        v.class("stations-top-grid"); card(mut v, "card") { v =>
             card_head(mut v, "Timers (${snap.timers.len()})") { v =>
                 v.div { v =>
-                    v.class("preset-row")
-                    for m in [5u32, 10u32, 15u32, 30u32] {
+                    v.class("preset-row"); for m in [5u32, 10u32, 15u32, 30u32] {
                         btn(mut v, "btn-ghost btn-sm", "+${m}m", .QuickTimer(m), s.ui_busy, "Start ${m} minute timer")
                     }
                 }
@@ -314,43 +260,34 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
                 empty_p(mut v, "No active timers.")
             } else {
                 v.ul { v =>
-                    v.class("item-list"); v.role("list")
-                    for idx in 0u64..snap.timers.len() {
+                    v.class("item-list"); v.role("list"); for idx in 0u64..snap.timers.len() {
                         let tm = snap.timers[idx]
                         let rem = if tm.remaining_s > s.timer_elapsed_s { tm.remaining_s - s.timer_elapsed_s } else { 0i64 }
                         let mins = rem / 60i64
                         let secs = rem % 60i64
                         let rem_s = if mins > 0i64 { "${mins}m ${secs}s" } else { "${secs}s" }
                         v.li { v =>
-                            v.key("tm-${tm.id}"); v.class("item-row")
-                            v.div { v =>
-                                v.class("item-main")
-                                v.div { v => v.class("item-title"); v.text(tm.label.clone()) }
+                            v.key("tm-${tm.id}"); v.class("item-row"); v.div { v =>
+                                v.class("item-main"); v.div { v => v.class("item-title"); v.text(tm.label.clone()) }
                                 v.p { v => v.class("item-detail"); v.text("${rem_s} remaining · ${tm.fire_at_local}") }
                             }
                             v.form { v =>
-                                v.attr("method", "post"); v.on_submit(.TimerCancel(idx.to_u32()))
-                                submit_btn(mut v, "btn-danger btn-sm", "Cancel", s.ui_busy, "Cancel ${tm.label} timer")
+                                v.attr("method", "post"); v.on_submit(.TimerCancel(idx.to_u32())); submit_btn(mut v, "btn-danger btn-sm", "Cancel", s.ui_busy, "Cancel ${tm.label} timer")
                             }
                         }
                     }
                 }
             }
             v.form { v =>
-                v.attr("method", "post"); v.class("row-form"); v.on_submit(.TimerAddSubmit)
-                field_group(mut v, "tm-label", "Label") { v =>
+                v.attr("method", "post"); v.class("row-form"); v.on_submit(.TimerAddSubmit); field_group(mut v, "tm-label", "Label") { v =>
                     v.input { v =>
-                        v.id("tm-label"); v.name_attr("label"); v.type_attr("text"); v.attr("maxlength", "60")
-                        v.placeholder("Pasta"); v.prop_str("value", s.timer_label.clone()); v.on_input(.TimerLabelInput)
+                        v.id("tm-label"); v.name_attr("label"); v.type_attr("text"); v.attr("maxlength", "60"); v.placeholder("Pasta"); v.prop_str("value", s.timer_label.clone()); v.on_input(.TimerLabelInput)
                     }
                 }
                 v.div { v =>
-                    v.class("field-group field-narrow")
-                    v.label { v => v.class("field-label"); v.attr("for", "tm-mins"); v.text("Minutes") }
+                    v.class("field-group field-narrow"); v.label { v => v.class("field-label"); v.attr("for", "tm-mins"); v.text("Minutes") }
                     v.input { v =>
-                        v.id("tm-mins"); v.name_attr("minutes"); v.type_attr("number")
-                        v.attr("min", "1"); v.attr("max", "1440"); v.attr("step", "1")
-                        v.required(true); v.attr("value", "10"); v.prop_str("value", s.timer_mins.clone()); v.on_input(.TimerMinsInput)
+                        v.id("tm-mins"); v.name_attr("minutes"); v.type_attr("number"); v.attr("min", "1"); v.attr("max", "1440"); v.attr("step", "1"); v.required(true); v.attr("value", "10"); v.prop_str("value", s.timer_mins.clone()); v.on_input(.TimerMinsInput)
                     }
                 }
                 submit_btn(mut v, "", "Start Timer", s.ui_busy)
@@ -358,21 +295,16 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
         }
         titled_card(mut v, "Intercom") { v =>
             v.form { v =>
-                v.attr("method", "post"); v.class("row-form"); v.on_submit(.IntercomSubmit)
-                field_group(mut v, "ic-to", "Target") { v =>
+                v.attr("method", "post"); v.class("row-form"); v.on_submit(.IntercomSubmit); field_group(mut v, "ic-to", "Target") { v =>
                     v.select { v =>
-                        v.id("ic-to"); v.name_attr("to"); v.on_change(.IntercomTo)
-                        opt(mut v, "all", s.intercom_to == "all", "All Rooms")
-                        for st in snap.stations {
+                        v.id("ic-to"); v.name_attr("to"); v.on_change(.IntercomTo); opt(mut v, "all", s.intercom_to == "all", "All Rooms"); for st in snap.stations {
                             opt(mut v, st.id.clone(), s.intercom_to == st.id, "${st.name}${if st.online { " (Live)" } else { " (Offline)" }}")
                         }
                     }
                 }
                 field_group(mut v, "ic-text", "Message") { v =>
                     v.input { v =>
-                        v.id("ic-text"); v.name_attr("text"); v.type_attr("text"); v.required(true)
-                        v.attr("maxlength", "500"); v.placeholder("Dinner is ready")
-                        v.prop_str("value", s.intercom_text.clone()); v.on_input(.IntercomText)
+                        v.id("ic-text"); v.name_attr("text"); v.type_attr("text"); v.required(true); v.attr("maxlength", "500"); v.placeholder("Dinner is ready"); v.prop_str("value", s.intercom_text.clone()); v.on_input(.IntercomText)
                     }
                 }
                 submit_btn(mut v, "", "Send", s.ui_busy)
@@ -385,8 +317,7 @@ priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
             empty_p(mut v, "No stations registered yet. Power on a VoCat board to auto-register.")
         } else {
             v.div { v =>
-                v.class("stations-inner")
-                for idx in 0..snap.stations.len() { draw_station_card(s, snap.stations[idx], idx.to_u32(), mut v) }
+                v.class("stations-inner"); for idx in 0..snap.stations.len() { draw_station_card(s, snap.stations[idx], idx.to_u32(), mut v) }
             }
         }
     }
@@ -396,8 +327,7 @@ priv struct SvgRect { x: str, y: str, w: str, h: str, rx: str, fill: str, stroke
 
 priv fn svg_rect(mut v: web.View<Msg>, r: SvgRect) {
     v.svg_rect { v =>
-        v.attr("x", r.x); v.attr("y", r.y); v.attr("width", r.w); v.attr("height", r.h); v.attr("rx", r.rx); v.attr("fill", r.fill)
-        if !r.stroke.is_empty() { v.attr("stroke", r.stroke); v.attr("stroke-width", "1.5") }
+        v.attr("x", r.x); v.attr("y", r.y); v.attr("width", r.w); v.attr("height", r.h); v.attr("rx", r.rx); v.attr("fill", r.fill); if !r.stroke.is_empty() { v.attr("stroke", r.stroke); v.attr("stroke-width", "1.5") }
     }
 }
 
@@ -409,14 +339,10 @@ priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
     let fill_w = (pct * 12i64 + 50i64) / 100i64
     let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else if fill_w > 12i64 { 12i64 } else { fill_w }
     let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
-    v.text(" · ")
-    v.span { v =>
-        v.class("bat-pill"); v.attr("data-state", bstate)
-        v.svg("0 0 20 11") { v =>
-            v.class("bat-icon"); v.attr("width", "18"); v.attr("height", "10"); v.aria_hidden()
-            svg_rect(mut v, SvgRect { x: "0.75", y: "0.75", w: "16", h: "9.5", rx: "1.75", fill: "none", stroke: "currentColor" })
-            svg_rect(mut v, SvgRect { x: "17.5", y: "3.25", w: "2", h: "4.5", rx: "0.75", fill: "currentColor" })
-            if fw > 0i64 { svg_rect(mut v, SvgRect { x: "2.75", y: "2.75", w: "${fw}", h: "5.5", rx: "0.75", fill: "currentColor" }) }
+    v.text(" · "); v.span { v =>
+        v.class("bat-pill"); v.attr("data-state", bstate); v.svg("0 0 20 11") { v =>
+            v.class("bat-icon"); v.attr("width", "18"); v.attr("height", "10"); v.aria_hidden(); svg_rect(mut v, SvgRect { x: "0.75", y: "0.75", w: "16", h: "9.5", rx: "1.75", fill: "none", stroke: "currentColor" })
+            svg_rect(mut v, SvgRect { x: "17.5", y: "3.25", w: "2", h: "4.5", rx: "0.75", fill: "currentColor" }); if fw > 0i64 { svg_rect(mut v, SvgRect { x: "2.75", y: "2.75", w: "${fw}", h: "5.5", rx: "0.75", fill: "currentColor" }) }
             if is_chg {
                 v.svg_path_with("M9.8 1.5 L6.8 6 H9.1 L8.2 9.5 L11.4 5 H9.1 Z") { v =>
                     v.attr("fill", "var(--surface)"); v.attr("stroke", "currentColor"); v.attr("stroke-width", "0.4")
@@ -428,25 +354,18 @@ priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
 }
 
 priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<Msg>) {
-    let sid = st.id.clone()
-    v.article { v =>
-        v.key("st-${sid}"); v.class("card")
-        v.div { v =>
-            v.class("card-head")
-            v.h3 { v => v.class("card-title"); v.text(st.name.clone()) }
+    let sid = st.id.clone(); v.article { v =>
+        v.key("st-${sid}"); v.class("card"); v.div { v =>
+            v.class("card-head"); v.h3 { v => v.class("card-title"); v.text(st.name.clone()) }
             badge(mut v, if st.online { "online" } else { "offline" }, if st.online { std.text.upper(st.live_state.clone()) } else { "OFFLINE" })
         }
         v.p { v => v.class("meta-line"); v.text(sid.clone()); draw_battery(st, mut v) }
         if st.terminal_id is .Some(tid) {
-            let shown = volume_draft(s, tid, st.volume ?? 100i64)
-            let vol_id = "vol-${sid}"
+            let shown = volume_draft(s, tid, st.volume ?? 100i64); let vol_id = "vol-${sid}"
             v.form { v =>
-                v.attr("method", "post"); v.class("range-row"); v.on_submit(.VolumeCommit(idx))
-                v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("Vol") }
+                v.attr("method", "post"); v.class("range-row"); v.on_submit(.VolumeCommit(idx)); v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("Vol") }
                 v.input { v =>
-                    v.id(vol_id); v.name_attr("volume"); v.type_attr("range")
-                    v.attr("min", "0"); v.attr("max", "100"); v.attr("aria-valuetext", "${shown}%")
-                    v.prop_str("value", "${shown}"); v.on_input(.VolumeInput(idx)); v.on_change(.VolumeCommit(idx))
+                    v.id(vol_id); v.name_attr("volume"); v.type_attr("range"); v.attr("min", "0"); v.attr("max", "100"); v.attr("aria-valuetext", "${shown}%"); v.prop_str("value", "${shown}"); v.on_input(.VolumeInput(idx)); v.on_change(.VolumeCommit(idx))
                 }
                 v.span { v => v.id("vol-out-${sid}"); v.class("range-readout"); v.text("${shown}%") }
                 submit_btn(mut v, "btn-ghost btn-sm", "Set", s.ui_busy, "Set volume for ${st.name}")
@@ -454,17 +373,12 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
         }
         let name_id = "st-name-${sid}"
         v.details { v =>
-            v.class("disclosure-panel disclosure-compact")
-            v.summary { v => v.class("disclosure-summary"); v.text("Rename") }
+            v.class("disclosure-panel disclosure-compact"); v.summary { v => v.class("disclosure-summary"); v.text("Rename") }
             v.div { v =>
-                v.class("disclosure-body")
-                v.form { v =>
-                    v.attr("method", "post"); v.class("row-form"); v.on_submit(.RenameSubmit(idx))
-                    field_group(mut v, name_id.clone(), "Room Name") { v =>
+                v.class("disclosure-body"); v.form { v =>
+                    v.attr("method", "post"); v.class("row-form"); v.on_submit(.RenameSubmit(idx)); field_group(mut v, name_id.clone(), "Room Name") { v =>
                         v.input { v =>
-                            v.id(name_id); v.name_attr("name"); v.type_attr("text"); v.required(true); v.attr("maxlength", "80")
-                            v.attr("value", st.name.clone()); v.prop_str("value", draft_str(s.rename_drafts.view_of(), sid, st.name))
-                            v.on_input(.RenameInput(idx))
+                            v.id(name_id); v.name_attr("name"); v.type_attr("text"); v.required(true); v.attr("maxlength", "80"); v.attr("value", st.name.clone()); v.prop_str("value", draft_str(s.rename_drafts.view_of(), sid, st.name)); v.on_input(.RenameInput(idx))
                         }
                     }
                     submit_btn(mut v, "btn-ghost btn-sm", "Save", s.ui_busy, "Rename ${st.name}")
@@ -484,18 +398,14 @@ priv fn draw_calendar_occ_row(s: State, occ: CalendarOccView, idx: u32, mut v: w
     if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
     let confirming = !occ.r#recur.is_empty() && s.confirm_del_cal_id == occ.event_id
     v.li { v =>
-        v.key("cal-${occ.event_id}-${occ.date}-${occ.start_time}"); v.class("item-row")
-        v.div { v =>
-            v.class("item-main")
-            v.div { v =>
-                v.class("item-title"); v.text(occ.title.clone())
-                if !occ.r#recur.is_empty() { v.text(" "); badge(mut v, "", occ.r#recur.clone()) }
+        v.key("cal-${occ.event_id}-${occ.date}-${occ.start_time}"); v.class("item-row"); v.div { v =>
+            v.class("item-main"); v.div { v =>
+                v.class("item-title"); v.text(occ.title.clone()); if !occ.r#recur.is_empty() { v.text(" "); badge(mut v, "", occ.r#recur.clone()) }
             }
             v.p { v => v.class("item-detail"); v.text(std.text.join(detail_parts, " · ")) }
         }
         v.form { v =>
-            v.attr("method", "post"); v.on_submit(.CalDeleteClick(idx))
-            submit_btn(
+            v.attr("method", "post"); v.on_submit(.CalDeleteClick(idx)); submit_btn(
                 mut v, "btn-danger btn-sm",
                 if confirming { "Confirm Series?" } else { "Delete" },
                 s.ui_busy,
@@ -516,8 +426,7 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                 empty_p(mut v, "Nothing on the household calendar for the next 30 days.")
             } else {
                 v.ul { v =>
-                    v.class("item-list"); v.role("list")
-                    for idx in 0u64..cal.upcoming.len() { draw_calendar_occ_row(s, cal.upcoming[idx], idx.to_u32(), mut v) }
+                    v.class("item-list"); v.role("list"); for idx in 0u64..cal.upcoming.len() { draw_calendar_occ_row(s, cal.upcoming[idx], idx.to_u32(), mut v) }
                 }
             }
         }
@@ -525,38 +434,30 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
     card(mut v, "card") { v =>
         v.h2 { v => v.id("cal-add-heading"); v.class("card-title"); v.text("Add Calendar Event") }
         v.form { v =>
-            v.attr("method", "post"); v.class("stack-form"); v.aria("labelledby", "cal-add-heading"); v.on_submit(.CalAddSubmit)
-            v.div { v =>
-                v.class("row-form")
-                field_group(mut v, "cal-title", "Title") { v =>
+            v.attr("method", "post"); v.class("stack-form"); v.aria("labelledby", "cal-add-heading"); v.on_submit(.CalAddSubmit); v.div { v =>
+                v.class("row-form"); field_group(mut v, "cal-title", "Title") { v =>
                     v.input { v =>
-                        v.id("cal-title"); v.name_attr("title"); v.type_attr("text"); v.required(true)
-                        v.attr("maxlength", "120"); v.placeholder("Dentist appointment")
-                        v.prop_str("value", s.cal_title.clone()); v.on_input(.CalTitleInput)
+                        v.id("cal-title"); v.name_attr("title"); v.type_attr("text"); v.required(true); v.attr("maxlength", "120"); v.placeholder("Dentist appointment"); v.prop_str("value", s.cal_title.clone()); v.on_input(.CalTitleInput)
                     }
                     v.span { v => v.id("cal-title-err"); v.class("error-msg"); v.text("Enter an event title.") }
                 }
                 field_group(mut v, "cal-date", "Date") { v =>
                     let date_val = if s.cal_date.is_empty() { cal.today.clone() } else { s.cal_date.clone() }
                     v.input { v =>
-                        v.id("cal-date"); v.name_attr("start_date"); v.type_attr("date"); v.required(true)
-                        v.attr("value", cal.today.clone()); v.prop_str("value", date_val); v.on_input(.CalDateInput)
+                        v.id("cal-date"); v.name_attr("start_date"); v.type_attr("date"); v.required(true); v.attr("value", cal.today.clone()); v.prop_str("value", date_val); v.on_input(.CalDateInput)
                     }
                     v.span { v => v.id("cal-date-err"); v.class("error-msg"); v.text("Choose a valid date.") }
                 }
                 field_group(mut v, "cal-time", "Time (optional)") { v =>
                     v.input { v =>
-                        v.id("cal-time"); v.name_attr("start_time"); v.type_attr("time")
-                        v.prop_str("value", s.cal_time.clone()); v.on_input(.CalTimeInput)
+                        v.id("cal-time"); v.name_attr("start_time"); v.type_attr("time"); v.prop_str("value", s.cal_time.clone()); v.on_input(.CalTimeInput)
                     }
                 }
             }
             v.div { v =>
-                v.class("row-form")
-                field_group(mut v, "cal-recur", "Repeat") { v =>
+                v.class("row-form"); field_group(mut v, "cal-recur", "Repeat") { v =>
                     v.select { v =>
-                        v.id("cal-recur"); v.name_attr("recur"); v.on_change(.CalRecurInput)
-                        for (rv, rlbl) in [
+                        v.id("cal-recur"); v.name_attr("recur"); v.on_change(.CalRecurInput); for (rv, rlbl) in [
                             ("", "Does not repeat"), ("weekly", "Weekly"), ("daily", "Daily"),
                             ("weekdays", "Weekdays (Mon–Fri)"), ("weekends", "Weekends (Sat–Sun)"),
                             ("monthly", "Monthly"), ("yearly", "Yearly"),
@@ -565,14 +466,12 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
                 }
                 field_group(mut v, "cal-who", "Who (optional)") { v =>
                     v.input { v =>
-                        v.id("cal-who"); v.name_attr("who"); v.type_attr("text"); v.attr("maxlength", "64")
-                        v.placeholder("Family / Max"); v.prop_str("value", s.cal_who.clone()); v.on_input(.CalWhoInput)
+                        v.id("cal-who"); v.name_attr("who"); v.type_attr("text"); v.attr("maxlength", "64"); v.placeholder("Family / Max"); v.prop_str("value", s.cal_who.clone()); v.on_input(.CalWhoInput)
                     }
                 }
                 field_group(mut v, "cal-loc", "Location (optional)") { v =>
                     v.input { v =>
-                        v.id("cal-loc"); v.name_attr("location"); v.type_attr("text"); v.attr("maxlength", "80")
-                        v.placeholder("Clinic / Park"); v.prop_str("value", s.cal_loc.clone()); v.on_input(.CalLocInput)
+                        v.id("cal-loc"); v.name_attr("location"); v.type_attr("text"); v.attr("maxlength", "80"); v.placeholder("Clinic / Park"); v.prop_str("value", s.cal_loc.clone()); v.on_input(.CalLocInput)
                     }
                 }
                 submit_btn(mut v, "", "Add Event", s.ui_busy)
@@ -591,41 +490,30 @@ priv fn format_log_clock(ts_ms: i64, tz_offset_secs: i64) -> str {
 
 priv fn draw_note_row(s: State, m: MemoryView, m_idx: u32, mut v: web.View<Msg>) {
     v.li { v =>
-        v.key("mem-${m.scope}-${m.key}"); v.class("item-row item-row-note")
-        v.div { v =>
-            v.class("item-main")
-            v.div { v => v.class("item-title"); v.text(m.key.clone()) }
+        v.key("mem-${m.scope}-${m.key}"); v.class("item-row item-row-note"); v.div { v =>
+            v.class("item-main"); v.div { v => v.class("item-title"); v.text(m.key.clone()) }
             v.p { v => v.class("item-detail"); v.text(memory_display(m.value)) }
             if m.value.is_array() {
                 v.div { v =>
-                    v.class("note-chips")
-                    for ci in 0u64..m.value.len() {
+                    v.class("note-chips"); for ci in 0u64..m.value.len() {
                         if m.value.at_view(ci) is .Some(elem) {
-                            let item_s = elem.as_str() ?? elem.encode()
-                            v.span { v =>
-                                v.class("note-chip"); v.text(item_s.clone())
-                                btn(mut v, "note-chip-rm", "×", .NoteRemoveItem(m_idx, ci.to_u32()), s.ui_busy, "Remove ${item_s} from ${m.key}")
+                            let item_s = elem.as_str() ?? elem.encode(); v.span { v =>
+                                v.class("note-chip"); v.text(item_s.clone()); btn(mut v, "note-chip-rm", "×", .NoteRemoveItem(m_idx, ci.to_u32()), s.ui_busy, "Remove ${item_s} from ${m.key}")
                             }
                         }
                     }
                 }
                 v.form { v =>
-                    v.class("note-append-form"); v.on_submit(.NoteAppendSubmit(m_idx))
-                    v.input { v =>
-                        v.type_attr("text"); v.class("note-append-input"); v.aria_label("Add item to ${m.key}")
-                        v.placeholder("Add item…"); v.prop_str("value", draft_str(s.note_append_drafts.view_of(), m.key, ""))
-                        v.on_input(.NoteAppendInput(m_idx))
+                    v.class("note-append-form"); v.on_submit(.NoteAppendSubmit(m_idx)); v.input { v =>
+                        v.type_attr("text"); v.class("note-append-input"); v.aria_label("Add item to ${m.key}"); v.placeholder("Add item…"); v.prop_str("value", draft_str(s.note_append_drafts.view_of(), m.key, "")); v.on_input(.NoteAppendInput(m_idx))
                     }
                     submit_btn(mut v, "btn-ghost btn-sm", "+ Add", s.ui_busy)
                 }
             }
         }
         v.div { v =>
-            v.class("item-actions")
-            btn(mut v, "btn-ghost btn-sm", "Edit", .NoteEdit(m_idx), false, "Edit ${m.key}")
-            v.form { v =>
-                v.attr("method", "post"); v.on_submit(.NoteDelete(m_idx))
-                submit_btn(mut v, "btn-danger btn-sm", "Delete", s.ui_busy, "Delete ${m.key} note")
+            v.class("item-actions"); btn(mut v, "btn-ghost btn-sm", "Edit", .NoteEdit(m_idx), false, "Edit ${m.key}"); v.form { v =>
+                v.attr("method", "post"); v.on_submit(.NoteDelete(m_idx)); submit_btn(mut v, "btn-danger btn-sm", "Delete", s.ui_busy, "Delete ${m.key} note")
             }
         }
     }
@@ -635,19 +523,14 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
     let snap = s.snapshot
     titled_card(mut v, "Add Shared Note or List") { v =>
         v.form { v =>
-            v.attr("method", "post"); v.class("row-form"); v.on_submit(.NoteSaveSubmit)
-            field_group(mut v, "note-key", "Name") { v =>
+            v.attr("method", "post"); v.class("row-form"); v.on_submit(.NoteSaveSubmit); field_group(mut v, "note-key", "Name") { v =>
                 v.input { v =>
-                    v.id("note-key"); v.name_attr("key"); v.type_attr("text"); v.required(true)
-                    v.attr("maxlength", "128"); v.placeholder("groceries")
-                    v.prop_str("value", s.note_key.clone()); v.on_input(.NoteKeyInput)
+                    v.id("note-key"); v.name_attr("key"); v.type_attr("text"); v.required(true); v.attr("maxlength", "128"); v.placeholder("groceries"); v.prop_str("value", s.note_key.clone()); v.on_input(.NoteKeyInput)
                 }
             }
             field_group(mut v, "note-val", "Content") { v =>
                 v.input { v =>
-                    v.id("note-val"); v.name_attr("value"); v.type_attr("text"); v.required(true)
-                    v.placeholder("milk, bread (or JSON array)")
-                    v.prop_str("value", s.note_val.clone()); v.on_input(.NoteValInput)
+                    v.id("note-val"); v.name_attr("value"); v.type_attr("text"); v.required(true); v.placeholder("milk, bread (or JSON array)"); v.prop_str("value", s.note_val.clone()); v.on_input(.NoteValInput)
                 }
             }
             submit_btn(mut v, "", "Save Note", s.ui_busy)
@@ -659,8 +542,7 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
                 empty_p(mut v, "No shared notes saved yet.")
             } else {
                 v.ul { v =>
-                    v.class("item-list"); v.role("list")
-                    for idx in 0u64..snap.memories.len() { draw_note_row(s, snap.memories[idx], idx.to_u32(), mut v) }
+                    v.class("item-list"); v.role("list"); for idx in 0u64..snap.memories.len() { draw_note_row(s, snap.memories[idx], idx.to_u32(), mut v) }
                 }
             }
         }
@@ -671,22 +553,15 @@ priv fn draw_history_list(s: State, oldest_first: bool, mut v: web.View<Msg>) {
     let page = s.history
     if page.items.is_empty() { empty_p(mut v, "No matching messages yet."); return }
     v.ul { v =>
-        v.class("item-list"); v.role("list")
-        let count = page.items.len()
-        for idx in 0..count {
+        v.class("item-list"); v.role("list"); let count = page.items.len(); for idx in 0..count {
             let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
             let item = page.items[src_idx]
-            let t_str = format_log_clock(item.ts_ms, s.vocat.ui.tz_offset_secs)
-            let st_label = if item.channel == "remote" && item.station_id == "household" { "This Device" } else { item.station_id.clone() }
+            let t_str = format_log_clock(item.ts_ms, s.vocat.ui.tz_offset_secs); let st_label = if item.channel == "remote" && item.station_id == "household" { "This Device" } else { item.station_id.clone() }
             v.li { v =>
-                v.key("hist-${item.id}")
-                if src_idx == count - 1u64 { v.id("log-latest") }
-                v.class("item-row")
-                v.div { v =>
-                    v.class("item-main")
-                    v.div { v =>
-                        v.class("item-title")
-                        v.text(if !t_str.is_empty() { "${item.speaker} (${st_label}) · ${t_str}" } else { "${item.speaker} (${st_label})" })
+                v.key("hist-${item.id}"); if src_idx == count - 1u64 { v.id("log-latest") }
+                v.class("item-row"); v.div { v =>
+                    v.class("item-main"); v.div { v =>
+                        v.class("item-title"); v.text(if !t_str.is_empty() { "${item.speaker} (${st_label}) · ${t_str}" } else { "${item.speaker} (${st_label})" })
                     }
                     v.p { v => v.class("item-detail"); v.text(item.text.clone()) }
                 }
@@ -696,16 +571,14 @@ priv fn draw_history_list(s: State, oldest_first: bool, mut v: web.View<Msg>) {
     }
     if page.has_more {
         v.div { v =>
-            v.class("btn-row log-more-row")
-            let loading = s.hist_more_req != 0u32
+            v.class("btn-row log-more-row"); let loading = s.hist_more_req != 0u32
             btn(mut v, "btn-ghost btn-sm", if loading { "Loading…" } else { "Load Older Messages" }, .LogLoadMore, loading)
         }
     }
 }
 
 priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
-    let ch_raw = s.history_channel.clone()
-    let oldest_first = s.history_sort == "oldest"
+    let ch_raw = s.history_channel.clone(); let oldest_first = s.history_sort == "oldest"
     card(mut v, "card") { v =>
         card_head(mut v, "Household Log") { v =>
             if !s.history.items.is_empty() {
@@ -713,28 +586,21 @@ priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
             }
         }
         v.form { v =>
-            v.attr("method", "get"); v.attr("action", "/remote"); v.class("row-form"); v.on_submit(.LogFilterSubmit)
-            field_group(mut v, "hist-q", "Search") { v =>
+            v.attr("method", "get"); v.attr("action", "/remote"); v.class("row-form"); v.on_submit(.LogFilterSubmit); field_group(mut v, "hist-q", "Search") { v =>
                 v.input { v =>
-                    v.id("hist-q"); v.name_attr("q"); v.type_attr("search")
-                    v.attr("value", s.history_q.clone()); v.prop_str("value", s.history_q.clone())
-                    v.placeholder("Search transcript"); v.on_input(.LogQueryInput)
+                    v.id("hist-q"); v.name_attr("q"); v.type_attr("search"); v.attr("value", s.history_q.clone()); v.prop_str("value", s.history_q.clone()); v.placeholder("Search transcript"); v.on_input(.LogQueryInput)
                 }
             }
             field_group(mut v, "hist-ch", "Channel") { v =>
                 v.select { v =>
-                    v.id("hist-ch"); v.name_attr("channel"); v.on_change(.LogChannelInput)
-                    for (val, lbl) in [("all", "All"), ("in_person", "Voice & Intercom"), ("deltachat", "Delta Chat")] {
-                        let sel = val == ch_raw || (val == "all" && ch_raw != "in_person" && ch_raw != "deltachat")
-                        opt(mut v, val, sel, lbl)
+                    v.id("hist-ch"); v.name_attr("channel"); v.on_change(.LogChannelInput); for (val, lbl) in [("all", "All"), ("in_person", "Voice & Intercom"), ("deltachat", "Delta Chat")] {
+                        let sel = val == ch_raw || (val == "all" && ch_raw != "in_person" && ch_raw != "deltachat"); opt(mut v, val, sel, lbl)
                     }
                 }
             }
             field_group(mut v, "hist-sort", "Order") { v =>
                 v.select { v =>
-                    v.id("hist-sort"); v.name_attr("sort"); v.on_change(.LogSortInput)
-                    opt(mut v, "latest", !oldest_first, "Newest first")
-                    opt(mut v, "oldest", oldest_first, "Oldest first")
+                    v.id("hist-sort"); v.name_attr("sort"); v.on_change(.LogSortInput); opt(mut v, "latest", !oldest_first, "Newest first"); opt(mut v, "oldest", oldest_first, "Oldest first")
                 }
             }
             v.button { v => v.type_attr("submit"); v.text("Filter") }
@@ -746,13 +612,9 @@ priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
 priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
     titled_card(mut v, "Weather") { v =>
         v.form { v =>
-            v.attr("method", "post"); v.class("row-form"); v.on_submit(.WeatherSubmit)
-            field_group(mut v, "hh-loc", "Weather Location") { v =>
-                let loc = s.snapshot.household.weather_location.clone()
-                v.input { v =>
-                    v.id("hh-loc"); v.name_attr("weather_location"); v.type_attr("text"); v.required(true)
-                    v.attr("maxlength", "120"); v.attr("value", loc.clone())
-                    v.prop_str("value", if s.weather_draft.is_empty() { loc } else { s.weather_draft.clone() })
+            v.attr("method", "post"); v.class("row-form"); v.on_submit(.WeatherSubmit); field_group(mut v, "hh-loc", "Weather Location") { v =>
+                let loc = s.snapshot.household.weather_location.clone(); v.input { v =>
+                    v.id("hh-loc"); v.name_attr("weather_location"); v.type_attr("text"); v.required(true); v.attr("maxlength", "120"); v.attr("value", loc.clone()); v.prop_str("value", if s.weather_draft.is_empty() { loc } else { s.weather_draft.clone() })
                     v.placeholder("Perth"); v.on_input(.WeatherInput)
                 }
             }
@@ -762,13 +624,10 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
     titled_card(mut v, "Delta Chat Household Bot") { v =>
         if !s.pair.address.is_empty() { meta_p(mut v, "Address: ${s.pair.address}") }
         if !s.pair.qr.is_empty() {
-            meta_p(mut v, "Paste or open this SecureJoin invite link in Delta Chat to pair:")
-            v.div { v => v.class("qr-box"); v.code { v => v.id("dc-invite-code"); v.text(s.pair.qr.clone()) } }
+            meta_p(mut v, "Paste or open this SecureJoin invite link in Delta Chat to pair:"); v.div { v => v.class("qr-box"); v.code { v => v.id("dc-invite-code"); v.text(s.pair.qr.clone()) } }
             v.div { v =>
-                v.class("btn-row")
-                v.button { v =>
-                    v.type_attr("button"); v.class("btn-ghost btn-sm")
-                    v.attr("command", "--copy"); v.attr("commandfor", "dc-invite-code"); v.text("Copy Invite Link")
+                v.class("btn-row"); v.button { v =>
+                    v.type_attr("button"); v.class("btn-ghost btn-sm"); v.attr("command", "--copy"); v.attr("commandfor", "dc-invite-code"); v.text("Copy Invite Link")
                 }
                 v.span { v => v.class("copy-tip"); v.role("status") }
             }
@@ -790,30 +649,24 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
                 parts.push("${p.provider}: ${p.state}${ttl_s}")
             }
             v.p { v =>
-                v.class("meta-line"); v.text(std.text.join(parts, " · "))
-                if !ah.ok { v.text(" — run `lark auth login` on host to refresh.") }
+                v.class("meta-line"); v.text(std.text.join(parts, " · ")); if !ah.ok { v.text(" — run `lark auth login` on host to refresh.") }
             }
         }
     }
     v.memo(MEMO_SETTINGS_METRICS, s.metrics_rev) { v =>
         let met = s.metrics
         titled_card(mut v, "Voice Latency Waterfall") { v =>
-            meta_p(mut v, "Turns: ${met.turns_total} · Timers fired: ${met.timers_fired_total} · Intercoms: ${met.intercom_sent_total}")
-            v.ul { v =>
-                v.class("item-list")
-                for (label, hist) in [
+            meta_p(mut v, "Turns: ${met.turns_total} · Timers fired: ${met.timers_fired_total} · Intercoms: ${met.intercom_sent_total}"); v.ul { v =>
+                v.class("item-list"); for (label, hist) in [
                     ("STT (blood-stt)", met.stt_ms), ("Endpoint Wait", met.endpoint_wait_ms),
                     ("LLM First Token", met.llm_ttft_ms), ("LLM Total", met.llm_turn_ms),
                     ("TTS First Audio (Phonon)", met.tts_ttfb_ms), ("End-to-End Turn", met.turn_e2e_ms),
                 ] {
                     v.li { v =>
-                        v.class("item-row")
-                        v.div { v =>
-                            v.class("item-main")
-                            v.div { v => v.class("item-title"); v.text(label) }
+                        v.class("item-row"); v.div { v =>
+                            v.class("item-main"); v.div { v => v.class("item-title"); v.text(label) }
                             v.p { v =>
-                                v.class("item-detail")
-                                v.text(if hist.count == 0u64 { "No samples yet" }
+                                v.class("item-detail"); v.text(if hist.count == 0u64 { "No samples yet" }
                                     else { "p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})" })
                             }
                         }
@@ -823,10 +676,8 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
         }
     }
     titled_card(mut v, "Remote Access") { v =>
-        meta_p(mut v, "Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.")
-        v.form { v =>
-            v.attr("method", "post"); v.on_submit(.RevokeClick)
-            submit_btn(mut v, "btn-danger", if s.confirm_revoke { "Confirm Revoke Link" } else { "Revoke Remote Link" }, s.ui_busy)
+        meta_p(mut v, "Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat."); v.form { v =>
+            v.attr("method", "post"); v.on_submit(.RevokeClick); submit_btn(mut v, "btn-danger", if s.confirm_revoke { "Confirm Revoke Link" } else { "Revoke Remote Link" }, s.ui_busy)
         }
     }
 }
@@ -834,8 +685,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
 priv fn draw_footer(s: State, mut v: web.View<Msg>) {
     v.memo(MEMO_FOOTER, s.snapshot_rev) { v =>
         v.footer { v =>
-            v.id("footer-status"); v.class("site-footer")
-            v.span { v => v.text("${online_count(s.snapshot)}/${s.snapshot.stations.len()} stations online") }
+            v.id("footer-status"); v.class("site-footer"); v.span { v => v.text("${online_count(s.snapshot)}/${s.snapshot.stations.len()} stations online") }
             v.span { v => v.text("Signed in as ${s.member_name}") }
         }
     }

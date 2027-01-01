@@ -1,184 +1,98 @@
 /// Unit and loopback HTTP integration tests for `lark_cli`.
 namespace lark_cli
-
 priv fn make_esp_image(ver: str) -> Vec<u8> {
     let buf: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
     buf[0] = 0xe9
     buf[32] = 0x32; buf[33] = 0x54; buf[34] = 0xcd; buf[35] = 0xab
-    let vb: [u8] = ver
-    let n = if vb.len() < 32 { vb.len() } else { 32 }
-    for i in 0u64..n { buf[48 + i] = vb[i] }
+    for i in 0u64..std.num.min(ver.len(), 32) { buf[48 + i] = ver.byte(i) }
     buf
 }
-
-// ---- Config & token tests -------------------------------------------------
-
 test "config: dotenv token, env_file_token, resolve_token priority, and resolve_base_url" {
     assert parse_env_file_token("LARK_HOST=0.0.0.0\nLARK_TOKEN='abc123'\nLARK_PORT=8765\n") == "abc123"
     assert parse_env_file_token("# LARK_TOKEN=ignored\r\nexport LARK_TOKEN=\"quoted-tok\"\r\n") == "quoted-tok"
     assert parse_env_file_token("  LARK_TOKEN=bare-value  \n") == "bare-value"
     assert parse_env_file_token("LARK_HOST=127.0.0.1\n") == ""
-
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/root/cfg")
-        std.sys.Env.Test.set("LARK_DATA_DIR", "/root/data")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/root/cfg"); std.sys.Env.Test.set("LARK_DATA_DIR", "/root/data")
         assert env_file_token() == ""
-        std.sys.Fs.make_dir_all("/root/cfg/lark")?
-        std.sys.Fs.make_dir_all("/root/data")?
+        std.sys.Fs.make_dir_all("/root/cfg/lark")?; std.sys.Fs.make_dir_all("/root/data")?
         std.sys.write_text("/root/cfg/lark/lark.env", "LARK_TOKEN=from-env-file\n")?
-        assert env_file_token() == "from-env-file"
-        assert resolve_token() == "from-env-file"
-
-        std.sys.write_text("/root/data/token", "from-data-file\n")?
-        assert resolve_token() == "from-data-file"
-        std.sys.Env.Test.set("LARK_TOKEN", "from-process-env")
-        assert resolve_token() == "from-process-env"
-
+        assert env_file_token() == "from-env-file"; assert resolve_token() == "from-env-file"
+        std.sys.write_text("/root/data/token", "from-data-file\n")?; assert resolve_token() == "from-data-file"
+        std.sys.Env.Test.set("LARK_TOKEN", "from-process-env"); assert resolve_token() == "from-process-env"
         assert resolve_base_url() == "http://127.0.0.1:8765"
-        std.sys.Env.Test.set("LARK_HOST", "127.0.0.1")
-        std.sys.Env.Test.set("LARK_PORT", "9999")
+        std.sys.Env.Test.set("LARK_HOST", "127.0.0.1"); std.sys.Env.Test.set("LARK_PORT", "9999")
         assert resolve_base_url() == "http://127.0.0.1:9999"
-        std.sys.Env.Test.set("LARK_URL", "http://127.0.0.1:8765///")
-        assert resolve_base_url() == "http://127.0.0.1:8765"
+        std.sys.Env.Test.set("LARK_URL", "http://127.0.0.1:8765///"); assert resolve_base_url() == "http://127.0.0.1:8765"
     }
 }
-
-// ---- ESP-IDF binary header & OTA tests ------------------------------------
-
 test "esp_image_version and ota_confirmed validate firmware headers and slot flips" {
     assert esp_image_version(make_esp_image("0.27.0").view_of())? == "0.27.0"
     assert esp_image_version(make_esp_image("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").view_of())? == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-
-    let too_short: Vec<u8> = Vec.filled<u8>(79u64, 0u8)
-    assert (try esp_image_version(too_short.view_of())) is .Err(CliError.Firmware { .. })
-    let bad_img = make_esp_image("0.27.0"); bad_img[0] = 0x00
-    assert (try esp_image_version(bad_img.view_of())) is .Err(CliError.Firmware { .. })
+    let short = Vec.filled<u8>(79u64, 0u8)
+    let bad_magic = make_esp_image("0.27.0"); bad_magic[0] = 0x00
     let bad_desc = make_esp_image("0.27.0"); bad_desc[32] = 0x00
-    assert (try esp_image_version(bad_desc.view_of())) is .Err(CliError.Firmware { .. })
-    assert (try esp_image_version(make_esp_image("").view_of())) is .Err(CliError.Firmware { .. })
-    let ctrl = make_esp_image("0.27.0"); ctrl[52] = 0x01
-    assert (try esp_image_version(ctrl.view_of())) is .Err(CliError.Firmware { .. })
-
-    let ok = DeviceOtaStatus { board: "esp-vocat", firmware: "0.28.0", running_partition: "ota_1", connected: true, ota_pending: false }
-    assert ota_confirmed(ok, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(ok, "esp-vocat", "ota_1", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { ota_pending: true, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { connected: false, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { running_partition: "factory", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { board: "esp-other", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { firmware: "0.27.0", ..ok }, "esp-vocat", "ota_0", "0.28.0")
+    let bad_ctrl = make_esp_image("0.27.0"); bad_ctrl[52] = 0x01
+    for img in [short, bad_magic, bad_desc, make_esp_image(""), bad_ctrl] { assert (try esp_image_version(img.view_of())) is .Err(CliError.Firmware { .. }) }
+    let ok = DeviceOtaStatus { board: "esp-vocat", firmware: "0.28.0", running_partition: "ota_1", connected: true }
+    assert ota_confirmed(ok, "esp-vocat", "ota_0", "0.28.0"); assert !ota_confirmed(ok, "esp-vocat", "ota_1", "0.28.0")
+    for bad in [
+        DeviceOtaStatus { ota_pending: true, ..ok.clone() }, DeviceOtaStatus { connected: false, ..ok.clone() }, DeviceOtaStatus { running_partition: "factory", ..ok.clone() },
+        DeviceOtaStatus { board: "esp-other", ..ok.clone() }, DeviceOtaStatus { firmware: "0.27.0", ..ok.clone() },
+    ] { assert !ota_confirmed(bad, "esp-vocat", "ota_0", "0.28.0") }
 }
-
-// ---- Table-driven CLI arg parsing & formatting tests ----------------------
-
 test "parse_cli_args parses every remaining operator subcommand and rejects invalid input" {
     let cases: Vec<(Vec<str>, CliCommand)> = [
-        ([], .Help),
-        (["--help"], .Help),
-        (["-h"], .Help),
-        (["status"], .Status),
-        (["auth"], .Auth),
-        (["auth", "status"], .Auth),
-        (["auth", "login", "opencode-go"], .AuthLogin { extra_args: ["opencode-go"] }),
-        (["stations"], .Stations),
-        (["rename", "station-33d8", "Kitchen", "Counter"], .Rename { station: "station-33d8", name: "Kitchen Counter" }),
-        (["weather"], .WeatherGet),
-        (["weather", "Fremantle", "WA"], .WeatherSet { location: "Fremantle WA" }),
-        (["pair"], .Pair),
-        (["terminals"], .TerminalsList),
-        (["terminals", "list"], .TerminalsList),
+        ([], .Help), (["--help"], .Help), (["-h"], .Help), (["status"], .Status), (["auth"], .Auth), (["auth", "status"], .Auth), (["stations"], .Stations),
+        (["auth", "login", "opencode-go"], .AuthLogin { extra_args: ["opencode-go"] }), (["weather"], .WeatherGet), (["pair"], .Pair),
+        (["rename", "station-33d8", "Kitchen", "Counter"], .Rename { station: "station-33d8", name: "Kitchen Counter" }), (["weather", "Fremantle", "WA"], .WeatherSet { location: "Fremantle WA" }),
+        (["terminals"], .TerminalsList), (["terminals", "list"], .TerminalsList),
         (["terminals", "attach", "vocat-34c4", "kitchen"], .TerminalsAttach { terminal: "vocat-34c4", station: "kitchen" }),
-        (["terminals", "rm", "vocat-34c4"], .TerminalsDelete { terminal: "vocat-34c4" }),
-        (["say", "kitchen", "hello", "world"], .Say { station: "kitchen", text: "hello world" }),
-        (["ask", "what", "is", "weather"], .Ask { station: "", text: "what is weather" }),
-        (["ask", "--station", "kitchen", "set", "timer"], .Ask { station: "kitchen", text: "set timer" }),
-        (["intercom", "all", "dinner", "time"], .Intercom { to: "all", text: "dinner time" }),
-        (["notes"], .MemoryList { station: "" }),
-        (["memory", "list", "kitchen"], .MemoryList { station: "kitchen" }),
+        (["terminals", "rm", "vocat-34c4"], .TerminalsDelete { terminal: "vocat-34c4" }), (["say", "kitchen", "hello", "world"], .Say { station: "kitchen", text: "hello world" }),
+        (["ask", "what", "is", "weather"], .Ask { station: "", text: "what is weather" }), (["ask", "--station", "kitchen", "set", "timer"], .Ask { station: "kitchen", text: "set timer" }),
+        (["intercom", "all", "dinner", "time"], .Intercom { to: "all", text: "dinner time" }), (["notes"], .MemoryList { station: "" }),
+        (["memory", "list", "kitchen"], .MemoryList { station: "kitchen" }), (["memory", "delete", "shared", "wifi"], .MemoryDelete { scope: "shared", key: "wifi" }),
         (["notes", "set", "shared", "wifi", "guest", "pass"], .MemoryPut { scope: "shared", key: "wifi", value: "guest pass", op: "set" }),
         (["memory", "append", "shared", "groceries", "oats"], .MemoryPut { scope: "shared", key: "groceries", value: "oats", op: "append" }),
-        (["memory", "delete", "shared", "wifi"], .MemoryDelete { scope: "shared", key: "wifi" }),
-        (["timers"], .TimersList { station: "" }),
-        (["timers", "add", "300", "tea", "ready"], .TimersAdd { station: "", seconds: 300, label: "tea ready" }),
-        (["timers", "add", "kitchen", "300", "tea", "ready"], .TimersAdd { station: "kitchen", seconds: 300, label: "tea ready" }),
-        (["timers", "cancel", "tm-9"], .TimersCancel { id: "tm-9" }),
-        (["models"], .ModelsGet),
+        (["timers"], .TimersList { station: "" }), (["timers", "cancel", "tm-9"], .TimersCancel { id: "tm-9" }), (["models"], .ModelsGet),
+        (["timers", "add", "300", "tea", "ready"], .TimersAdd { station: "", seconds: 300, label: "tea ready" }), (["timers", "add", "kitchen", "300", "tea", "ready"], .TimersAdd { station: "kitchen", seconds: 300, label: "tea ready" }),
         (["models", "set", "primary", "p/m"], .ModelsSet { primary: .Some("p/m"), fallback: .None, deep: .None, reset: false }),
         (["models", "set", "--fallback", "fb/1", "--deep", "dp/2"], .ModelsSet { primary: .None, fallback: .Some("fb/1"), deep: .Some("dp/2"), reset: false }),
-        (["models", "reset"], .ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }),
-        (["owner", "kitchen", "Alice", "K"], .Owner { station: "kitchen", name: "Alice K" }),
-        (["voice", "juniper"], .HouseholdVoice { voice: "juniper" }),
-        (["voice", "kitchen", "sterling"], .StationVoice { station: "kitchen", voice: "sterling" }),
-        (["voice", "kitchen", "default"], .StationVoice { station: "kitchen", voice: "" }),
-        (["volume", "vocat-33d8", "75"], .Volume { terminal: "vocat-33d8", level: 75 }),
-        (["ota", "push", "--all"], .OtaPush { bin_path: "", targets: [] }),
-        (["ota", "push", "--bin", "/tmp/a.bin", "192.168.8.120"], .OtaPush { bin_path: "/tmp/a.bin", targets: ["192.168.8.120"] }),
-        (["fw", "blood"], .FwBlood),
-        (["fw", "build", "--force"], .FwBuild { force: true }),
-        (["fw", "flash", "/dev/ttyACM0"], .FwFlash { port: .Some("/dev/ttyACM0") }),
-        (["fw", "monitor"], .FwMonitor { port: .None }),
-        (["check"], .Check { scope: .Full, fast_ref: "" }),
-        (["check", "--fast", "HEAD~1"], .Check { scope: .Fast, fast_ref: "HEAD~1" }),
-        (["check", "--fw"], .Check { scope: .FwOnly, fast_ref: "" }),
-        (["check", "--docs"], .Check { scope: .DocsOnly, fast_ref: "" }),
-        (["check", "--workflows"], .Check { scope: .WorkflowsOnly, fast_ref: "" }),
-        (["hooks", "install"], .HooksInstall),
-        (["deploy"], .Deploy),
-        (["setup", "--models-only"], .Setup { models_only: true }),
-        (["check-repo", "--shims-only", "/tmp"], .CheckRepo { dir: "/tmp", mode: .ShimsOnly }),
-    ]
-    for (argv, expected) in cases {
-        assert parse_cli_args(argv.view_of())? == expected
-    }
-    let bad_cases: Vec<Vec<str>> = [
-        ["unknown-cmd"], ["tui"], ["eval"], ["puck-render"], ["abi-gen"], ["host", "env", "x"], ["fw", "bench"],
-        ["volume", "vocat-33d8", "101"], ["timers", "add", "kitchen", "0"], ["say", "kitchen"], ["models", "set"],
-    ]
-    for argv in bad_cases {
-        assert (try parse_cli_args(argv.view_of())) is .Err(_)
-    }
+        (["models", "reset"], .ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }), (["owner", "kitchen", "Alice", "K"], .Owner { station: "kitchen", name: "Alice K" }),
+        (["voice", "juniper"], .HouseholdVoice { voice: "juniper" }), (["voice", "kitchen", "sterling"], .StationVoice { station: "kitchen", voice: "sterling" }),
+        (["voice", "kitchen", "default"], .StationVoice { station: "kitchen", voice: "" }), (["volume", "vocat-33d8", "75"], .Volume { terminal: "vocat-33d8", level: 75 }),
+        (["ota", "push", "--all"], .OtaPush { bin_path: "", targets: [] }), (["ota", "push", "--bin", "/tmp/a.bin", "192.168.8.120"], .OtaPush { bin_path: "/tmp/a.bin", targets: ["192.168.8.120"] }),
+        (["fw", "blood"], .FwBlood), (["fw", "build", "--force"], .FwBuild { force: true }), (["fw", "flash", "/dev/ttyACM0"], .FwFlash { port: .Some("/dev/ttyACM0") }),
+        (["fw", "monitor"], .FwMonitor { port: .None }), (["check"], .Check { scope: .Full, fast_ref: "" }), (["check", "--fast", "HEAD~1"], .Check { scope: .Fast, fast_ref: "HEAD~1" }),
+        (["check", "--fw"], .Check { scope: .FwOnly, fast_ref: "" }), (["check", "--docs"], .Check { scope: .DocsOnly, fast_ref: "" }), (["check", "--workflows"], .Check { scope: .WorkflowsOnly, fast_ref: "" }),
+        (["hooks", "install"], .HooksInstall), (["deploy"], .Deploy), (["setup", "--models-only"], .Setup { models_only: true }),
+        (["check-repo", "--shims-only", "/tmp"], .CheckRepo { dir: "/tmp", mode: .ShimsOnly })]
+    for (argv, expected) in cases { assert parse_cli_args(argv.view_of())? == expected }
+    let bad_cases: Vec<Vec<str>> = [["unknown-cmd"], ["tui"], ["eval"], ["puck-render"], ["abi-gen"], ["host", "env", "x"], ["fw", "bench"],
+        ["volume", "vocat-33d8", "101"], ["timers", "add", "kitchen", "0"], ["say", "kitchen"], ["models", "set"]]
+    for argv in bad_cases { assert (try parse_cli_args(argv.view_of())) is .Err(_) }
 }
-
 test "format_status, format_pair_output, and format_auth render operator sections" {
-    let models_map: Map<str, ModelState> = Map.new()
-    models_map.insert("stt", ModelState { state: "ready" })
-    models_map.insert("tts", ModelState { state: "ready" })
+    let models: Map<str, ModelState> = Map.new()
+    models.insert("stt", ModelState { state: "ready" }); models.insert("tts", ModelState { state: "ready" })
+    let provider = AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }
     let text = format_status(StatusSummary {
-        health: HealthInfo { ok: true, opencode: true, stt: true, tts: true, deltachat: true, models: models_map },
-        household: HouseholdInfo {
-            voice: "juniper", weather_location: "Perth", weather_lat: "-31.9505", weather_lon: "115.8605",
-            weather: .Some(WeatherBrief { temp_c: 23, summary: "CLEAR" }), dc_address: "lark@nine.testrun.org",
-        },
-        stations: [StationInfo {
-            id: "kitchen", name: "Kitchen", owner_name: "Alice", effective_voice: "juniper",
-            online: true, live_state: "idle", terminal_id: "vocat-33d8",
-        }],
-        terminals: [TerminalInfo {
-            id: "vocat-33d8", station_id: "kitchen", online: true, ip: "192.168.8.120", firmware: "0.29.0", volume: 70,
-        }],
-        auth: AuthInfo { ok: true, providers: [AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }] },
+        health: HealthInfo { ok: true, opencode: true, stt: true, tts: true, deltachat: true, models },
+        household: HouseholdInfo { voice: "juniper", weather_location: "Perth", weather_lat: "-31.9505", weather_lon: "115.8605",
+            weather: .Some(WeatherBrief { temp_c: 23, summary: "CLEAR" }), dc_address: "lark@nine.testrun.org" },
+        stations: [StationInfo { id: "kitchen", name: "Kitchen", owner_name: "Alice", effective_voice: "juniper", online: true, live_state: "idle", terminal_id: "vocat-33d8" }],
+        terminals: [TerminalInfo { id: "vocat-33d8", station_id: "kitchen", online: true, ip: "192.168.8.120", firmware: "0.29.0", volume: 70 }],
+        auth: AuthInfo { ok: true, providers: [provider.clone()] },
     })
-    assert text.contains("Server: ok=true opencode=true stt=true tts=true deltachat=true")
-    assert text.contains("Household: voice=juniper weather=Perth (23° CLEAR) dc=lark@nine.testrun.org")
-    assert text.contains("Models: stt=ready tts=ready")
-    assert text.contains("Auth: opencode-go=ready")
-    assert text.contains("kitchen\tKitchen\towner=Alice\tvoice=juniper\tonline=true\tstate=idle\tterm=vocat-33d8")
-    assert text.contains("vocat-33d8\tstation=kitchen\tonline=true\tip=192.168.8.120\tfw=0.29.0")
-
+    for part in ["Server: ok=true opencode=true stt=true tts=true deltachat=true", "Household: voice=juniper weather=Perth (23° CLEAR) dc=lark@nine.testrun.org",
+        "Models: stt=ready tts=ready", "Auth: opencode-go=ready", "kitchen\tKitchen\towner=Alice\tvoice=juniper\tonline=true\tstate=idle\tterm=vocat-33d8",
+        "vocat-33d8\tstation=kitchen\tonline=true\tip=192.168.8.120\tfw=0.29.0"] { assert text.contains(part) }
     let pair_out = format_pair_output(PairInfo { ok: true, qr: "https://i.delta.chat/#test-pairing-code", address: "lark@nine.testrun.org" })
-    assert pair_out.contains("Address: lark@nine.testrun.org")
-    assert pair_out.contains("QR: https://i.delta.chat/#test-pairing-code")
+    for part in ["Address: lark@nine.testrun.org", "QR: https://i.delta.chat/#test-pairing-code"] { assert pair_out.contains(part) }
     assert pair_out.contains("█") || pair_out.contains("▀") || pair_out.contains("▄")
-
-    let auth_out = format_auth(AuthInfo {
-        ok: true,
-        providers: [AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }],
-    })
+    let auth_out = format_auth(AuthInfo { ok: true, providers: [provider] })
     assert auth_out.contains("opencode-go\tready\toauth\tttl=27d\tauto-refresh")
 }
-
-// ---- Firmware, host, SVG, auth cache & repo hygiene tests -----------------
-
 test "fw_ops: /proc/net/tcp peer decoding and USB serial port selection" {
     let sample = """
       sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -193,158 +107,104 @@ test "fw_ops: /proc/net/tcp peer decoding and USB serial port selection" {
     assert (try select_usb_serial_port(["ttyACM0"], .Some("/dev/ttyUSB0"))).ok() == .Some("/dev/ttyUSB0")
     assert (try select_usb_serial_port(["ttyACM0", "ttyACM1"], .None)).is_err()
 }
-
 test "deploy_ops: write_env_file, render_systemd_unit, sha256_file_hex, and persist_auth_cache_entry" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("lark-deploy-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let env_path = tmp.join("lark.env")?
-        let created = write_env_file(env_path)?
+        let created = write_env_file(tmp.join("lark.env")?)?
         assert created.contains("LARK_HOST=0.0.0.0\n") && created.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
         assert parse_env_file_token(created).len() == 64
-
-        let custom = tmp.join("custom.env")?
-        std.sys.Fs.write_atomic(custom, std.bytes.of_str("LARK_HOST=127.0.0.1\nLARK_TOKEN=abc\n").view_of())?
-        let updated = write_env_file(custom)?
-        assert updated.contains("LARK_TOKEN=abc\n") && updated.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
-
-        let units_dir = tmp.join("units")?
-        let rendered = render_systemd_unit(SystemdUnitSpec {
+        let custom = tmp.join("custom.env")?; std.sys.Fs.write_atomic(custom, std.bytes.of_str("LARK_HOST=127.0.0.1\nLARK_TOKEN=abc\n").view_of())?
+        let updated = write_env_file(custom)?; assert updated.contains("LARK_TOKEN=abc\n") && updated.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
+        let units_dir = tmp.join("units")?; let rendered = render_systemd_unit(SystemdUnitSpec {
             repo: tmp.join("repo")?, data_home: tmp.join("data home")?,
             larkd_bin: tmp.join("bin/larkd")?, units_dir: units_dir.clone(), env_file: custom.clone(),
         })?
         assert !rendered.contains("@REPO_DIR@") && rendered.contains("EnvironmentFile=${custom}")
         assert std.sys.Fs.read_text(std.path.join(units_dir, "lark.service"))? == rendered
         assert escape_systemd_value("a%b\"c\\d") == "a%%b\\\"c\\\\d"
-
-        let abc = tmp.join("abc.txt")?
-        std.sys.Fs.write(abc, std.bytes.of_str("abc"))?
+        let abc = tmp.join("abc.txt")?; std.sys.Fs.write(abc, std.bytes.of_str("abc"))?
         assert sha256_file_hex(abc) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-
-        let cache = tmp.join("auth-cache.json")?
-        persist_auth_cache_entry(cache, "anthropic", std.json.encode(ApiKeyCred { key: "sk-ant-test-1" }))?
+        let cache = tmp.join("auth-cache.json")?; persist_auth_cache_entry(cache, "anthropic", std.json.encode(ApiKeyCred { key: "sk-ant-test-1" }))?
         persist_auth_cache_entry(cache, "opencode-go", std.json.encode(OAuthCred {
             method_id: "device_code", refresh: "ref-1", access: "acc-1", expires: 1_900_000_000_000i64,
         }))?
-        let raw = std.sys.Fs.read_text(cache)?
-        assert raw.contains("\"anthropic\"") && raw.contains("sk-ant-test-1")
+        let raw = std.sys.Fs.read_text(cache)?; assert raw.contains("\"anthropic\"") && raw.contains("sk-ant-test-1")
         assert raw.contains("\"opencode-go\"") && raw.contains("\"refresh\":\"ref-1\"") && raw.contains("\"access\":\"acc-1\"")
     }
 }
-
 test "repo_check: shim markers, text hygiene, capability confinement, and SVG validation" {
-    assert line_matches_shim_marker("// TODO: remove this")
-    assert line_matches_shim_marker("backward compat layer")
-    assert line_matches_shim_marker("temporary hack for now")
-    assert !line_matches_shim_marker("clean pure-Blood implementation")
-    assert !line_matches_shim_marker("version v2 wire protocol")
-
-    assert check_text_file_hygiene("src/ok.blood", "fn main() {}\n") is .None
-    assert check_text_file_hygiene("src/ws.blood", "fn main() {} \n") is .Some(_)
-    assert check_text_file_hygiene("src/nl.blood", "fn main() {}") is .Some(_)
-    assert check_text_file_hygiene("docs/diagrams/x.svg", "<svg> ") is .None
-    assert check_text_file_hygiene("src/c.blood", "${"<<<<<"}<< HEAD\nfoo\n") is .Some(_)
-    assert check_text_file_hygiene("src/k.txt", "${"-----BEG"}IN OPENSSH ${"PRIVATE K"}EY-----\n") is .Some(_)
+    for s in ["// TODO: remove this", "backward compat layer", "temporary hack for now"] { assert line_matches_shim_marker(s) }
+    for s in ["clean pure-Blood implementation", "version v2 wire protocol"] { assert !line_matches_shim_marker(s) }
     let sys_pfx = "std.sys."
-    assert check_text_file_hygiene("blood/crates/lark_core/src/foo.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n") is .Some(_)
-    assert check_text_file_hygiene("blood/crates/lark_http/src/foo.blood", "fn f() needs { ${sys_pfx}Process } {}\n") is .Some(_)
-    assert check_text_file_hygiene("blood/crates/lark_core/src/remote.blood", "fn f() needs { ${sys_pfx}Process } {}\n") is .None
-    assert check_text_file_hygiene("blood/crates/lark_daemon/src/main.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n") is .None
-
-    validate_svg_bytes("ok.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><title>T</title><desc>D</desc><a href=\"#ok\"><rect/></a></svg>").view_of())?
-    for bad in [
-        "<svg><title>T</title></svg>",
-        "<svg><title>T</title><desc>D</desc><script>alert(1)</script></svg>",
-        "<svg><title>T</title><desc>D</desc><rect onclick=\"x()\"/></svg>",
-        "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>",
+    for (rel, text, bad) in [
+        ("src/ok.blood", "fn main() {}\n", false), ("src/ws.blood", "fn main() {} \n", true), ("src/nl.blood", "fn main() {}", true), ("docs/diagrams/x.svg", "<svg> ", false),
+        ("src/c.blood", "${"<<<<<"}<< HEAD\nfoo\n", true), ("src/k.txt", "${"-----BEG"}IN OPENSSH ${"PRIVATE K"}EY-----\n", true),
+        ("blood/crates/lark_core/src/foo.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n", true), ("blood/crates/lark_http/src/foo.blood", "fn f() needs { ${sys_pfx}Process } {}\n", true),
+        ("blood/crates/lark_core/src/remote.blood", "fn f() needs { ${sys_pfx}Process } {}\n", false), ("blood/crates/lark_daemon/src/main.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n", false),
     ] {
+        let found = check_text_file_hygiene(rel, text); if bad { assert found is .Some(_) } else { assert found is .None }
+    }
+    validate_svg_bytes("ok.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><title>T</title><desc>D</desc><a href=\"#ok\"><rect/></a></svg>").view_of())?
+    for bad in ["<svg><title>T</title></svg>", "<svg><title>T</title><desc>D</desc><script>alert(1)</script></svg>",
+        "<svg><title>T</title><desc>D</desc><rect onclick=\"x()\"/></svg>", "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>"] {
         assert (try validate_svg_bytes("bad.svg", std.bytes.of_str(bad).view_of())).is_err()
     }
-
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("lark-shims-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let fw_dir = std.path.join(tmp.path(), "firmware/main")
-        std.sys.Fs.make_dir_all(fw_dir)?
+        let fw_dir = std.path.join(tmp.path(), "firmware/main"); std.sys.Fs.make_dir_all(fw_dir)?
         std.sys.Fs.write(std.path.join(fw_dir, "ok.c"), std.bytes.of_str("int ok(void) { return 0; }\n"))?
         assert check_repo_shims(tmp.path())?.contains("PASS shim lint")
         std.sys.Fs.write(std.path.join(fw_dir, "bad.c"), std.bytes.of_str("// TODO: remove hack\n"))?
         assert (try check_repo_shims(tmp.path())).is_err()
     }
 }
-
-// ---- Compact loopback mock HTTP server & deterministic dispatch tests -----
-
 priv fn json_reply(status: u16, body: str) -> http.Outcome {
     http.Outcome.Reply(http.Response.text(status, body.clone()).with_content_type("application/json"))
 }
-
 priv layer MockLarkAdminEx: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", 1u32)?; b.add(.Get, "/api/stations", 2u32)?; b.add(.Get, "/api/terminals", 3u32)?
-        b.add(.Get, "/api/models", 5u32)?; b.add(.Patch, "/api/models", 6u32)?
-        b.add(.Post, "/api/stations/{id}/say", 7u32)?; b.add(.Post, "/api/household/ask", 8u32)?
-        b.add(.Post, "/api/intercom", 9u32)?; b.add(.Post, "/api/memories", 10u32)?
-        b.add(.Get, "/api/memories", 11u32)?; b.add(.Delete, "/api/memories/{scope}/{key}", 12u32)?
-        b.add(.Get, "/api/timers", 13u32)?; b.add(.Post, "/api/timers", 14u32)?; b.add(.Delete, "/api/timers/{id}", 15u32)?
-        b.add(.Post, "/api/terminals/{id}/volume", 16u32)?; b.add(.Patch, "/api/stations/{id}", 17u32)?
-        b.add(.Get, "/api/household", 19u32)?; b.add(.Patch, "/api/household", 20u32)?
-        b.add(.Get, "/api/household/pair", 21u32)?; b.add(.Get, "/api/auth", 22u32)?
+        let routes: Vec<(http.Method, str, u32)> = [
+            (.Get, "/health", 1u32), (.Get, "/api/stations", 2u32), (.Get, "/api/terminals", 3u32), (.Get, "/api/models", 5u32),
+            (.Patch, "/api/models", 6u32), (.Post, "/api/stations/{id}/say", 7u32), (.Post, "/api/household/ask", 8u32), (.Post, "/api/intercom", 9u32),
+            (.Post, "/api/memories", 10u32), (.Get, "/api/memories", 11u32), (.Delete, "/api/memories/{scope}/{key}", 12u32), (.Get, "/api/timers", 13u32),
+            (.Post, "/api/timers", 14u32), (.Delete, "/api/timers/{id}", 15u32), (.Post, "/api/terminals/{id}/volume", 16u32), (.Patch, "/api/stations/{id}", 17u32),
+            (.Get, "/api/household", 19u32), (.Patch, "/api/household", 20u32), (.Get, "/api/household/pair", 21u32), (.Get, "/api/auth", 22u32)]
+        for (m, p, id) in routes { b.add(m, p, id)? }
     }
-
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == 1u32 {
-            return json_reply(200u16, r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":true,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"}}}"#)
-        }
-        if (req.bearer() ?? "") != "test-secret-token" || (req.header("X-Lark-Token") ?? "") != "test-secret-token" {
-            return json_reply(401u16, r#"{"error":"Unauthorized"}"#)
-        }
+        if meta.route_id == 1u32 { return json_reply(200u16, r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":true,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"}}}"#) }
+        if (req.bearer() ?? "") != "test-secret-token" || (req.header("X-Lark-Token") ?? "") != "test-secret-token" { return json_reply(401u16, r#"{"error":"Unauthorized"}"#) }
         let body = std.text.from_utf8_lossy(req.body_bytes())
         match meta.route_id {
-            2u32 => json_reply(200u16, r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Alice","voice":"","effective_voice":"juniper","online":true,"live_state":"idle","terminal_id":"vocat-33d8"}]}"#),
-            3u32 => json_reply(200u16, r#"{"terminals":[{"id":"vocat-33d8","station_id":"kitchen","online":true,"ip":"192.168.8.120","firmware":"0.29.0","volume":70}]}"#),
-            5u32 | 6u32 => json_reply(200u16, r#"{"primary":"p/1","fallback":"f/1","deep":"d/1","overrides":{"primary":"p/1"}}"#),
+            2u32 => json_reply(200u16, r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Alice","voice":"","effective_voice":"juniper","online":true,"live_state":"idle","terminal_id":"vocat-33d8"}]}"#), 3u32 => json_reply(200u16, r#"{"terminals":[{"id":"vocat-33d8","station_id":"kitchen","online":true,"ip":"192.168.8.120","firmware":"0.29.0","volume":70}]}"#),
+            5u32 | 6u32 => json_reply(200u16, r#"{"primary":"p/1","fallback":"f/1","deep":"d/1","overrides":{"primary":"p/1"}}"#), 8u32 => json_reply(200u16, r#"{"ok":true,"reply":"42 is the answer."}"#),
+            9u32 => json_reply(200u16, r#"{"ok":true,"targetLabel":"all rooms","target_label":"all rooms","count":3}"#), 11u32 => json_reply(200u16, r#"{"memories":[{"scope":"shared","key":"groceries","value":"milk","version":1,"updated_at":1700000000,"updated_by":"Mom"}]}"#),
+            12u32 => json_reply(200u16, r#"{"ok":true,"message":"Note deleted."}"#), 13u32 => json_reply(200u16, r#"{"timers":[{"id":"tm-1","station_id":"kitchen","label":"Pasta","fire_at":"2026-12-22T22:00:00Z"}]}"#),
+            14u32 => json_reply(200u16, r#"{"ok":true,"timer":{"id":"tm-2","station_id":"kitchen","label":"Tea","fire_at":"2026-12-22T22:03:00Z"}}"#), 15u32 => json_reply(200u16, r#"{"ok":true,"message":"Timer cancelled."}"#),
+            16u32 => json_reply(200u16, r#"{"id":"vocat-33d8","station_id":"kitchen","online":true,"volume":85}"#), 19u32 | 20u32 => json_reply(200u16, r#"{"voice":"juniper","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_address":"lark@nine.testrun.org","weather":{"temp_c":23,"summary":"CLEAR"}}"#),
+            21u32 => json_reply(200u16, r#"{"ok":true,"qr":"https://i.delta.chat/#test","address":"lark@nine.testrun.org"}"#), 22u32 => json_reply(200u16, r#"{"ok":true,"providers":[{"provider":"opencode-go","state":"ready","kind":"oauth","ttl_minutes":40000,"can_refresh":true}]}"#),
             7u32 => if body.contains("Hello Kitchen") { json_reply(200u16, r#"{"ok":true,"message":"Said to kitchen."}"#) } else { json_reply(400u16, r#"{"error":"bad say"}"#) },
-            8u32 => json_reply(200u16, r#"{"ok":true,"reply":"42 is the answer."}"#),
-            9u32 => json_reply(200u16, r#"{"ok":true,"targetLabel":"all rooms","target_label":"all rooms","count":3}"#),
             10u32 => if body.contains("\"op\":\"append\"") { json_reply(200u16, r#"{"ok":true,"message":"Note saved."}"#) } else { json_reply(400u16, r#"{"error":"bad mem"}"#) },
-            11u32 => json_reply(200u16, r#"{"memories":[{"scope":"shared","key":"groceries","value":"milk","version":1,"updated_at":1700000000,"updated_by":"Mom"}]}"#),
-            12u32 => json_reply(200u16, r#"{"ok":true,"message":"Note deleted."}"#),
-            13u32 => json_reply(200u16, r#"{"timers":[{"id":"tm-1","station_id":"kitchen","label":"Pasta","fire_at":"2026-12-22T22:00:00Z"}]}"#),
-            14u32 => json_reply(200u16, r#"{"ok":true,"timer":{"id":"tm-2","station_id":"kitchen","label":"Tea","fire_at":"2026-12-22T22:03:00Z"}}"#),
-            15u32 => json_reply(200u16, r#"{"ok":true,"message":"Timer cancelled."}"#),
-            16u32 => json_reply(200u16, r#"{"id":"vocat-33d8","station_id":"kitchen","online":true,"volume":85}"#),
-            17u32 => {
-                if body.contains("Main Kitchen") { json_reply(200u16, r#"{"id":"kitchen","name":"Main Kitchen"}"#) }
-                else if body.contains("sterling") { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","voice":"sterling","effective_voice":"sterling"}"#) }
-                else { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","owner_name":"Alice"}"#) }
-            },
-            19u32 | 20u32 => json_reply(200u16, r#"{"voice":"juniper","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_address":"lark@nine.testrun.org","weather":{"temp_c":23,"summary":"CLEAR"}}"#),
-            21u32 => json_reply(200u16, r#"{"ok":true,"qr":"https://i.delta.chat/#test","address":"lark@nine.testrun.org"}"#),
-            22u32 => json_reply(200u16, r#"{"ok":true,"providers":[{"provider":"opencode-go","state":"ready","kind":"oauth","ttl_minutes":40000,"can_refresh":true}]}"#),
+            17u32 => if body.contains("Main Kitchen") { json_reply(200u16, r#"{"id":"kitchen","name":"Main Kitchen"}"#) } else if body.contains("sterling") { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","voice":"sterling","effective_voice":"sterling"}"#) } else { json_reply(200u16, r#"{"id":"kitchen","name":"Kitchen","owner_name":"Alice"}"#) },
             _ => json_reply(404u16, r#"{"error":"Not found"}"#),
         }
     }
 }
-
-priv fn run_loopback_client_checks(port: u16) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn run_loopback_client_checks(port: u16) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
-        let client = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:$port", token: "test-secret-token", timeout_ms: 5_000 })
+        let client = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:${port}", token: "test-secret-token", timeout_ms: 5_000 })
         try {
-            let st = client.get_status()?
-            if !st.health.ok || st.stations.len() != 1 || st.household.weather_line() != "23° CLEAR" || st.terminals.len() != 1 { return .Some("bad status") }
+            let st = client.get_status()?; if !st.health.ok || st.stations.len() != 1 || st.household.weather_line() != "23° CLEAR" || st.terminals.len() != 1 { return .Some("bad status") }
             if !(client.get_pair_qr()?.qr.starts_with("https://i.delta.chat/")) { return .Some("bad pair") }
             if client.get_auth()?.providers.len() != 1 { return .Some("bad auth") }
             if client.set_household(.Some("juniper"), .Some("Perth"))?.voice != "juniper" { return .Some("bad household") }
             if !client.say("kitchen", "Hello Kitchen")?.message.contains("kitchen") { return .Some("bad say") }
-            let ic = client.intercom("all", "Dinner time")?
-            if ic.count != 3 || ic.target_label != "all rooms" { return .Some("bad intercom") }
+            let ic = client.intercom("all", "Dinner time")?; if ic.count != 3 || ic.target_label != "all rooms" { return .Some("bad intercom") }
             if client.ask("kitchen", "Meaning?")?.best_reply() != "42 is the answer." { return .Some("bad ask") }
             if !client.put_memory(MemoryPutRequest { scope: "shared", key: "groceries", value: "oats", op: "append" })?.ok { return .Some("bad put_memory") }
-            let mems = client.list_memories("kitchen")?
-            if mems.len() != 1 || mems[0].display_value() != "milk" || mems[0].updated_by != "Mom" { return .Some("bad list_memories") }
+            let mems = client.list_memories("kitchen")?; if mems.len() != 1 || mems[0].display_value() != "milk" || mems[0].updated_by != "Mom" { return .Some("bad list_memories") }
             if !client.delete_memory("shared", "groceries")?.ok { return .Some("bad delete_memory") }
             if client.list_timers("kitchen")?.len() != 1 { return .Some("bad list_timers") }
             if client.add_timer("kitchen", 180, "Tea")?.id != "tm-2" { return .Some("bad add_timer") }
@@ -353,68 +213,36 @@ priv fn run_loopback_client_checks(port: u16) -> Option<str>
             if client.rename_station("kitchen", "Main Kitchen")?.name != "Main Kitchen" { return .Some("bad rename") }
             if client.set_station_voice("kitchen", "sterling")?.voice != "sterling" { return .Some("bad voice") }
             if client.set_owner("kitchen", "Alice")?.owner_name != "Alice" { return .Some("bad owner") }
-            let mods = client.set_models(.Some("p/1"), .None, .None, false)?
-            if mods.primary != "p/1" || mods.overrides.primary is .None { return .Some("bad models") }
-            let bad = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:$port", token: "wrong", timeout_ms: 5_000 })
-            if !((try bad.list_stations()) is .Err(CliError.Http { status: 401u16, .. })) { return .Some("expected 401") }
+            let mods = client.set_models(.Some("p/1"), .None, .None, false)?; if mods.primary != "p/1" || mods.overrides.primary is .None { return .Some("bad models") }
+            let bad = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:${port}", token: "wrong", timeout_ms: 5_000 }); if !((try bad.list_stations()) is .Err(CliError.Http { status: 401u16, .. })) { return .Some("expected 401") }
             .None
         } catch { err => .Some(err.message()) }
     }
 }
-
 test "LarkClient exercises loopback mock HTTP server across admin API endpoints" {
-    provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
-        http.WorkerLane.None, http.PipeLane.None,
-    } {
-        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
-        defer handle.release()
-        let port = srv.port()
-        let ctrl = handle.share()
-        defer ctrl.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.TlsRoots.Empty, http.WorkerLane.None, http.PipeLane.None } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?; defer handle.release()
+        let port = srv.port(); let ctrl = handle.share(); defer ctrl.release()
         let (srv_ok, cli_err): (bool, Option<str>) = scope {
-            let t_client = fork {
-                let err_opt = run_loopback_client_checks(port)
-                ctrl.shutdown()
-                err_opt
-            }
-            let s_ok = provide { MockLarkAdminEx, http.Ticker.None, http.SseHub.None } {
-                let r: Option<()> = try srv.run()
-                r is .Some(())
-            }
-            let c_err = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_client) {
-                .Ok(v) => v,
-                .Err { .. } => Option.Some("client task failed"),
-            }
-            (s_ok, c_err)
+            let t_client = fork { let e = run_loopback_client_checks(port); ctrl.shutdown(); e }
+            let s_ok = provide { MockLarkAdminEx, http.Ticker.None, http.SseHub.None } { let r: Option<()> = try srv.run(); r is .Some(()) }
+            let c_err = std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_client).ok() ?? .Some("client task failed"); (s_ok, c_err)
         }
         assert srv_ok && cli_err is .None
     }
 }
-
 test "cli: deterministic dispatch_cli_command under std.sys.Stdio.Capture and std.sys.Clock.Test" {
     let client = LarkClient.new(CliConfig { base_url: "http://127.0.0.1:8765", token: "test-tok" })
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
-            http.ClientStubCtrl.add_route(http.StubRoute {
-                method: .Some(.Get), matcher: .Exact { path: "/api/stations" },
-                reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"stations":[{"id":"station-kitchen","name":"Kitchen","owner_name":"Alex","effective_voice":"edwin","online":true,"live_state":"idle","terminal_id":"vocat-1111"}]}"#) },
-            })
-            http.ClientStubCtrl.add_route(http.StubRoute {
-                method: .Some(.Get), matcher: .Exact { path: "/api/models" },
-                reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"primary":"opencode-go/minimax-m2.7","fallback":"opencode/gemini-2.5-flash","deep":"opencode-go/glm-5"}"#) },
-            })
-            dispatch_cli_command(client, .Help)?
-            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Lark household instrument CLI")
-            std.sys.Stdio.CaptureControl.clear_stdout()
-
-            dispatch_cli_command(client, .Stations)?
+            http.ClientStubCtrl.on_get("/api/stations", 200u16, r#"{"stations":[{"id":"station-kitchen","name":"Kitchen","owner_name":"Alex","effective_voice":"edwin","online":true,"live_state":"idle","terminal_id":"vocat-1111"}]}"#)
+            http.ClientStubCtrl.on_get("/api/models", 200u16, r#"{"primary":"opencode-go/minimax-m2.7","fallback":"opencode/gemini-2.5-flash","deep":"opencode-go/glm-5"}"#)
+            dispatch_cli_command(client, .Help)?; assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Lark household instrument CLI")
+            std.sys.Stdio.CaptureControl.clear_stdout(); dispatch_cli_command(client, .Stations)?
             let st_out = std.sys.Stdio.CaptureControl.stdout_text()?
             assert st_out.contains("station-kitchen") && st_out.contains("Kitchen") && st_out.contains("vocat-1111")
-            std.sys.Stdio.CaptureControl.clear_stdout()
-
-            dispatch_cli_command(client, .ModelsGet)?
+            std.sys.Stdio.CaptureControl.clear_stdout(); dispatch_cli_command(client, .ModelsGet)?
             assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("opencode-go/minimax-m2.7")
             assert std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
         }

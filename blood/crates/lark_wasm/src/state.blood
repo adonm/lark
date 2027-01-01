@@ -149,9 +149,7 @@ priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
 }
 
 priv fn set_flash(mut s: State, tone: str, msg: str) -> bool {
-    s.flash_tone = tone.clone()
-    s.flash_msg = msg.clone()
-    true
+    s.flash_tone = tone.clone(); s.flash_msg = msg.clone(); true
 }
 
 priv fn apply_snapshot(mut s: State, move snap: SnapshotView, mut cmds: web.Cmds<Msg>, sync_weather: bool) {
@@ -175,35 +173,23 @@ priv fn refresh_active_tab(mut s: State, mut cmds: web.Cmds<Msg>, include_plan: 
 }
 
 priv fn on_tab_activated(mut s: State, mut cmds: web.Cmds<Msg>, next: str) {
-    cmds.set_title(tab_page_title(next))
-    refresh_active_tab(mut s, mut cmds, true)
+    cmds.set_title(tab_page_title(next)); refresh_active_tab(mut s, mut cmds, true)
 }
 
 /// One-time browser island init: boot the VoCat framebuffer, observe visibility, and sync preferences.
 pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.booted = true
-    cmds.subscribe(REQ_VOCAT_VIS, "visibility")
-    cmds.subscribe(REQ_VOCAT_VIS, "popstate")
-    cmds.observe_visible(REQ_VOCAT_VIS, "#vocat-canvas")
-    cmds.storage_get(REQ_DOCK_STORE, "lark_dock_compact")
-    vocat_ensure(mut s.vocat)
-    apply_current_ui(mut s)
-    let flags = vocat_tick_cmd(mut s, mut cmds, true, 0.0)
-    vocat_schedule(mut s, mut cmds, flags)
-    request_wall_clock(mut s, mut cmds)
-    schedule_timer_ui(mut s, mut cmds)
-    refresh_active_tab(mut s, mut cmds, false)
+    cmds.subscribe(REQ_VOCAT_VIS, "visibility"); cmds.subscribe(REQ_VOCAT_VIS, "popstate"); cmds.observe_visible(REQ_VOCAT_VIS, "#vocat-canvas")
+    cmds.storage_get(REQ_DOCK_STORE, "lark_dock_compact"); vocat_ensure(mut s.vocat); apply_current_ui(mut s)
+    let flags = vocat_tick_cmd(mut s, mut cmds, true, 0.0); vocat_schedule(mut s, mut cmds, flags); request_wall_clock(mut s, mut cmds)
+    schedule_timer_ui(mut s, mut cmds); refresh_active_tab(mut s, mut cmds, false)
 }
 
 priv fn start_fetch(mut s: State, mut cmds: web.Cmds<Msg>, kind: ReqKind, method: str, url: str, body: str) -> u32 {
     let id = s.next_req
     s.next_req += 1u32
-    let req = web.FetchReq.new(method, url)
-    req.header("Content-Type", "application/json")
-    req.header("X-Lark-Remote-Token", s.token)
-    req.body = body.clone()
-    cmds.fetch(id, req)
-    match kind {
+    let req = web.FetchReq.new(method, url); req.header("Content-Type", "application/json"); req.header("X-Lark-Remote-Token", s.token)
+    req.body = body.clone(); cmds.fetch(id, req); match kind {
         .CalRefresh => s.cal_req = id,
         .HistRefresh => s.hist_req = id,
         .HistMore => s.hist_more_req = id,
@@ -252,23 +238,17 @@ priv fn decode_reply<T: std.Json>(reply: web.FetchReply) -> Option<T> {
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
         .Tab(idx) => {
-            cmds.prevent_default()
-            let next = tab_name(idx)
-            if s.active_tab == next { return false }
-            s.active_tab = next.clone()
-            s.flash_msg = ""
+            cmds.prevent_default(); let next = tab_name(idx); if s.active_tab == next { return false }
+            s.active_tab = next.clone(); s.flash_msg = ""
             s.flash_tone = ""
             s.confirm_del_cal_id = ""
             s.confirm_revoke = false
-            cmds.push_state("/remote?tab=${next}")
-            on_tab_activated(mut s, mut cmds, next)
-            true
+            cmds.push_state("/remote?tab=${next}"); on_tab_activated(mut s, mut cmds, next); true
         }
         .ToggleDock => {
             s.dock_compact = !s.dock_compact
             s.dock_rev += 1u64
-            cmds.storage_set("lark_dock_compact", if s.dock_compact { "1" } else { "0" })
-            if !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
+            cmds.storage_set("lark_dock_compact", if s.dock_compact { "1" } else { "0" }); if !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
             true
         }
         .DismissFlash => set_flash(mut s, "", ""),
@@ -287,15 +267,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
 priv fn notify_timeout(mut s: State, req: u32, mut cmds: web.Cmds<Msg>) -> bool {
     if req == REQ_CLOCK {
         s.timeout_ms_pending = 0u64
-        request_wall_clock(mut s, mut cmds)
-        return false
+        request_wall_clock(mut s, mut cmds); return false
     }
     if req == REQ_TIMER_UI {
         s.timer_tick_pending = false
         if !s.snapshot.timers.is_empty() && s.active_tab == "home" && !s.page_hidden {
             s.timer_elapsed_s += 1i64
-            schedule_timer_ui(mut s, mut cmds)
-            return true
+            schedule_timer_ui(mut s, mut cmds); return true
         }
         return false
     }
@@ -303,72 +281,88 @@ priv fn notify_timeout(mut s: State, req: u32, mut cmds: web.Cmds<Msg>) -> bool 
     false
 }
 
+priv fn notify_frame(mut s: State, req: u32, frame: web.FrameEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if req == REQ_RAF {
+        s.raf_pending = false
+        let flags = vocat_tick_cmd(mut s, mut cmds, false, frame.dt_ms)
+        vocat_schedule(mut s, mut cmds, flags)
+    }
+    false
+}
+
+priv fn notify_clock(mut s: State, req: u32, clk: web.ClockEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if req == REQ_WALL_CLOCK {
+        s.clock_pending = false
+        vocat_sync_clock(mut s.vocat, clk)
+        let flags = vocat_tick_cmd(mut s, mut cmds, false, 0.0)
+        vocat_schedule(mut s, mut cmds, flags)
+    }
+    false
+}
+
+priv fn notify_visible(mut s: State, req: u32, vis: web.VisibleEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if req == REQ_VOCAT_VIS {
+        let was = s.vocat_visible
+        s.vocat_visible = vis.visible
+        if vis.visible && !was && !s.page_hidden && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
+    }
+    false
+}
+
+priv fn notify_visibility(mut s: State, visible: bool, mut cmds: web.Cmds<Msg>) -> bool {
+    s.page_hidden = !visible
+    if visible {
+        if s.vocat_visible && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
+        schedule_timer_ui(mut s, mut cmds)
+    }
+    false
+}
+
+priv fn notify_pop_state(mut s: State, url: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let next = parse_tab_from_url(url)
+    if s.active_tab == next { return false }
+    s.active_tab = next.clone()
+    on_tab_activated(mut s, mut cmds, next)
+    true
+}
+
+priv fn notify_storage(mut s: State, req: u32, val: str) -> bool {
+    if req == REQ_DOCK_STORE {
+        let compact = val.trim().is_empty() || val.trim() != "0"
+        if compact != s.dock_compact { s.dock_compact = compact; s.dock_rev += 1u64; return true }
+    }
+    false
+}
+
+priv fn notify_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    if notify_home_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+    if notify_listen_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+    if notify_watch_fetch_ok(mut s, id, reply) is .Some(d) { return d }
+    if notify_plan_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
+    notify_system_fetch_ok(mut s, id, reply, mut cmds) ?? false
+}
+
+priv fn notify_fetch_err(mut s: State, id: u32, why: str) -> bool {
+    if notify_home_fetch_err(mut s, id, why) is .Some(d) { return d }
+    if notify_watch_fetch_err(mut s, id, why) is .Some(d) { return d }
+    if notify_plan_fetch_err(mut s, id, why) is .Some(d) { return d }
+    if notify_system_fetch_err(mut s, id, why) is .Some(d) { return d }
+    notify_listen_fetch_err(mut s, id, why)
+}
+
 /// Reducer for typed blood-web host events (`bw_notify`).
 pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
     match ev {
-        .Frame(req, frame) => {
-            if req == REQ_RAF {
-                s.raf_pending = false
-                let flags = vocat_tick_cmd(mut s, mut cmds, false, frame.dt_ms)
-                vocat_schedule(mut s, mut cmds, flags)
-            }
-            false
-        }
+        .Frame(req, frame) => notify_frame(mut s, req, frame, mut cmds),
         .Timeout(req) => notify_timeout(mut s, req, mut cmds),
-        .Clock(req, clk) => {
-            if req == REQ_WALL_CLOCK {
-                s.clock_pending = false
-                vocat_sync_clock(mut s.vocat, clk)
-                let flags = vocat_tick_cmd(mut s, mut cmds, false, 0.0)
-                vocat_schedule(mut s, mut cmds, flags)
-            }
-            false
-        }
-        .Visible(req, vis) => {
-            if req == REQ_VOCAT_VIS {
-                let was = s.vocat_visible
-                s.vocat_visible = vis.visible
-                if vis.visible && !was && !s.page_hidden && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
-            }
-            false
-        }
-        .Visibility(visible) => {
-            s.page_hidden = !visible
-            if visible {
-                if s.vocat_visible && !s.dock_compact { let _ = redraw_vocat(mut s, mut cmds, true) }
-                schedule_timer_ui(mut s, mut cmds)
-            }
-            false
-        }
-        .PopState(url) => {
-            let next = parse_tab_from_url(url)
-            if s.active_tab == next { return false }
-            s.active_tab = next.clone()
-            on_tab_activated(mut s, mut cmds, next)
-            true
-        }
-        .Storage(req, val) => {
-            if req == REQ_DOCK_STORE {
-                let compact = val.trim().is_empty() || val.trim() != "0"
-                if compact != s.dock_compact { s.dock_compact = compact; s.dock_rev += 1u64; return true }
-            }
-            false
-        }
+        .Clock(req, clk) => notify_clock(mut s, req, clk, mut cmds),
+        .Visible(req, vis) => notify_visible(mut s, req, vis, mut cmds),
+        .Visibility(visible) => notify_visibility(mut s, visible, mut cmds),
+        .PopState(url) => notify_pop_state(mut s, url, mut cmds),
+        .Storage(req, val) => notify_storage(mut s, req, val),
         .Port(pe) => handle_hook_port(mut s, pe, mut cmds),
-        .FetchOk(id, reply) => {
-            if notify_home_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
-            if notify_listen_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
-            if notify_watch_fetch_ok(mut s, id, reply) is .Some(d) { return d }
-            if notify_plan_fetch_ok(mut s, id, reply, mut cmds) is .Some(d) { return d }
-            notify_system_fetch_ok(mut s, id, reply, mut cmds) ?? false
-        }
-        .FetchErr(id, why) => {
-            if notify_home_fetch_err(mut s, id, why) is .Some(d) { return d }
-            if notify_watch_fetch_err(mut s, id, why) is .Some(d) { return d }
-            if notify_plan_fetch_err(mut s, id, why) is .Some(d) { return d }
-            if notify_system_fetch_err(mut s, id, why) is .Some(d) { return d }
-            notify_listen_fetch_err(mut s, id, why)
-        }
+        .FetchOk(id, reply) => notify_fetch_ok(mut s, id, reply, mut cmds),
+        .FetchErr(id, why) => notify_fetch_err(mut s, id, why),
         _ => false,
     }
 }

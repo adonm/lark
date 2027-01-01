@@ -3,7 +3,6 @@ namespace lark_http
 
 // ---- Authentication ---------------------------------------------------------
 
-/// Authenticates an admin request via `Authorization: Bearer <admin_token>` OR `X-Lark-Token: <admin_token>`.
 pub fn require_admin_auth(config: HttpConfig, req: HttpRequest) fails { HttpError } {
     if req.bearer_token() is .Some(b) && token_matches(b, config.admin_token) { return }
     if req.header("x-lark-token") is .Some(h) && token_matches(h, config.admin_token) { return }
@@ -39,17 +38,14 @@ pub fn require_admin_auth(config: HttpConfig, req: HttpRequest) fails { HttpErro
 @derive(std.Json)
 priv struct HealthResp {
     ok: bool = true, opencode: bool, stt: bool, tts: bool, deltachat: bool, smart_turn: bool, models_ready: bool,
-    models: Map<str, ModelStateView>,
-    @std.Json(omit_empty) auth: Option<llm_auth.AuthHealthSummary> = .None,
-    stations: u64, terminals: u64,
-    @std.Json(omit_empty) weather: Option<open_meteo.WeatherSnapshot> = .None,
+    models: Map<str, ModelStateView>, @std.Json(omit_empty) auth: Option<llm_auth.AuthHealthSummary> = .None,
+    stations: u64, terminals: u64, @std.Json(omit_empty) weather: Option<open_meteo.WeatherSnapshot> = .None,
 }
 
 @derive(std.Json)
 priv struct TerminalSummaryView {
     id: str, station_id: str, kind: str, online: bool, ip: str, firmware: str, board: str, volume: i64,
-    @std.Json(omit_empty) battery_pct: Option<i8> = .None,
-    @std.Json(omit_empty) charging: Option<bool> = .None,
+    @std.Json(omit_empty) battery_pct: Option<i8> = .None, @std.Json(omit_empty) charging: Option<bool> = .None,
     @std.Json(omit_empty) temp_c: Option<f64> = .None,
 }
 
@@ -68,18 +64,12 @@ priv fn build_health_resp(config: HttpConfig, router: lark_core.Router) -> Healt
         opencode: match auth_opt { .Some(ah) => ah.ok, .None => config.opencode },
         stt: (diag.models.lookup("stt") ?? "") == "ready",
         tts: (diag.models.lookup("tts") ?? "") == "ready",
-        deltachat: config.deltachat,
-        smart_turn: (diag.models.lookup("smart_turn") ?? "") == "ready",
-        models_ready: all_ready,
-        models: move models_map,
-        auth: auth_opt,
-        stations: diag.stations,
-        terminals: diag.terminals.len(),
-        weather: diag.weather,
+        deltachat: config.deltachat, smart_turn: (diag.models.lookup("smart_turn") ?? "") == "ready",
+        models_ready: all_ready, models: move models_map, auth: auth_opt,
+        stations: diag.stations, terminals: diag.terminals.len(), weather: diag.weather,
     }
 }
 
-/// Handles `GET /health` (unauthenticated health summary).
 pub fn handle_health(config: HttpConfig, router: lark_core.Router) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     json_ok(build_health_resp(config, router))
 }
@@ -94,10 +84,7 @@ priv fn station_from_db_resp(status: u16, router: lark_core.Router, st: lark_db.
     let snap = router.snapshot()
     let w = std.json.Writer.new()
     for rs in snap.stations {
-        if rs.id == st.id {
-            lark_core.write_station_json(mut w, rs, false)
-            return HttpResponse.json(status, w.finish())
-        }
+        if rs.id == st.id { lark_core.write_station_json(mut w, rs, false); return HttpResponse.json(status, w.finish()) }
     }
     let eff = if !st.voice.trim().is_empty() { st.voice.trim() } else { snap.household.voice.clone() }
     lark_core.write_station_json(mut w, lark_core.RemoteStation {
@@ -170,9 +157,7 @@ priv fn resolve_terminal_station(router: lark_core.Router, tid: str) -> Option<s
         if dt.id == tid && !dt.station_id.is_empty() { return .Some(dt.station_id.clone()) }
     }
     for row in ((try router.list_terminals()).ok() ?? []) {
-        if row.id == tid {
-            if row.station_id is .Some(sid) && !sid.is_empty() { return .Some(sid.clone()) }
-        }
+        if row.id == tid { if row.station_id is .Some(sid) && !sid.is_empty() { return .Some(sid.clone()) } }
     }
     .None
 }
@@ -191,12 +176,8 @@ priv fn ok_reply_response(router: lark_core.Router, reply: str) -> HttpResponse 
 
 priv fn timer_msg_resp(message: str, ts: lark_core.TimerState) -> HttpResponse {
     let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("message", message)
-    w.key("timer")
-    write_timer_state_json(mut w, ts)
-    w.end_object()
+    w.begin_object(); w.field_bool("ok", true); w.field_str("message", message)
+    w.key("timer"); write_timer_state_json(mut w, ts); w.end_object()
     HttpResponse.json(200u16, w.finish())
 }
 
@@ -208,7 +189,6 @@ priv fn attach_terminal_to_station(router: lark_core.Router, tid: str, sid: str)
 
 // ---- OTA route (/ota/*) -----------------------------------------------------
 
-/// Serves firmware OTA artifacts strictly contained under `<data_dir>/ota/`.
 pub fn handle_ota(config: HttpConfig, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     require_admin_auth(config, req)?
     if req.method != "GET" || config.data_dir.trim().is_empty() { fail http_error(404u16, "Not found") }
@@ -224,24 +204,22 @@ priv fn require_station(router: lark_core.Router, id: str) -> lark_db.Station ne
     station
 }
 
+priv fn station_param(req: HttpRequest) -> str fails { HttpError } {
+    validate_station_id(percent_decode(req.param(0) ?? "")?)?
+}
+
 // ---- Domain sub-routers for /api/* ------------------------------------------
 
 priv fn handle_admin_household(
-    router: lark_core.Router,
-    req: HttpRequest,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     match req.route_id {
-        20u32 => {
-            if req.method != "GET" { fail http_error(404u16, "Not found") }
-            household_json_resp(router)
-        }
+        20u32 => { if req.method != "GET" { fail http_error(404u16, "Not found") }; household_json_resp(router) }
         21u32 | 22u32 => {
             let b = decode_json_body<lark_api.HouseholdPatchRequest>(req)?
-            if opt_str(b.voice, 64u64, "voice")? is .Some(v) {
-                router.set_household_voice(v) catch { e => fail map_core_error(e) }
-            }
+            if opt_str(b.voice, 64u64, "voice")? is .Some(v) { router.set_household_voice(v) catch { e => fail map_core_error(e) } }
             update_household_weather(
                 router,
                 opt_str(b.weather_location, 120u64, "weather_location")?,
@@ -260,10 +238,7 @@ priv fn handle_admin_household(
             }
             ok_reply_response(router, reply)
         }
-        24u32 => {
-            router.reset_session() catch { e => fail map_llm_error(e) }
-            ok_msg("Household session reset.")
-        }
+        24u32 => { router.reset_session() catch { e => fail map_llm_error(e) }; ok_msg("Household session reset.") }
         25u32 => {
             if req.method != "GET" { fail http_error(404u16, "Not found") }
             let qr = router.dc_pairing_qr() catch { e => fail http_error(503u16, e.msg) }
@@ -304,12 +279,9 @@ priv fn handle_admin_memories(router: lark_core.Router, req: HttpRequest) -> Htt
                 }
             }
             let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("memories")
-            w.begin_array()
+            w.begin_object(); w.key("memories"); w.begin_array()
             for r in rows { write_memory_row_json(mut w, r) }
-            w.end_array()
-            w.end_object()
+            w.end_array(); w.end_object()
             HttpResponse.json(200u16, w.finish())
         }
         49u32 => {
@@ -317,10 +289,7 @@ priv fn handle_admin_memories(router: lark_core.Router, req: HttpRequest) -> Htt
             let updated_by = (opt_str(b.updated_by, 80u64, "updated_by")? ?? "admin").trim()
             execute_memory_post(router, b, move updated_by, false)?
         }
-        50u32 => {
-            delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?
-            ok_msg("Note deleted.")
-        }
+        50u32 => { delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?; ok_msg("Note deleted.") }
         _ => fail http_error(404u16, "Not found"),
     }
 }
@@ -335,18 +304,12 @@ priv fn handle_admin_timers(router: lark_core.Router, req: HttpRequest) -> HttpR
             }
             let timers = router.timer_list(st_opt) catch { e => fail map_timer_error(e) }
             let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("timers")
-            w.begin_array()
+            w.begin_object(); w.key("timers"); w.begin_array(); w.begin_array()
             for tm in timers { write_timer_state_json(mut w, tm) }
-            w.end_array()
-            w.end_object()
+            w.end_array(); w.end_object()
             HttpResponse.json(200u16, w.finish())
         }
-        52u32 => {
-            let created = create_timer(router, decode_json_body<lark_api.TimerEditRequest>(req)?)?
-            timer_msg_resp("Timer set.", created)
-        }
+        52u32 => { let created = create_timer(router, decode_json_body<lark_api.TimerEditRequest>(req)?)?; timer_msg_resp("Timer set.", created) }
         53u32 | 54u32 => {
             let id = req.path_param(0, "Invalid timer ID")?
             let edit = parse_timer_edit(decode_json_body<lark_api.TimerEditRequest>(req)?)?
@@ -362,273 +325,328 @@ priv fn handle_admin_timers(router: lark_core.Router, req: HttpRequest) -> HttpR
     }
 }
 
+priv fn admin_station_list(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("stations"); w.begin_array()
+    for s in router.snapshot().stations { lark_core.write_station_json(mut w, s, false) }
+    w.end_array(); w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn admin_station_create(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<StationCreateReq>(req)?
+    let name = req_str(b.name, 80u64, "name cannot be empty")?
+    let id = match opt_str(b.id, 64u64, "id")? {
+        .Some(explicit) if !explicit.trim().is_empty() => validate_station_id(explicit.trim())?,
+        _ => slugify_station_name(name, std.time.wall_ns() / 1_000_000i64),
+    }
+    if (router.get_station(id) catch { e => fail map_db_error(e) }).is_some() {
+        fail http_error(409u16, "A station with that ID already exists")
+    }
+    let up = lark_db.StationUpsert {
+        id: id.clone(), name,
+        voice: bound_str(b.voice, 64u64, "voice")?.trim(),
+        owner_name: bound_str(b.owner_name, 80u64, "owner_name")?.trim(),
+        auto_listen: b.auto_listen,
+    }
+    let created = router.upsert_station(up) catch { e => fail map_db_error(e) }
+    station_from_db_resp(201u16, router, created)
+}
+
+priv fn admin_station_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    let station = require_station(router, station_param(req)?)?
+    station_from_db_resp(200u16, router, station)
+}
+
+priv fn admin_station_patch(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let id = station_param(req)?
+    let _station = require_station(router, id)?
+    let b = decode_json_body<StationPatchReq>(req)?
+    let patch_name: Option<str> = match opt_str(b.name, 80u64, "name")? {
+        .Some(n) if !n.trim().is_empty() => .Some(n.trim()), _ => .None,
+    }
+    let patch_owner: Option<str> = match opt_str(b.owner_name, 80u64, "owner_name")? {
+        .Some(o) => .Some(o.trim()), .None => .None,
+    }
+    let patch_voice = opt_str(b.voice, 64u64, "voice")?
+    if patch_voice is .Some(v) { router.set_station_voice(id, v) catch { e => fail map_core_error(e) } }
+    let saved_opt = router.patch_station(id, lark_db.StationPatch {
+        name: patch_name, owner_name: patch_owner, voice: patch_voice, auto_listen: b.auto_listen,
+    }) catch { e => fail map_db_error(e) }
+    let .Some(saved) = saved_opt else { fail http_error(404u16, "Station not found") }
+    station_from_db_resp(200u16, router, saved)
+}
+
+priv fn admin_station_delete(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let id = station_param(req)?
+    let _station = require_station(router, id)?
+    router.delete_station(id) catch { e => fail map_db_error(e) }
+    HttpResponse.empty(204u16, [])
+}
+
+priv fn admin_station_say(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    let id = station_param(req)?
+    let _station = require_station(router, id)?
+    let b = decode_json_body<TextReq>(req)?
+    if !router.say_now(id, req_str(b.text, 500u64, "text cannot be empty")?) { fail http_error(409u16, "Device is offline") }
+    ok_msg("Said to ${id}.")
+}
+
+priv fn admin_station_ask(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { HttpError } {
+    let id = station_param(req)?
+    let _station = require_station(router, id)?
+    let b = decode_json_body<AskReq>(req)?
+    let text = req_str(b.text, 2000u64, "text cannot be empty")?
+    let spk = opt_str(b.speaker, 80u64, "speaker")?
+    let reply = router.ask(text, .Some(id.clone()), spk) catch { e => fail map_llm_error(e) }
+    ok_reply_response(router, reply)
+}
+
 priv fn handle_admin_stations(
-    router: lark_core.Router,
-    req: HttpRequest,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     match req.route_id {
-        30u32 => {
-            if req.method != "GET" { fail http_error(404u16, "Not found") }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("stations")
-            w.begin_array()
-            for s in router.snapshot().stations { lark_core.write_station_json(mut w, s, false) }
-            w.end_array()
-            w.end_object()
-            HttpResponse.json(200u16, w.finish())
-        }
-        31u32 => {
-            let b = decode_json_body<StationCreateReq>(req)?
-            let name = req_str(b.name, 80u64, "name cannot be empty")?
-            let id = match opt_str(b.id, 64u64, "id")? {
-                .Some(explicit) if !explicit.trim().is_empty() => validate_station_id(explicit.trim())?,
-                _ => slugify_station_name(name, std.time.wall_ns() / 1_000_000i64),
-            }
-            if (router.get_station(id) catch { e => fail map_db_error(e) }).is_some() {
-                fail http_error(409u16, "A station with that ID already exists")
-            }
-            let up = lark_db.StationUpsert {
-                id: id.clone(),
-                name,
-                voice: bound_str(b.voice, 64u64, "voice")?.trim(),
-                owner_name: bound_str(b.owner_name, 80u64, "owner_name")?.trim(),
-                auto_listen: b.auto_listen,
-            }
-            let created = router.upsert_station(up) catch { e => fail map_db_error(e) }
-            station_from_db_resp(201u16, router, created)
-        }
-        32u32 => {
-            if req.method != "GET" { fail http_error(404u16, "Not found") }
-            let id = validate_station_id(percent_decode(req.param(0) ?? "")?)?
-            let station = require_station(router, id)?
-            station_from_db_resp(200u16, router, station)
-        }
-        33u32 | 34u32 => {
-            let id = validate_station_id(percent_decode(req.param(0) ?? "")?)?
-            let _station = require_station(router, id)?
-            let b = decode_json_body<StationPatchReq>(req)?
-            let patch_name: Option<str> = match opt_str(b.name, 80u64, "name")? {
-                .Some(n) if !n.trim().is_empty() => .Some(n.trim()),
-                _ => .None,
-            }
-            let patch_owner: Option<str> = match opt_str(b.owner_name, 80u64, "owner_name")? {
-                .Some(o) => .Some(o.trim()),
-                .None => .None,
-            }
-            let patch_voice = opt_str(b.voice, 64u64, "voice")?
-            if patch_voice is .Some(v) { router.set_station_voice(id, v) catch { e => fail map_core_error(e) } }
-            let saved_opt = router.patch_station(id, lark_db.StationPatch {
-                name: patch_name, owner_name: patch_owner, voice: patch_voice, auto_listen: b.auto_listen,
-            }) catch { e => fail map_db_error(e) }
-            let .Some(saved) = saved_opt else { fail http_error(404u16, "Station not found") }
-            station_from_db_resp(200u16, router, saved)
-        }
-        35u32 => {
-            let id = validate_station_id(percent_decode(req.param(0) ?? "")?)?
-            let _station = require_station(router, id)?
-            router.delete_station(id) catch { e => fail map_db_error(e) }
-            HttpResponse.empty(204u16, [])
-        }
-        36u32 => {
-            let id = validate_station_id(percent_decode(req.param(0) ?? "")?)?
-            let _station = require_station(router, id)?
-            let b = decode_json_body<TextReq>(req)?
-            if !router.say_now(id, req_str(b.text, 500u64, "text cannot be empty")?) { fail http_error(409u16, "Device is offline") }
-            ok_msg("Said to ${id}.")
-        }
-        37u32 => {
-            let id = validate_station_id(percent_decode(req.param(0) ?? "")?)?
-            let _station = require_station(router, id)?
-            let b = decode_json_body<AskReq>(req)?
-            let text = req_str(b.text, 2000u64, "text cannot be empty")?
-            let spk = opt_str(b.speaker, 80u64, "speaker")?
-            let reply = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
-                router.ask(text, .Some(id.clone()), spk) catch { e => fail map_llm_error(e) }
-            }
-            ok_reply_response(router, reply)
-        }
+        30u32 => admin_station_list(router, req)?,
+        31u32 => admin_station_create(router, req)?,
+        32u32 => admin_station_get(router, req)?,
+        33u32 | 34u32 => admin_station_patch(router, req)?,
+        35u32 => admin_station_delete(router, req)?,
+        36u32 => admin_station_say(router, req)?,
+        37u32 => { provide { lark_core.RouterToolHost(router.tool_host_box()) } { admin_station_ask(router, req)? } },
         _ => fail http_error(404u16, "Not found"),
     }
 }
 
+priv fn admin_terminal_list(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    json_ok(TerminalsListResp { terminals: collect_terminal_summaries(router) })
+}
+
+priv fn admin_terminal_entry(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    terminal_entry_resp(router, percent_decode(req.param(0) ?? "")?)
+}
+
+priv fn admin_terminal_patch(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<TerminalPatchReq>(req)?
+    if b.volume is .Some(v) { router.set_volume(tid, v) }
+    if opt_str(b.station_id, 64u64, "station_id")? is .Some(raw_sid) {
+        attach_terminal_to_station(router, tid, validate_station_id(raw_sid)?)?
+    }
+    terminal_entry_resp(router, tid, b.volume)
+}
+
+priv fn admin_terminal_delete(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    if !router.delete_terminal(tid) { fail http_error(404u16, "Terminal not found") }
+    json_ok(DeleteTerminalResp { id: tid })
+}
+
+priv fn admin_terminal_attach(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<AttachReq>(req)?
+    attach_terminal_to_station(router, tid, validate_station_id(bound_str(b.station_id, 64u64, "station_id")?)?)?
+    terminal_entry_resp(router, tid)
+}
+
+priv fn admin_terminal_volume(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<VolumeReq>(req)?
+    let .Some(vol) = b.volume else { fail http_error(400u16, "volume must be an integer") }
+    let clamped = if vol < 0i64 { 0i64 } else if vol > 100i64 { 100i64 } else { vol }
+    router.set_volume(tid, clamped)
+    terminal_entry_resp(router, tid, .Some(clamped))
+}
+
+priv fn admin_terminal_chime(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<ChimeReq>(req)?
+    let kind_t = bound_str(b.kind, 32u64, "kind")?.trim()
+    let eff = if kind_t.is_empty() { "tap" } else { kind_t }
+    if eff != "tap" && eff != "think" && eff != "intercom" && eff != "celebrate" { fail http_error(400u16, "Unknown chime kind") }
+    if resolve_terminal_station(router, tid).is_none() { fail http_error(409u16, "Terminal is offline") }
+    router.play_chime(tid, eff)
+    json_ok(ChimeResp { terminal_id: tid, kind: eff })
+}
+
+priv fn admin_terminal_power(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<PowerReq>(req)?
+    let .Some(level) = (if b.level.is_some() { b.level } else { b.brightness }) else {
+        fail http_error(400u16, "brightness must be an integer")
+    }
+    let .Some(sid) = resolve_terminal_station(router, tid) else { fail http_error(409u16, "Terminal is offline") }
+    let res_json = router.display_brightness(sid, level)
+    if res_json.contains("\"ok\":false") { fail http_error(409u16, "Terminal is offline") }
+    HttpResponse.json(200u16, res_json)
+}
+
+priv fn admin_terminal_led(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let tid = percent_decode(req.param(0) ?? "")?
+    let b = decode_json_body<LedReq>(req)?
+    let mode = req_str(b.mode, 32u64, "mode is required")?
+    if mode != "off" && mode != "on" && mode != "blink_slow" && mode != "blink_fast" && mode != "pulse" {
+        fail http_error(400u16, "Invalid LED mode")
+    }
+    let .Some(sid) = resolve_terminal_station(router, tid) else { fail http_error(409u16, "Terminal is offline") }
+    let res_json = router.led_set(sid, lark_llm.LedCommand { mode, r: b.r, g: b.g, b: b.b, period_ms: b.period_ms }, b.duration_s)
+    if res_json.contains("\"ok\":false") { fail http_error(409u16, "Terminal LED unavailable or offline") }
+    HttpResponse.json(200u16, res_json)
+}
+
 priv fn handle_admin_terminals(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
     match req.route_id {
-        38u32 => {
-            if req.method != "GET" { fail http_error(404u16, "Not found") }
-            json_ok(TerminalsListResp { terminals: collect_terminal_summaries(router) })
-        }
-        39u32 => {
-            if req.method != "GET" { fail http_error(404u16, "Not found") }
-            let tid = percent_decode(req.param(0) ?? "")?
-            terminal_entry_resp(router, tid)
-        }
-        40u32 | 41u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<TerminalPatchReq>(req)?
-            if b.volume is .Some(v) { router.set_volume(tid, v) }
-            if opt_str(b.station_id, 64u64, "station_id")? is .Some(raw_sid) {
-                attach_terminal_to_station(router, tid, validate_station_id(raw_sid)?)?
-            }
-            terminal_entry_resp(router, tid, b.volume)
-        }
-        42u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            if !router.delete_terminal(tid) { fail http_error(404u16, "Terminal not found") }
-            json_ok(DeleteTerminalResp { id: tid })
-        }
-        43u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<AttachReq>(req)?
-            attach_terminal_to_station(router, tid, validate_station_id(bound_str(b.station_id, 64u64, "station_id")?)?)?
-            terminal_entry_resp(router, tid)
-        }
-        44u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<VolumeReq>(req)?
-            let .Some(vol) = b.volume else { fail http_error(400u16, "volume must be an integer") }
-            let clamped = if vol < 0i64 { 0i64 } else if vol > 100i64 { 100i64 } else { vol }
-            router.set_volume(tid, clamped)
-            terminal_entry_resp(router, tid, .Some(clamped))
-        }
-        45u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<ChimeReq>(req)?
-            let kind_t = bound_str(b.kind, 32u64, "kind")?.trim()
-            let eff = if kind_t.is_empty() { "tap" } else { kind_t }
-            if eff != "tap" && eff != "think" && eff != "intercom" && eff != "celebrate" {
-                fail http_error(400u16, "Unknown chime kind")
-            }
-            if resolve_terminal_station(router, tid).is_none() { fail http_error(409u16, "Terminal is offline") }
-            router.play_chime(tid, eff)
-            json_ok(ChimeResp { terminal_id: tid, kind: eff })
-        }
-        46u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<PowerReq>(req)?
-            let .Some(level) = (if b.level.is_some() { b.level } else { b.brightness }) else {
-                fail http_error(400u16, "brightness must be an integer")
-            }
-            let .Some(sid) = resolve_terminal_station(router, tid) else { fail http_error(409u16, "Terminal is offline") }
-            let res_json = router.display_brightness(sid, level)
-            if res_json.contains("\"ok\":false") { fail http_error(409u16, "Terminal is offline") }
-            HttpResponse.json(200u16, res_json)
-        }
-        47u32 => {
-            let tid = percent_decode(req.param(0) ?? "")?
-            let b = decode_json_body<LedReq>(req)?
-            let mode = req_str(b.mode, 32u64, "mode is required")?
-            if mode != "off" && mode != "on" && mode != "blink_slow" && mode != "blink_fast" && mode != "pulse" {
-                fail http_error(400u16, "Invalid LED mode")
-            }
-            let .Some(sid) = resolve_terminal_station(router, tid) else { fail http_error(409u16, "Terminal is offline") }
-            let res_json = router.led_set(sid, lark_llm.LedCommand { mode, r: b.r, g: b.g, b: b.b, period_ms: b.period_ms }, b.duration_s)
-            if res_json.contains("\"ok\":false") { fail http_error(409u16, "Terminal LED unavailable or offline") }
-            HttpResponse.json(200u16, res_json)
-        }
+        38u32 => admin_terminal_list(router, req)?,
+        39u32 => admin_terminal_entry(router, req)?,
+        40u32 | 41u32 => admin_terminal_patch(router, req)?,
+        42u32 => admin_terminal_delete(router, req)?,
+        43u32 => admin_terminal_attach(router, req)?,
+        44u32 => admin_terminal_volume(router, req)?,
+        45u32 => admin_terminal_chime(router, req)?,
+        46u32 => admin_terminal_power(router, req)?,
+        47u32 => admin_terminal_led(router, req)?,
         _ => fail http_error(404u16, "Not found"),
     }
 }
 
 // ---- Main Admin API router (/api/*) -----------------------------------------
 
-/// Dispatches an authenticated `/api/*` request against `Router`.
+priv fn admin_domain_dispatch(
+    router: lark_core.Router, req: HttpRequest,
+) -> Option<HttpResponse>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    fails { HttpError } {
+    let id = req.route_id
+    if id >= 20u32 && id <= 27u32 { return .Some(handle_admin_household(router, req)?) }
+    if id >= 30u32 && id <= 37u32 { return .Some(handle_admin_stations(router, req)?) }
+    if id >= 38u32 && id <= 47u32 { return .Some(handle_admin_terminals(router, req)?) }
+    if id >= 48u32 && id <= 50u32 { return .Some(handle_admin_memories(router, req)?) }
+    if id >= 51u32 && id <= 55u32 { return .Some(handle_admin_timers(router, req)?) }
+    .None
+}
+
+priv fn admin_route_auth(config: HttpConfig, router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    json_ok(router.auth_health() ?? llm_auth.AuthHealthSummary { ok: config.opencode, providers: [] })
+}
+
+priv fn admin_route_metrics(router: lark_core.Router, req: HttpRequest) -> HttpResponse fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    if req.query_param("format") == .Some("prometheus") || (req.header("accept") ?? "").contains("text/plain") {
+        return HttpResponse.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(router.metrics_prometheus()), [])
+    }
+    json_ok(router.metrics_summary())
+}
+
+priv fn admin_route_snapshot(config: HttpConfig, router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    let snap = router.snapshot()
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_bool("ok", true); w.field("health", build_health_resp(config, router))
+    w.key("household"); lark_core.write_household_json(mut w, snap.household)
+    w.key("stations"); w.begin_array()
+    for s in snap.stations { lark_core.write_station_json(mut w, s, false) }
+    w.end_array(); w.field("terminals", collect_terminal_summaries(router))
+    if (try router.get_models()) is .Ok(mv) { w.field("models", model_config_resp(mv)) }
+    lark_core.write_raw_json_field(mut w, "diagnostics", router.diagnostics().to_json())
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn admin_route_diagnostics(config: HttpConfig, router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    let raw_diag = router.diagnostics().to_json()
+    if raw_diag.ends_with("}") && raw_diag.len() >= 2u64 {
+        let prefix: view str = raw_diag[0u64..(raw_diag.len() - 1u64)]
+        return HttpResponse.json(200u16, "${prefix},\"deltachat\":{\"ready\":${if config.deltachat { "true" } else { "false" }}}}")
+    }
+    HttpResponse.json(200u16, raw_diag)
+}
+
+priv fn admin_route_models_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    json_ok(model_config_resp(router.get_models() catch { e => fail map_llm_error(e) }))
+}
+
+priv fn admin_route_models_patch(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let b = decode_json_body<ModelPatchReq>(req)?
+    let patch = if b.reset { llm_auth.ModelPatch { reset: true } } else {
+        let primary = opt_str(b.primary, 160u64, "primary")?
+        let fallback = opt_str(b.fallback, 160u64, "fallback")?
+        let deep = opt_str(b.deep, 160u64, "deep")?
+        if primary.is_none() && fallback.is_none() && deep.is_none() { fail http_error(400u16, "Provide primary, fallback, deep, or reset: true") }
+        llm_auth.ModelPatch { primary, fallback, deep, reset: false }
+    }
+    json_ok(model_config_resp(router.set_models(patch) catch { e => fail map_llm_error(e) }))
+}
+
+priv fn admin_route_broadcast(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    if req.method != "POST" { fail http_error(404u16, "Not found") }
+    let b = decode_json_body<TextReq>(req)?
+    let res = router.broadcast(req_str(b.text, 500u64, "text cannot be empty")?)
+    if res.count == 0u64 { fail http_error(409u16, "No devices are online") }
+    intercom_resp(move res)
+}
+
+priv fn admin_route_intercom(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    if req.method != "POST" { fail http_error(404u16, "Not found") }
+    let b = decode_json_body<lark_api.IntercomRequest>(req)?
+    let msg = req_str(b.text, 500u64, "text cannot be empty")?
+    let from_lbl = (opt_str(b.from, 80u64, "from")? ?? "").trim()
+    let (_, res) = run_intercom(router, msg, b.to, from_lbl)?
+    intercom_resp(move res)
+}
+
+priv fn admin_route_tunnels(router: lark_core.Router, req: HttpRequest) -> HttpResponse fails { HttpError } {
+    if req.method != "GET" { fail http_error(404u16, "Not found") }
+    json_ok(TunnelsResp { tunnels: router.remote_list_tunnels() })
+}
+
+priv fn admin_route_remote_token(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Random } fails { HttpError } {
+    if req.method != "POST" { fail http_error(404u16, "Not found") }
+    let b = decode_json_body<RemoteTokenReq>(req)?
+    let contact = req_str(b.contact, 160u64, "contact is required")?
+    let contact_name = (opt_str(b.contact_name, 80u64, "contact_name")? ?? contact.clone()).trim()
+    let url = router.remote_issue_local(contact, contact_name) catch { e => fail map_remote_error(e) }
+    let raw_tok = match (try std.text.split_once(url, "token=")) {
+        .Ok(pair) => (try percent_decode_query(pair.after)).ok() ?? pair.after, .Err(_) => "",
+    }
+    let _ = router.notify()
+    json_ok(RemoteTokenResp { scope_id: lark_db.HOUSEHOLD_SCOPE, url, token: raw_tok })
+}
+
+priv fn admin_system_dispatch(
+    config: HttpConfig, router: lark_core.Router, req: HttpRequest,
+) -> Option<HttpResponse>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel }
+    fails { HttpError } {
+    match req.route_id {
+        3u32 => .Some(admin_route_auth(config, router, req)?),
+        4u32 => .Some(admin_route_metrics(router, req)?),
+        5u32 => .Some(admin_route_snapshot(config, router, req)?),
+        6u32 => .Some(admin_route_diagnostics(config, router, req)?),
+        9u32 => .Some(admin_route_models_get(router, req)?),
+        10u32 | 11u32 => .Some(admin_route_models_patch(router, req)?),
+        28u32 => .Some(admin_route_broadcast(router, req)?),
+        29u32 => .Some(admin_route_intercom(router, req)?),
+        56u32 => .Some(admin_route_tunnels(router, req)?),
+        57u32 => .Some(admin_route_remote_token(router, req)?),
+        _ => .None,
+    }
+}
+
 pub fn handle_admin(
-    config: HttpConfig,
-    router: lark_core.Router,
-    req: HttpRequest,
+    config: HttpConfig, router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     require_admin_auth(config, req)?
-    let id = req.route_id
-    if id >= 20u32 && id <= 27u32 { return handle_admin_household(router, req)? }
-    if id >= 30u32 && id <= 37u32 { return handle_admin_stations(router, req)? }
-    if id >= 38u32 && id <= 47u32 { return handle_admin_terminals(router, req)? }
-    if id >= 48u32 && id <= 50u32 { return handle_admin_memories(router, req)? }
-    if id >= 51u32 && id <= 55u32 { return handle_admin_timers(router, req)? }
-    if id == 3u32 && req.method == "GET" {
-        return json_ok(router.auth_health() ?? llm_auth.AuthHealthSummary { ok: config.opencode, providers: [] })
-    }
-    if id == 4u32 && req.method == "GET" {
-        if req.query_param("format") == .Some("prometheus") || (req.header("accept") ?? "").contains("text/plain") {
-            return HttpResponse.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(router.metrics_prometheus()), [])
-        }
-        return json_ok(router.metrics_summary())
-    }
-    if id == 5u32 && req.method == "GET" {
-        let snap = router.snapshot()
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field("health", build_health_resp(config, router))
-        w.key("household")
-        lark_core.write_household_json(mut w, snap.household)
-        w.key("stations")
-        w.begin_array()
-        for s in snap.stations { lark_core.write_station_json(mut w, s, false) }
-        w.end_array()
-        w.field("terminals", collect_terminal_summaries(router))
-        if (try router.get_models()) is .Ok(mv) { w.field("models", model_config_resp(mv)) }
-        lark_core.write_raw_json_field(mut w, "diagnostics", router.diagnostics().to_json())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-    if id == 6u32 && req.method == "GET" {
-        let raw_diag = router.diagnostics().to_json()
-        if raw_diag.ends_with("}") && raw_diag.len() >= 2u64 {
-            let prefix: view str = raw_diag[0u64..(raw_diag.len() - 1u64)]
-            return HttpResponse.json(200u16, "${prefix},\"deltachat\":{\"ready\":${if config.deltachat { "true" } else { "false" }}}}")
-        }
-        return HttpResponse.json(200u16, raw_diag)
-    }
-    if id == 9u32 && req.method == "GET" {
-        return json_ok(model_config_resp(router.get_models() catch { e => fail map_llm_error(e) }))
-    }
-    if id == 10u32 || id == 11u32 {
-        let b = decode_json_body<ModelPatchReq>(req)?
-        let patch = if b.reset {
-            llm_auth.ModelPatch { reset: true }
-        } else {
-            let primary = opt_str(b.primary, 160u64, "primary")?
-            let fallback = opt_str(b.fallback, 160u64, "fallback")?
-            let deep = opt_str(b.deep, 160u64, "deep")?
-            if primary.is_none() && fallback.is_none() && deep.is_none() {
-                fail http_error(400u16, "Provide primary, fallback, deep, or reset: true")
-            }
-            llm_auth.ModelPatch { primary, fallback, deep, reset: false }
-        }
-        return json_ok(model_config_resp(router.set_models(patch) catch { e => fail map_llm_error(e) }))
-    }
-    if id == 28u32 && req.method == "POST" {
-        let b = decode_json_body<TextReq>(req)?
-        let res = router.broadcast(req_str(b.text, 500u64, "text cannot be empty")?)
-        if res.count == 0u64 { fail http_error(409u16, "No devices are online") }
-        return intercom_resp(move res)
-    }
-    if id == 29u32 && req.method == "POST" {
-        let b = decode_json_body<lark_api.IntercomRequest>(req)?
-        let msg = req_str(b.text, 500u64, "text cannot be empty")?
-        let from_lbl = (opt_str(b.from, 80u64, "from")? ?? "").trim()
-        let (_, res) = run_intercom(router, msg, b.to, from_lbl)?
-        return intercom_resp(move res)
-    }
-    if id == 56u32 && req.method == "GET" {
-        return json_ok(TunnelsResp { tunnels: router.remote_list_tunnels() })
-    }
-    if id == 57u32 && req.method == "POST" {
-        let b = decode_json_body<RemoteTokenReq>(req)?
-        let contact = req_str(b.contact, 160u64, "contact is required")?
-        let contact_name = (opt_str(b.contact_name, 80u64, "contact_name")? ?? contact.clone()).trim()
-        let url = router.remote_issue_local(contact, contact_name) catch { e => fail map_remote_error(e) }
-        let raw_tok = match (try std.text.split_once(url, "token=")) {
-            .Ok(pair) => (try percent_decode_query(pair.after)).ok() ?? pair.after,
-            .Err(_) => "",
-        }
-        let _ = router.notify()
-        return json_ok(RemoteTokenResp { scope_id: lark_db.HOUSEHOLD_SCOPE, url, token: raw_tok })
-    }
+    if admin_domain_dispatch(router, req)? is .Some(r) { return r }
+    if admin_system_dispatch(config, router, req)? is .Some(r) { return r }
     fail http_error(404u16, "Not found")
 }

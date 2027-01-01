@@ -9,10 +9,7 @@ priv const STT_MIN_THREADS: u64 = 4u64
 priv const STT_MAX_THREADS: u64 = 8u64
 
 /// Immutable, thread-safe in-process STT engine (`blood-stt` `ears.large.Large`).
-pub struct SttEngine {
-    priv large: ears.large.Large
-    priv model_name: str
-}
+pub struct SttEngine { priv large: ears.large.Large, priv model_name: str }
 
 /// Opens the verified default household STT model and Silero VAD from `models_dir`.
 pub fn SttEngine.open(models_dir: str) -> SttEngine needs { std.sys.Fs, std.tasks.Tasks } fails { vad.VadError } {
@@ -36,19 +33,13 @@ pub fn SttEngine.model_name(engine: SttEngine) -> str { engine.model_name.clone(
 
 /// Transcribes 16 kHz mono signed 16-bit PCM bytes with optional household hotword biasing.
 pub fn SttEngine.transcribe_pcm16_biased(
-    engine: SttEngine,
-    pcm16: [u8],
-    hotwords: [str],
+    engine: SttEngine, pcm16: [u8], hotwords: [str],
 ) -> str needs { std.tasks.Tasks } fails { vad.VadError } {
     if pcm16.len() < 320u64 { return "" }
-    if (pcm16.len() & 1u64) != 0u64 {
-        fail vad.VadError.InvalidInput { message: "PCM16 byte length must be even" }
-    }
+    if (pcm16.len() & 1u64) != 0u64 { fail vad.VadError.InvalidInput { message: "PCM16 byte length must be even" } }
     let n_samples = pcm16.len() / 2u64
     let samples: Vec<f32> = Vec.with_capacity(n_samples + STT_TRAILING_SILENCE_SAMPLES)
-    for i in 0u64..n_samples {
-        samples.push(mel.read_i16_le(pcm16, i * 2u64).to_f32() / 32768.0f32)
-    }
+    for i in 0u64..n_samples { samples.push(mel.read_i16_le(pcm16, i * 2u64).to_f32() / 32768.0f32) }
     for _ in 0u64..STT_TRAILING_SILENCE_SAMPLES { samples.push(0.0f32) }
     let threads = std.num.min(std.num.max(std.tasks.Tasks.width() / 2u64, STT_MIN_THREADS), STT_MAX_THREADS)
     provide { ears.card.Cards.No, ears.par.Few(threads) } {
@@ -57,7 +48,4 @@ pub fn SttEngine.transcribe_pcm16_biased(
 }
 
 /// Releases the STT model weights and trims heap pages back to the OS.
-pub fn SttEngine.close(move engine: SttEngine) {
-    let _ = move engine
-    let _ = std.mem.trim_heap()
-}
+pub fn SttEngine.close(move engine: SttEngine) { let _ = move engine; let _ = std.mem.trim_heap() }

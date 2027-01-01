@@ -4,46 +4,19 @@ namespace lark_db
 pub const MAX_LISTENING_PROGRESS: u64 = 2000u64
 
 /// One podcast episode or audiobook checkpoint/queue state.
-@derive(Eq, Show, std.Json)
-pub struct ListeningProgress {
-    pub media_key: str = ""
-    pub kind: str = ""
-    pub title: str = ""
-    pub author: str = ""
-    pub feed_url: str = ""
-    pub episode_guid: str = ""
-    pub work_id: str = ""
-    pub release_key: str = ""
-    pub source_url: str = ""
-    pub files_json: str = "[]"
-    pub file_index: i64 = 0i64
-    pub file_count: i64 = 1i64
-    pub position_secs: f64 = 0.0
-    pub duration_secs: f64 = 0.0
-    pub finished: bool = false
-    pub updated_at_ms: i64 = 0i64
+@derive(Eq, Show, std.Json) pub struct ListeningProgress {
+    pub media_key: str = "", pub kind: str = "", pub title: str = "", pub author: str = "", pub feed_url: str = "", pub episode_guid: str = "",
+    pub work_id: str = "", pub release_key: str = "", pub source_url: str = "", pub files_json: str = "[]", pub file_index: i64 = 0i64, pub file_count: i64 = 1i64,
+    pub position_secs: f64 = 0.0, pub duration_secs: f64 = 0.0, pub finished: bool = false, pub updated_at_ms: i64 = 0i64,
 }
 
 priv const LISTENING_COLS: str = "media_key, kind, title, author, feed_url, episode_guid, work_id, release_key, source_url, files_json, file_index, file_count, position_secs, duration_secs, finished, updated_at_ms"
 
 priv fn listening_progress_from_row(row: bsqlite.OutRow) -> ListeningProgress {
     ListeningProgress {
-        media_key: col_str(row, 0u64),
-        kind: col_str(row, 1u64),
-        title: col_str(row, 2u64),
-        author: col_str(row, 3u64),
-        feed_url: col_str(row, 4u64),
-        episode_guid: col_str(row, 5u64),
-        work_id: col_str(row, 6u64),
-        release_key: col_str(row, 7u64),
-        source_url: col_str(row, 8u64),
-        files_json: col_str(row, 9u64),
-        file_index: col_i64(row, 10u64),
-        file_count: col_i64(row, 11u64),
-        position_secs: col_f64(row, 12u64),
-        duration_secs: col_f64(row, 13u64),
-        finished: col_bool(row, 14u64),
-        updated_at_ms: col_i64(row, 15u64),
+        media_key: col_str(row, 0u64), kind: col_str(row, 1u64), title: col_str(row, 2u64), author: col_str(row, 3u64), feed_url: col_str(row, 4u64), episode_guid: col_str(row, 5u64),
+        work_id: col_str(row, 6u64), release_key: col_str(row, 7u64), source_url: col_str(row, 8u64), files_json: col_str(row, 9u64), file_index: col_i64(row, 10u64), file_count: col_i64(row, 11u64),
+        position_secs: col_f64(row, 12u64), duration_secs: col_f64(row, 13u64), finished: col_bool(row, 14u64), updated_at_ms: col_i64(row, 15u64),
     }
 }
 
@@ -54,44 +27,27 @@ pub fn LarkDb.get_listening_progress(mut ldb: LarkDb, media_key: str) -> Option<
     query_one(mut ldb, "SELECT ${LISTENING_COLS} FROM listening_progress WHERE media_key = ?", [val_text(key)], listening_progress_from_row)?
 }
 
-priv fn prune_listening_progress(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError }
-    requires max_rows > 0u64 {
+priv fn prune_listening_progress(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError } requires max_rows > 0u64 {
     prune_media_table(mut ldb, "listening_progress", "finished DESC", max_rows)?
 }
 
-/// Saves or updates one listening progress row, then prunes overflow beyond
-/// [[MAX_LISTENING_PROGRESS]] (2000), evicting finished rows oldest-first before
-/// any in-progress entries.
+/// Saves or updates one listening progress row, then prunes overflow beyond [[MAX_LISTENING_PROGRESS]] (2000), evicting finished rows oldest-first before any in-progress entries.
 pub fn LarkDb.save_listening_progress(mut ldb: LarkDb, lp: ListeningProgress) needs { std.sys.Fs } fails { DbError } {
     let key = lp.media_key.trim()
     if key.is_empty() { return }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO listening_progress (${LISTENING_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET kind = excluded.kind, title = excluded.title, author = excluded.author, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, work_id = excluded.work_id, release_key = excluded.release_key, source_url = excluded.source_url, files_json = excluded.files_json, file_index = excluded.file_index, file_count = excluded.file_count, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, finished = excluded.finished, updated_at_ms = excluded.updated_at_ms",
-        [
-            val_text(key), val_text(lp.kind.trim()), val_text(lp.title.trim()), val_text(lp.author.trim()),
-            val_text(lp.feed_url.trim()), val_text(lp.episode_guid.trim()), val_text(lp.work_id.trim()),
-            val_text(lp.release_key.trim()), val_text(lp.source_url.trim()), val_text(lp.files_json.trim()),
-            val_int(lp.file_index), val_int(lp.file_count), val_real(lp.position_secs),
-            val_real(lp.duration_secs), val_bool(lp.finished), val_int(lp.updated_at_ms),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO listening_progress (${LISTENING_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET kind = excluded.kind, title = excluded.title, author = excluded.author, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, work_id = excluded.work_id, release_key = excluded.release_key, source_url = excluded.source_url, files_json = excluded.files_json, file_index = excluded.file_index, file_count = excluded.file_count, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, finished = excluded.finished, updated_at_ms = excluded.updated_at_ms", [
+        val_text(key), val_text(lp.kind.trim()), val_text(lp.title.trim()), val_text(lp.author.trim()),
+        val_text(lp.feed_url.trim()), val_text(lp.episode_guid.trim()), val_text(lp.work_id.trim()),
+        val_text(lp.release_key.trim()), val_text(lp.source_url.trim()), val_text(lp.files_json.trim()),
+        val_int(lp.file_index), val_int(lp.file_count), val_real(lp.position_secs), val_real(lp.duration_secs), val_bool(lp.finished), val_int(lp.updated_at_ms),
+    ])?
     prune_listening_progress(mut ldb, MAX_LISTENING_PROGRESS)?
 }
 
 /// Lists recent listening progress newest-first (capped at [[MAX_LISTENING_PROGRESS]]).
-pub fn LarkDb.list_listening_progress(
-    mut ldb: LarkDb,
-    limit: u64 = MAX_LISTENING_PROGRESS,
-) -> Vec<ListeningProgress> needs { std.sys.Fs } fails { DbError }
-    ensures { rows => rows.len() <= MAX_LISTENING_PROGRESS && (limit == 0u64 || rows.len() <= limit) } {
+pub fn LarkDb.list_listening_progress(mut ldb: LarkDb, limit: u64 = MAX_LISTENING_PROGRESS) -> Vec<ListeningProgress> needs { std.sys.Fs } fails { DbError } ensures { rows => rows.len() <= MAX_LISTENING_PROGRESS && (limit == 0u64 || rows.len() <= limit) } {
     let cap = cap_limit(limit, MAX_LISTENING_PROGRESS)
-    query_all(
-        mut ldb,
-        "SELECT ${LISTENING_COLS} FROM listening_progress ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?",
-        [val_int(cap.to_i64())],
-        listening_progress_from_row,
-    )?
+    query_all(mut ldb, "SELECT ${LISTENING_COLS} FROM listening_progress ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?", [val_int(cap.to_i64())], listening_progress_from_row)?
 }
 
 /// Deletes one listening progress row.

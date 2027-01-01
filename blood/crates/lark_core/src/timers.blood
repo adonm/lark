@@ -1,6 +1,4 @@
-/// Recurring and one-shot timer scheduler backed by `lark_db`.
-/// 8-per-device cap, 32-total cap, 2-minute same-label dedup collapse, local wall-clock & RFC3339 parsing,
-/// recurring daily/weekdays/weekends rescheduling, and atomic claim via `db.claim_timer`.
+/// Recurring and one-shot timer scheduler backed by `lark_db` (8/device, 32 total, dedup, wall-clock parsing, recurring reschedule, atomic claim).
 namespace lark_core
 
 pub const TIMER_DEDUP_WINDOW_MS: i64 = 120_000i64
@@ -37,46 +35,28 @@ pub struct TimerState {
 
 /// Encodes `TimerState` with exact JSON field names (`recur` omitted when empty).
 pub fn TimerState.to_json(st: TimerState) -> str {
-    let w = std.json.Writer.new()
-    write_timer_state_json(mut w, st)
-    w.finish()
+    let w = std.json.Writer.new(); write_timer_state_json(mut w, st); w.finish()
 }
 
 pub fn write_timer_state_json_fields(mut w: std.json.Writer, st: TimerState, include_remaining_seconds: bool) {
     w.begin_object()
-    w.field_str("id", st.id)
-    w.field_str("station_id", st.station_id)
-    w.field_str("label", st.label)
-    w.field_str("say", st.say)
+    w.field_str("id", st.id); w.field_str("station_id", st.station_id); w.field_str("label", st.label); w.field_str("say", st.say)
     w.field("notes", st.notes)
     if st.r#recur is .Some(rc) && !rc.is_empty() { w.field_str("recur", rc) }
-    w.field_bool("wake_agent", st.wake_agent)
-    w.field_str("created_at", st.created_at)
-    w.field_str("chime", st.chime)
-    w.field_str("fire_at", st.fire_at)
-    w.field_str("fire_at_local", st.fire_at_local)
-    w.field_i64("remaining_s", st.remaining_s)
+    w.field_bool("wake_agent", st.wake_agent); w.field_str("created_at", st.created_at); w.field_str("chime", st.chime)
+    w.field_str("fire_at", st.fire_at); w.field_str("fire_at_local", st.fire_at_local); w.field_i64("remaining_s", st.remaining_s)
     if include_remaining_seconds { w.field_i64("remaining_seconds", st.remaining_s) }
     w.end_object()
 }
 
-priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) {
-    write_timer_state_json_fields(mut w, st, false)
-}
+priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) { write_timer_state_json_fields(mut w, st, false) }
 
 /// Editable fields for creating or patching a timer.
 @derive(std.Eq, std.Show)
 pub struct TimerEdit {
-    // bandage-ignore-next-line code-duplication -- domain timer patch DTO (adds notes_raw) decoupled from lark_llm.TimerEdit
-    pub in_seconds: Option<f64> = .None,
-    pub at: Option<str> = .None,
-    pub label: Option<str> = .None,
-    pub say: Option<str> = .None,
-    pub chime: Option<str> = .None,
-    pub wake_agent: Option<bool> = .None,
-    pub notes: Option<Vec<str>> = .None,
-    pub notes_raw: Option<str> = .None,
-    pub r#recur: Option<str> = .None,
+    pub in_seconds: Option<f64> = .None, pub at: Option<str> = .None, pub label: Option<str> = .None, pub say: Option<str> = .None,
+    pub chime: Option<str> = .None, pub wake_agent: Option<bool> = .None, pub notes: Option<Vec<str>> = .None,
+    pub notes_raw: Option<str> = .None, pub r#recur: Option<str> = .None,
 }
 
 /// Input to `TimerScheduler.set`.
@@ -86,29 +66,19 @@ pub struct SetTimerInput { pub station_id: str, pub edit: TimerEdit = TimerEdit 
 /// Configuration knobs for `TimerScheduler`.
 @derive(std.Eq, std.Show)
 pub struct TimerSchedulerConfig {
-    pub min_seconds: f64 = 1.0,
-    pub dedup_window_ms: i64 = TIMER_DEDUP_WINDOW_MS,
-    pub max_per_device: i64 = TIMER_LIMIT_PER_DEVICE,
-    pub max_total: i64 = TIMER_LIMIT_TOTAL,
-    pub tz_offset_secs: Option<i32> = .None,
-    pub tz_name: Option<str> = .None,
+    pub min_seconds: f64 = 1.0, pub dedup_window_ms: i64 = TIMER_DEDUP_WINDOW_MS,
+    pub max_per_device: i64 = TIMER_LIMIT_PER_DEVICE, pub max_total: i64 = TIMER_LIMIT_TOTAL,
+    pub tz_offset_secs: Option<i32> = .None, pub tz_name: Option<str> = .None,
 }
 
 priv struct RecentlyFired { id: str, station_id: str, label: str, fired_at_ms: i64 }
 
 /// Stateful, `lark_db`-backed timer scheduler with dedup, caps, and recurring reschedule.
-pub struct TimerScheduler {
-    pub config: TimerSchedulerConfig,
-    priv recently_fired: Vec<RecentlyFired>,
-    priv closed: bool,
-}
+pub struct TimerScheduler { pub config: TimerSchedulerConfig, priv recently_fired: Vec<RecentlyFired>, priv closed: bool }
 
 /// Creates a new `TimerScheduler`.
 pub fn TimerScheduler.new(config: TimerSchedulerConfig = TimerSchedulerConfig {}) -> TimerScheduler {
-    TimerScheduler {
-        config: TimerSchedulerConfig { min_seconds: if config.min_seconds < 0.001 { 0.001 } else { config.min_seconds }, ..config.clone() },
-        recently_fired: [], closed: false,
-    }
+    TimerScheduler { config: TimerSchedulerConfig { min_seconds: if config.min_seconds < 0.001 { 0.001 } else { config.min_seconds }, ..config.clone() }, recently_fired: [], closed: false }
 }
 
 /// Marks the scheduler stopped so new mutations fail with HTTP 503.
@@ -116,40 +86,27 @@ pub fn TimerScheduler.stop(mut sched: TimerScheduler) { sched.closed = true }
 
 priv fn timer_db_err(e: lark_db.DbError) -> TimerError { TimerError { status: 500u16, msg: std.text.show(e) } }
 priv fn normalize_label(label: str) -> str { std.text.lower(label.trim()) }
+priv fn clean_timer_label(raw: str) -> str { let s = short_text(raw, 60u64); if s.is_empty() { "Timer" } else { s } }
 
-priv fn clean_timer_label(raw: str) -> str {
-    let s = short_text(raw, 60u64)
-    if s.is_empty() { "Timer" } else { s }
-}
-
-priv fn ensure_open(sched: TimerScheduler) fails { TimerError } {
-    if sched.closed { fail TimerError { status: 503u16, msg: "Timers unavailable" } }
-}
+priv fn ensure_open(sched: TimerScheduler) fails { TimerError } { if sched.closed { fail TimerError { status: 503u16, msg: "Timers unavailable" } } }
 
 priv fn parse_chime(value: str) -> str fails { TimerError } {
-    for c in VALID_CHIMES { if value == c { return value.clone() } }
-    fail TimerError { status: 400u16, msg: "Unknown chime kind" }
+    for c in VALID_CHIMES { if value == c { return value.clone() } }; fail TimerError { status: 400u16, msg: "Unknown chime kind" }
 }
 
 priv fn parse_recur(value: str) -> str fails { TimerError } {
-    for r in VALID_RECURS { if value == r { return value.clone() } }
-    fail TimerError { status: 400u16, msg: "recur must be daily, weekdays, weekends, or empty" }
+    for r in VALID_RECURS { if value == r { return value.clone() } }; fail TimerError { status: 400u16, msg: "recur must be daily, weekdays, weekends, or empty" }
 }
 
 priv fn parse_ascii_digits(s: str) -> Option<u64> {
     if s.is_empty() { return .None }
     let acc: u64 = 0u64
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return .None }
-        acc = acc * 10u64 + (b - '0').to_u64()
-    }
+    for i in 0u64..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return .None }; acc = acc * 10u64 + (b - '0').to_u64() }
     .Some(acc)
 }
 
 priv fn parse_note_token(raw: str) -> Option<(str, u64)> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
+    let trimmed = raw.trim(); if trimmed.is_empty() { return .None }
     let (note_part, ms_val) = match (try std.text.split_once(trimmed, ":")) {
         .Ok(p) => {
             if p.after.is_empty() || p.after.len() > 5u64 { return .None }
@@ -160,14 +117,10 @@ priv fn parse_note_token(raw: str) -> Option<(str, u64)> {
         .Err(_) => (trimmed, TIMER_DEFAULT_NOTE_MS),
     }
     if note_part == "R" || note_part == "r" || note_part == "rest" { return .Some(("R", ms_val)) }
-    let n = note_part.len()
-    if n < 2u64 || n > 3u64 { return .None }
+    let n = note_part.len(); if n < 2u64 || n > 3u64 { return .None }
     let p = note_part.byte(0u64)
     if !((p >= 'A' && p <= 'G') || (p >= 'a' && p <= 'g')) { return .None }
-    if n == 2u64 {
-        let oct = note_part.byte(1u64)
-        return if oct >= '0' && oct <= '8' { .Some((note_part, ms_val)) } else { .None }
-    }
+    if n == 2u64 { let oct = note_part.byte(1u64); return if oct >= '0' && oct <= '8' { .Some((note_part, ms_val)) } else { .None } }
     let (acc, oct) = (note_part.byte(1u64), note_part.byte(2u64))
     if (acc != '#' && acc != 'b') || oct < '0' || oct > '8' { return .None }
     .Some((note_part, ms_val))
@@ -177,23 +130,18 @@ priv fn parse_note_token(raw: str) -> Option<(str, u64)> {
 pub fn parse_timer_notes(parts: [str]) -> Vec<str> fails { TimerError } {
     let out: Vec<str> = Vec.with_capacity(parts.len())
     for i in 0u64..parts.len() {
-        let .Some((note, ms)) = parse_note_token(parts[i]) else {
-            fail TimerError { status: 400u16, msg: "timer notes must look like C5, R, or C5:150 E5:150" }
-        }
+        let .Some((note, ms)) = parse_note_token(parts[i]) else { fail TimerError { status: 400u16, msg: "timer notes must look like C5, R, or C5:150 E5:150" } }
         out.push("${note}:${ms}")
     }
     out
 }
 
 /// Validates and normalizes whitespace-delimited timer notes (`"C5:150 E5:150"`).
-pub fn parse_timer_notes_str(raw: str) -> Vec<str> fails { TimerError } {
-    parse_timer_notes(std.text.split_whitespace(raw.trim()).view_of())?
-}
+pub fn parse_timer_notes_str(raw: str) -> Vec<str> fails { TimerError } { parse_timer_notes(std.text.split_whitespace(raw.trim()).view_of())? }
 
 priv fn parse_2digits(s: str, off: u64) -> Option<u64> {
     if off + 2u64 > s.len() { return .None }
-    let (a, b) = (s.byte(off), s.byte(off + 1u64))
-    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    let (a, b) = (s.byte(off), s.byte(off + 1u64)); if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
     .Some((a - '0').to_u64() * 10u64 + (b - '0').to_u64())
 }
 
@@ -211,10 +159,8 @@ priv fn resolve_local_ms(tz: time.TimeZone, date: std.time.Date, hour: u8, minut
 }
 
 priv fn has_rfc3339_tz(s: str) -> bool {
-    let n = s.len()
-    if n < 20u64 { return false }
-    let last = s.byte(n - 1u64)
-    if last == 'Z' || last == 'z' { return true }
+    let n = s.len(); if n < 20u64 { return false }
+    let last = s.byte(n - 1u64); if last == 'Z' || last == 'z' { return true }
     n >= 25u64 && (s.byte(n - 6u64) == '+' || s.byte(n - 6u64) == '-') && s.byte(n - 3u64) == ':'
 }
 
@@ -223,18 +169,13 @@ pub fn parse_timer_at(raw: str, tz_offset_secs: Option<i32> = .None, tz_name: Op
     let value = raw.trim()
     if has_rfc3339_tz(value) {
         let rfc_in = if value.len() >= 17u64 && value.byte(10u64) == 'T' && value.byte(13u64) == ':' && value.byte(16u64) != ':' {
-            let (head, tail): (view str, view str) = (value[0u64..16u64], value[16u64..value.len()])
-            "${head}:00${tail}"
+            let (head, tail): (view str, view str) = (value[0u64..16u64], value[16u64..value.len()]); "${head}:00${tail}"
         } else { value.clone() }
         if (try std.time.parse_rfc3339(rfc_in)).ok() is .Some(ts) { return ts.ns / 1_000_000i64 }
     }
-    let n = value.len()
-    let bad_ts = TimerError { status: 400u16, msg: "invalid timer timestamp" }
-    if (n != 16u64 && n != 19u64) || value.byte(4u64) != '-' || value.byte(7u64) != '-'
-        || (value.byte(10u64) != 'T' && value.byte(10u64) != ' ')
-        || value.byte(13u64) != ':' || (n == 19u64 && value.byte(16u64) != ':') {
-        fail bad_ts
-    }
+    let n = value.len(); let bad_ts = TimerError { status: 400u16, msg: "invalid timer timestamp" }
+    if (n != 16u64 && n != 19u64) || value.byte(4u64) != '-' || value.byte(7u64) != '-' || (value.byte(10u64) != 'T' && value.byte(10u64) != ' ')
+        || value.byte(13u64) != ':' || (n == 19u64 && value.byte(16u64) != ':') { fail bad_ts }
     let (.Some(y_hi), .Some(y_lo), .Some(month_u), .Some(day_u), .Some(hour_u), .Some(min_u)) = (
         parse_2digits(value, 0u64), parse_2digits(value, 2u64), parse_2digits(value, 5u64),
         parse_2digits(value, 8u64), parse_2digits(value, 11u64), parse_2digits(value, 14u64),
@@ -244,9 +185,7 @@ pub fn parse_timer_at(raw: str, tz_offset_secs: Option<i32> = .None, tz_name: Op
         s
     } else { 0u64 }
     let bad_local = TimerError { status: 400u16, msg: "at must be a valid local time" }
-    if month_u < 1u64 || month_u > 12u64 || day_u < 1u64 || day_u > 31u64 || hour_u > 23u64 || min_u > 59u64 || sec_u > 59u64 {
-        fail bad_local
-    }
+    if month_u < 1u64 || month_u > 12u64 || day_u < 1u64 || day_u > 31u64 || hour_u > 23u64 || min_u > 59u64 || sec_u > 59u64 { fail bad_local }
     let (.Some(m), .Some(d)) = (std.time.Month.check(month_u.to_u8()), std.time.Day.check(day_u.to_u8())) else { fail bad_local }
     let date = std.time.date((y_hi * 100u64 + y_lo).to_i32(), m, d) catch { _ => fail bad_local }
     let (h, mi, s) = (hour_u.to_u8(), min_u.to_u8(), sec_u.to_u8())
@@ -257,54 +196,40 @@ pub fn parse_timer_at(raw: str, tz_offset_secs: Option<i32> = .None, tz_name: Op
 }
 
 priv fn weekday_matches_recur(wd: std.time.Weekday, recur_kind: str) -> bool {
-    match recur_kind {
-        "daily" => true,
-        "weekdays" => wd is .Mon | .Tue | .Wed | .Thu | .Fri,
-        "weekends" => wd is .Sat | .Sun,
-        _ => false,
-    }
+    match recur_kind { "daily" => true, "weekdays" => wd is .Mon | .Tue | .Wed | .Thu | .Fri, "weekends" => wd is .Sat | .Sun, _ => false }
 }
 
 /// Advances a recurring timer (`daily`, `weekdays`, `weekends`) to the next local wall-clock occurrence after `now_ms`.
 pub fn next_recurring_fire_at(previous_ms: i64, recur_kind: str, now_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> i64 needs { std.sys.Fs, std.sys.Clock } {
     let prev_ts = std.time.Timestamp { ns: previous_ms * 1_000_000i64 }
-    let (tz, _) = resolve_local_timezone(prev_ts, tz_offset_secs, tz_name)
-    let prev_dt = tz.date_time_at(prev_ts)
+    let (tz, _) = resolve_local_timezone(prev_ts, tz_offset_secs, tz_name); let prev_dt = tz.date_time_at(prev_ts)
     let (h, mi, s) = (prev_dt.time.hour, prev_dt.time.minute, prev_dt.time.second)
     let base_ms = if previous_ms > now_ms { previous_ms } else { now_ms }
     let cand_date = tz.date_time_at(std.time.Timestamp { ns: base_ms * 1_000_000i64 }).date
     let cand_ms = resolve_local_ms(tz, cand_date, h, mi, s, true) ?? 0i64
-    if cand_ms <= now_ms {
-        cand_date = std.time.add_days(cand_date, 1i64)
-        cand_ms = resolve_local_ms(tz, cand_date, h, mi, s, true) ?? 0i64
-    }
+    if cand_ms <= now_ms { cand_date = std.time.add_days(cand_date, 1i64); cand_ms = resolve_local_ms(tz, cand_date, h, mi, s, true) ?? 0i64 }
     for _ in 0u64..8u64 {
         if weekday_matches_recur(std.time.weekday(cand_date), recur_kind) && cand_ms > now_ms { return cand_ms }
-        cand_date = std.time.add_days(cand_date, 1i64)
-        cand_ms = resolve_local_ms(tz, cand_date, h, mi, s, true) ?? 0i64
+        cand_date = std.time.add_days(cand_date, 1i64); cand_ms = resolve_local_ms(tz, cand_date, h, mi, s, true) ?? 0i64
     }
     cand_ms
 }
 
-priv fn parse_ts_ms_or(raw: str, fallback: i64) -> i64 {
-    match (try std.time.parse_rfc3339(raw)) { .Ok(ts) => ts.ns / 1_000_000i64, .Err(_) => fallback }
-}
+priv fn parse_ts_ms_or(raw: str, fallback: i64) -> i64 { match (try std.time.parse_rfc3339(raw)) { .Ok(ts) => ts.ns / 1_000_000i64, .Err(_) => fallback } }
 
 priv fn row_to_timer(row: lark_db.TimerRow) -> Timer {
     let recur_ok = for r in VALID_RECURS { if row.r#recur == r { break true } } else { false }
     Timer {
-        id: row.id.clone(), station_id: row.station_id.clone(), label: row.label.clone(),
-        say: row.say.clone(), chime: row.chime.clone(), wake_agent: row.wake_agent,
-        notes: row.notes.clone(), r#recur: if recur_ok { row.r#recur.clone() } else { "" },
+        id: row.id.clone(), station_id: row.station_id.clone(), label: row.label.clone(), say: row.say.clone(), chime: row.chime.clone(),
+        wake_agent: row.wake_agent, notes: row.notes.clone(), r#recur: if recur_ok { row.r#recur.clone() } else { "" },
         created_at_ms: parse_ts_ms_or(row.created_at, 0i64), fire_at_ms: parse_ts_ms_or(row.fire_at, 0i64),
     }
 }
 
 priv fn timer_to_row(timer: Timer) -> lark_db.TimerRow {
     lark_db.TimerRow {
-        id: timer.id.clone(), station_id: timer.station_id.clone(), label: timer.label.clone(),
-        say: timer.say.clone(), chime: timer.chime.clone(), wake_agent: timer.wake_agent,
-        created_at: format_rfc3339_ms(timer.created_at_ms), fire_at: format_rfc3339_ms(timer.fire_at_ms),
+        id: timer.id.clone(), station_id: timer.station_id.clone(), label: timer.label.clone(), say: timer.say.clone(), chime: timer.chime.clone(),
+        wake_agent: timer.wake_agent, created_at: format_rfc3339_ms(timer.created_at_ms), fire_at: format_rfc3339_ms(timer.fire_at_ms),
         notes: timer.notes.clone(), r#recur: timer.r#recur.clone(),
     }
 }
@@ -313,11 +238,9 @@ priv fn timer_to_row(timer: Timer) -> lark_db.TimerRow {
 pub fn timer_state(timer: Timer, now_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> TimerState needs { std.sys.Fs, std.sys.Clock } {
     let rem_ms = if timer.fire_at_ms > now_ms { timer.fire_at_ms - now_ms } else { 0i64 }
     TimerState {
-        id: timer.id.clone(), station_id: timer.station_id.clone(), label: timer.label.clone(),
-        say: timer.say.clone(), notes: timer.notes.clone(),
-        r#recur: if timer.r#recur.is_empty() { .None } else { .Some(timer.r#recur.clone()) },
-        wake_agent: timer.wake_agent, created_at: format_rfc3339_ms(timer.created_at_ms),
-        chime: timer.chime.clone(), fire_at: format_rfc3339_ms(timer.fire_at_ms),
+        id: timer.id.clone(), station_id: timer.station_id.clone(), label: timer.label.clone(), say: timer.say.clone(), notes: timer.notes.clone(),
+        r#recur: if timer.r#recur.is_empty() { .None } else { .Some(timer.r#recur.clone()) }, wake_agent: timer.wake_agent,
+        created_at: format_rfc3339_ms(timer.created_at_ms), chime: timer.chime.clone(), fire_at: format_rfc3339_ms(timer.fire_at_ms),
         fire_at_local: format_local_time(timer.fire_at_ms, tz_offset_secs, tz_name),
         remaining_s: if rem_ms == 0i64 { 0i64 } else { (rem_ms + 999i64) / 1000i64 },
     }
@@ -338,9 +261,7 @@ priv fn random_timer_id() -> str needs { std.sys.Random } fails { TimerError } {
 }
 
 priv fn compute_deadline(sched: TimerScheduler, edit: TimerEdit, now_ms: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
-    if edit.in_seconds.is_some() == edit.at.is_some() {
-        fail TimerError { status: 400u16, msg: "Provide exactly one of in_seconds or at" }
-    }
+    if edit.in_seconds.is_some() == edit.at.is_some() { fail TimerError { status: 400u16, msg: "Provide exactly one of in_seconds or at" } }
     if edit.in_seconds is .Some(secs) {
         if secs.is_nan() || secs.is_infinite() || secs < sched.config.min_seconds || secs > TIMER_MAX_SECONDS {
             fail TimerError { status: 400u16, msg: "in_seconds must be ${sched.config.min_seconds}-${TIMER_MAX_SECONDS}" }
@@ -349,16 +270,12 @@ priv fn compute_deadline(sched: TimerScheduler, edit: TimerEdit, now_ms: i64) ->
     }
     let .Some(at_raw) = edit.at else { fail TimerError { status: 400u16, msg: "Provide exactly one of in_seconds or at" } }
     let fire_ms = parse_timer_at(at_raw, sched.config.tz_offset_secs, sched.config.tz_name)?
-    if fire_ms - now_ms <= 0i64 || fire_ms - now_ms > 86_400_000i64 {
-        fail TimerError { status: 400u16, msg: "at must be RFC3339 or local time within the next 24 hours" }
-    }
+    if fire_ms - now_ms <= 0i64 || fire_ms - now_ms > 86_400_000i64 { fail TimerError { status: 400u16, msg: "at must be RFC3339 or local time within the next 24 hours" } }
     fire_ms
 }
 
 priv fn validate_wake(wake_agent: bool, fire_at_ms: i64, now_ms: i64) fails { TimerError } {
-    if wake_agent && fire_at_ms - now_ms < TIMER_WAKE_MIN_SECONDS * 1000i64 {
-        fail TimerError { status: 400u16, msg: "wake_agent requires in_seconds of at least 30" }
-    }
+    if wake_agent && fire_at_ms - now_ms < TIMER_WAKE_MIN_SECONDS * 1000i64 { fail TimerError { status: 400u16, msg: "wake_agent requires in_seconds of at least 30" } }
 }
 
 priv fn resolve_edit_notes(edit: TimerEdit) -> Option<Vec<str>> fails { TimerError } {
@@ -405,9 +322,7 @@ pub fn TimerScheduler.restore(sched: TimerScheduler, mut db: lark_db.LarkDb, now
                 let next_fire = next_recurring_fire_at(timer.fire_at_ms, timer.r#recur, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
                 db.update_timer(timer_to_row(Timer { fire_at_ms: next_fire, ..timer })) catch { e => fail timer_db_err(e) }
                 active += 1u64
-            } else {
-                let _ = db.delete_timer(timer.id) catch { e => fail timer_db_err(e) }
-            }
+            } else { let _ = db.delete_timer(timer.id) catch { e => fail timer_db_err(e) } }
         } else { active += 1u64 }
     }
     active
@@ -503,10 +418,7 @@ pub fn TimerScheduler.cancel(mut sched: TimerScheduler, mut db: lark_db.LarkDb, 
     let scope_filter: Option<str> = if sid.is_empty() || sid == lark_db.HOUSEHOLD_SCOPE { .None } else { .Some(sid) }
     let rows = db.list_timers(scope_filter) catch { e => fail timer_db_err(e) }
     let ids: Vec<str> = Vec.with_capacity(rows.len())
-    for row in rows {
-        let _ = db.delete_timer(row.id) catch { e => fail timer_db_err(e) }
-        ids.push(row.id.clone())
-    }
+    for row in rows { let _ = db.delete_timer(row.id) catch { e => fail timer_db_err(e) }; ids.push(row.id.clone()) }
     ids
 }
 
@@ -515,15 +427,13 @@ pub fn TimerScheduler.tick_due(mut sched: TimerScheduler, mut db: lark_db.LarkDb
     if sched.closed { return [] }
     let candidates: Vec<Timer> = []
     for row in db.list_timers(.None) catch { e => fail timer_db_err(e) } {
-        let t = row_to_timer(row)
-        if t.fire_at_ms <= now_ms { candidates.push(t) }
+        let t = row_to_timer(row); if t.fire_at_ms <= now_ms { candidates.push(t) }
     }
     candidates.sort_by { a, b => a.fire_at_ms.cmp(b.fire_at_ms) }
     let fired_list: Vec<Timer> = []
     for cand in candidates {
         let .Some(claimed_row) = db.claim_timer(cand.id) catch { e => fail timer_db_err(e) } else { continue }
-        let fired = row_to_timer(claimed_row)
-        remember_fired(mut sched, fired, now_ms)
+        let fired = row_to_timer(claimed_row); remember_fired(mut sched, fired, now_ms)
         if !fired.r#recur.is_empty() && !sched.closed {
             let next_fire = next_recurring_fire_at(fired.fire_at_ms, fired.r#recur, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
             db.insert_timer(timer_to_row(Timer { fire_at_ms: next_fire, ..fired.clone() })) catch { e => fail timer_db_err(e) }

@@ -4,32 +4,18 @@ namespace lark_daemon
 priv const MDNS_POLL_SLICE_NS: u64 = 250_000_000u64
 
 /// Builds Lark's `_lark._tcp.local.` mDNS-SD configuration for `ip`, `edge_port`, and `http_port`.
-pub fn lark_mdns_config(
-    ip: std.sys.Ipv4Addr,
-    edge_port: u16,
-    http_port: u16,
-    ttl: u32 = mdns.DEFAULT_TTL,
-) -> mdns.MdnsConfig {
+pub fn lark_mdns_config(ip: std.sys.Ipv4Addr, edge_port: u16, http_port: u16, ttl: u32 = mdns.DEFAULT_TTL) -> mdns.MdnsConfig {
     mdns.MdnsConfig {
-        host_fqdn: "lark.local",
-        ipv4: ip,
+        host_fqdn: "lark.local", ipv4: ip, ttl,
         services: [mdns.MdnsService {
-            service_type: "_lark._tcp.local",
-            instance_name: "lark",
-            port: edge_port,
+            service_type: "_lark._tcp.local", instance_name: "lark", port: edge_port,
             txt: ["proto=2", "edge=${edge_port}", "http=${http_port}"],
         }],
-        ttl,
     }
 }
 
-/// Periodically multicasts `_lark._tcp.local.` mDNS announcements and answers incoming
-/// `_lark._tcp.local.` queries until `flags` stops, then sends a TTL=0 goodbye packet.
-priv fn run_mdns_announcer(
-    edge_port: u16,
-    http_port: u16,
-    move flags: Shared<DaemonFlags>,
-) needs { std.sys.Net, std.tasks.Tasks } {
+/// Periodically multicasts `_lark._tcp.local.` mDNS announcements and answers queries until stopped.
+priv fn run_mdns_announcer(edge_port: u16, http_port: u16, move flags: Shared<DaemonFlags>) needs { std.sys.Net, std.tasks.Tasks } {
     defer release_daemon_flags_shared(move flags)
     if edge_port == 0u16 || http_port == 0u16 { return }
     let cfg = lark_mdns_config(std.sys.Ipv4Addr { addr: 0u32 }, edge_port, http_port)

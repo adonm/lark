@@ -74,59 +74,27 @@ priv fn mask_endpoint_url(raw: str) -> str {
 }
 
 /// Full server-side debrid/stream source record (includes secret API key / URL).
-@derive(Eq, Show, std.Json)
-pub struct DebridSourceRecord {
-    pub id: str = ""
-    pub provider: str = "premiumize"
-    pub label: str = ""
-    pub api_key: str = ""
-    pub endpoint_url: str = ""
-    pub enabled: bool = true
-    pub status: str = "untested"
-    pub status_detail: str = ""
-    pub checked_at_ms: i64 = 0i64
+@derive(Eq, Show, std.Json) pub struct DebridSourceRecord {
+    pub id: str = "", pub provider: str = "premiumize", pub label: str = "", pub api_key: str = "", pub endpoint_url: str = "",
+    pub enabled: bool = true, pub status: str = "untested", pub status_detail: str = "", pub checked_at_ms: i64 = 0i64,
 }
 
 /// Full server-side cast receiver record (includes secret AirPlay pairing creds).
-@derive(Eq, Show, std.Json)
-pub struct CastTargetRecord {
-    pub id: str = ""
-    pub name: str = ""
-    pub protocol: str = "dlna"
-    pub host: str = ""
-    pub port: u16 = 0u16
-    pub location_url: str = ""
-    pub model: str = ""
-    pub device_id: str = ""
-    pub station_id: str = ""
-    pub enabled: bool = true
-    pub airplay_requires_pin: bool = false
-    pub airplay_creds_json: str = ""
+@derive(Eq, Show, std.Json) pub struct CastTargetRecord {
+    pub id: str = "", pub name: str = "", pub protocol: str = "dlna", pub host: str = "", pub port: u16 = 0u16, pub location_url: str = "",
+    pub model: str = "", pub device_id: str = "", pub station_id: str = "", pub enabled: bool = true, pub airplay_requires_pin: bool = false, pub airplay_creds_json: str = "",
 }
 
 /// Persisted playback checkpoint for one video, ordered by `updated_at_ms` for history retention.
-@derive(Eq, Show)
-pub struct PlaybackCheckpoint {
-    pub media_key: str = ""
-    pub title: str = ""
-    pub kind: str = ""
-    pub imdb_id: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
-    pub source_url: str = ""
-    pub position_secs: f64 = 0.0
-    pub duration_secs: f64 = 0.0
-    pub updated_at_ms: i64 = 0i64
+@derive(Eq, Show) pub struct PlaybackCheckpoint {
+    pub media_key: str = "", pub title: str = "", pub kind: str = "", pub imdb_id: str = "", pub season: u32 = 0u32, pub episode: u32 = 0u32, pub source_url: str = "",
+    pub position_secs: f64 = 0.0, pub duration_secs: f64 = 0.0, pub updated_at_ms: i64 = 0i64,
 }
 
 /// Full persisted media & casting configuration stored in `meta["media_config"]`.
-@derive(Eq, Show, std.Json)
-pub struct MediaConfigRecord {
-    pub sources: Vec<DebridSourceRecord> = []
-    pub cast_targets: Vec<CastTargetRecord> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
-    pub prefer_cached_only: bool = true
-    pub max_quality: str = "2160p"
+@derive(Eq, Show, std.Json) pub struct MediaConfigRecord {
+    pub sources: Vec<DebridSourceRecord> = [], pub cast_targets: Vec<CastTargetRecord> = [], pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"],
+    pub prefer_cached_only: bool = true, pub max_quality: str = "2160p",
 }
 
 /// Projects a full server-side `MediaConfigRecord` into a secret-free public view.
@@ -180,16 +148,8 @@ priv fn clamp_u32_col(n: i64) -> u32 {
 
 priv fn playback_checkpoint_from_row(row: bsqlite.OutRow) -> PlaybackCheckpoint {
     PlaybackCheckpoint {
-        media_key: col_str(row, 0u64),
-        title: col_str(row, 1u64),
-        kind: col_str(row, 2u64),
-        imdb_id: col_str(row, 3u64),
-        season: clamp_u32_col(col_i64(row, 4u64)),
-        episode: clamp_u32_col(col_i64(row, 5u64)),
-        source_url: col_str(row, 6u64),
-        position_secs: col_f64(row, 7u64),
-        duration_secs: col_f64(row, 8u64),
-        updated_at_ms: col_i64(row, 9u64),
+        media_key: col_str(row, 0u64), title: col_str(row, 1u64), kind: col_str(row, 2u64), imdb_id: col_str(row, 3u64), season: clamp_u32_col(col_i64(row, 4u64)), episode: clamp_u32_col(col_i64(row, 5u64)),
+        source_url: col_str(row, 6u64), position_secs: col_f64(row, 7u64), duration_secs: col_f64(row, 8u64), updated_at_ms: col_i64(row, 9u64),
     }
 }
 

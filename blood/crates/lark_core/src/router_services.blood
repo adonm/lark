@@ -262,19 +262,22 @@ pub fn Router.reset_session(r: Router) needs { std.sys.Fs } fails { lark_llm.Llm
 @derive(Copy, Eq)
 pub struct BrainPromptOptions { pub persist_session: bool = true, pub is_private: bool = false }
 
+priv fn merge_forked_brain(r: Router, turn_brain: lark_llm.Brain, persist: bool) -> llm_auth.AuthStore {
+    let auth_copy = turn_brain.auth.clone()
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        if move (std.mem.replace(mut bs.brain, .None)) is .Some(brain) {
+            if persist { brain.merge_turn_state(turn_brain) } else { brain.auth = turn_brain.auth.clone() }
+            restore_brain(mut bs, move brain)
+        }
+    }
+    auth_copy
+}
+
 /// Runs a formatted prompt through the shared household `lark_llm.Brain` and returns full
-/// `TurnResult` telemetry (`model`, `llm_first_ms`, `llm_total_ms`, `steps`, `failed_over`).
-/// For file-backed SQLite WAL databases, forks a per-turn `Brain` handle (sharing `WebCache`)
-/// and releases `r.brain_slot` BEFORE network/tool I/O so all stations run concurrently;
-/// merges refreshed auth & session history back under `r.brain_slot` on completion.
+/// `TurnResult` telemetry. File-backed WAL databases fork a per-turn `Brain` for parallel rooms.
 pub fn Router.run_brain_prompt_streaming_result(
-    r: Router,
-    station_id: str,
-    prompt: str,
-    now_ms_opt: Option<i64>,
-    cancel: Option<std.tasks.CancelToken>,
-    on_delta: str -> (),
-    options: BrainPromptOptions = BrainPromptOptions {},
+    r: Router, station_id: str, prompt: str, now_ms_opt: Option<i64>,
+    cancel: Option<std.tasks.CancelToken>, on_delta: str -> (), options: BrainPromptOptions = BrainPromptOptions {},
 ) -> lark_llm.TurnResult
     needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
@@ -284,21 +287,14 @@ pub fn Router.run_brain_prompt_streaming_result(
         station_id: station_id.clone(), text: prompt.clone(), now_ms: .Some(now_ms),
         is_private: options.is_private, persist_session: options.persist_session,
     }
-
-    // Briefly inspect brain_slot: file-backed WAL databases unlock parallel multi-room turns.
     let db_path = ""
     let prep: Result<Option<lark_llm.Brain>, lark_llm.LlmError> = Shared.with_mutex(r.brain_slot) { mut bs =>
         if cancel is .Some(ctok) && ctok.is_cancelled() { return .Err(lark_llm.LlmError.Cancelled) }
-        let .Some(brain) = std.mem.replace(mut bs.brain, .None) else {
-            return .Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" })
-        }
+        let .Some(brain) = std.mem.replace(mut bs.brain, .None) else { return .Err(tool_err("LLM brain is not attached")) }
         let forked: Option<lark_llm.Brain> = if !bs.db_path.is_empty() && bs.db_path != ":memory:" { .Some(brain.fork_for_turn()) } else { .None }
-        db_path = bs.db_path.clone()
-        restore_brain(mut bs, move brain)
-        .Ok(move forked)
+        db_path = bs.db_path.clone(); restore_brain(mut bs, move brain); .Ok(move forked)
     }
     let forked_opt = match move prep { .Ok(opt) => move opt, .Err(e) => fail e }
-
     if move forked_opt is .Some(turn_brain) {
         let turn_db = match (try lark_db.LarkDb.open(db_path)) {
             .Ok(d) => move d,
@@ -306,31 +302,18 @@ pub fn Router.run_brain_prompt_streaming_result(
         }
         let turn_res = try turn_brain.run_turn(turn_in, mut turn_db, cancel, on_delta)
         lark_db.LarkDb.close(move turn_db)
-        let auth_copy = turn_brain.auth.clone()
-        Shared.with_mutex(r.brain_slot) { mut bs =>
-            if move (std.mem.replace(mut bs.brain, .None)) is .Some(brain) {
-                if options.persist_session { brain.merge_turn_state(turn_brain) } else { brain.auth = turn_brain.auth.clone() }
-                restore_brain(mut bs, move brain)
-            }
-        }
+        let auth_copy = merge_forked_brain(r, turn_brain, options.persist_session)
         lark_llm.Brain.close(move turn_brain)
         Shared.with_mutex(r.state) { mut st => st.auth_store = .Some(move auth_copy) }
         return match turn_res { .Ok(out) => out, .Err(e) => fail e }
     }
-
-    // In-memory DB fallback (unit tests): keep serialized execution over `bs.turn_db`.
     let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<llm_auth.AuthStore>) =
         Shared.with_mutex(r.brain_slot) { mut bs =>
             if cancel is .Some(ctok) && ctok.is_cancelled() { return (.Err(lark_llm.LlmError.Cancelled), .None) }
-            let .Some(brain) = std.mem.replace(mut bs.brain, .None) else {
-                return (.Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }), .None)
-            }
+            let .Some(brain) = std.mem.replace(mut bs.brain, .None) else { return (.Err(tool_err("LLM brain is not attached")), .None) }
             let turn_db_res: Result<lark_db.LarkDb, lark_llm.LlmError> = match move (std.mem.replace(mut bs.turn_db, .None)) {
                 .Some(existing) => .Ok(move existing),
-                .None => match (try lark_db.LarkDb.open_memory()) {
-                    .Ok(d) => .Ok(move d),
-                    .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
-                },
+                .None => match (try lark_db.LarkDb.open_memory()) { .Ok(d) => .Ok(move d), .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }) },
             }
             let turn_db = match move turn_db_res {
                 .Ok(d) => move d,
@@ -338,8 +321,7 @@ pub fn Router.run_brain_prompt_streaming_result(
             }
             let turn_res = try brain.run_turn(turn_in, mut turn_db, cancel, on_delta)
             let auth_copy = brain.auth.clone()
-            restore_turn_db(mut bs, move turn_db)
-            restore_brain(mut bs, move brain)
+            restore_turn_db(mut bs, move turn_db); restore_brain(mut bs, move brain)
             (turn_res, .Some(auth_copy))
         }
     if refreshed_auth is .Some(auth) { Shared.with_mutex(r.state) { mut st => st.auth_store = .Some(move auth) } }
@@ -442,102 +424,39 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
 
     fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {
         let .Some(say) = event.say else { return }
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
+        let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router)
         let target = match event.to { .Some(t) => t.clone(), .None => "all" }
         let _ = router.deliver_intercom(IntercomRequest { from_label: "", from_station_id: .None, target, message: say.clone() })
     }
-    fn on_tool_phase(station_id: str, phase: str) {
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
-        router.on_tool_phase(station_id, phase)
-    }
-    fn audio_stop(station_id: str) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.audio_stop(station_id) catch { e => fail tool_err(e.message()) }
-    }
-    fn display_card(station_id: str, card: lark_llm.DisplayCard, duration_s: f64) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.display_card(station_id, card, duration_s)
-    }
-    fn display_brightness(station_id: str, level: i64) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.display_brightness(station_id, level)
-    }
-    fn display_clear(station_id: str) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.display_clear(station_id)
-    }
-    fn led_set(station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64>) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.led_set(station_id, cmd, duration_s)
-    }
+    fn on_tool_phase(station_id: str, phase: str) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.on_tool_phase(station_id, phase) }
+    fn audio_stop(station_id: str) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.audio_stop(station_id) catch { e => fail tool_err(e.message()) } }
+    fn display_card(station_id: str, card: lark_llm.DisplayCard, duration_s: f64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.display_card(station_id, card, duration_s) }
+    fn display_brightness(station_id: str, level: i64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.display_brightness(station_id, level) }
+    fn display_clear(station_id: str) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.display_clear(station_id) }
+    fn led_set(station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64>) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.led_set(station_id, cmd, duration_s) }
     fn timer_list(_station_id: str) -> Option<str> fails { lark_llm.LlmError } {
-        let .Some(router) = share_router_box(router_box) else { return .None }
-        defer Router.release(move router)
+        let .Some(router) = share_router_box(router_box) else { return .None }; defer Router.release(move router)
         let list = router.timer_list(.None) catch { e => fail tool_err(e.msg) }
-        let w = std.json.Writer.new()
-        w.begin_array()
+        let w = std.json.Writer.new(); w.begin_array()
         for t in list { write_timer_state_json(mut w, t) }
-        w.end_array()
-        .Some(w.finish())
+        w.end_array(); .Some(w.finish())
     }
-    fn timer_set(station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        (router.timer_set(SetTimerInput { station_id: station_id.clone(), edit: timer_edit_from_llm(edit) }) catch { e => fail tool_err(e.msg) }).to_json()
-    }
-    fn timer_update(id: str, station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        (router.timer_update(id, station_id, timer_edit_from_llm(edit)) catch { e => fail tool_err(e.msg) }).to_json()
-    }
-    fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.timer_cancel(station_id, id, all) catch { e => fail tool_err(e.msg) }
-    }
-    fn terminal_for_station(station_id: str) -> Option<str> {
-        let .Some(router) = share_router_box(router_box) else { return .None }
-        defer Router.release(move router)
-        router.terminal_for_station(station_id)
-    }
+    fn timer_set(station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); (router.timer_set(SetTimerInput { station_id: station_id.clone(), edit: timer_edit_from_llm(edit) }) catch { e => fail tool_err(e.msg) }).to_json() }
+    fn timer_update(id: str, station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); (router.timer_update(id, station_id, timer_edit_from_llm(edit)) catch { e => fail tool_err(e.msg) }).to_json() }
+    fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.timer_cancel(station_id, id, all) catch { e => fail tool_err(e.msg) } }
+    fn terminal_for_station(station_id: str) -> Option<str> { let .Some(router) = share_router_box(router_box) else { return .None }; defer Router.release(move router); router.terminal_for_station(station_id) }
     fn hardware_info(terminal_id: str) -> Option<lark_llm.HardwareInfo> {
-        let .Some(router) = share_router_box(router_box) else { return .None }
-        defer Router.release(move router)
+        let .Some(router) = share_router_box(router_box) else { return .None }; defer Router.release(move router)
         let .Some(hw) = router.hardware_info(terminal_id) else { return .None }
-        let sensors_json: Option<str> = match hw.sensors {
-            .Some(s) => { let w = std.json.Writer.new(); write_sensors_json(mut w, s); .Some(w.finish()) }
-            .None => .None,
-        }
+        let sensors_json: Option<str> = match hw.sensors { .Some(s) => { let w = std.json.Writer.new(); write_sensors_json(mut w, s); .Some(w.finish()) }, .None => .None }
         .Some(lark_llm.HardwareInfo { online: hw.online, capabilities_json: std.json.encode(hw.capabilities), sensors_json })
     }
-    fn set_volume(terminal_id: str, volume: i64) -> bool {
-        let .Some(router) = share_router_box(router_box) else { return false }
-        defer Router.release(move router)
-        router.set_volume(terminal_id, volume); true
-    }
-    fn refresh_station(station_id: str) {
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
-        router.refresh_station(station_id)
-    }
-    fn on_memory_change() {
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
-        let _ = router.notify()
-    }
-    fn on_station_updated(_session_id: str, station: lark_db.Station) {
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
-        router.refresh_station(station.id)
-    }
-    fn on_household_updated(_household: lark_db.HouseholdSettings) {
-        let .Some(router) = share_router_box(router_box) else { return }
-        defer Router.release(move router)
-        let _ = router.notify()
-    }
-    fn media_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        std.json.encode(router.media_search(query, limit) catch { e => fail tool_err(e.message()) })
-    }
+    fn set_volume(terminal_id: str, volume: i64) -> bool { let .Some(router) = share_router_box(router_box) else { return false }; defer Router.release(move router); router.set_volume(terminal_id, volume); true }
+    fn refresh_station(station_id: str) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.refresh_station(station_id) }
+    fn on_memory_change() { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); let _ = router.notify() }
+    fn on_station_updated(_session_id: str, station: lark_db.Station) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.refresh_station(station.id) }
+    fn on_household_updated(_household: lark_db.HouseholdSettings) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); let _ = router.notify() }
+    fn media_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); std.json.encode(router.media_search(query, limit) catch { e => fail tool_err(e.message()) }) }
     fn media_play(req: lark_llm.MediaToolPlayRequest) -> str fails { lark_llm.LlmError } {
         let router = require_router_box(router_box)?; defer Router.release(move router)
         let pb = router.media_play(MediaPlayRequest {
@@ -547,23 +466,10 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         }) catch { e => fail tool_err(e.message()) }
         std.json.encode(pb)
     }
-    fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        std.json.encode(router.media_control(target, station_id, action, value) catch { e => fail tool_err(e.message()) })
-    }
-    fn media_discover() -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        router.media_discover_cached(1800u64, false)
-    }
-    fn media_playback_snapshot() -> str {
-        let .Some(router) = share_router_box(router_box) else { return "[]" }
-        defer Router.release(move router)
-        std.json.encode(router.media_playback_snapshot())
-    }
-    fn listen_search(query: str, _limit: u64) -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        std.json.encode(router.listen_search(query))
-    }
+    fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); std.json.encode(router.media_control(target, station_id, action, value) catch { e => fail tool_err(e.message()) }) }
+    fn media_discover() -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); router.media_discover_cached(1800u64, false) }
+    fn media_playback_snapshot() -> str { let .Some(router) = share_router_box(router_box) else { return "[]" }; defer Router.release(move router); std.json.encode(router.media_playback_snapshot()) }
+    fn listen_search(query: str, _limit: u64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); std.json.encode(router.listen_search(query)) }
     fn listen_play_podcast(req: lark_llm.ListenPodcastPlayRequest) -> str fails { lark_llm.LlmError } {
         let router = require_router_box(router_box)?; defer Router.release(move router)
         let pb = router.listen_play_podcast(PodcastPlayReq {
@@ -581,10 +487,7 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         let out = router.playback_play_next(PlaybackTarget.Tv { target: "", station_id: station_id.clone(), protocol: "" }) catch { e => fail tool_err(e.message()) }
         "Playing next: ${out.title}."
     }
-    fn listen_history() -> str fails { lark_llm.LlmError } {
-        let router = require_router_box(router_box)?; defer Router.release(move router)
-        std.json.encode(router.listen_history(LISTEN_HISTORY_LLM_LIMIT))
-    }
+    fn listen_history() -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); std.json.encode(router.listen_history(LISTEN_HISTORY_LLM_LIMIT)) }
 }
 
 /// Returns deduplicated parent directories for credential files tracked by `Router`'s `AuthStore`.

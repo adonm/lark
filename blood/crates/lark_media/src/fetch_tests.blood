@@ -1,18 +1,10 @@
 namespace lark_media
 
 test "media_fetch: TLS 1.2 fallback only retries https TLS handshake failures" {
-    let req = http.ClientError.Request {
-        method: .Get,
-        url: "https://cdn.example.test/a.mp4",
-        kind: http.RequestError.Tls { kind: .Handshake, detail: "protocol_version" },
-    }
-    assert media_is_tls12_fallback_error("https://cdn.example.test/a.mp4", req)
-    let cert = http.ClientError.Request {
-        method: .Get,
-        url: "https://cdn.example.test/a.mp4",
-        kind: http.RequestError.Tls { kind: .UnknownCa, detail: "unknown issuer" },
-    }
-    assert !media_is_tls12_fallback_error("https://cdn.example.test/a.mp4", cert)
+    let url = "https://cdn.example.test/a.mp4"
+    let req = http.ClientError.Request { method: .Get, url: "https://cdn.example.test/a.mp4", kind: http.RequestError.Tls { kind: .Handshake, detail: "protocol_version" } }
+    let cert = http.ClientError.Request { method: .Get, url: "https://cdn.example.test/a.mp4", kind: http.RequestError.Tls { kind: .UnknownCa, detail: "unknown issuer" } }
+    assert media_is_tls12_fallback_error(url, req) && !media_is_tls12_fallback_error(url, cert)
     assert !media_is_tls12_fallback_error("http://cdn.example.test/a.mp4", req)
     assert media_reply_complete(http.ReplyHead { status: 204u16, headers: "", framing: .Empty, body_start: 0u64 }, 0u64)
     assert !media_reply_complete(http.ReplyHead { status: 200u16, headers: "", framing: .Sized { len: 5u64 }, body_start: 10u64 }, 12u64)
@@ -25,9 +17,7 @@ priv layer MediaCaptureLog(buf: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.
         std.sync.Shared.with_mutex(buf) { mut out => out.push("${level.as_str()}|${msg}") }
     }
     fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
-    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) {
-        let _ = std.log.SpanOpen.into_parts(move open)
-    }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
 test "media_fetch: MediaFetcher.Live emits structured std.Log warning on non-TLS failure" {
@@ -40,6 +30,5 @@ test "media_fetch: MediaFetcher.Live emits structured std.Log warning on non-TLS
         }
     }
     let captured = std.sync.Shared.with_mutex(buf) { out => out.clone() }
-    assert !captured.is_empty()
-    assert captured[0].starts_with("warn|lark_media: upstream request failed")
+    assert !captured.is_empty() && captured[0].starts_with("warn|lark_media: upstream request failed")
 }

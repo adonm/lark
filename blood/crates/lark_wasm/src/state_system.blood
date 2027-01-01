@@ -5,8 +5,7 @@ priv fn fetch_history(mut s: State, mut cmds: web.Cmds<Msg>, cursor_opt: Option<
     let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
     if !s.history_q.trim().is_empty() { url.push("&q=${web.percent_encode(s.history_q.trim())}") }
     if cursor_opt is .Some(cur) && !cur.is_empty() {
-        url.push("&cursor=${web.percent_encode(cur)}")
-        get_json(mut s, mut cmds, .HistMore, url)
+        url.push("&cursor=${web.percent_encode(cur)}"); get_json(mut s, mut cmds, .HistMore, url)
     } else if s.hist_req == 0u32 {
         get_json(mut s, mut cmds, .HistRefresh, url)
     }
@@ -20,8 +19,7 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         .SysSubTab(idx) => {
             let next = if idx == 1u8 { "log" } else { "settings" }
             if s.sys_sub == next { return false }
-            s.sys_sub = next.clone()
-            if next == "log" { refresh_history(mut s, mut cmds) }
+            s.sys_sub = next.clone(); if next == "log" { refresh_history(mut s, mut cmds) }
             true
         }
         .LogQueryInput => { s.history_q = ev.value.clone(); false }
@@ -33,29 +31,22 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         }
         .LogFilterSubmit => { cmds.prevent_default(); refresh_history(mut s, mut cmds); true }
         .LogLoadMore => {
-            cmds.prevent_default()
-            if !s.history.has_more || s.hist_more_req != 0u32 { return false }
+            cmds.prevent_default(); if !s.history.has_more || s.hist_more_req != 0u32 { return false }
             if s.history.next_cursor is .Some(cur) && !cur.is_empty() {
-                fetch_history(mut s, mut cmds, .Some(cur.clone()))
-                return true
+                fetch_history(mut s, mut cmds, .Some(cur.clone())); return true
             }
             false
         }
         .WeatherInput => { s.weather_draft = ev.value.clone(); false }
         .WeatherSubmit => {
-            cmds.prevent_default()
-            let loc = s.weather_draft.trim()
-            if loc.is_empty() { return set_flash(mut s, "error", "Enter a city or coordinates.") }
+            cmds.prevent_default(); let loc = s.weather_draft.trim(); if loc.is_empty() { return set_flash(mut s, "error", "Enter a city or coordinates.") }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) })
-            true
+            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
         }
         .RevokeClick => {
-            cmds.prevent_default()
-            if !s.confirm_revoke { s.confirm_revoke = true; return true }
+            cmds.prevent_default(); if !s.confirm_revoke { s.confirm_revoke = true; return true }
             s.ui_busy = true
-            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}")
-            true
+            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}"); true
         }
         _ => { handled = false; false }
     }
@@ -98,8 +89,7 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
     match pe.event {
         "state" => {
             let .Some(snap) = (try std.json.decode<SnapshotView>(pe.data)).ok() else { return false }
-            apply_snapshot(mut s, move snap, mut cmds, false)
-            s.metrics_rev += 1u64
+            apply_snapshot(mut s, move snap, mut cmds, false); s.metrics_rev += 1u64
             true
         }
         "ui_states" => {
@@ -109,8 +99,7 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
                 }
             }
             if s.phase == "idle" && !ui_state_for(s, s.target).is_empty() {
-                apply_current_ui(mut s)
-                let _ = redraw_vocat(mut s, mut cmds, true)
+                apply_current_ui(mut s); let _ = redraw_vocat(mut s, mut cmds, true)
             }
             false
         }
@@ -118,17 +107,13 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
             if s.phase != "recording" { return false }
             s.phase = "thinking"
             s.caption = "Transcribing..."
-            vocat_set_local_status(mut s.vocat, 2u8, "")
-            let _ = redraw_vocat(mut s, mut cmds, true)
-            send_voice(mut s, mut cmds, pe.data)
+            vocat_set_local_status(mut s.vocat, 2u8, ""); let _ = redraw_vocat(mut s, mut cmds, true); send_voice(mut s, mut cmds, pe.data)
             true
         }
         "speak-done" => {
             if s.phase != "speaking" { return false }
             s.phase = "idle"
-            vocat_set_local_status(mut s.vocat, 0u8, "")
-            let _ = redraw_vocat(mut s, mut cmds, true)
-            true
+            vocat_set_local_status(mut s.vocat, 0u8, ""); let _ = redraw_vocat(mut s, mut cmds, true); true
         }
         "vu" => { vocat_set_vu_text(mut s.vocat, pe.data); false }
         "error" => set_voice_idle(mut s, pe.data, mut cmds),

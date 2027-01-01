@@ -2,111 +2,102 @@
 /// tool (`lark_calc`) backed by `blood-llm/pkg/calc` and `blood-cal/pkg/date`.
 namespace lark_llm
 
-priv const CALC_KEYS: [str; 12] = [
-    "op", "expr", "value", "from", "to", "from_date", "to_date", "days",
-    "time", "kind", "sides", "items",
-]
+priv const CALC_KEYS: [str; 12] = ["op", "expr", "value", "from", "to", "from_date", "to_date", "days", "time", "kind", "sides", "items"]
 priv const CALC_OPS: [str; 4] = ["expr", "convert", "date", "random"]
 
 priv fn parse_ymd_days(raw: str, field: str) -> i64 fails { LlmError } {
-    let .Some((y, m, d)) = date.parse_ymd(raw) else {
-        fail tool_err("invalid ${field} \"${raw}\" (expected YYYY-MM-DD)")
-    }
+    let .Some((y, m, d)) = date.parse_ymd(raw) else { fail tool_err("invalid ${field} \"${raw}\" (expected YYYY-MM-DD)") }
     date.ymd_to_days(y, m, d)
 }
 
 priv fn lookup_tz_mins(tz: str) -> i64 fails { LlmError } {
-    let .Some(off) = calc.lookup_tz_offset_mins(tz) else {
-        fail tool_err("unknown timezone \"${tz}\"")
-    }
+    let .Some(off) = calc.lookup_tz_offset_mins(tz) else { fail tool_err("unknown timezone \"${tz}\"") }
     off
 }
 
 priv fn run_calc_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { std.sys.Clock } fails { LlmError } {
     let obj = parse_obj_keys(args_json, CALC_KEYS, "calc")?
     let op = opt_enum_field(obj, "op", "calc", 16u64, CALC_OPS, "expr")?
-
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("op", op)
-
-    if op == "expr" {
-        let expr = req_str_field(obj, "expr", "calc", 1u64, 256u64, "calc.expr is required for op=\"expr\"")?
-        let val = calc.eval_expr(expr) catch { e => fail map_calc_err(e) }
-        w.field_str("expr", expr)
-        w.field_f64("result", val)
-        w.field_str("formatted", calc.format_number(val))
-    } else if op == "convert" {
-        let .Some(val) = opt_num_field(obj, "value", "calc")? else {
-            fail tool_err("calc.value is required for op=\"convert\"")
-        }
-        let from_u = req_str_field(obj, "from", "calc", 1u64, 32u64, "calc.from is required for op=\"convert\"")?
-        let to_u = req_str_field(obj, "to", "calc", 1u64, 32u64, "calc.to is required for op=\"convert\"")?
-        let res = calc.convert_units(val, from_u, to_u) catch { e => fail map_calc_err(e) }
-        w.field_f64("value", val)
-        w.field_str("from", from_u)
-        w.field_str("to", to_u)
-        w.field_f64("result", res)
-        w.field_str("formatted", "${calc.format_number(res)} ${to_u}")
-    } else if op == "date" {
-        let tz_s = (ctx.tz_offset_secs ?? (8i32 * 3600i32)).to_i64()
-        let today = date.local_ymd_from_ms(current_now_ms(ctx), tz_s)
-
-        if opt_str_field(obj, "time", "calc", 1u64, 32u64)? is .Some(t_raw) {
-            let .Some(hhmm) = date.normalize_hhmm(t_raw) else { fail tool_err("invalid time \"${t_raw}\"") }
-            let from_tz = opt_str_field(obj, "from", "calc", 1u64, 32u64)? ?? "perth"
-            let to_tz = opt_str_field(obj, "to", "calc", 1u64, 32u64)? ?? "perth"
-            let hp = hhmm.split(":")
-            let h = (try std.num.parse_i64(hp[0u64])).ok() ?? 0i64
-            let m = (try std.num.parse_i64(hp[1u64])).ok() ?? 0i64
-            let total_m = h * 60i64 + m + (lookup_tz_mins(to_tz)? - lookup_tz_mins(from_tz)?)
-            let day_shift = if total_m < 0i64 { -1i64 } else if total_m >= 1440i64 { 1i64 } else { 0i64 }
-            let norm_m = ((total_m % 1440i64) + 1440i64) % 1440i64
-            w.field_str("from_time", hhmm)
-            w.field_str("from_tz", from_tz)
-            w.field_str("to_tz", to_tz)
-            w.field_str("result_time", "${pad2_u64((norm_m / 60i64).to_u64())}:${pad2_u64((norm_m % 60i64).to_u64())}")
-            w.field_i64("day_shift", day_shift)
-        } else {
-            let from_d = opt_str_field(obj, "from_date", "calc", 1u64, 16u64)? ?? today
-            let f_days = parse_ymd_days(from_d, "from_date")?
-            w.field_str("from_date", from_d)
-            if opt_str_field(obj, "to_date", "calc", 1u64, 16u64)? is .Some(to_d) {
-                let diff = parse_ymd_days(to_d, "to_date")? - f_days
-                w.field_str("to_date", to_d)
-                w.field_i64("days", diff)
-                w.field_i64("weeks", diff / 7i64)
-                w.field_i64("rem_days", diff % 7i64)
-                w.field_str("to_weekday", date.dow_short(date.days_to_dow(f_days + diff)))
-            } else {
-                let add_days = opt_int_field(obj, "days", "calc", .Some(-36500i64), .Some(36500i64))? ?? 0i64
-                let target_days = f_days + add_days
-                let (ry, rm, rd) = date.days_to_ymd(target_days)
-                w.field_i64("days", add_days)
-                w.field_str("date", date.format_ymd(ry, rm, rd))
-                w.field_str("weekday", date.dow_short(date.days_to_dow(target_days)))
-            }
-        }
-    } else {
-        let kind = opt_str_field(obj, "kind", "calc", 1u64, 16u64)? ?? "dice"
-        let seed = std.time.wall_ns().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64
-        if kind == "coin" {
-            w.field_str("kind", "coin")
-            w.field_str("result", if (seed & 1u64) == 0u64 { "heads" } else { "tails" })
-        } else if kind == "pick" {
-            let .Some(iv) = obj.get_view("items") else { fail tool_err("calc.items is required for random pick") }
-            let items = parse_str_or_list(iv, "calc.items")?
-            if items.is_empty() { fail tool_err("calc.items cannot be empty") }
-            w.field_str("kind", "pick")
-            w.field_str("result", items[seed % items.len()])
-        } else {
-            let sides = opt_int_field(obj, "sides", "calc", .Some(2i64), .Some(1000i64))? ?? 6i64
-            w.field_str("kind", "dice")
-            w.field_i64("sides", sides)
-            w.field_i64("result", (seed % sides.to_u64()).to_i64() + 1i64)
-        }
-    }
-
+    if op == "expr" { calc_expr_section(mut w, obj)? }
+    else if op == "convert" { calc_convert_section(mut w, obj)? }
+    else if op == "date" { calc_date_section(mut w, obj, ctx)? }
+    else { calc_random_section(mut w, obj)? }
     w.end_object()
     ok_json(w.finish())
+}
+
+priv fn calc_expr_section(mut w: std.json.Writer, obj: std.json.Value) fails { LlmError } {
+    let expr = req_str_field(obj, "expr", "calc", 1u64, 256u64, "calc.expr is required for op=\"expr\"")?
+    let val = calc.eval_expr(expr) catch { e => fail map_calc_err(e) }
+    w.field_str("expr", expr); w.field_f64("result", val); w.field_str("formatted", calc.format_number(val))
+}
+
+priv fn calc_convert_section(mut w: std.json.Writer, obj: std.json.Value) fails { LlmError } {
+    let .Some(val) = opt_num_field(obj, "value", "calc")? else { fail tool_err("calc.value is required for op=\"convert\"") }
+    let from_u = req_str_field(obj, "from", "calc", 1u64, 32u64, "calc.from is required for op=\"convert\"")?
+    let to_u = req_str_field(obj, "to", "calc", 1u64, 32u64, "calc.to is required for op=\"convert\"")?
+    let res = calc.convert_units(val, from_u, to_u) catch { e => fail map_calc_err(e) }
+    w.field_f64("value", val); w.field_str("from", from_u); w.field_str("to", to_u)
+    w.field_f64("result", res); w.field_str("formatted", "${calc.format_number(res)} ${to_u}")
+}
+
+priv fn calc_date_section(mut w: std.json.Writer, obj: std.json.Value, ctx: ToolContext) needs { std.sys.Clock } fails { LlmError } {
+    let tz_s = (ctx.tz_offset_secs ?? (8i32 * 3600i32)).to_i64()
+    let today = date.local_ymd_from_ms(current_now_ms(ctx), tz_s)
+    if opt_str_field(obj, "time", "calc", 1u64, 32u64)? is .Some(t_raw) {
+        calc_time_section(mut w, obj, t_raw)?
+    } else {
+        calc_date_diff_section(mut w, obj, today)?
+    }
+}
+
+priv fn calc_time_section(mut w: std.json.Writer, obj: std.json.Value, t_raw: str) fails { LlmError } {
+    let .Some(hhmm) = date.normalize_hhmm(t_raw) else { fail tool_err("invalid time \"${t_raw}\"") }
+    let from_tz = opt_str_field(obj, "from", "calc", 1u64, 32u64)? ?? "perth"
+    let to_tz = opt_str_field(obj, "to", "calc", 1u64, 32u64)? ?? "perth"
+    let hp = hhmm.split(":")
+    let h = (try std.num.parse_i64(hp[0u64])).ok() ?? 0i64
+    let m = (try std.num.parse_i64(hp[1u64])).ok() ?? 0i64
+    let total_m = h * 60i64 + m + (lookup_tz_mins(to_tz)? - lookup_tz_mins(from_tz)?)
+    let day_shift = if total_m < 0i64 { -1i64 } else if total_m >= 1440i64 { 1i64 } else { 0i64 }
+    let norm_m = ((total_m % 1440i64) + 1440i64) % 1440i64
+    w.field_str("from_time", hhmm); w.field_str("from_tz", from_tz); w.field_str("to_tz", to_tz)
+    w.field_str("result_time", "${pad2_u64((norm_m / 60i64).to_u64())}:${pad2_u64((norm_m % 60i64).to_u64())}")
+    w.field_i64("day_shift", day_shift)
+}
+
+priv fn calc_date_diff_section(mut w: std.json.Writer, obj: std.json.Value, today: str) fails { LlmError } {
+    let from_d = opt_str_field(obj, "from_date", "calc", 1u64, 16u64)? ?? today.clone()
+    let f_days = parse_ymd_days(from_d, "from_date")?
+    w.field_str("from_date", from_d)
+    if opt_str_field(obj, "to_date", "calc", 1u64, 16u64)? is .Some(to_d) {
+        let diff = parse_ymd_days(to_d, "to_date")? - f_days
+        w.field_str("to_date", to_d); w.field_i64("days", diff); w.field_i64("weeks", diff / 7i64); w.field_i64("rem_days", diff % 7i64)
+        w.field_str("to_weekday", date.dow_short(date.days_to_dow(f_days + diff)))
+    } else {
+        let add_days = opt_int_field(obj, "days", "calc", .Some(-36500i64), .Some(36500i64))? ?? 0i64
+        let target_days = f_days + add_days
+        let (ry, rm, rd) = date.days_to_ymd(target_days)
+        w.field_i64("days", add_days); w.field_str("date", date.format_ymd(ry, rm, rd))
+        w.field_str("weekday", date.dow_short(date.days_to_dow(target_days)))
+    }
+}
+
+priv fn calc_random_section(mut w: std.json.Writer, obj: std.json.Value) needs { std.sys.Clock } fails { LlmError } {
+    let kind = opt_str_field(obj, "kind", "calc", 1u64, 16u64)? ?? "dice"
+    let seed = std.time.wall_ns().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64
+    if kind == "coin" {
+        w.field_str("kind", "coin"); w.field_str("result", if (seed & 1u64) == 0u64 { "heads" } else { "tails" })
+    } else if kind == "pick" {
+        let .Some(iv) = obj.get_view("items") else { fail tool_err("calc.items is required for random pick") }
+        let items = parse_str_or_list(iv, "calc.items")?
+        if items.is_empty() { fail tool_err("calc.items cannot be empty") }
+        w.field_str("kind", "pick"); w.field_str("result", items[seed % items.len()])
+    } else {
+        let sides = opt_int_field(obj, "sides", "calc", .Some(2i64), .Some(1000i64))? ?? 6i64
+        w.field_str("kind", "dice"); w.field_i64("sides", sides); w.field_i64("result", (seed % sides.to_u64()).to_i64() + 1i64)
+    }
 }

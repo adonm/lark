@@ -7,92 +7,38 @@ namespace lark_core
 
 priv fn make_test_terminal_info(id: str, board: str = "esp-vocat", round: bool = true) -> lark_edge.TerminalInfo {
     lark_edge.TerminalInfo {
-        id: id.clone(), board: board.clone(), firmware: "2.4.0",
-        width: if round { 360u16 } else { 320u16 }, height: if round { 360u16 } else { 240u16 }, round,
-        flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_ENV_SENSOR,
-        ip: "192.168.1.42", reconnects: 1u64,
-        capabilities: lark_edge.TerminalCapabilities {
-            battery: true, audio: true, led: true, buttons: true, imu: false, env_sensor: true, mute_switch: true,
-        },
+        id: id.clone(), board: board.clone(), firmware: "2.4.0", width: if round { 360u16 } else { 320u16 }, height: if round { 360u16 } else { 240u16 }, round,
+        flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_ENV_SENSOR, ip: "192.168.1.42", reconnects: 1u64,
+        capabilities: lark_edge.TerminalCapabilities { battery: true, audio: true, led: true, buttons: true, imu: false, env_sensor: true, mute_switch: true },
     }
 }
-
-priv fn has_stop_audio(effects: [UiEffect], tid: str = "") -> bool {
-    for e in effects { if e is .StopAudio { terminal_id } && (tid.is_empty() || terminal_id == tid) { return true } }
-    false
-}
-
-priv fn has_start_rec(effects: [UiEffect], tid: str) -> bool {
-    for e in effects { if e is .StartRec { terminal_id, .. } && terminal_id == tid { return true } }
-    false
-}
-
-priv fn has_cancel_rec(effects: [UiEffect]) -> bool {
-    for e in effects { if e is .CancelRec { .. } { return true } }
-    false
-}
-
-priv fn has_led_off(effects: [UiEffect]) -> bool {
-    for e in effects { if e is .Led { cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Off, .. }, .. } { return true } }
-    false
-}
-
-priv fn has_chime(effects: [UiEffect], tid: str, want: lark_edge.ChimeKind) -> bool {
-    for e in effects { if e is .Chime { terminal_id, kind } && terminal_id == tid && kind == want { return true } }
-    false
-}
-
-priv fn assert_json_str(obj: view std.json.Value, key: str, want: str) needs { std.test.Asserts } {
-    assert obj.get_view(key) is .Some(v) && v.as_str() == .Some(want.clone())
-}
-
-priv fn term_listen_gen(r: Router, tid: str) -> u64 {
-    Shared.with_mutex(r.state) { st => match st.terminals.get_view(tid) { .Some(t) => t.listen_gen, .None => 0u64 } }
-}
-
+priv fn has_stop_audio(effects: [UiEffect], tid: str = "") -> bool { for e in effects { if e is .StopAudio { terminal_id } && (tid.is_empty() || terminal_id == tid) { return true } }; false }
+priv fn has_start_rec(effects: [UiEffect], tid: str) -> bool { for e in effects { if e is .StartRec { terminal_id, .. } && terminal_id == tid { return true } }; false }
+priv fn has_cancel_rec(effects: [UiEffect]) -> bool { for e in effects { if e is .CancelRec { .. } { return true } }; false }
+priv fn has_led_off(effects: [UiEffect]) -> bool { for e in effects { if e is .Led { cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Off, .. }, .. } { return true } }; false }
+priv fn has_chime(effects: [UiEffect], tid: str, want: lark_edge.ChimeKind) -> bool { for e in effects { if e is .Chime { terminal_id, kind } && terminal_id == tid && kind == want { return true } }; false }
+priv fn assert_json_str(obj: view std.json.Value, key: str, want: str) needs { std.test.Asserts } { assert obj.get_view(key) is .Some(v) && v.as_str() == .Some(want.clone()) }
+priv fn term_listen_gen(r: Router, tid: str) -> u64 { Shared.with_mutex(r.state) { st => match st.terminals.get_view(tid) { .Some(t) => t.listen_gen, .None => 0u64 } } }
 priv fn make_mock_brain(llm_port: u16) -> lark_llm.Brain {
-    let auth = llm_auth.AuthStore.new()
-    auth.allow_http_private = true
-    auth.add_override(llm_auth.ProviderOverride {
-        provider_id: "opencode", base_url: "http://127.0.0.1:${llm_port}",
-        api_key: .Some("test-key"), protocol: .OpenAiChat,
-    })
-    lark_llm.Brain.new(lark_llm.BrainConfig {
-        system_prompt: "Concise test assistant.",
-        env_models: llm_auth.ModelPatch { primary: .Some("opencode/test-fast") },
-        include_tools: false,
-    }, auth)
+    let auth = llm_auth.AuthStore.new(); auth.allow_http_private = true
+    auth.add_override(llm_auth.ProviderOverride { provider_id: "opencode", base_url: "http://127.0.0.1:${llm_port}", api_key: .Some("test-key"), protocol: .OpenAiChat })
+    lark_llm.Brain.new(lark_llm.BrainConfig { system_prompt: "Concise test assistant.", env_models: llm_auth.ModelPatch { primary: .Some("opencode/test-fast") }, include_tools: false }, auth)
 }
-
 priv fn listen_mock_http() -> (u16, Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
-    let port = match (try std.sys.Net.local_port(listener)) {
-        .Ok(p) => p,
-        .Err(e) => { std.sys.Net.close_quiet(move listener); fail e }
-    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?; let port = match (try std.sys.Net.local_port(listener)) { .Ok(p) => p, .Err(e) => { std.sys.Net.close_quiet(move listener); fail e } }
     (port, Shared.new_mutex(.Some(move listener)))
 }
-
 priv fn release_fd_box(move box: Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
     Shared.release_mutex_with(move box) { move opt => if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
 }
-
-priv fn serve_mock_sse_llm(
-    move box: Shared<Mutex<Option<std.os.Fd>>>,
-    move req_box: Shared<Mutex<str>>,
-    chunks: Vec<str>,
-    delay_ms: i64,
-) needs { std.sys.Net, std.sys.Clock } {
-    defer Shared.release_mutex(move req_box)
-    defer release_fd_box(move box)
+priv fn serve_mock_sse_llm(move box: Shared<Mutex<Option<std.os.Fd>>>, move req_box: Shared<Mutex<str>>, chunks: Vec<str>, delay_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    defer Shared.release_mutex(move req_box); defer release_fd_box(move box)
     let .Some(listener) = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) } else { return }
     defer std.sys.Net.close_quiet(move listener)
     let .Ok(fd) = (try std.sys.Net.accept(listener)) else { return }
     defer std.sys.Net.close_quiet(move fd)
-    let rx = std.bytes.Bytes.with_capacity(8192u64)
-    let _ = try std.sys.Net.recv_upto(fd, mut rx, 8192u64)
-    let req_text = (try rx.to_str()).ok() ?? ""
-    Shared.with_mutex(req_box) { mut dst => dst = req_text }
+    let rx = std.bytes.Bytes.with_capacity(8192u64); let _ = try std.sys.Net.recv_upto(fd, mut rx, 8192u64)
+    let req_text = (try rx.to_str()).ok() ?? ""; Shared.with_mutex(req_box) { mut dst => dst = req_text }
     let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
     for i in 0u64..chunks.len() {
         if i > 0u64 && delay_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(delay_ms)) }
@@ -100,203 +46,101 @@ priv fn serve_mock_sse_llm(
     }
     let _ = try std.sys.Net.send(fd, "data: [DONE]\n\n")
 }
-
-priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>>>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move box) { move opt => if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) } }
     if move (Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }) is .Some(runner) { runner.serve() }
 }
-
 priv const DLNA_TV_ID: str = "dlna-living-room-tv"
 priv const DLNA_PLAYING_XML: str = r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:00:15</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#
 priv const DLNA_STOPPED_END_XML: str = r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>STOPPED</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:47:10</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#
-
 priv fn test_request_body_text(body: http.ClientBody) -> str {
-    match body {
-        .Text { data } | .Json { data } => data.clone(),
-        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
-        .Empty => "",
-    }
+    match body { .Text { data } | .Json { data } => data.clone(), .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "", .Empty => "" }
 }
-
 priv fn register_dlna_playback_stubs(av_status: u16, av_transport_xml: str) needs { http.ClientStubCtrl } {
-    http.ClientStubCtrl.on(.Get, .Exact { path: "/MediaRenderer.xml" }, 200u16,
-        r#"<?xml version="1.0"?><root><device><friendlyName>Living Room TV</friendlyName><manufacturer>Sony</manufacturer><modelName>KD-75X80J</modelName><UDN>uuid:bravia-1</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/upnp/control/RenderingControl</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/upnp/control/ConnectionManager</controlURL></service></serviceList></device></root>"#)
-    http.ClientStubCtrl.on(.Post, .Exact { path: "/upnp/control/ConnectionManager" }, 200u16,
-        r#"<s:Envelope><s:Body><u:GetProtocolInfoResponse><Sink>http-get:*:video/x-matroska:*,http-get:*:video/mp4:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#)
+    http.ClientStubCtrl.on(.Get, .Exact { path: "/MediaRenderer.xml" }, 200u16, r#"<?xml version="1.0"?><root><device><friendlyName>Living Room TV</friendlyName><manufacturer>Sony</manufacturer><modelName>KD-75X80J</modelName><UDN>uuid:bravia-1</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/upnp/control/RenderingControl</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/upnp/control/ConnectionManager</controlURL></service></serviceList></device></root>"#)
+    http.ClientStubCtrl.on(.Post, .Exact { path: "/upnp/control/ConnectionManager" }, 200u16, r#"<s:Envelope><s:Body><u:GetProtocolInfoResponse><Sink>http-get:*:video/x-matroska:*,http-get:*:video/mp4:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#)
     http.ClientStubCtrl.on(.Post, .Exact { path: "/upnp/control/AVTransport" }, av_status, av_transport_xml)
-    http.ClientStubCtrl.on(.Post, .Exact { path: "/upnp/control/RenderingControl" }, 200u16,
-        r#"<s:Envelope><s:Body><u:GetVolumeResponse><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse><u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#)
+    http.ClientStubCtrl.on(.Post, .Exact { path: "/upnp/control/RenderingControl" }, 200u16, r#"<s:Envelope><s:Body><u:GetVolumeResponse><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse><u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#)
 }
-
 priv fn dlna_soap_request_seen(action_needle: str, body_needle: str) -> bool needs { http.ClientStubCtrl } {
-    for req in http.ClientStubCtrl.requests() {
-        if req.headers.get("SOAPAction") is .Some(action) && action.contains(action_needle) && test_request_body_text(req.body).contains(body_needle) {
-            return true
-        }
-    }
-    false
+    for req in http.ClientStubCtrl.requests() { if req.headers.get("SOAPAction") is .Some(action) && action.contains(action_needle) && test_request_body_text(req.body).contains(body_needle) { return true } }; false
 }
-
 priv fn seed_dlna_tv_config(r: Router, sources: Vec<lark_db.DebridSourceRecord> = []) needs { std.sys.Fs } fails { lark_db.DbError } {
-    let mcfg = lark_db.MediaConfigRecord {
-        sources: sources.clone(),
-        cast_targets: [lark_db.CastTargetRecord {
-            id: DLNA_TV_ID, name: "Living Room TV", protocol: "dlna", host: "192.168.8.113",
-            port: 52323u16, location_url: "http://192.168.8.113:52323/MediaRenderer.xml", station_id: "kitchen",
-        }],
-    }
+    let mcfg = lark_db.MediaConfigRecord { sources: sources.clone(), cast_targets: [lark_db.CastTargetRecord { id: DLNA_TV_ID, name: "Living Room TV", protocol: "dlna", host: "192.168.8.113", port: 52323u16, location_url: "http://192.168.8.113:52323/MediaRenderer.xml", station_id: "kitchen" }] }
     Shared.with_mutex(r.state) { mut st => st.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))? }
 }
-
 priv fn must_cp(r: Router, key: str) -> lark_db.PlaybackCheckpoint needs { std.sys.Fs, std.test.Asserts } {
-    let .Some(cp) = r.playback_checkpoint(key) else { assert false; return lark_db.PlaybackCheckpoint {} }
-    cp
+    let .Some(cp) = r.playback_checkpoint(key) else { assert false; return lark_db.PlaybackCheckpoint {} }; cp
 }
 
 // ---- 1. Timers tests --------------------------------------------------------
-
 test "timers: set, 2-min household dedup collapse, 8-per-station cap, update, cancel" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
-        let base_ms: i64 = 1_795_651_200_000i64
-
-        // 2-min household dedup collapses into same ID.
-        let t1 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(300.0), label: .Some("Tea"), say: .Some("Steep done") } }, base_ms)?
-        let t2 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(360.0), label: .Some("  tea  "), say: .Some("Tea is ready") } }, base_ms)?
-        assert t1.id == t2.id && t2.remaining_s == 360i64 && t2.say == "Tea is ready"
-        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 1u64
-
-        // Fill up to 8 timers on "kitchen"; 9th must fail 409.
-        for i in 1i64..8i64 {
-            let _ = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some((60i64 * (i + 1i64)).to_f64()), label: .Some("Timer ${i}") } }, base_ms)?
-        }
-        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 8u64
-        assert (try sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(900.0), label: .Some("Ninth") } }, base_ms)) is .Err(TimerError { status: 409u16, .. })
-
-        // Cross-station update, single cancel, and cancel-all.
-        assert sched.update(mut db, t1.id, "office", TimerEdit { label: .Some("Green Tea") }, base_ms)?.label == "Green Tea"
-        assert sched.cancel(mut db, "office", .Some(t1.id), false, base_ms)?.len() == 1u64
-        assert sched.list(mut db, .None, base_ms)?.len() == 7u64
-        assert sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, base_ms)?.len() == 7u64
-        assert sched.list(mut db, .None, base_ms)?.is_empty()
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }); let base_ms: i64 = 1_795_651_200_000i64
+        let t1 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(300.0), label: .Some("Tea"), say: .Some("Steep done") } }, base_ms)?; let t2 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(360.0), label: .Some("  tea  "), say: .Some("Tea is ready") } }, base_ms)?
+        assert t1.id == t2.id && t2.remaining_s == 360i64 && t2.say == "Tea is ready" && sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 1u64
+        for i in 1i64..8i64 { let _ = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some((60i64 * (i + 1i64)).to_f64()), label: .Some("Timer ${i}") } }, base_ms)? }
+        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 8u64 && (try sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(900.0), label: .Some("Ninth") } }, base_ms)) is .Err(TimerError { status: 409u16, .. }); assert sched.update(mut db, t1.id, "office", TimerEdit { label: .Some("Green Tea") }, base_ms)?.label == "Green Tea"
+        assert sched.cancel(mut db, "office", .Some(t1.id), false, base_ms)?.len() == 1u64 && sched.list(mut db, .None, base_ms)?.len() == 7u64; assert sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, base_ms)?.len() == 7u64 && sched.list(mut db, .None, base_ms)?.is_empty()
     }
 }
-
 test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, local wall-clock" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
-
-        let fri_0730 = parse_timer_at("2026-11-27T07:30:00Z", .Some(0i32), .Some("UTC"))?
-        assert fri_0730 == parse_timer_at("2026-11-27 07:30", .Some(0i32), .Some("UTC"))?
-        assert (try parse_timer_at("2026-02-30T07:30", .Some(0i32), .Some("UTC"))) is .Err(TimerError { status: 400u16, .. })
-        assert next_recurring_fire_at(fri_0730, "daily", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 86_400_000i64
-        assert next_recurring_fire_at(fri_0730, "weekdays", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 3i64 * 86_400_000i64
-        let sun_0900 = parse_timer_at("2026-11-29T09:00:00Z", .Some(0i32), .Some("UTC"))?
-        assert next_recurring_fire_at(sun_0900, "weekends", sun_0900, .Some(0i32), .Some("UTC")) == sun_0900 + 6i64 * 86_400_000i64
-
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }); let fri_0730 = parse_timer_at("2026-11-27T07:30:00Z", .Some(0i32), .Some("UTC"))?
+        assert fri_0730 == parse_timer_at("2026-11-27 07:30", .Some(0i32), .Some("UTC"))? && (try parse_timer_at("2026-02-30T07:30", .Some(0i32), .Some("UTC"))) is .Err(TimerError { status: 400u16, .. }); assert next_recurring_fire_at(fri_0730, "daily", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 86_400_000i64 && next_recurring_fire_at(fri_0730, "weekdays", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 3i64 * 86_400_000i64
+        let sun_0900 = parse_timer_at("2026-11-29T09:00:00Z", .Some(0i32), .Some("UTC"))?; assert next_recurring_fire_at(sun_0900, "weekends", sun_0900, .Some(0i32), .Some("UTC")) == sun_0900 + 6i64 * 86_400_000i64
         let now_before = fri_0730 - 60_000i64
-        let rec = sched.set(mut db, SetTimerInput {
-            station_id: "kitchen",
-            edit: TimerEdit { at: .Some("2026-11-27T07:30:00Z"), label: .Some("School alarm"), say: .Some("Time for school"), r#recur: .Some("weekdays"), notes_raw: .Some("C5:150 E5:150 G5:300 R:100") },
-        }, now_before)?
-        let once = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(60.0), label: .Some("Eggs") } }, now_before)?
-
-        assert sched.tick_due(mut db, fri_0730)?.len() == 2u64
+        let rec = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { at: .Some("2026-11-27T07:30:00Z"), label: .Some("School alarm"), say: .Some("Time for school"), r#recur: .Some("weekdays"), notes_raw: .Some("C5:150 E5:150 G5:300 R:100") } }, now_before)?
+        let once = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(60.0), label: .Some("Eggs") } }, now_before)?; assert sched.tick_due(mut db, fri_0730)?.len() == 2u64
         let rem = sched.list(mut db, .None, fri_0730)?
         assert rem.len() == 1u64 && rem[0u64].id == rec.id && rem[0u64].fire_at_local == "2026-11-30T07:30:00" && rem[0u64].r#recur == .Some("weekdays")
-        match (try sched.cancel(mut db, "kitchen", .Some(once.id), false, fri_0730 + 5_000i64)) {
-            .Err(TimerError { status, msg }) => assert status == 404u16 && msg.contains("already finished"),
-            .Ok(_) => assert false,
-        }
+        assert (try sched.cancel(mut db, "kitchen", .Some(once.id), false, fri_0730 + 5_000i64)) is .Err(TimerError { status: 404u16, msg }) && msg.contains("already finished")
     }
 }
 
 // ---- 2. Weather & Intercom resolution ---------------------------------------
-
 test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatters" {
-    assert open_meteo.wmo_code_summary(0i32) == "CLEAR" && open_meteo.wmo_code_summary(2i32) == "PTLY CLDY"
-    assert open_meteo.wmo_code_summary(3i32) == "CLOUDY" && open_meteo.wmo_code_summary(61i32) == "RAIN" && open_meteo.wmo_code_summary(95i32) == "STORM"
-    assert open_meteo.wmo_code_emoji(0i32) == "☀️" && open_meteo.wmo_code_emoji(61i32) == "🌧️" && open_meteo.wmo_code_emoji(95i32) == "⛈️"
-
+    assert open_meteo.wmo_code_summary(0i32) == "CLEAR" && open_meteo.wmo_code_summary(2i32) == "PTLY CLDY" && open_meteo.wmo_code_summary(3i32) == "CLOUDY" && open_meteo.wmo_code_summary(61i32) == "RAIN" && open_meteo.wmo_code_summary(95i32) == "STORM"; assert open_meteo.wmo_code_emoji(0i32) == "☀️" && open_meteo.wmo_code_emoji(61i32) == "🌧️" && open_meteo.wmo_code_emoji(95i32) == "⛈️"
     let .Some(snap) = open_meteo.parse_current("{\"current\":{\"temperature_2m\":22.6,\"weather_code\":0}}", "Perth", 1_795_651_200_000i64) else { assert false; return }
-    assert snap.temp_c == 23i32 && snap.summary == "CLEAR"
-    assert snap.to_display_line() == "☀️ 23° CLEAR" && snap.to_spoken() == "23 degrees and clear in Perth."
-
-    let .Some((name, lat, lon)) = open_meteo.parse_geocode("{\"results\":[{\"name\":\"Melbourne\",\"latitude\":-37.8136,\"longitude\":144.9631}]}") else { assert false; return }
+    assert snap.temp_c == 23i32 && snap.summary == "CLEAR" && snap.to_display_line() == "☀️ 23° CLEAR" && snap.to_spoken() == "23 degrees and clear in Perth."; let .Some((name, lat, lon)) = open_meteo.parse_geocode("{\"results\":[{\"name\":\"Melbourne\",\"latitude\":-37.8136,\"longitude\":144.9631}]}") else { assert false; return }
     assert name == "Melbourne" && lat == "-37.8136" && lon == "144.9631"
 }
-
 test "intercom: resolve_station_in_list matches ID -> name -> owner_name with disambiguation" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo Chen" })?
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya Chen" })?
-        let stations = db.list_stations()?
-        assert resolve_station_in_list(stations.view_of(), "OFFICE") is .Some(s) && s.id == "office"
-        assert resolve_station_in_list(stations.view_of(), "Kitchen") is .Some(s) && s.id == "kitchen"
-        assert resolve_station_in_list(stations.view_of(), "maya chen") is .Some(s) && s.id == "office"
-        assert resolve_station_in_list(stations.view_of(), "Leo") is .Some(s) && s.id == "kitchen"
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo Chen" })?; let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya Chen" })?
+        let stations = db.list_stations()?; assert resolve_station_in_list(stations.view_of(), "OFFICE") is .Some(s1) && s1.id == "office" && resolve_station_in_list(stations.view_of(), "Kitchen") is .Some(s2) && s2.id == "kitchen"
+        assert resolve_station_in_list(stations.view_of(), "maya chen") is .Some(s3) && s3.id == "office" && resolve_station_in_list(stations.view_of(), "Leo") is .Some(s4) && s4.id == "kitchen"
     }
 }
 
 // ---- 3. Braun / TE on-device UI navigation & drawers ------------------------
-
 test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom, Volume, Stats & barge-in" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "juniper" })?
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "" })?
-
-        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
-        let base_ms: i64 = 1_795_651_200_000i64
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "juniper" })?; let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "" })?
+        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }); let base_ms: i64 = 1_795_651_200_000i64
         let tm = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(272.0), label: .Some("Pasta") } }, base_ms)?
         let tstate = TerminalState {
-            id: "vocat-2", station_id: "office", info: make_test_terminal_info("vocat-2"),
-            capabilities: default_capabilities("esp-vocat"),
+            id: "vocat-2", station_id: "office", info: make_test_terminal_info("vocat-2"), capabilities: default_capabilities("esp-vocat"),
             telemetry: .Some(lark_edge.TerminalTelemetry { wifi_rssi: -52i8, battery_pct: 84i8, charging: true }),
             sensors: .Some(TerminalSensorsSnapshot { temp_c: .Some(21.5), humidity_pct: .Some(45.0), muted: false, env_valid: true, imu_valid: false, updated_at: "2026-11-28T12:00:00Z" }),
         }
-        let env = UiRenderEnv { now_ms: base_ms, clock_text: "23:18", date_text: "TUE 23 DEC", weather_text: "23° CLEAR", online_station_ids: ["office", "kitchen"] }
-
-        // Menu items & Timers cancel drawer -> Back -> Idle.
-        let menu = menu_drawer_items()
-        assert menu.len() == 4u64 && menu[0u64].label == "Intercom" && menu[1u64].label == "Timers" && menu[2u64].label == "Volume" && menu[3u64].label == "Stats"
-        let effs: Vec<UiEffect> = []
-        handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
-        handle_pointer(mut db, mut tstate, "menu-timers", "timers", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Timers, return_to: .Some(.Menu), page: 0u32 }
-        let tm_items = build_timers_items(mut db, base_ms)
-        assert tm_items.len() == 1u64 && tm_items[0u64].label == "Pasta"
-        handle_pointer(mut db, mut tstate, "timer-cancel-${tm.id}", tm.id, env, mut effs)
-        assert (db.list_timers(.None)?).is_empty()
-        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
-        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Idle
-
-        // TimerAlert dismiss & Intercom drawer.
-        tstate.mode = TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true }
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "timer-dismiss", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Idle && has_stop_audio(effs.view_of(), "vocat-2")
-
-        let ic_items = build_intercom_items(mut db, "office", ["office", "kitchen"])
-        assert ic_items.len() == 2u64 && ic_items[0u64].label == "All Rooms" && ic_items[1u64].label == "Kitchen"
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "intercom", "", env, mut effs)
-        handle_pointer(mut db, mut tstate, "intercom-kitchen", "intercom-kitchen", env, mut effs)
-        assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("kitchen"), follow_up: false } && has_start_rec(effs.view_of(), "vocat-2")
-
-        // Stats drawer & Volume clamping 0..=100.
-        let (saw_st, saw_wx, saw_rm) = (false, false, false)
+        let env = UiRenderEnv { now_ms: base_ms, clock_text: "23:18", date_text: "TUE 23 DEC", weather_text: "23° CLEAR", online_station_ids: ["office", "kitchen"] }; let menu = menu_drawer_items()
+        assert menu.len() == 4u64 && menu[0u64].label == "Intercom" && menu[1u64].label == "Timers" && menu[2u64].label == "Volume" && menu[3u64].label == "Stats"; let effs: Vec<UiEffect> = []
+        handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        handle_pointer(mut db, mut tstate, "menu-timers", "timers", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Timers, return_to: .Some(.Menu), page: 0u32 }
+        let tm_items = build_timers_items(mut db, base_ms); assert tm_items.len() == 1u64 && tm_items[0u64].label == "Pasta"
+        handle_pointer(mut db, mut tstate, "timer-cancel-${tm.id}", tm.id, env, mut effs); assert (db.list_timers(.None)?).is_empty()
+        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Idle
+        tstate.mode = TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true }; effs.clear()
+        handle_pointer(mut db, mut tstate, "timer-dismiss", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_stop_audio(effs.view_of(), "vocat-2")
+        let ic_items = build_intercom_items(mut db, "office", ["office", "kitchen"]); assert ic_items.len() == 2u64 && ic_items[0u64].label == "All Rooms" && ic_items[1u64].label == "Kitchen"; effs.clear()
+        handle_pointer(mut db, mut tstate, "intercom", "", env, mut effs); handle_pointer(mut db, mut tstate, "intercom-kitchen", "intercom-kitchen", env, mut effs)
+        assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("kitchen"), follow_up: false } && has_start_rec(effs.view_of(), "vocat-2"); let (saw_st, saw_wx, saw_rm) = (false, false, false)
         for s in build_stats_items(mut db, tstate, "23° CLEAR") {
             if s.label == "Station" && s.value == "Office" { saw_st = true }
             if s.label == "Weather" && s.value == "23° CLEAR" { saw_wx = true }
@@ -305,122 +149,70 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
         assert saw_st && saw_wx && saw_rm
         db.set_terminal_volume("vocat-2", 95i64)?; handle_pointer(mut db, mut tstate, "vol-up", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 100i64
         db.set_terminal_volume("vocat-2", 5i64)?; handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 0i64
-
-        // Voice barge-in, tap-listen barge-in, rec-cancel, and muted mic rejection.
-        tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
-        effs.clear(); handle_terminal_input(mut db, mut tstate, lark_proto.INPUT_KIND_VOICE_BARGE_IN, 0u8, 1u8, env, mut effs)
-        assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
-
-        tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
-        effs.clear(); handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
-        assert has_stop_audio(effs.view_of(), "vocat-2") && has_start_rec(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
-
-        effs.clear(); handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Idle && has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
-
-        tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true })
-        effs.clear(); handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
-        assert has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel) && tstate.mode == TerminalMode.Idle
+        tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
+        handle_terminal_input(mut db, mut tstate, lark_proto.INPUT_KIND_VOICE_BARGE_IN, 0u8, 1u8, env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
+        tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
+        handle_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && has_start_rec(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
+        effs.clear(); handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
+        tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true }); effs.clear()
+        handle_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel) && tstate.mode == TerminalMode.Idle
     }
 }
 
 // ---- 4. Prompt footer [state: ...] ------------------------------------------
-
 test "prompt: [state: ...] includes weather, station, timers, notes keys with +N more, never leaks values" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let station = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", voice: "kelly", owner_name: "Leo" })?
-        let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
-        let wx = open_meteo.WeatherSnapshot { location: "Perth", temp_c: 24i32, code: 0i32, summary: "CLEAR", updated_ms: now_ms }
-
-        let empty_p = format_turn_prompt(mut db, TurnPromptInput { text: "What's on the list?", station: .Some(station.clone()) }, .None, .Some(wx.clone()), now_ms, .Some(0i32), .Some("UTC"))
-        assert empty_p.contains("Station: Kitchen (kitchen) | Owner: Leo | Location: Perth")
-        assert empty_p.contains("now: Sat 2026-11-28 11:35 AM (UTC)") && empty_p.contains("weather: ☀️ 24° CLEAR (Perth)") && !empty_p.contains("notes:")
-
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let station = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", voice: "kelly", owner_name: "Leo" })?; let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
+        let wx = open_meteo.WeatherSnapshot { location: "Perth", temp_c: 24i32, code: 0i32, summary: "CLEAR", updated_ms: now_ms }; let empty_p = format_turn_prompt(mut db, TurnPromptInput { text: "What's on the list?", station: .Some(station.clone()) }, .None, .Some(wx.clone()), now_ms, .Some(0i32), .Some("UTC"))
+        assert empty_p.contains("Station: Kitchen (kitchen) | Owner: Leo | Location: Perth") && empty_p.contains("now: Sat 2026-11-28 11:35 AM (UTC)") && empty_p.contains("weather: ☀️ 24° CLEAR (Perth)") && !empty_p.contains("notes:")
         for i in 1u64..=14u64 {
-            let k = if i < 10u64 { "n0${i}" } else { "n${i}" }
-            let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: k, value_json: "\"SECRET_VALUE_${i}\"" })?
+            let k = if i < 10u64 { "n0${i}" } else { "n${i}" }; let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: k, value_json: "\"SECRET_VALUE_${i}\"" })?
         }
-        let populated = format_state_footer(mut db, .Some(station), .None, .Some(wx), now_ms, .Some(0i32), .Some("UTC"))
-        assert populated.contains("notes: n01, n02, n03, n04, n05, n06, n07, n08, n09, n10, n11, n12 +2 more") && !populated.contains("SECRET_VALUE")
+        let populated = format_state_footer(mut db, .Some(station), .None, .Some(wx), now_ms, .Some(0i32), .Some("UTC")); assert populated.contains("notes: n01, n02, n03, n04, n05, n06, n07, n08, n09, n10, n11, n12 +2 more") && !populated.contains("SECRET_VALUE")
     }
 }
 
 // ---- 5. Remote tokens, OpenTunnel & Delta Chat ------------------------------
-
 test "remote: household SHA-256 token verification, restart restore, revocation, and parse_route_output" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        assert parse_route_output("Route ready at https://home-abc.opentunnel.xyz/path") == .Some(ParsedRoute { route_name: "home-abc", url: "https://home-abc.opentunnel.xyz" })
-        assert parse_route_output("http://insecure.example.com") is .None && parse_route_output("https://localhost") is .None
-
-        let mgr = RemoteManager.new(mut db, 8765u16, .Some("opentunnel"))
-        let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com", "Mom")?
-        let url = mgr.complete_issue(mut db, plan, TunnelResult { stdout: "Created https://lark-home.opentunnel.xyz\n", stderr: "", code: 0i32 }, "mom@example.com", "Mom", 1_795_651_200_000i64)?
-        assert url.starts_with("https://lark-home.opentunnel.xyz/remote?token=")
-
-        let raw_tok = std.text.split_once(url, "?token=")?.after
-        assert raw_tok.len() == 64u64
-        let stored_meta = db.get_meta("remote_token:household:mom@example.com")? ?? ""
-        assert stored_meta.contains(token_hash(raw_tok)) && !stored_meta.contains(raw_tok)
-
-        let scope = mgr.verify_token(raw_tok)
-        assert scope == .Some(RemoteTokenScope { scope_id: "household", contact: "mom@example.com", contact_name: "Mom" })
-        let mgr2 = RemoteManager.new(mut db, 8765u16)
-        assert mgr2.verify_token(raw_tok) == scope
-
-        let teardown_cmds: Vec<str> = []
-        let left = mgr2.revoke_with_runner(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com") { args =>
-            teardown_cmds.push(std.text.join(args.to_vec(), " "))
-            TunnelResult { stdout: "", stderr: "", code: 0i32 }
-        }?
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        assert parse_route_output("Route ready at https://home-abc.opentunnel.xyz/path") == .Some(ParsedRoute { route_name: "home-abc", url: "https://home-abc.opentunnel.xyz" }) && parse_route_output("http://insecure.example.com") is .None && parse_route_output("https://localhost") is .None; let mgr = RemoteManager.new(mut db, 8765u16, .Some("opentunnel"))
+        let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com", "Mom")?; let url = mgr.complete_issue(mut db, plan, TunnelResult { stdout: "Created https://lark-home.opentunnel.xyz\n", stderr: "", code: 0i32 }, "mom@example.com", "Mom", 1_795_651_200_000i64)?
+        assert url.starts_with("https://lark-home.opentunnel.xyz/remote?token="); let raw_tok = std.text.split_once(url, "?token=")?.after; assert raw_tok.len() == 64u64
+        let stored_meta = db.get_meta("remote_token:household:mom@example.com")? ?? ""; assert stored_meta.contains(token_hash(raw_tok)) && !stored_meta.contains(raw_tok)
+        let scope = mgr.verify_token(raw_tok); assert scope == .Some(RemoteTokenScope { scope_id: "household", contact: "mom@example.com", contact_name: "Mom" })
+        let mgr2 = RemoteManager.new(mut db, 8765u16); assert mgr2.verify_token(raw_tok) == scope
+        let teardown_cmds: Vec<str> = []; let left = mgr2.revoke_with_runner(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com") { args => teardown_cmds.push(std.text.join(args.to_vec(), " ")); TunnelResult { stdout: "", stderr: "", code: 0i32 } }?
         assert left == 0u64 && mgr2.verify_token(raw_tok) is .None && teardown_cmds.len() == 2u64 && db.get_meta("remote_route:household")?.is_none()
     }
 }
-
 priv layer RecordingTunnelRunner(calls: Shared<Mutex<Vec<str>>>): TunnelRunner {
     fn run(bin: str, args: [str], _timeout_ms: u64) -> TunnelResult {
-        Shared.with_mutex(calls) { mut log => log.push("${bin}:${std.text.join(args.to_vec(), " ")}") }
-        TunnelResult { stdout: "Created https://fake-tunnel.opentunnel.xyz\n", stderr: "", code: 0i32 }
+        Shared.with_mutex(calls) { mut log => log.push("${bin}:${std.text.join(args.to_vec(), " ")}") }; TunnelResult { stdout: "Created https://fake-tunnel.opentunnel.xyz\n", stderr: "", code: 0i32 }
     }
 }
-
 test "remote: TunnelRunner service seam isolates opentunnel subprocesses" {
-    let calls: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
-    defer Shared.release_mutex(move calls)
+    let calls: Shared<Mutex<Vec<str>>> = Shared.new_mutex([]); defer Shared.release_mutex(move calls)
     provide { std.sys.Host, RecordingTunnelRunner(calls) } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let mgr = RemoteManager.new(mut db, 8765u16, .Some("fake-opentunnel"))
-        let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com", "Bob")?
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let mgr = RemoteManager.new(mut db, 8765u16, .Some("fake-opentunnel")); let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com", "Bob")?
         let url = match plan {
             .Create { bin, args, .. } => mgr.complete_issue(mut db, plan, TunnelRunner.run(bin, args.view_of(), REMOTE_TUNNEL_TIMEOUT_MS), "bob@example.com", "Bob", 1_795_651_200_000i64)?,
             _ => "",
         }
-        assert url.starts_with("https://fake-tunnel.opentunnel.xyz/remote?token=")
-        assert mgr.revoke(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com")? == 0u64
+        assert url.starts_with("https://fake-tunnel.opentunnel.xyz/remote?token=") && mgr.revoke(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com")? == 0u64
     }
-    let rec = Shared.with_mutex(calls) { c => c.clone() }
-    assert rec.len() == 3u64 && rec[0].starts_with("fake-opentunnel:") && rec[1].contains("route remove") && rec[2].contains("down --profile")
+    let rec = Shared.with_mutex(calls) { c => c.clone() }; assert rec.len() == 3u64 && rec[0].starts_with("fake-opentunnel:") && rec[1].contains("route remove") && rec[2].contains("down --profile")
 }
-
 test "deltachat: native blood-mail store, pairing QR, slash commands, voice note & unpair" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("lark-dc-native")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-
-        assert parse_slash_command("/say Dinner ready") == SlashCommand { name: "/say", arg: "Dinner ready" }
-        assert shorten_deltachat_invite("https://i.delta.chat/#AABBCC&i=xyz&n=Lark&s=sec&v=2&a=lark%40nine.testrun.org") == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=lark%40nine.testrun.org"
-
-        let bot_sk = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
-        let mom_sk = openpgp.pgp_generate_keypair("mom@example.com", 1798043685u32)?
+        let tmp = std.test.TempDir.with_prefix("lark-dc-native")?; defer std.test.TempDir.close_quiet(move tmp)
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        assert parse_slash_command("/say Dinner ready") == SlashCommand { name: "/say", arg: "Dinner ready" }; assert shorten_deltachat_invite("https://i.delta.chat/#AABBCC&i=xyz&n=Lark&s=sec&v=2&a=lark%40nine.testrun.org") == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=lark%40nine.testrun.org"
+        let bot_sk = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?; let mom_sk = openpgp.pgp_generate_keypair("mom@example.com", 1798043685u32)?
         let saved_mom_id = {
-            let store = deltachat.DcStore.open(std.path.join(tmp.path(), "blood_dc.db"))?
-            defer deltachat.DcStore.close(move store)
+            let store = deltachat.DcStore.open(std.path.join(tmp.path(), "blood_dc.db"))?; defer deltachat.DcStore.close(move store)
             store.save_account(deltachat.AccountRecord {
                 addr: "lark@nine.testrun.org", imap_host: "nine.testrun.org", imap_port: 993u16, imap_user: "lark@nine.testrun.org", imap_pass: "pw",
                 smtp_host: "nine.testrun.org", smtp_port: 465u16, smtp_user: "lark@nine.testrun.org", smtp_pass: "pw",
@@ -428,151 +220,79 @@ test "deltachat: native blood-mail store, pairing QR, slash commands, voice note
                 fingerprint: openpgp.pgp_fingerprint_hex(bot_sk.primary_fpr), last_uid: 0u64, uidvalidity: 0u64,
             })?
             store.save_invite_tokens("inv1", "auth1", 100i64)?
-            store.upsert_contact(deltachat.ContactUpsert {
-                addr: "mom@example.com", display_name: "Mom", authname: "Mom",
-                fingerprint: openpgp.pgp_fingerprint_hex(mom_sk.primary_fpr), pub_key: mom_sk.raw_public_bytes,
-                verified: true, is_bot: false, now_s: 200i64,
-            })?.id
+            store.upsert_contact(deltachat.ContactUpsert { addr: "mom@example.com", display_name: "Mom", authname: "Mom", fingerprint: openpgp.pgp_fingerprint_hex(mom_sk.primary_fpr), pub_key: mom_sk.raw_public_bytes, verified: true, is_bot: false, now_s: 200i64 })?.id
         }
-
-        let dc = DcService.new(tmp.path())
-        let qr = dc.get_pairing_qr()?
-        assert qr.starts_with("https://i.delta.chat/#") && qr.contains("&i=inv1&s=auth1&a=lark%40nine.testrun.org")
-        let paired = dc.list_paired_contacts()?
-        assert paired.len() == 1u64 && paired[0u64].address == "mom@example.com"
-
+        let dc = DcService.new(tmp.path()); let qr = dc.get_pairing_qr()?
+        assert qr.starts_with("https://i.delta.chat/#") && qr.contains("&i=inv1&s=auth1&a=lark%40nine.testrun.org"); let paired = dc.list_paired_contacts()?; assert paired.len() == 1u64 && paired[0u64].address == "mom@example.com"
         let sent_replies: Vec<str> = []
-        let ok = dc.handle_incoming(
-            mut db,
+        let ok = dc.handle_incoming(mut db,
             DcInboundMessage { contact: paired[0u64].clone(), text: "", is_voice: true, voice_path: .Some("/tmp/v.ogg"), now_ms: 1_795_651_210_000i64, remote_enabled: true },
-            { path => assert path == "/tmp/v.ogg"; .Ok("Add milk to groceries") },
-            { _w => true },
-            { _k, _n => .Ok("https://x.test/remote?token=abc") },
-            { _k => () },
+            { path => assert path == "/tmp/v.ogg"; .Ok("Add milk to groceries") }, { _w => true }, { _k, _n => .Ok("https://x.test/remote?token=abc") }, { _k => () },
             { turn => assert turn.text == "Add milk to groceries" && turn.sender == "Mom" && !turn.is_private; .Some("Added milk.") },
             { _cid, body => sent_replies.push(body.clone()); .Ok(()) },
         )
-        assert ok && sent_replies.len() == 1u64 && sent_replies[0u64] == "Added milk."
-        assert dc.unpair_contact(saved_mom_id)? == .Some("mom@example.com") && dc.list_paired_contacts()?.is_empty()
+        assert ok && sent_replies.len() == 1u64 && sent_replies[0u64] == "Added milk."; assert dc.unpair_contact(saved_mom_id)? == .Some("mom@example.com") && dc.list_paired_contacts()?.is_empty()
     }
 }
 
 // ---- 6. Router snapshot, intercom, ToolHost, phantom buttons & verify -------
-
 test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
-        let tmp = std.test.TempDir.with_prefix("lark-router")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let router = Router.new(RouterConfig { data_dir: tmp.path(), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, lark_db.LarkDb.open_memory()?)
-        defer Router.release(move router)
-
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "zoey", auto_listen: true })?
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "", auto_listen: true })?
-        let v0 = router.subscribe_version()
-        router.on_terminal_connected(make_test_terminal_info("term-kitchen"), .Some(1_795_651_200_000i64))
-        router.attach_terminal("term-kitchen", "kitchen", .Some(1_795_651_200_000i64))
-        router.on_terminal_connected(make_test_terminal_info("term-office"), .Some(1_795_651_200_000i64))
-        router.attach_terminal("term-office", "office", .Some(1_795_651_200_000i64))
-        assert router.subscribe_version() > v0
-
-        router.set_weather(.Some(open_meteo.WeatherSnapshot { location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64 }), .Some(1_795_651_200_000i64))
-        router.on_telemetry("term-kitchen", lark_edge.TerminalTelemetry { wifi_rssi: -48i8, battery_pct: 91i8, charging: false })
-        let _ = router.put_memory(lark_db.MemoryPut { scope: "shared", key: "dinner", value_json: "\"Tacos at 6\"", updated_by: "Dad" })?
+        let tmp = std.test.TempDir.with_prefix("lark-router")?; defer std.test.TempDir.close_quiet(move tmp)
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "zoey", auto_listen: true })?; let _ = router.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "", auto_listen: true })?
+        let v0 = router.subscribe_version(); router.on_terminal_connected(make_test_terminal_info("term-kitchen"), .Some(1_795_651_200_000i64)); router.attach_terminal("term-kitchen", "kitchen", .Some(1_795_651_200_000i64))
+        router.on_terminal_connected(make_test_terminal_info("term-office"), .Some(1_795_651_200_000i64)); router.attach_terminal("term-office", "office", .Some(1_795_651_200_000i64))
+        assert router.subscribe_version() > v0; router.set_weather(.Some(open_meteo.WeatherSnapshot { location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64 }), .Some(1_795_651_200_000i64))
+        router.on_telemetry("term-kitchen", lark_edge.TerminalTelemetry { wifi_rssi: -48i8, battery_pct: 91i8, charging: false }); let _ = router.put_memory(lark_db.MemoryPut { scope: "shared", key: "dinner", value_json: "\"Tacos at 6\"", updated_by: "Dad" })?
         let _ = router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(600.0), label: .Some("Pasta"), r#recur: .Some("daily") } }, .Some(1_795_651_200_000i64))?
-
-        let ic = router.deliver_intercom(IntercomRequest { from_label: "Maya", from_station_id: .Some("office"), target: "all", message: "Dinner is ready!" }, .Some(1_795_651_201_000i64))
-        assert ic.matched && ic.count == 1u64 && ic.stations == ["kitchen"]
-
-        let root = std.json.Value.parse(router.snapshot(.Some(1_795_651_205_000i64)).to_json())?
-        let .Some(hh_obj) = root.get_view("household") else { assert false; return }
+        let ic = router.deliver_intercom(IntercomRequest { from_label: "Maya", from_station_id: .Some("office"), target: "all", message: "Dinner is ready!" }, .Some(1_795_651_201_000i64)); assert ic.matched && ic.count == 1u64 && ic.stations == ["kitchen"]
+        let root = std.json.Value.parse(router.snapshot(.Some(1_795_651_205_000i64)).to_json())?; let .Some(hh_obj) = root.get_view("household") else { assert false; return }
         assert_json_str(hh_obj, "weather_location", "Perth")
-        assert root.get_view("stations") is .Some(v) && v.len() == 2u64
-        assert root.get_view("timers") is .Some(v) && v.len() == 1u64
-        assert root.get_view("memories") is .Some(v) && v.len() == 1u64
-
-        assert parse_confirm_reply("[confirm] Pasta timer set for 8 minutes.") == .Some("Pasta timer set for 8 minutes.")
-        assert parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
-
+        assert root.get_view("stations") is .Some(v1) && v1.len() == 2u64 && root.get_view("timers") is .Some(v2) && v2.len() == 1u64 && root.get_view("memories") is .Some(v3) && v3.len() == 1u64; assert parse_confirm_reply("[confirm] Pasta timer set for 8 minutes.") == .Some("Pasta timer set for 8 minutes.") && parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
         provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), RouterToolHost(router.tool_host_box()) } {
-            let tool_db = lark_db.LarkDb.open_memory()?
-            defer lark_db.LarkDb.close(move tool_db)
-            let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?
-            let auth = llm_auth.AuthStore.new()
-            let deep = llm_auth.parse_model_spec(lark_llm.DEFAULT_DEEP)?
-            let wc = web_lookup.WebCache.new()
-            defer web_lookup.WebCache.release(move wc)
+            let tool_db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move tool_db)
+            let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?; let auth = llm_auth.AuthStore.new(); let deep = llm_auth.parse_model_spec(lark_llm.DEFAULT_DEEP)?
+            let wc = web_lookup.WebCache.new(); defer web_lookup.WebCache.release(move wc)
             let tool_ctx = lark_llm.ToolContext { session_id: lark_db.HOUSEHOLD_SCOPE, station_id: .Some("kitchen"), now_ms: .Some(1_795_651_215_000i64), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }
             provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut auth, deep, wc)?
-                assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
-                let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut auth, deep, wc)?
-                assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
+                let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut auth, deep, wc)?; assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
+                let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut auth, deep, wc)?; assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
             }
         }
-        assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64
-
-        assert llm_error_user_line(lark_llm.LlmError.Cancelled) is .None
-        assert (llm_error_user_line(lark_llm.LlmError.StallTimeout { ms: 8000u64 }) ?? "").contains("timed out")
-        assert (llm_error_user_line(lark_llm.LlmError.MissingCredential { provider: "opencode", msg: "x" }) ?? "").contains("Auth expired")
-
-        let cancel_src = std.tasks.CancelSource.new()
-        cancel_src.cancel()
+        assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64; assert llm_error_user_line(lark_llm.LlmError.Cancelled) is .None && (llm_error_user_line(lark_llm.LlmError.StallTimeout { ms: 8000u64 }) ?? "").contains("timed out") && (llm_error_user_line(lark_llm.LlmError.MissingCredential { provider: "opencode", msg: "x" }) ?? "").contains("Auth expired")
+        let cancel_src = std.tasks.CancelSource.new(); cancel_src.cancel()
         provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), RouterToolHost(router.tool_host_box()) } {
-            let res = try router.run_brain_prompt_streaming("kitchen", "hello", .Some(1_795_651_220_000i64), .Some(cancel_src.token())) { _ => () }
-            assert res is .Err(lark_llm.LlmError.Cancelled)
+            assert (try router.run_brain_prompt_streaming("kitchen", "hello", .Some(1_795_651_220_000i64), .Some(cancel_src.token())) { _ => () }) is .Err(lark_llm.LlmError.Cancelled)
         }
         std.tasks.CancelSource.close(move cancel_src)
-
-        let sg = StreamingSpeechGate.new()
-        let c1 = sg.push_delta("Capitalism is like running your very own lemonade stand. ")
-        let c2 = sg.push_delta("You buy lemons and keep what you earn.")
-        assert c1.len() == 1u64 && c1[0u64].contains("lemonade stand.") && c2.is_empty() && sg.finish() == .Some("You buy lemons and keep what you earn.")
-        let sg_conf = StreamingSpeechGate.new()
-        assert sg_conf.push_delta("[con").is_empty() && sg_conf.push_delta("firm] Pasta timer set for 8 minutes.").is_empty() && sg_conf.finish() is .None
-        let sg_sil = StreamingSpeechGate.new()
-        assert sg_sil.push_delta("[silent]").is_empty() && sg_sil.finish() is .None
-
-        router.on_terminal_connected(make_test_terminal_info("vocat-9f1a"), .Some(1_795_651_220_000i64))
-        assert router.terminal_for_station("station-9f1a") == .Some("vocat-9f1a")
-        assert router.get_station("station-9f1a")? is .Some(lark_db.Station { name: "Station 9F1A", .. })
-        assert router.delete_terminal("term-office") && !router.delete_terminal("term-office")
+        let sg = StreamingSpeechGate.new(); let c1 = sg.push_delta("Capitalism is like running your very own lemonade stand. "); let c2 = sg.push_delta("You buy lemons and keep what you earn.")
+        assert c1.len() == 1u64 && c1[0u64].contains("lemonade stand.") && c2.is_empty() && sg.finish() == .Some("You buy lemons and keep what you earn."); let sg_conf = StreamingSpeechGate.new()
+        assert sg_conf.push_delta("[con").is_empty() && sg_conf.push_delta("firm] Pasta timer set for 8 minutes.").is_empty() && sg_conf.finish() is .None; let sg_sil = StreamingSpeechGate.new(); assert sg_sil.push_delta("[silent]").is_empty() && sg_sil.finish() is .None
+        router.on_terminal_connected(make_test_terminal_info("vocat-9f1a"), .Some(1_795_651_220_000i64)); assert router.terminal_for_station("station-9f1a") == .Some("vocat-9f1a") && router.get_station("station-9f1a")? is .Some(lark_db.Station { name: "Station 9F1A", .. }) && router.delete_terminal("term-office") && !router.delete_terminal("term-office")
     }
 }
-
 test "esp-vocat ignores phantom capacitive shell buttons while hardware mute works" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office" })?
-        let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }
-        let info = make_test_terminal_info("vocat-34c4")
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office" })?; let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }; let info = make_test_terminal_info("vocat-34c4")
         let vocat = TerminalState { id: info.id.clone(), station_id: "office", capabilities: info.capabilities, info }
         vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Hello", follow_up_eligible: true }
-        let effs: Vec<UiEffect> = []
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut effs)
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut effs)
-        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut effs)
-        assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
+        let effs: Vec<UiEffect> = []; handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut effs); handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut effs)
+        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }; handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut effs); assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
     }
 }
 
 @derive(Copy, Eq, Hash)
 priv enum UiModeTag { Idle, RecTap, RecFollowUp, Thinking, Speaking, TimerAlert, DrawerMenu, Custom }
-
 @derive(Copy, Eq, Hash)
 priv struct VocatUiState { pub mode: UiModeTag, pub follow_up_led: bool, pub has_live_bars: bool }
-
 @derive(Copy, Eq)
 priv enum VocatUiAction { TapSpeak, FollowUpStart, CommitSpeech, SpeakReply, PlaybackDone, TimerFired, DismissAlert, OpenMenu, ShowCustom, CancelOrAbort }
-
 @derive(Copy)
 priv struct VocatUiModel {}
-
 impl verify.Model<VocatUiState, VocatUiAction> for VocatUiModel {
-    fn init(_m: VocatUiModel, mut out: Vec<VocatUiState>) {
-        out.push(VocatUiState { mode: .Idle, follow_up_led: false, has_live_bars: false })
-    }
+    fn init(_m: VocatUiModel, mut out: Vec<VocatUiState>) { out.push(VocatUiState { mode: .Idle, follow_up_led: false, has_live_bars: false }) }
     fn actions(_m: VocatUiModel, s: VocatUiState, mut out: Vec<VocatUiAction>) {
         out.push(.CancelOrAbort)
         match s.mode {
@@ -597,28 +317,18 @@ impl verify.Model<VocatUiState, VocatUiAction> for VocatUiModel {
         })
     }
     fn check(_m: VocatUiModel, s: VocatUiState, mut broken: Vec<verify.FailureId>) {
-        if s.follow_up_led && !(s.mode is .RecFollowUp) {
-            broken.push(verify.FailureId.invariant("vocat_ui", .Custom("led-only-in-followup")))
-        }
-        if s.has_live_bars && !(s.mode is .RecTap) && !(s.mode is .RecFollowUp) && !(s.mode is .Speaking) {
-            broken.push(verify.FailureId.invariant("vocat_ui", .Custom("bars-only-when-active")))
-        }
+        if s.follow_up_led && !(s.mode is .RecFollowUp) { broken.push(verify.FailureId.invariant("vocat_ui", .Custom("led-only-in-followup"))) }
+        if s.has_live_bars && !(s.mode is .RecTap) && !(s.mode is .RecFollowUp) && !(s.mode is .Speaking) { broken.push(verify.FailureId.invariant("vocat_ui", .Custom("bars-only-when-active"))) }
     }
 }
-
 priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
-    let info = make_test_terminal_info("vocat-verify")
-    let state = TerminalState { id: info.id.clone(), station_id: "kitchen", capabilities: info.capabilities, info }
+    let info = make_test_terminal_info("vocat-verify"); let state = TerminalState { id: info.id.clone(), station_id: "kitchen", capabilities: info.capabilities, info }
     let next_stream: u32 = 1u32
     for _step in 0u64..20u64 {
-        let (prev_gen, was_sp, was_rec, was_fu_led) = (state.listen_gen, state.mode is .Speaking { .. }, state.mode is .Recording { .. }, state.follow_up_led_active)
-        let op = t.pick(8u64)
-        let effects: Vec<UiEffect> = []
+        let (prev_gen, was_sp, was_rec, was_fu_led) = (state.listen_gen, state.mode is .Speaking { .. }, state.mode is .Recording { .. }, state.follow_up_led_active); let op = t.pick(8u64); let effects: Vec<UiEffect> = []
         if op == 7u64 {
             abort_terminal(mut state)
-            if !rt.always("abort-resets-idle", state.mode is .Idle && !state.follow_up_led_active && state.listen_gen > prev_gen) {
-                return verify.Check.fail("abort", .Custom("abort-clean"), "abort_terminal did not reset cleanly")
-            }
+            if !rt.always("abort-resets-idle", state.mode is .Idle && !state.follow_up_led_active && state.listen_gen > prev_gen) { return verify.Check.fail("abort", .Custom("abort-clean"), "abort_terminal did not reset cleanly") }
             continue
         }
         let target: TerminalMode = match op {
@@ -631,219 +341,115 @@ priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker)
             _ => TerminalMode.Drawer { drawer: DrawerName.Menu },
         }
         transition_mode(mut state, target, "verify", mut effects)
-        if !rt.always("listen-gen-strictly-increases", state.listen_gen > prev_gen) {
-            return verify.Check.fail("transition", .Custom("gen-monotonic"), "listen_gen did not increment")
-        }
+        if !rt.always("listen-gen-strictly-increases", state.listen_gen > prev_gen) { return verify.Check.fail("transition", .Custom("gen-monotonic"), "listen_gen did not increment") }
         if was_sp {
             let _ = rt.sometimes("left-speaking", true)
-            if !rt.always("leaving-speaking-stops-audio", has_stop_audio(effects.view_of())) {
-                return verify.Check.fail("transition", .Custom("stop-audio"), "leaving Speaking without StopAudio")
-            }
+            if !rt.always("leaving-speaking-stops-audio", has_stop_audio(effects.view_of())) { return verify.Check.fail("transition", .Custom("stop-audio"), "leaving Speaking without StopAudio") }
         }
         if was_rec && !((target is .Thinking { .. }) || (target is .Recording { .. })) {
             let _ = rt.sometimes("cancelled-rec", true)
-            if !rt.always("leaving-rec-cancels-rec", has_cancel_rec(effects.view_of())) {
-                return verify.Check.fail("transition", .Custom("cancel-rec"), "leaving Recording without CancelRec")
-            }
+            if !rt.always("leaving-rec-cancels-rec", has_cancel_rec(effects.view_of())) { return verify.Check.fail("transition", .Custom("cancel-rec"), "leaving Recording without CancelRec") }
         }
         if was_fu_led && !(target is .Recording { follow_up: true, .. }) {
             let _ = rt.sometimes("cleared-fu-led", true)
-            if !rt.always("leaving-followup-turns-led-off", !state.follow_up_led_active && has_led_off(effects.view_of())) {
-                return verify.Check.fail("transition", .Custom("led-off"), "follow-up LED remained active")
-            }
+            if !rt.always("leaving-followup-turns-led-off", !state.follow_up_led_active && has_led_off(effects.view_of())) { return verify.Check.fail("transition", .Custom("led-off"), "follow-up LED remained active") }
         }
     }
     verify.Check.Pass
 }
-
 test "verify: exhaustive VoCat UI mode space & transition_mode effect invariants" {
-    let sp = verify.spec<VocatUiModel, VocatUiState, VocatUiAction>(VocatUiModel {})
-    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: true })
-    verify.simulate("vocat_transition_mode", verify.CampaignOptions { seed: 42u64, trials: 64u64, max_steps: 20u64 }) { mut t, mut rt =>
-        run_vocat_transition_trial(mut t, mut rt)
-    }.assert_ok()
+    let sp = verify.spec<VocatUiModel, VocatUiState, VocatUiAction>(VocatUiModel {}); let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: true })
+    verify.simulate("vocat_transition_mode", verify.CampaignOptions { seed: 42u64, trials: 64u64, max_steps: 20u64 }) { mut t, mut rt => run_vocat_transition_trial(mut t, mut rt) }.assert_ok()
 }
 
 // ---- 7. Timer restore, WAV resample, UI Speaking/follow-up ------------------
-
 test "timers: Router.restore_timers prunes expired one-shots, advances recurring, and metrics track live activity" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?)
-        defer Router.release(move router)
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let t0: i64 = 1_795_651_200_000i64
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_795_651_200_000i64
         assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Tea"), in_seconds: .Some(60.0) } }, .Some(t0))?.id.is_empty()
         assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Standup"), in_seconds: .Some(300.0), r#recur: .Some("daily") } }, .Some(t0))?.id.is_empty()
-
-        let t_boot = t0 + 7_200_000i64
-        assert router.restore_timers(.Some(t_boot))? == 1u64
-        let active = router.timer_list(.None, .Some(t_boot))?
-        assert active.len() == 1u64 && active[0u64].label == "Standup" && active[0u64].remaining_s > 0i64
-
-        router.on_terminal_connected(make_test_terminal_info("vocat-met"), .Some(t_boot))
-        assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Eggs"), in_seconds: .Some(10.0) } }, .Some(t_boot))?.id.is_empty()
-        assert router.tick_clock_and_timers(false, .Some(t_boot + 15_000i64)).len() == 1u64
-
-        let summary = router.metrics_summary()
-        let prom = router.metrics_prometheus()
-        assert summary.terminals_online == 1i64 && summary.timers_fired_total == 1u64
-        assert prom.contains("lark_timers_fired_total 1") && prom.contains("lark_terminals_online 1")
-        router.on_terminal_disconnected("vocat-met", .Some(t_boot + 20_000i64))
-        assert router.metrics_summary().terminals_online == 0i64
+        let t_boot = t0 + 7_200_000i64; assert router.restore_timers(.Some(t_boot))? == 1u64
+        let active = router.timer_list(.None, .Some(t_boot))?; assert active.len() == 1u64 && active[0u64].label == "Standup" && active[0u64].remaining_s > 0i64
+        router.on_terminal_connected(make_test_terminal_info("vocat-met"), .Some(t_boot)); assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Eggs"), in_seconds: .Some(10.0) } }, .Some(t_boot))?.id.is_empty()
+        assert router.tick_clock_and_timers(false, .Some(t_boot + 15_000i64)).len() == 1u64; let summary = router.metrics_summary(); let prom = router.metrics_prometheus()
+        assert summary.terminals_online == 1i64 && summary.timers_fired_total == 1u64 && prom.contains("lark_timers_fired_total 1") && prom.contains("lark_terminals_online 1"); router.on_terminal_disconnected("vocat-met", .Some(t_boot + 20_000i64)); assert router.metrics_summary().terminals_online == 0i64
     }
 }
-
 test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffmpeg" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-dc-wav-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp = std.r#test.TempDir.with_prefix("lark-dc-wav-")?; defer std.r#test.TempDir.close_quiet(move tmp)
         let in_path = tmp.join("note.wav")?
         std.sys.Fs.write(in_path, audio_dsp.encode_wav16(Vec.filled(960u64, 0x18u8).view_of(), 24_000u32))?
-        let dec = audio_dsp.decode_wav16(decode_voice_note_wav(in_path)?.view_of())?
-        assert dec.sample_rate == audio_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
+        let dec = audio_dsp.decode_wav16(decode_voice_note_wav(in_path)?.view_of())?; assert dec.sample_rate == audio_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
     }
 }
-
 test "ui: Speaking lifecycle, on_audio_level ticks, and non-takeover card banner expiry" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?)
-        defer Router.release(move router)
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let t0: i64 = 1_795_651_200_000i64
-        router.on_terminal_connected(make_test_terminal_info("vocat-tk"), .Some(t0))
-
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_795_651_200_000i64; router.on_terminal_connected(make_test_terminal_info("vocat-tk"), .Some(t0))
         let .Some(sid) = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0)) else { assert false; return }
-        let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64))
-
-        assert router.try_begin_follow_up("vocat-tk", term_listen_gen(router, "vocat-tk"), .Some(t0 + 2300i64))
-        router.on_audio_level("vocat-tk", AudioLevelSource.MicIdle, [10u8, 12u8], .Some(t0 + 2400i64))
-        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => is_subtle_follow_up(t.mode), .None => false } }
-        router.on_audio_level("vocat-tk", AudioLevelSource.MicVoiced, [70u8, 85u8], .Some(t0 + 2500i64))
-        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
-        router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true })
-
-        let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0)
-        assert resp.contains("\"ok\":true")
-        let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st =>
-            match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms, _ => .None }
-        }
-        let .Some(exp_ms) = exp_opt else { assert false; return }
-        let _ = router.tick_clock_and_timers(false, .Some(exp_ms + 1_000i64))
-        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
+        let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64)); assert router.try_begin_follow_up("vocat-tk", term_listen_gen(router, "vocat-tk"), .Some(t0 + 2300i64))
+        router.on_audio_level("vocat-tk", AudioLevelSource.MicIdle, [10u8, 12u8], .Some(t0 + 2400i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => is_subtle_follow_up(t.mode), .None => false } }
+        router.on_audio_level("vocat-tk", AudioLevelSource.MicVoiced, [70u8, 85u8], .Some(t0 + 2500i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
+        router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true }); let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0); assert resp.contains("\"ok\":true")
+        let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms, _ => .None } }; let .Some(exp_ms) = exp_opt else { assert false; return }
+        let _ = router.tick_clock_and_timers(false, .Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
     }
 }
-
 test "native UI speaking transition and follow-up cancel" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?)
-        defer { router.close(); Router.release(move router) }
-
-        let t0: i64 = 1_766_500_000_000i64
-        let flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM
-        router.on_terminal_connected(lark_edge.TerminalInfo {
-            id: "vocat-la", board: "esp-vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true,
-            flags, capabilities: lark_edge.capabilities_from_hello(flags, "0.38.0"),
-        }, .Some(t0))
-
-        let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS native UI!", .Some(t0 + 100i64))
-        assert sid_opt.is_some()
-        let _ = router.on_playback_done_sched("vocat-la", sid_opt ?? 0u32, false, .Some(t0 + 2000i64))
-        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.local_ticker_caption.is_empty(), .None => false } }
-
-        assert router.try_begin_follow_up("vocat-la", term_listen_gen(router, "vocat-la"), .Some(t0 + 2300i64))
-        let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 14u16 })
-
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer { router.close(); Router.release(move router) }
+        let t0: i64 = 1_766_500_000_000i64; let flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM
+        router.on_terminal_connected(lark_edge.TerminalInfo { id: "vocat-la", board: "esp-vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true, flags, capabilities: lark_edge.capabilities_from_hello(flags, "0.38.0") }, .Some(t0)); let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS native UI!", .Some(t0 + 100i64)); assert sid_opt.is_some()
+        let _ = router.on_playback_done_sched("vocat-la", sid_opt ?? 0u32, false, .Some(t0 + 2000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.local_ticker_caption.is_empty(), .None => false } }
+        assert router.try_begin_follow_up("vocat-la", term_listen_gen(router, "vocat-la"), .Some(t0 + 2300i64)); let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 14u16 })
         let effs: Vec<UiEffect> = []
         Shared.with_mutex(router.state) { mut st =>
-            if st.terminals.remove("vocat-la") is .Some(t) {
-                handle_pointer(mut st.db, mut t, "listen", "", build_ui_env(st, t0 + 2400i64), mut effs)
-                st.terminals.insert("vocat-la", move t)
-            }
+            if st.terminals.remove("vocat-la") is .Some(t) { handle_pointer(mut st.db, mut t, "listen", "", build_ui_env(st, t0 + 2400i64), mut effs); st.terminals.insert("vocat-la", move t) }
         }
-        assert has_cancel_rec(effs.view_of())
-        let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 14u16, cancelled: true })
-        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.mode is .Recording { follow_up: false, .. }, .None => false } }
-
-        let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 15u16 })
-        let _ = router.handle_fast_edge_event(.Tap { terminal_id: "vocat-la", action: "menu-open", arg: "menu", x: 250u16, y: 280u16 })
-        let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 15u16, cancelled: true })
+        assert has_cancel_rec(effs.view_of()); let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 14u16, cancelled: true })
+        assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.mode is .Recording { follow_up: false, .. }, .None => false } }; let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 15u16 })
+        let _ = router.handle_fast_edge_event(.Tap { terminal_id: "vocat-la", action: "menu-open", arg: "menu", x: 250u16, y: 280u16 }); let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 15u16, cancelled: true })
         assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.mode is .Drawer { drawer: .Menu, .. }, .None => false } }
     }
 }
-
 // ---- 8. Streamed voice commit & follow-up guards ----------------------------
-
 @tag("slow")
 test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full ticker, persists history, and ends speech" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
-        let (llm_port, llm_box) = listen_mock_http()?
-        defer release_fd_box(move llm_box)
-        let req_box: Shared<Mutex<str>> = Shared.new_mutex("")
-        defer Shared.release_mutex(move req_box)
-
+        let (llm_port, llm_box) = listen_mock_http()?; defer release_fd_box(move llm_box)
+        let req_box: Shared<Mutex<str>> = Shared.new_mutex(""); defer Shared.release_mutex(move req_box)
         let edge = lark_edge.Edge.new(lark_edge.EdgeConfig { host: "127.0.0.1", port: 0u16, device_token: "tok-stream", disable_models: true, max_connections: 4u64 })
-        edge.configure_tts(.Synthetic { pcm16: Vec.zeroed_u8(640u64) })
-        defer lark_edge.Edge.release(move edge)
-        let runner = edge.start()?
-        let edge_port = edge.bound_port()
+        edge.configure_tts(.Synthetic { pcm16: Vec.zeroed_u8(640u64) }); defer lark_edge.Edge.release(move edge)
+        let runner = edge.start()?; let edge_port = edge.bound_port()
         let runner_box: Shared<Mutex<Option<lark_edge.EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
         defer Shared.release_mutex_with(move runner_box) { move opt => if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) } }
-
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?, .Some(edge.share()), .Some(make_mock_brain(llm_port)))
         defer { router.close(); Router.release(move router) }
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
-        let t0: i64 = 1_766_500_000_000i64
-
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_766_500_000_000i64
         scope {
-            let edge_task = fork { run_core_edge_runner(runner_box.share()) }
-            defer std.tasks.Task.join_ok(move edge_task)
-            let llm_task = fork {
-                serve_mock_sse_llm(llm_box.share(), req_box.share(), [
-                    "Kensington Coles on Hay Street is open late. ",
-                    "Also try Good Grocer in South Perth for fresh produce.",
-                ], 80i64)
-            }
-            defer std.tasks.Task.join_ok(move llm_task)
+            let edge_task = fork { run_core_edge_runner(runner_box.share()) }; defer std.tasks.Task.join_ok(move edge_task)
+            let llm_task = fork { serve_mock_sse_llm(llm_box.share(), req_box.share(), ["Kensington Coles on Hay Street is open late. ", "Also try Good Grocer in South Perth for fresh produce."], 80i64) }; defer std.tasks.Task.join_ok(move llm_task)
             defer edge.close()
-
-            let board_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)?
-            defer std.sys.Net.close_quiet(move board_fd)
-            let _ = try std.sys.Net.set_nonblocking(board_fd, true)
-            let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-                proto_version: lark_proto.PROTO_VERSION, flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
-                width: 360u16, height: 360u16, shape: lark_proto.SHAPE_ROUND,
-                id: "vocat-stream", board: "esp-vocat", firmware: "0.30.0", token: "tok-stream",
-            })
-            let _ = std.sys.Net.send(board_fd, lark_proto.encode_envelope(lark_proto.MSG_HELLO, 1u16, hello.view_of())?.view_of())?
-            let .Some(.Connected { info }) = edge.recv_event_timeout(2_000u64) else { assert false; return }
-            router.on_terminal_connected(info, .Some(t0))
-
-            let reply_opt = provide { RouterToolHost(router.tool_host_box()) } {
-                router.on_commit("vocat-stream", "Where should I shop for groceries near Kensington?", .Some(t0 + 100i64))
-            }
+            let board_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)?; defer std.sys.Net.close_quiet(move board_fd)
+            let _ = try std.sys.Net.set_nonblocking(board_fd, true); let hello = lark_proto.encode_hello(lark_proto.HelloMsg { proto_version: lark_proto.PROTO_VERSION, flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM, width: 360u16, height: 360u16, shape: lark_proto.SHAPE_ROUND, id: "vocat-stream", board: "esp-vocat", firmware: "0.30.0", token: "tok-stream" })
+            let _ = std.sys.Net.send(board_fd, lark_proto.encode_envelope(lark_proto.MSG_HELLO, 1u16, hello.view_of())?.view_of())?; let .Some(.Connected { info }) = edge.recv_event_timeout(2_000u64) else { assert false; return }
+            router.on_terminal_connected(info, .Some(t0)); let reply_opt = provide { RouterToolHost(router.tool_host_box()) } { router.on_commit("vocat-stream", "Where should I shop for groceries near Kensington?", .Some(t0 + 100i64)) }
             let .Some(reply) = reply_opt else { assert false; return }
             assert reply.contains("Kensington Coles") && reply.contains("Good Grocer")
-
             let (mode_ok, full_cap_ok, hist_count) = Shared.with_mutex(router.state) { mut st =>
                 let (m_ok, c_ok) = match st.terminals.get_view("vocat-stream") {
-                    .Some(t) => (
-                        match t.mode { .Speaking { active_turn: false, follow_up_eligible: true, caption, .. } => caption.contains("Kensington Coles") && caption.contains("Good Grocer"), _ => false },
-                        t.local_ticker_caption.contains("Kensington Coles") && t.local_ticker_caption.contains("Good Grocer"),
-                    ),
+                    .Some(t) => (match t.mode { .Speaking { active_turn: false, follow_up_eligible: true, caption, .. } => caption.contains("Kensington Coles") && caption.contains("Good Grocer"), _ => false }, t.local_ticker_caption.contains("Kensington Coles") && t.local_ticker_caption.contains("Good Grocer")),
                     .None => (false, false),
                 }
                 let msgs = match (try st.db.list_messages(lark_db.MessageQuery { station_id: .Some("kitchen"), limit: 10i64 })) { .Ok(page) => page.messages.len(), .Err(_) => 0u64 }
                 (m_ok, c_ok, msgs)
             }
-            assert mode_ok && full_cap_ok && hist_count == 2u64
-
-            let dec = lark_proto.EnvelopeDecoder.new()
-            let (ticker_count, saw_tts_end) = (0u64, false)
-            let poller = std.sys.Poll.open()?
-            defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
+            assert mode_ok && full_cap_ok && hist_count == 2u64; let dec = lark_proto.EnvelopeDecoder.new(); let (ticker_count, saw_tts_end) = (0u64, false)
+            let poller = std.sys.Poll.open()?; defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
             std.sys.Poll.register_fd(mut poller, board_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-            let rx = std.bytes.Bytes.with_capacity(65_536u64)
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64); let rx = std.bytes.Bytes.with_capacity(65_536u64)
             let deadline = std.sys.Clock.now() + 1_500_000_000u64
             while std.sys.Clock.now() < deadline && (!saw_tts_end || ticker_count < 2u64) {
                 rx.clear()
@@ -852,9 +458,7 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
                     .Ok(_) => if move (try dec.push(rx.view_of())) is .Ok(envs) {
                         for env in move envs {
                             if env.msg_type == lark_proto.MSG_UI_STATE { ticker_count += 1u64 }
-                            else if env.msg_type == lark_proto.MSG_TTS_CTRL {
-                                if (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op == lark_proto.TTS_OP_END { saw_tts_end = true }
-                            }
+                            else if env.msg_type == lark_proto.MSG_TTS_CTRL && (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op == lark_proto.TTS_OP_END { saw_tts_end = true }
                         }
                     },
                     .Err(std.sys.IoError { kind: .WouldBlock, .. }) => if (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))).is_err() { break },
@@ -865,56 +469,36 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
         }
     }
 }
-
 test "core: follow-up backchannel filter rejects conversational acknowledgements only" {
     for p in ["mm-hmm", "Okay!", "Got it.", "Sounds good", "thank you so much"] { assert is_follow_up_closer(p) }
     for p in ["Set a timer for 5 minutes", "What's the weather tomorrow?"] { assert !is_follow_up_closer(p) }
 }
-
 test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap streak, and tag prompt" {
     for p in ["I", "a.", "Ha!", "Stop speaking", "I want you to stop speaking.", "Please be quiet", "Shut up", "Stop talking!"] { assert is_follow_up_closer(p) }
     for p in ["No", "Stop the timer", "What's the weather tomorrow?"] { assert !is_follow_up_closer(p) }
     assert MAX_FOLLOW_UP_TURNS == 3u32
-
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let station = db.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Lounge", voice: "kelly", owner_name: "Barry" })?
-        let now_ms = 1_795_651_220_000i64
-        let manual = format_turn_prompt(mut db, TurnPromptInput { text: "What time is it?", station: .Some(station.clone()), follow_up: false }, .None, .None, now_ms)
-        assert manual.contains("Station: Lounge (lounge) | Owner: Barry") && manual.contains("\nSpeaker: in person (Barry)\n") && !manual.contains("[hands-free follow-up]")
-        let fu = format_turn_prompt(mut db, TurnPromptInput { text: "Barry, you need to hit the switch.", station: .Some(station), follow_up: true }, .None, .None, now_ms)
-        assert fu.contains("Station: Lounge (lounge) | Owner: Barry") && fu.contains("\nSpeaker: in person (Barry) [hands-free follow-up]\n")
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let station = db.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Lounge", voice: "kelly", owner_name: "Barry" })?; let now_ms = 1_795_651_220_000i64
+        let manual = format_turn_prompt(mut db, TurnPromptInput { text: "What time is it?", station: .Some(station.clone()), follow_up: false }, .None, .None, now_ms); assert manual.contains("Station: Lounge (lounge) | Owner: Barry") && manual.contains("\nSpeaker: in person (Barry)\n") && !manual.contains("[hands-free follow-up]")
+        let fu = format_turn_prompt(mut db, TurnPromptInput { text: "Barry, you need to hit the switch.", station: .Some(station), follow_up: true }, .None, .None, now_ms); assert fu.contains("Station: Lounge (lounge) | Owner: Barry") && fu.contains("\nSpeaker: in person (Barry) [hands-free follow-up]\n")
     }
 }
-
 @tag("slow")
 test "core: follow-up [silent] side-talk skips SQLite persistence" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
-        let (llm_port, llm_box) = listen_mock_http()?
-        defer release_fd_box(move llm_box)
-        let req_box: Shared<Mutex<str>> = Shared.new_mutex("")
-        defer Shared.release_mutex(move req_box)
-
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?, .None, .Some(make_mock_brain(llm_port)))
-        defer { router.close(); Router.release(move router) }
-        let _ = router.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Lounge" })?
-        let now_ms = 1_795_651_220_000i64
-        router.on_terminal_connected(lark_edge.TerminalInfo { id: "vocat-fu-test", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }, .Some(now_ms))
-        assert router.try_begin_follow_up("vocat-fu-test", term_listen_gen(router, "vocat-fu-test"), .Some(now_ms + 300i64))
-
+        let (llm_port, llm_box) = listen_mock_http()?; defer release_fd_box(move llm_box)
+        let req_box: Shared<Mutex<str>> = Shared.new_mutex(""); defer Shared.release_mutex(move req_box)
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?, .None, .Some(make_mock_brain(llm_port))); defer { router.close(); Router.release(move router) }
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Lounge" })?; let now_ms = 1_795_651_220_000i64
+        router.on_terminal_connected(lark_edge.TerminalInfo { id: "vocat-fu-test", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }, .Some(now_ms)); assert router.try_begin_follow_up("vocat-fu-test", term_listen_gen(router, "vocat-fu-test"), .Some(now_ms + 300i64))
         scope {
-            let llm_task = fork { serve_mock_sse_llm(llm_box.share(), req_box.share(), ["[silent]"], 0i64) }
-            defer std.tasks.Task.join_ok(move llm_task)
-            let ans = provide { RouterToolHost(router.tool_host_box()) } {
-                router.on_commit("vocat-fu-test", "Barry, you need to hit the", .Some(now_ms + 700i64), true)
-            }
-            assert ans.is_none()
+            let llm_task = fork { serve_mock_sse_llm(llm_box.share(), req_box.share(), ["[silent]"], 0i64) }; defer std.tasks.Task.join_ok(move llm_task)
+            let ans = provide { RouterToolHost(router.tool_host_box()) } { router.on_commit("vocat-fu-test", "Barry, you need to hit the", .Some(now_ms + 700i64), true) }; assert ans.is_none()
         }
         assert Shared.with_mutex(req_box) { s => s.contains("[hands-free follow-up]") }
         let (is_idle, hist_count) = Shared.with_mutex(router.state) { mut st =>
-            let idle = match st.terminals.get_view("vocat-fu-test") { .Some(t) => t.mode is .Idle, .None => false }
-            let msgs = match (try st.db.list_messages(lark_db.MessageQuery { limit: 10i64 })) { .Ok(page) => page.messages.len(), .Err(_) => 99u64 }
+            let idle = match st.terminals.get_view("vocat-fu-test") { .Some(t) => t.mode is .Idle, .None => false }; let msgs = match (try st.db.list_messages(lark_db.MessageQuery { limit: 10i64 })) { .Ok(page) => page.messages.len(), .Err(_) => 99u64 }
             (idle, msgs)
         }
         assert is_idle && hist_count == 0u64
@@ -922,35 +506,22 @@ test "core: follow-up [silent] side-talk skips SQLite persistence" {
 }
 
 // ---- 9. Media casting, checkpoints, discovery cache & prompt/DC helpers -----
-
 test "media: bloodstream discovery parser and Router media snapshot secret redaction" {
-    let ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.113:52323/MediaRenderer.xml\r\nUSN: uuid:bravia-1\r\nSERVER: Sony/1.0\r\n\r\n"
-    assert bs_discovery.parse_ssdp_response(ssdp, "192.168.8.113") is .Some(h) && h.location == "http://192.168.8.113:52323/MediaRenderer.xml"
+    let ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.113:52323/MediaRenderer.xml\r\nUSN: uuid:bravia-1\r\nSERVER: Sony/1.0\r\n\r\n"; assert bs_discovery.parse_ssdp_response(ssdp, "192.168.8.113") is .Some(h) && h.location == "http://192.168.8.113:52323/MediaRenderer.xml"
     assert bs_core.parse_airplay_features_str("0x7F8AD0,0x18BCF46") == .Some(0x7F8AD0u64 | (0x18BCF46u64 << 32u64))
-
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
         let mcfg = lark_db.MediaConfigRecord {
-            sources: [
-                lark_db.DebridSourceRecord { id: "pm-1", provider: "premiumize", label: "Primary PM", api_key: "super_secret_pm_1234" },
-                lark_db.DebridSourceRecord { id: "tb-1", provider: "torbox", label: "Backup TorBox", api_key: "tb_secret_9999" },
-            ],
-            cast_targets: [lark_db.CastTargetRecord {
-                id: "atv-1", name: "Living Room Apple TV", protocol: "airplay", host: "192.168.8.135", port: 7000u16,
-                airplay_requires_pin: true, airplay_creds_json: "{\"client_private_key\":\"abcd\"}",
-            }],
+            sources: [lark_db.DebridSourceRecord { id: "pm-1", provider: "premiumize", label: "Primary PM", api_key: "super_secret_pm_1234" }, lark_db.DebridSourceRecord { id: "tb-1", provider: "torbox", label: "Backup TorBox", api_key: "tb_secret_9999" }],
+            cast_targets: [lark_db.CastTargetRecord { id: "atv-1", name: "Living Room Apple TV", protocol: "airplay", host: "192.168.8.135", port: 7000u16, airplay_requires_pin: true, airplay_creds_json: "{\"client_private_key\":\"abcd\"}" }],
         }
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_media.db")?)
-        defer Router.release(move router)
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_media.db")?); defer Router.release(move router)
         Shared.with_mutex(router.state) { mut st => st.db.set_meta(lark_db.MEDIA_CONFIG_META_KEY, std.json.encode(mcfg))? }
-
         let pub_cfg = router.get_media_config_public()
         assert pub_cfg.sources.len() == 2u64 && pub_cfg.sources[0u64].key_hint == "••••1234" && pub_cfg.cast_targets[0u64].airplay_paired
         let snap_json = router.snapshot().to_json()
-        assert snap_json.contains("\"media\":") && snap_json.contains("••••1234")
-        assert !snap_json.contains("super_secret_pm_1234") && !snap_json.contains("tb_secret_9999") && !snap_json.contains("abcd")
+        assert snap_json.contains("\"media\":") && snap_json.contains("••••1234") && !snap_json.contains("super_secret_pm_1234") && !snap_json.contains("tb_secret_9999") && !snap_json.contains("abcd")
     }
 }
-
 test "media: Router.media_search, media_play, and media_control end-to-end with stubbed debrid and DLNA" {
     let hash = "0123456789abcdef0123456789abcdef01234567"
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
@@ -961,54 +532,33 @@ test "media: Router.media_search, media_play, and media_control end-to-end with 
         http.ClientStubCtrl.on(.Post, .Exact { path: "/api/cache/check" }, 200u16, r#"{"status":"success","response":[true],"transcoded":[true],"filename":["Breaking.Bad.S05"],"filesize":[18000000000]}"#)
         http.ClientStubCtrl.on(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, r#"{"status":"success","filename":"Breaking.Bad.S05","filesize":18000000000,"content":[{"path":"Season 05/Breaking.Bad.S05E03.1080p.mkv","size":2200000000,"link":"https://cdn.pm.test/s05e03.mkv","stream_link":"https://cdn.pm.test/s05e03.mp4"},{"path":"Season 05/Breaking.Bad.S05E03.en.srt","size":48000,"link":"https://cdn.pm.test/s05e03.en.srt","stream_link":""}]}"#)
         register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
-
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_media_cast.db")?)
-        defer Router.release(move router)
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_media_cast.db")?); defer Router.release(move router)
         seed_dlna_tv_config(router, [lark_db.DebridSourceRecord { id: "pm-1", provider: "premiumize", label: "Family PM", api_key: "pm_live_key" }])?
-
         let sr = router.media_search("Breaking Bad s5ep3", 8u64)?
         assert sr.parsed_title == "Breaking Bad" && sr.season == 5u32 && sr.episode == 3u32 && sr.titles.len() == 1u64 && sr.titles[0u64].id == "tt0903747"
-
         let pb = router.media_play(MediaPlayRequest { query: "Breaking Bad s5ep3", station_id: "kitchen" })?
-        assert pb.target_id == DLNA_TV_ID && pb.target_name == "Living Room TV" && pb.title == "Breaking Bad S05E03" && pb.state == "playing" && pb.volume == -1i32
-        assert router.media_control(DLNA_TV_ID, "", "status", 0.0)?.volume == 42i32
-        let snap_json = router.snapshot().to_json()
-        assert snap_json.contains("\"media_playback\":") && snap_json.contains("Breaking Bad S05E03")
-
-        assert router.media_control("", "kitchen", "pause", 0.0)?.state == "paused"
-        assert router.media_control(DLNA_TV_ID, "", "volume", 55.0)?.target_id == DLNA_TV_ID
-        assert router.media_control(DLNA_TV_ID, "", "stop", 0.0)?.state == "stopped"
+        assert pb.target_id == DLNA_TV_ID && pb.target_name == "Living Room TV" && pb.title == "Breaking Bad S05E03" && pb.state == "playing" && pb.volume == -1i32; assert router.media_control(DLNA_TV_ID, "", "status", 0.0)?.volume == 42i32
+        let snap_json = router.snapshot().to_json(); assert snap_json.contains("\"media_playback\":") && snap_json.contains("Breaking Bad S05E03")
+        assert router.media_control("", "kitchen", "pause", 0.0)?.state == "paused" && router.media_control(DLNA_TV_ID, "", "volume", 55.0)?.target_id == DLNA_TV_ID && router.media_control(DLNA_TV_ID, "", "stop", 0.0)?.state == "stopped"
     }
 }
-
 test "deltachat: sanitize_dc_reply strips [confirm], [done], and suppresses [silent]" {
-    assert sanitize_dc_reply("[confirm]") == .Some("Done.") && sanitize_dc_reply("  [CONFIRM]  ") == .Some("Done.")
-    assert sanitize_dc_reply("[confirm] Pasta timer set for 8m.") == .Some("Pasta timer set for 8m.")
-    assert sanitize_dc_reply("It's 22 degrees and clear. [done]") == .Some("It's 22 degrees and clear.")
-    assert sanitize_dc_reply("[silent]") is .None && sanitize_dc_reply("  [SILENT] ") is .None && sanitize_dc_reply("   ") is .None
+    assert sanitize_dc_reply("[confirm]") == .Some("Done.") && sanitize_dc_reply("  [CONFIRM]  ") == .Some("Done.") && sanitize_dc_reply("[confirm] Pasta timer set for 8m.") == .Some("Pasta timer set for 8m."); assert sanitize_dc_reply("It's 22 degrees and clear. [done]") == .Some("It's 22 degrees and clear.") && sanitize_dc_reply("[silent]") is .None && sanitize_dc_reply("  [SILENT] ") is .None && sanitize_dc_reply("   ") is .None
 }
-
 test "prompt: format_turn_prompt includes Station header, [private], timer IDs, and active TV playback" {
     provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
         let station = db.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Living Room", owner_name: "Sam" })?
         let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
-        let _ = db.insert_timer(lark_db.TimerRow {
-            id: "t3", station_id: "lounge", label: "pasta", say: "", notes: [], r#recur: "",
-            wake_agent: false, created_at: "2026-11-28T11:30:00Z", chime: "celebrate", fire_at: "2026-11-28T11:39:00Z",
-        })?
+        let _ = db.insert_timer(lark_db.TimerRow { id: "t3", station_id: "lounge", label: "pasta", say: "", notes: [], r#recur: "", wake_agent: false, created_at: "2026-11-28T11:30:00Z", chime: "celebrate", fire_at: "2026-11-28T11:39:00Z" })?
         let pb = lark_api.ActiveMediaPlayback { target_id: "tv-1", target_name: "Living Room", protocol: "dlna", title: "Dune", state: "playing" }
         let prompt = format_turn_prompt(mut db, TurnPromptInput { text: "What's playing?", station: .Some(station), is_private: true, active_playback: [pb] }, .None, .None, now_ms, .Some(0i32), .Some("UTC"))
-        assert prompt.contains("Station: Living Room (lounge) | Owner: Sam") && prompt.contains("Speaker: in person (Sam) [private]")
-        assert prompt.contains("#t3 \"pasta\" 4m") && prompt.contains("TV: Living Room playing \"Dune\"")
+        assert prompt.contains("Station: Living Room (lounge) | Owner: Sam") && prompt.contains("Speaker: in person (Sam) [private]") && prompt.contains("#t3 \"pasta\" 4m") && prompt.contains("TV: Living Room playing \"Dune\"")
     }
 }
-
 test "media: media_discover_cached serves 15-second cached LAN discovery results without rescanning" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, http.Client.Stub(.empty()) } {
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_disc_cache.db")?)
-        defer Router.release(move router)
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/router_disc_cache.db")?); defer Router.release(move router)
         let t0 = 1_795_777_200_000i64
         let sample = r#"[{"name":"Living Room TV","protocol":"dlna","host":"192.168.1.50","port":8080}]"#
         Shared.with_mutex(router.state) { mut st =>
@@ -1018,92 +568,57 @@ test "media: media_discover_cached serves 15-second cached LAN discovery results
         assert router.media_discover_cached(1800u64, false, .Some(t0 + 5_000i64)) == sample
     }
 }
-
 test "media: playback keys normalize URLs and detect finished positions" {
     let k1 = playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=abc#t=5", "Movie")
-    assert k1 == "url:https://cdn.example/movie.mp4" && k1 == playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=xyz", "Other")
-    assert playback_media_key("series", "tt0903747", 5u32, 3u32, "", "") == "imdb:tt0903747:s5:e3"
-    assert playback_media_key("movie", "tt123", 0u32, 0u32, "", "") == "imdb:tt123"
-    assert playback_is_finished(2832.0, 2832.0) && playback_is_finished(2828.0, 2832.0) && !playback_is_finished(2820.0, 2832.0)
-    assert !playback_is_finished(10.0, 0.0) && playback_is_finished(9.6, 10.0) && !playback_is_finished(9.0, 10.0)
+    assert k1 == "url:https://cdn.example/movie.mp4" && k1 == playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=xyz", "Other") && playback_media_key("series", "tt0903747", 5u32, 3u32, "", "") == "imdb:tt0903747:s5:e3" && playback_media_key("movie", "tt123", 0u32, 0u32, "", "") == "imdb:tt123"
+    assert playback_is_finished(2832.0, 2832.0) && playback_is_finished(2828.0, 2832.0) && !playback_is_finished(2820.0, 2832.0) && !playback_is_finished(10.0, 0.0) && playback_is_finished(9.6, 10.0) && !playback_is_finished(9.0, 10.0)
 }
-
 test "media: playback checkpoints save every 30s, survive restart, and resume on replay" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
         register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
-        let db_path = "/mem/playback_router.db"
-        let key = "url:https://cdn.pm.test/movie.mp4"
+        let db_path = "/mem/playback_router.db"; let key = "url:https://cdn.pm.test/movie.mp4"
         {
-            let router = Router.new(RouterConfig {}, lark_db.LarkDb.open(db_path)?)
-            defer Router.release(move router)
+            let router = Router.new(RouterConfig {}, lark_db.LarkDb.open(db_path)?); defer Router.release(move router)
             seed_dlna_tv_config(router)?
-
             let pb = router.media_play(MediaPlayRequest { url: "https://cdn.pm.test/movie.mp4?sig=first", title: "Movie", station_id: "kitchen" })?
             assert pb.target_id == DLNA_TV_ID && pb.position_secs == 0.0
-            let cp0 = must_cp(router, key)
-            assert cp0.title == "Movie" && cp0.kind == "url" && cp0.source_url.contains("sig=first") && cp0.position_secs == 0.0 && router.media_history_snapshot().len() == 1u64
-
-            http.ClientStubCtrl.clear_requests()
-            assert router.checkpoint_media_playback(29_999i64, false) == 0u64 && http.ClientStubCtrl.request_count() == 0u64
-            let cp_early = must_cp(router, key)
-            assert cp_early.updated_at_ms == 0i64 && cp_early.position_secs == 0.0
-
+            let cp0 = must_cp(router, key); assert cp0.title == "Movie" && cp0.kind == "url" && cp0.source_url.contains("sig=first") && cp0.position_secs == 0.0 && router.media_history_snapshot().len() == 1u64
+            http.ClientStubCtrl.clear_requests(); assert router.checkpoint_media_playback(29_999i64, false) == 0u64 && http.ClientStubCtrl.request_count() == 0u64
+            let cp_early = must_cp(router, key); assert cp_early.updated_at_ms == 0i64 && cp_early.position_secs == 0.0
             assert router.checkpoint_media_playback(30_000i64, false) == 1u64 && http.ClientStubCtrl.request_count() > 0u64
-            let snap = router.media_playback_snapshot()
-            assert snap.len() == 1u64 && snap[0u64].position_secs == 15.0
-            let cp1 = must_cp(router, key)
-            assert cp1.position_secs == 15.0 && cp1.duration_secs == 2832.0 && cp1.updated_at_ms == 30_000i64
-
-            http.ClientStubCtrl.clear_requests()
-            assert router.checkpoint_media_playback(59_999i64, false) == 0u64 && http.ClientStubCtrl.request_count() == 0u64
+            let snap = router.media_playback_snapshot(); assert snap.len() == 1u64 && snap[0u64].position_secs == 15.0
+            let cp1 = must_cp(router, key); assert cp1.position_secs == 15.0 && cp1.duration_secs == 2832.0 && cp1.updated_at_ms == 30_000i64
+            http.ClientStubCtrl.clear_requests(); assert router.checkpoint_media_playback(59_999i64, false) == 0u64 && http.ClientStubCtrl.request_count() == 0u64
             assert router.checkpoint_media_playback(60_000i64, false) == 1u64 && must_cp(router, key).updated_at_ms == 60_000i64
         }
         {
-            let router2 = Router.new(RouterConfig {}, lark_db.LarkDb.open(db_path)?)
-            defer Router.release(move router2)
+            let router2 = Router.new(RouterConfig {}, lark_db.LarkDb.open(db_path)?); defer Router.release(move router2)
             http.ClientStubCtrl.clear_routes(); register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
-            let cfg_pub = router2.get_media_config_public()
-            assert cfg_pub.cast_targets.len() == 1u64
+            let cfg_pub = router2.get_media_config_public(); assert cfg_pub.cast_targets.len() == 1u64
             let tv_id = cfg_pub.cast_targets[0u64].id.clone()
-            let hist = router2.media_history_snapshot()
-            assert hist.len() == 1u64 && hist[0u64].media_key == key && hist[0u64].title == "Movie" && hist[0u64].position_secs == 15.0
-
+            let hist = router2.media_history_snapshot(); assert hist.len() == 1u64 && hist[0u64].media_key == key && hist[0u64].title == "Movie" && hist[0u64].position_secs == 15.0
             http.ClientStubCtrl.clear_requests()
             let resumed = router2.media_play(MediaPlayRequest { url: "https://cdn.pm.test/movie.mp4?sig=second", title: "Movie", station_id: "kitchen" })?
-            assert resumed.target_id == tv_id && resumed.position_secs == 15.0 && dlna_soap_request_seen("Seek", "0:00:15")
-            assert router2.checkpoint_media_playback(30_000i64, false) == 1u64
-            let cp3 = must_cp(router2, key)
-            assert cp3.position_secs == 15.0 && cp3.updated_at_ms == 30_000i64
-
+            assert resumed.target_id == tv_id && resumed.position_secs == 15.0 && dlna_soap_request_seen("Seek", "0:00:15"); assert router2.checkpoint_media_playback(30_000i64, false) == 1u64
+            let cp3 = must_cp(router2, key); assert cp3.position_secs == 15.0 && cp3.updated_at_ms == 30_000i64
             http.ClientStubCtrl.clear_routes(); register_dlna_playback_stubs(500u16, "AVTransport unavailable")
             assert router2.checkpoint_media_playback(60_000i64, true) == 0u64
-            let cp_fail = must_cp(router2, key)
-            assert cp_fail.position_secs == 15.0 && cp_fail.updated_at_ms == 30_000i64
-
+            let cp_fail = must_cp(router2, key); assert cp_fail.position_secs == 15.0 && cp_fail.updated_at_ms == 30_000i64
             http.ClientStubCtrl.clear_routes(); register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML); http.ClientStubCtrl.clear_requests()
             assert router2.media_history_play(key, false, tv_id, "", "")?.position_secs == 15.0 && dlna_soap_request_seen("Seek", "0:00:15")
-
             http.ClientStubCtrl.clear_requests()
-            assert router2.media_history_play(key, true, tv_id, "", "")?.position_secs == 0.0 && !dlna_soap_request_seen("Seek", "0:00:15")
-            assert must_cp(router2, key).position_secs == 0.0
-
-            let _ = router2.media_control(tv_id, "", "seek", 90.0)?
-            assert must_cp(router2, key).position_secs == 90.0
-
+            assert router2.media_history_play(key, true, tv_id, "", "")?.position_secs == 0.0 && !dlna_soap_request_seen("Seek", "0:00:15") && must_cp(router2, key).position_secs == 0.0
+            let _ = router2.media_control(tv_id, "", "seek", 90.0)?; assert must_cp(router2, key).position_secs == 90.0
             http.ClientStubCtrl.clear_routes(); register_dlna_playback_stubs(200u16, DLNA_STOPPED_END_XML)
             assert router2.checkpoint_media_playback(90_000i64, true) == 1u64
-            let cp_done = must_cp(router2, key)
-            assert cp_done.position_secs == 0.0 && cp_done.duration_secs == 2832.0 && cp_done.updated_at_ms == 90_000i64
-            assert router2.media_history_snapshot().len() == 1u64 && router2.checkpoint_media_playback(120_000i64, true) == 0u64
-
-            assert router2.media_history_remove(key) && !router2.media_history_remove(key)
+            let cp_done = must_cp(router2, key); assert cp_done.position_secs == 0.0 && cp_done.duration_secs == 2832.0 && cp_done.updated_at_ms == 90_000i64
+            assert router2.media_history_snapshot().len() == 1u64 && router2.checkpoint_media_playback(120_000i64, true) == 0u64; assert router2.media_history_remove(key) && !router2.media_history_remove(key)
             assert router2.media_history_snapshot().is_empty() && router2.playback_checkpoint(key).is_none()
         }
     }
 }
 
 // ---- 10. Listening, history limits, tracing, calendar, handoff, queue & sim -
-
 test "listening: in-memory M4A AAC demux decodes and seeks cleanly" {
     let b64 = "AAAAHGZ0eXBNNEEgAAACAE00QSBpc29taXNvMgAAAAhmcmVlAAAFGW1kYXTeAgBMYXZjNjMuMjguMTAwAAKYqDGJY3Kd4611bQ0ktJaS0kSJAZ2dnpkv4eWiqqr5fKaaLjxqqIiEVVSEFaqwhCBUQgKwhCCoQAQCsIQhWtQFQFSEBUhCBUBWqAVrCEIFRAVqhCCuqtYQ1QrVBCEHAVCP3YjrJ55/HWtcf9HXnjXALQWk5D2RgigigigiQERgEUJsJd/hCrDR8Cr8HF3UBAQoIKAgoOABOPQtBHFejEOhFJsHR1NC7S4uOKTi1ohAAqFKlYXbGOfa1aQIrDos1Jhm/f3hHx8Nj394WLwmXxHk8Jl8R28Jl8RQebxFP4gSgIgIlwqLgQvJUAiFgBMARAm4AQo0CJYxnoxDoRSPt/w+//Jd3aWqOfOx2VGEMAXRQgqCSy2/PAbNkdjYiW2LLCWYkGdcQoUArAGwFioAnaICwEhYBECYJgSuAEOAAQg0HOM9GIdCKR8//V/8/S19Gtl0mI7lITElBdXV0qv7vm3ot+/fddvu376IQFMCC9Ta8AhQoCioMhYAzqAoBdCVgkAEVJJAICpASCIcAQY0EJYxnoxDoRSb+f4T/rZ0u3XhbNYO7IFmSADA0uCb8tZ97oNeGrVqg1IVVgrBVesSipVMKCAKgXVAsFBVYWCYEheYUBQAud6gAE+AAQI0CJYhxoRSPz/8X1/36NcLOXGF7RUeAqZYEvPOs++8fDWo6/7a5k2tKaBYlmGwWewEJVsQFgXEYXEgXAEgUAUACoSATAVAgASgQEQ4AQY0EJYkKPR9v4P+80XoyNN8UMigRKASEhMcBumIQwbtoeoJCQkJmmlZ6okZllyQRXCJHcCQFbKAVIikhUASACBZYCaoEgAmAuFhMKABHgD8NBCWJDHw37/6p/5OtE1gYhmttYk3xk3oYBh7znJbjiN1OmfUGHgwMPTTKrT1loyWeNEgLU2QmMJAXBcYa6YsC4BYARUCYLhMAJgOKBXUNMAiTCAEQ4ABBjQQljYo8Hf/pP8/yaSAX37U2AVIADAwN3ilKRSZyOOPwrprZ2dnZ2I/a92miiCBmCpVMuLywAnUE6lAay4IFQAN4LAWFSYBIAUAJiIAoAF+AQA0CJYx+Jmfn+Lv/a74u4G7AABUg+UUS0/weBZHnJ5DVq1atWpqaroQqqUwFAs2FA74CAsFJiYKitAAqCtStxACoBACREBAKAEBYpgACPABAjQQljJSlGS6/b/px/3l61q4tkFGQKAmAJ+k8hte+OkkxigkNeeeeeee83nfN3zS2W6FD2WZLEBRjyxYEZ9alicwTslIHlsJVIRVAG03hYiTWEyawJyiVBQmABYTiWAEOAEUNCzI4aFP27n/LW71GmgJlhFJRYOrzidAjZI3SRCSsL/QHq/rnJvk4HdOJC1dGRqTBg6UiJOHqAMju1Jt7rL89l716y2aCWsjpBkGwQZTkcABIUVCYUCheFEQBIRAhcjtAInQUuJAOAE6NCzQ1JiJO/rfLir1OFxeblrXJIkhGwdrec7oeVnzr1H1SiiYKHs3dXOoq4kabSsaE+9Ooyk5nHa1UmQ3ErqmlhoR4s6jKTIvzaUmQ28UylCCYJuyg148E3TKIkeSlQNESGTFRcoMMPBN0yDXjyUqZREhiUqLlJDJgkXKDXjwTdMoiR5KVqoiQyYqLlBr0wTdlRXjyW6ZREqyUqLREhkwSLlBr0yW6ZRXjyUrVlJDJiouUGvTBN2VFePJbqG9GSFL2kHAAAADK21vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAArEQAADOuAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAJVdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAADOuAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAAzrgAABAAAAQAAAAABzW1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAArEQAADgAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAXhtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAATxzdGJsAAAAanN0c2QAAAAAAAAAAQAAAFptcDRhAAAAAAAAAAEAAAAAAAAAAAABABAAAAAArEQAAAAAADZlc2RzAAAAAAOAgIAlAAAABICAgBdAFQAAAAAAfQAAAHyuBYCAgAUSCFblAAaAgIABAgAAABhzdHRzAAAAAAAAAAEAAAAOAAAEAAAAABxzdHNjAAAAAAAAAAEAAAABAAAADgAAAAEAAABMc3RzegAAAAAAAAAAAAAADgAAAHAAAAA4AAAAWwAAAEsAAABOAAAATgAAAE4AAABPAAAAWAAAAFIAAABQAAAAYgAAAGkAAADFAAAAFHN0Y28AAAAAAAAAAQAAACwAAAAac2dwZAEAAAByb2xsAAAAAgAAAAH//wAAABxzYmdwAAAAAHJvbGwAAAABAAAADgAAAAEAAABidWR0YQAAAFptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAC1pbHN0AAAAJal0b28AAAAdZGF0YQAAAAEAAAAATGF2ZjYzLjIxLjEwMA=="
     let .Ok(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) else { assert false; return }
@@ -1117,194 +632,121 @@ test "listening: in-memory M4A AAC demux decodes and seeks cleanly" {
     loop { let n = dec.next_buffered(mut out2); if n == 0u64 { break }; total2 += n }
     assert total2 > 1000u64 && total2 < total
 }
-
 test "listening: browser podcast playback persists and resumes progress" {
     let rss = "<rss version=\"2.0\"><channel><title>Test Show</title><item><title>Episode One</title><guid>guid-1</guid><pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate><enclosure url=\"https://cdn.example/ep1.mp3\" type=\"audio/mpeg\" length=\"12345\"/></item></channel></rss>"
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Exact { path: "/search" }, 200u16, "{\"results\":[{\"collectionId\":1,\"collectionName\":\"Test Show\",\"artistName\":\"Host\",\"feedUrl\":\"https://feeds.example/test.xml\"}]}")
         http.ClientStubCtrl.on(.Get, .Exact { path: "/test.xml" }, 200u16, rss)
-        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/listening_browser.db")?)
-        defer lark_core.Router.release(move router)
+        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/listening_browser.db")?); defer lark_core.Router.release(move router)
         let first = router.listen_browser_podcast("Test Show", "latest")?
-        assert first.media_key == "podcast:https://feeds.example/test.xml|guid-1" && first.kind == "podcast" && first.title == "Episode One" && first.author == "Test Show"
-        assert first.files.len() == 1u64 && first.files[0u64].url == "https://cdn.example/ep1.mp3" && first.position_secs == 0.0
-        assert router.listen_save_progress(first.media_key, 0i64, 42.5, 1800.0, false)
-        let hist = router.listen_history()
-        assert hist.len() == 1u64 && hist[0u64].position_secs == 42.5 && hist[0u64].feed_url == "https://feeds.example/test.xml"
+        assert first.media_key == "podcast:https://feeds.example/test.xml|guid-1" && first.kind == "podcast" && first.title == "Episode One" && first.author == "Test Show" && first.files.len() == 1u64 && first.files[0u64].url == "https://cdn.example/ep1.mp3" && first.position_secs == 0.0; assert router.listen_save_progress(first.media_key, 0i64, 42.5, 1800.0, false)
+        let hist = router.listen_history(); assert hist.len() == 1u64 && hist[0u64].position_secs == 42.5 && hist[0u64].feed_url == "https://feeds.example/test.xml"
         let resumed = router.listen_browser_podcast("Test Show", "resume")?
-        assert resumed.media_key == first.media_key && resumed.position_secs == 42.5 && resumed.duration_secs == 1800.0
-        assert router.listen_remove_history(resumed.media_key) && router.listen_history().is_empty()
+        assert resumed.media_key == first.media_key && resumed.position_secs == 42.5 && resumed.duration_secs == 1800.0 && router.listen_remove_history(resumed.media_key) && router.listen_history().is_empty()
     }
 }
-
 test "listening: podcast RSS parser, date/duration helpers, and latest/trailer/resume selection" {
     let rss = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\">\n  <channel>\n    <title>Test Show</title>\n    <author>Host Person</author>\n    <itunes:image href=\"https://img.example/show.jpg\"/>\n    <item>\n      <title>Episode One</title>\n      <guid>guid-1</guid>\n      <pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate>\n      <itunes:duration>01:02:03</itunes:duration>\n      <enclosure url=\"https://cdn.example/ep1.mp3\" type=\"audio/mpeg\" length=\"12345\"/>\n    </item>\n    <item>\n      <title>New Trailer</title>\n      <guid>guid-2</guid>\n      <pubDate>Tue, 02 Jan 2024 10:00:00 +0000</pubDate>\n      <itunes:duration>35:10</itunes:duration>\n      <itunes:episodeType>trailer</itunes:episodeType>\n      <enclosure url=\"https://cdn.example/trailer.mp3\" type=\"audio/mpeg\" length=\"999\"/>\n    </item>\n  </channel>\n</rss>"
     let feed = parse_podcast_rss(std.bytes.of_str(rss), "https://feeds.example/test.xml")?
     assert feed.title == "Test Show" && feed.author == "Host Person" && feed.artwork_url == "https://img.example/show.jpg" && feed.episodes.len() == 2u64
     let ep1 = feed.episodes[0u64]
-    assert ep1.guid == "guid-1" && ep1.title == "Episode One" && ep1.url == "https://cdn.example/ep1.mp3" && ep1.duration_secs == 3723.0 && ep1.published_epoch == 1704103200i64
-    assert feed.episodes[1u64].episode_type == "trailer" && feed.episodes[1u64].duration_secs == 2110.0
-    assert lark_parse.parse_duration_secs("45:30") == 2730.0 && lark_parse.parse_duration_secs("90") == 90.0
-    assert choose_podcast_episode(feed, .None)?.guid == "guid-1"
-    assert choose_podcast_episode(feed, .Some(lark_db.ListeningProgress { media_key: "podcast:feed|guid-1", kind: "podcast", episode_guid: "guid-2", finished: false }))?.guid == "guid-2"
+    assert ep1.guid == "guid-1" && ep1.title == "Episode One" && ep1.url == "https://cdn.example/ep1.mp3" && ep1.duration_secs == 3723.0 && ep1.published_epoch == 1704103200i64 && feed.episodes[1u64].episode_type == "trailer" && feed.episodes[1u64].duration_secs == 2110.0; assert lark_parse.parse_duration_secs("45:30") == 2730.0 && lark_parse.parse_duration_secs("90") == 90.0
+    assert choose_podcast_episode(feed, .None)?.guid == "guid-1" && choose_podcast_episode(feed, .Some(lark_db.ListeningProgress { media_key: "podcast:feed|guid-1", kind: "podcast", episode_guid: "guid-2", finished: false }))?.guid == "guid-2"
 }
-
 test "listening: podcast search queries Apple Podcasts cleanly" {
     provide { std.sys.MemFs, std.sys.Net.Live, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Exact { path: "/search" }, 200u16, "{\"results\":[{\"collectionId\":99,\"collectionName\":\"Dune Podcast\",\"artistName\":\"Host\",\"artworkUrl600\":\"https://img.example/pod.jpg\",\"feedUrl\":\"https://feeds.example/dune.xml\"}]}")
-        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?)
-        defer lark_core.Router.release(move router)
+        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?); defer lark_core.Router.release(move router)
         let res = router.listen_search("Dune")
         assert res.items.len() == 1u64 && res.items[0u64].media_type == "podcast" && res.items[0u64].title == "Dune Podcast" && res.items[0u64].feed_url == "https://feeds.example/dune.xml"
     }
 }
-
 test "history: TV and listening display limits stay compact while full DB remains searchable" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
         {
-            let seed_db = lark_db.LarkDb.open("/mem/history_split.db")?
-            defer lark_db.LarkDb.close(move seed_db)
+            let seed_db = lark_db.LarkDb.open("/mem/history_split.db")?; defer lark_db.LarkDb.close(move seed_db)
             for i in 0u64..65u64 {
-                seed_db.save_playback_checkpoint(lark_db.PlaybackCheckpoint {
-                    media_key: "movie:${i}", title: "Movie ${i}", kind: "movie", imdb_id: "tt${1000000u64 + i}",
-                    source_url: "https://cdn.example/m${i}.mp4", position_secs: 300.0, duration_secs: 3600.0, updated_at_ms: i.to_i64() * 1000i64,
-                })?
-                seed_db.save_listening_progress(lark_db.ListeningProgress {
-                    media_key: "podcast:feed:${i}", kind: "podcast", title: if i == 0u64 { "Dune Messiah" } else { "Episode ${i}" },
-                    author: "Author ${i}", work_id: "OL${i}W", source_url: "https://cdn.example/a${i}.mp3",
-                    files_json: "[{\"url\":\"https://cdn.example/a${i}.mp3\"}]", file_index: 0i64, file_count: 1i64,
-                    position_secs: 420.0, duration_secs: 7200.0, finished: false, updated_at_ms: i.to_i64() * 1000i64,
-                })?
+                seed_db.save_playback_checkpoint(lark_db.PlaybackCheckpoint { media_key: "movie:${i}", title: "Movie ${i}", kind: "movie", imdb_id: "tt${1000000u64 + i}", source_url: "https://cdn.example/m${i}.mp4", position_secs: 300.0, duration_secs: 3600.0, updated_at_ms: i.to_i64() * 1000i64 })?
+                seed_db.save_listening_progress(lark_db.ListeningProgress { media_key: "podcast:feed:${i}", kind: "podcast", title: if i == 0u64 { "Dune Messiah" } else { "Episode ${i}" }, author: "Author ${i}", work_id: "OL${i}W", source_url: "https://cdn.example/a${i}.mp3", files_json: "[{\"url\":\"https://cdn.example/a${i}.mp3\"}]", file_index: 0i64, file_count: 1i64, position_secs: 420.0, duration_secs: 7200.0, finished: false, updated_at_ms: i.to_i64() * 1000i64 })?
             }
         }
-        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/history_split.db")?)
-        defer lark_core.Router.release(move router)
-        let tv_hist = router.media_history_snapshot()
-        assert tv_hist.len() == 50u64 && tv_hist[0u64].media_key == "movie:64" && tv_hist[49u64].media_key == "movie:15"
-        let old_tv = must_cp(router, "movie:0")
-        assert old_tv.title == "Movie 0" && old_tv.position_secs == 300.0
-        let ui_listen = router.listen_history()
-        assert ui_listen.len() == 50u64 && ui_listen[0u64].media_key == "podcast:feed:64"
-        let llm_listen = router.listen_history(LISTEN_HISTORY_LLM_LIMIT)
-        assert llm_listen.len() == 25u64 && llm_listen[0u64].media_key == "podcast:feed:64"
+        let router = lark_core.Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/history_split.db")?); defer lark_core.Router.release(move router)
+        let tv_hist = router.media_history_snapshot(); assert tv_hist.len() == 50u64 && tv_hist[0u64].media_key == "movie:64" && tv_hist[49u64].media_key == "movie:15"
+        let old_tv = must_cp(router, "movie:0"); assert old_tv.title == "Movie 0" && old_tv.position_secs == 300.0
+        let ui_listen = router.listen_history(); assert ui_listen.len() == 50u64 && ui_listen[0u64].media_key == "podcast:feed:64"
+        let llm_listen = router.listen_history(LISTEN_HISTORY_LLM_LIMIT); assert llm_listen.len() == 25u64 && llm_listen[0u64].media_key == "podcast:feed:64"
         let .Some(old_book) = find_listening_saved(router, "podcast", "Dune Messiah") else { assert false; return }
         assert old_book.media_key == "podcast:feed:0" && old_book.position_secs == 420.0
     }
 }
-
 test "tracing: pkg/otel records voice-turn parent/child spans and media remux spans" {
-    let tr = LarkTracer.new("larkd-test", 77u64)
-    defer LarkTracer.release(move tr)
-    assert record_voice_turn(tr, "kitchen", "kallsup-01", VoiceTurnTrace {
-        start_unix_ns: 1_767_225_600_000_000_000u64, vad_ms: 18.0, endpoint_ms: 120.0, stt_ms: 95.0,
-        llm_ttft_ms: 210.0, tts_ttfb_ms: 43.0, playback_ms: 820.0, ok: true,
-    }) == 7u64
+    let tr = LarkTracer.new("larkd-test", 77u64); defer LarkTracer.release(move tr)
+    assert record_voice_turn(tr, "kitchen", "kallsup-01", VoiceTurnTrace { start_unix_ns: 1_767_225_600_000_000_000u64, vad_ms: 18.0, endpoint_ms: 120.0, stt_ms: 95.0, llm_ttft_ms: 210.0, tts_ttfb_ms: 43.0, playback_ms: 820.0, ok: true }) == 7u64
     tr.record_media_remux("tok-hls-1", "matroska", MediaRemuxTrace { start_unix_ns: 1_767_225_610_000_000_000u64, segments: 12u64, duration_ms: 48.5, ok: true })
-    let spans = tr.batch.drain_all()
-    assert spans.len() == 8u64 && spans[7u64].name == "lark.media.remux"
+    let spans = tr.batch.drain_all(); assert spans.len() == 8u64 && spans[7u64].name == "lark.media.remux"
     let root_trace = spans[6u64].context.span.trace_id
     for i in 0u64..7u64 { assert spans[i].context.span.trace_id == root_trace }
 }
-
 test "calendar: parse_ics_calendar and Router.import_calendar_ics import RFC 5545 VEVENT + RRULE" {
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Weekly Standup\r\nDTSTART:20260410T093000Z\r\nDTEND:20260410T100000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR\r\nLOCATION:Studio\\, Room 2\r\nDESCRIPTION:Sync on Lark\\nbring coffee\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Bins Out\r\nDTSTART;VALUE=DATE:20260411\r\nRRULE:FREQ=WEEKLY;BYDAY=SA\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     let parsed = parse_ics_calendar(ics)
-    assert parsed.len() == 2u64 && parsed[0u64].title == "Weekly Standup" && parsed[0u64].start_date == "2026-04-10"
-    assert parsed[0u64].start_time == "09:30" && parsed[0u64].end_time == "10:00" && parsed[0u64].r#recur == "weekly"
-    assert parsed[0u64].recur_days == "mon,wed,fri" && parsed[0u64].location == "Studio, Room 2"
+    assert parsed.len() == 2u64 && parsed[0u64].title == "Weekly Standup" && parsed[0u64].start_date == "2026-04-10" && parsed[0u64].start_time == "09:30" && parsed[0u64].end_time == "10:00" && parsed[0u64].r#recur == "weekly" && parsed[0u64].recur_days == "mon,wed,fri" && parsed[0u64].location == "Studio, Room 2"
     assert parsed[1u64].title == "Bins Out" && parsed[1u64].start_time.is_empty()
-
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/ics_import.db")?)
-        defer Router.release(move router)
-        let (n, saved) = router.import_calendar_ics(ics)?
-        assert n == 2u64 && saved.len() == 2u64
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/ics_import.db")?); defer Router.release(move router)
+        let (n, saved) = router.import_calendar_ics(ics)?; assert n == 2u64 && saved.len() == 2u64
     }
 }
-
 test "handoff: browser listening handoff" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
         {
-            let db = lark_db.LarkDb.open("/mem/handoff.db")?
-            defer lark_db.LarkDb.close(move db)
-            let _ = db.save_listening_progress(lark_db.ListeningProgress {
-                media_key: "podcast:https://feeds.example/show.xml|ep2", kind: "podcast", title: "Dune Podcast", author: "Host",
-                feed_url: "https://feeds.example/show.xml", episode_guid: "ep2", source_url: "https://cdn.example/ch2.mp3",
-                files_json: "[{\"title\":\"Ch 1\",\"url\":\"https://cdn.example/ch1.mp3\",\"duration_secs\":600},{\"title\":\"Ch 2\",\"url\":\"https://cdn.example/ch2.mp3\",\"duration_secs\":900}]",
-                file_index: 1i64, file_count: 2i64, position_secs: 245.5, duration_secs: 900.0, finished: false, updated_at_ms: 100i64,
-            })?
+            let db = lark_db.LarkDb.open("/mem/handoff.db")?; defer lark_db.LarkDb.close(move db)
+            let _ = db.save_listening_progress(lark_db.ListeningProgress { media_key: "podcast:https://feeds.example/show.xml|ep2", kind: "podcast", title: "Dune Podcast", author: "Host", feed_url: "https://feeds.example/show.xml", episode_guid: "ep2", source_url: "https://cdn.example/ch2.mp3", files_json: "[{\"title\":\"Ch 1\",\"url\":\"https://cdn.example/ch1.mp3\",\"duration_secs\":600},{\"title\":\"Ch 2\",\"url\":\"https://cdn.example/ch2.mp3\",\"duration_secs\":900}]", file_index: 1i64, file_count: 2i64, position_secs: 245.5, duration_secs: 900.0, finished: false, updated_at_ms: 100i64 })?
         }
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/handoff.db")?)
-        defer Router.release(move router)
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open("/mem/handoff.db")?); defer Router.release(move router)
         let pb = router.listen_handoff(ListenHandoffReq { media_key: "podcast:https://feeds.example/show.xml|ep2", device: "browser" })?
         assert pb.title == "Dune Podcast" && pb.index == 1u64 && pb.position_secs == 245.5 && pb.files.len() == 2u64
     }
 }
-
 test "playback: unified kind/target parsing, merged history facade, and Up Next queue" {
     provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        assert PlaybackKind.parse("Movie") == .Some(.Movie) && PlaybackKind.parse("tv") == .Some(.Series) && PlaybackKind.parse("podcast") == .Some(.Podcast)
-        assert parse_playback_target(lark_api.PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser
-        assert parse_playback_target(lark_api.PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" }) == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
-
-        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?)
-        defer Router.release(move router)
+        assert PlaybackKind.parse("Movie") == .Some(.Movie) && PlaybackKind.parse("tv") == .Some(.Series) && PlaybackKind.parse("podcast") == .Some(.Podcast) && parse_playback_target(lark_api.PlaybackTargetHint { device: "browser" }) == PlaybackTarget.Browser && parse_playback_target(lark_api.PlaybackTargetHint { target: "Living Room TV", protocol: "dlna" }) == PlaybackTarget.Tv { target: "Living Room TV", station_id: "", protocol: "dlna" }
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
         Shared.with_mutex(router.state) { mut st =>
-            st.db.save_playback_checkpoint(lark_db.PlaybackCheckpoint {
-                media_key: "imdb:tt0133093", title: "The Matrix", kind: "movie", imdb_id: "tt0133093",
-                position_secs: 600.0, duration_secs: 8160.0, updated_at_ms: 10_000i64,
-            })?
-            st.db.save_listening_progress(lark_db.ListeningProgress {
-                media_key: "podcast:https://feeds.example/show.xml|ep1", kind: "podcast", title: "Lark Radio", author: "Host",
-                position_secs: 120.0, duration_secs: 3600.0, updated_at_ms: 20_000i64,
-            })?
+            st.db.save_playback_checkpoint(lark_db.PlaybackCheckpoint { media_key: "imdb:tt0133093", title: "The Matrix", kind: "movie", imdb_id: "tt0133093", position_secs: 600.0, duration_secs: 8160.0, updated_at_ms: 10_000i64 })?
+            st.db.save_listening_progress(lark_db.ListeningProgress { media_key: "podcast:https://feeds.example/show.xml|ep1", kind: "podcast", title: "Lark Radio", author: "Host", position_secs: 120.0, duration_secs: 3600.0, updated_at_ms: 20_000i64 })?
         }
         let hist = router.playback_history(10u64)?
-        assert hist.len() == 2u64 && hist[0].media_key == "podcast:https://feeds.example/show.xml|ep1" && hist[0].kind == "podcast"
-        assert hist[1].media_key == "imdb:tt0133093" && hist[1].kind == "movie"
-
+        assert hist.len() == 2u64 && hist[0].media_key == "podcast:https://feeds.example/show.xml|ep1" && hist[0].kind == "podcast" && hist[1].media_key == "imdb:tt0133093" && hist[1].kind == "movie"
         let a = router.playback_queue_add(lark_api.PlaybackItem { id: "u1", kind: "movie", title: "Arrival", imdb_id: "tt2543164" }, .Back)?
         let b = router.playback_queue_add(lark_api.PlaybackItem { id: "u2", kind: "podcast", title: "Lark Radio", feed_url: "https://feeds.example/show.xml" }, .Next)?
         assert a.id == "u1" && b.id == "u2"
-        let q1 = router.playback_queue_list()?
-        assert q1.len() == 2u64 && q1[0].id == "u2" && q1[1].id == "u1"
+        let q1 = router.playback_queue_list()?; assert q1.len() == 2u64 && q1[0].id == "u2" && q1[1].id == "u1"
         assert router.playback_queue_move("u1", -1i64)?
-        let q2 = router.playback_queue_list()?
-        assert q2[0].id == "u1" && q2[1].id == "u2"
+        let q2 = router.playback_queue_list()?; assert q2[0].id == "u1" && q2[1].id == "u2"
         assert router.playback_queue_remove("u1")? && router.playback_queue_clear()? == 1u64 && router.playback_queue_list()?.is_empty()
     }
 }
-
 @tag("sim")
 test "sim: deterministic voice barge-in and /remote SSE version monotonicity under SimClock" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let sse_ver = std.sync.Shared.new_atomic(0u64)
-        defer std.sync.Shared.release_atomic(move sse_ver)
-        let cs = std.tasks.CancelSource.new()
-        let tok = cs.token()
-        let voice_ticks: u64 = 3u64 + (seed % 4u64)
-
+        let sse_ver = std.sync.Shared.new_atomic(0u64); defer std.sync.Shared.release_atomic(move sse_ver)
+        let cs = std.tasks.CancelSource.new(); let tok = cs.token(); let voice_ticks: u64 = 3u64 + (seed % 4u64)
         let (voice_bumps, remote_bumps) = scope {
             let t_voice = fork {
-                let v_ref = sse_ver.share()
-                defer std.sync.Shared.release_atomic(move v_ref)
+                let v_ref = sse_ver.share(); defer std.sync.Shared.release_atomic(move v_ref)
                 let count: u64 = 0u64
                 for _ in 0u64..voice_ticks {
                     if tok.is_cancelled() || (try std.tasks.sleep(std.time.millis(15i64))) is .Err(_) { break }
-                    let _ = std.sync.Shared.with(v_ref) { a => a.fetch_add(1u64, .AcqRel) }
-                    count += 1u64
+                    let _ = std.sync.Shared.with(v_ref) { a => a.fetch_add(1u64, .AcqRel) }; count += 1u64
                 }
                 count
             }
             let t_remote = fork {
-                let r_ref = sse_ver.share()
-                let cs_ref = cs.share()
-                defer std.sync.Shared.release_atomic(move r_ref)
-                defer std.tasks.CancelSource.close(move cs_ref)
+                let r_ref = sse_ver.share(); let cs_ref = cs.share()
+                defer std.sync.Shared.release_atomic(move r_ref); defer std.tasks.CancelSource.close(move cs_ref)
                 let _w: Option<()> = try std.tasks.sleep(std.time.millis(25i64))
-                let _ = std.sync.Shared.with(r_ref) { a => a.fetch_add(1u64, .AcqRel) }
-                cs_ref.cancel()
-                1u64
+                let _ = std.sync.Shared.with(r_ref) { a => a.fetch_add(1u64, .AcqRel) }; cs_ref.cancel(); 1u64
             }
             (std.tasks.Task.join_ok(move t_voice), std.tasks.Task.join_ok(move t_remote))
         }
@@ -1313,59 +755,28 @@ test "sim: deterministic voice barge-in and /remote SSE version monotonicity und
         assert final_ver == voice_bumps + remote_bumps && remote_bumps == 1u64 && voice_bumps <= voice_ticks
     }
 }
-
 test "core: std.sys.Clock.Test advances virtual time deterministically with zero sleep" {
     provide { std.sys.Clock.Test } {
-        let t0 = std.sys.Clock.now()
-        std.sys.Clock.Test.advance(std.time.seconds(600i64))
+        let t0 = std.sys.Clock.now(); std.sys.Clock.Test.advance(std.time.seconds(600i64))
         assert (std.sys.Clock.now() - t0) == 600_000_000_000u64
     }
 }
 
 // ---- pkg/verify timer scheduler model, recurrence, ICS, and playback props --
-
 @derive(Copy, Eq, Hash)
-priv struct TimerRefEntry {
-    pub active: bool = false,
-    pub fire: u8 = 0u8,
-    pub rk: u8 = 0u8,
-}
-
+priv struct TimerRefEntry { pub active: bool = false, pub fire: u8 = 0u8, pub rk: u8 = 0u8 }
 @derive(Copy, Eq, Hash)
 priv struct TimerRefState {
-    pub now: u8 = 0u8,
-    pub post_claim: bool = false,
-    pub post_restore: bool = false,
+    pub now: u8 = 0u8, pub post_claim: bool = false, pub post_restore: bool = false,
     pub entries: [TimerRefEntry; 2] = [TimerRefEntry {}, TimerRefEntry {}],
 }
-
 @derive(Copy, Eq)
-priv enum TimerRefAction {
-    Set(u8, u8),
-    Update(u8, u8, u8),
-    Cancel(u8),
-    Advance(u8),
-    Claim,
-    Restore,
-}
-
+priv enum TimerRefAction { Set(u8, u8), Update(u8, u8, u8), Cancel(u8), Advance(u8), Claim, Restore }
 @derive(Copy)
 priv struct TimerRefModel {}
-
-priv fn timer_ref_delay(code: u8) -> u8 {
-    if code == 0u8 { 1u8 } else { 4u8 }
-}
-
-priv fn timer_ref_abs_diff(a: u8, b: u8) -> u8 {
-    if a > b { a - b } else { b - a }
-}
-
-priv fn timer_ref_active_count(s: TimerRefState) -> u8 {
-    let n: u8 = 0u8
-    for i in 0u64..2u64 { if s.entries[i].active { n = n + 1u8 } }
-    n
-}
-
+priv fn timer_ref_delay(code: u8) -> u8 { if code == 0u8 { 1u8 } else { 4u8 } }
+priv fn timer_ref_abs_diff(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+priv fn timer_ref_active_count(s: TimerRefState) -> u8 { let n: u8 = 0u8; for i in 0u64..2u64 { if s.entries[i].active { n = n + 1u8 } }; n }
 priv fn timer_ref_step(s: TimerRefState, a: TimerRefAction) -> Option<TimerRefState> {
     let next = s
     match a {
@@ -1374,161 +785,73 @@ priv fn timer_ref_step(s: TimerRefState, a: TimerRefAction) -> Option<TimerRefSt
             let fire = s.now + timer_ref_delay(delay_code)
             if fire > 6u8 { return .None }
             let match_slot: i64 = -1i64
-            for i in 0u64..2u64 {
-                let e = s.entries[i]
-                if e.active && timer_ref_abs_diff(e.fire, fire) <= 2u8 && match_slot < 0i64 {
-                    match_slot = i.to_i64()
-                }
-            }
-            if match_slot >= 0i64 {
-                let e = next.entries[match_slot.to_u64()]
-                e.fire = fire
-                e.rk = rk
-                next.entries[match_slot.to_u64()] = e
-            } else {
+            for i in 0u64..2u64 { let e = s.entries[i]; if e.active && timer_ref_abs_diff(e.fire, fire) <= 2u8 && match_slot < 0i64 { match_slot = i.to_i64() } }
+            if match_slot >= 0i64 { let e = next.entries[match_slot.to_u64()]; e.fire = fire; e.rk = rk; next.entries[match_slot.to_u64()] = e }
+            else {
                 if timer_ref_active_count(s) >= 2u8 { return .None }
-                let slot = 0u64
-                while slot < 2u64 && next.entries[slot].active { slot += 1u64 }
+                let slot = 0u64; while slot < 2u64 && next.entries[slot].active { slot += 1u64 }
                 if slot >= 2u64 { return .None }
                 next.entries[slot] = TimerRefEntry { active: true, fire, rk }
             }
-            next.post_claim = false
-            next.post_restore = false
+            next.post_claim = false; next.post_restore = false
         }
         .Update(slot, delay_code, rk) => {
             if slot >= 2u8 || !s.entries[slot].active || rk >= 2u8 { return .None }
             let fire = s.now + timer_ref_delay(delay_code)
             if fire > 6u8 { return .None }
-            let e = next.entries[slot]
-            e.fire = fire
-            e.rk = rk
-            next.entries[slot] = e
-            next.post_claim = false
-            next.post_restore = false
+            let e = next.entries[slot]; e.fire = fire; e.rk = rk; next.entries[slot] = e
+            next.post_claim = false; next.post_restore = false
         }
-        .Cancel(slot) => {
-            if slot >= 2u8 || !s.entries[slot].active { return .None }
-            next.entries[slot] = TimerRefEntry {}
-            next.post_claim = false
-            next.post_restore = false
-        }
-        .Advance(dt) => {
-            if dt == 0u8 || s.now + dt > 6u8 { return .None }
-            next.now = s.now + dt
-            next.post_claim = false
-            next.post_restore = false
-        }
+        .Cancel(slot) => { if slot >= 2u8 || !s.entries[slot].active { return .None }; next.entries[slot] = TimerRefEntry {}; next.post_claim = false; next.post_restore = false }
+        .Advance(dt) => { if dt == 0u8 || s.now + dt > 6u8 { return .None }; next.now = s.now + dt; next.post_claim = false; next.post_restore = false }
         .Claim => {
-            for i in 0u64..2u64 {
-                let e = next.entries[i]
-                if e.active && e.fire <= s.now {
-                    if e.rk != 0u8 {
-                        e.fire = s.now + 8u8 + e.rk
-                        next.entries[i] = e
-                    } else {
-                        next.entries[i] = TimerRefEntry {}
-                    }
-                }
-            }
-            next.post_claim = true
-            next.post_restore = false
+            for i in 0u64..2u64 { let e = next.entries[i]; if e.active && e.fire <= s.now { if e.rk != 0u8 { e.fire = s.now + 8u8 + e.rk; next.entries[i] = e } else { next.entries[i] = TimerRefEntry {} } } }
+            next.post_claim = true; next.post_restore = false
         }
         .Restore => {
-            for i in 0u64..2u64 {
-                let e = next.entries[i]
-                if e.active && e.fire + 2u8 < s.now {
-                    if e.rk != 0u8 {
-                        e.fire = s.now + 8u8 + e.rk
-                        next.entries[i] = e
-                    } else {
-                        next.entries[i] = TimerRefEntry {}
-                    }
-                }
-            }
-            next.post_restore = true
-            next.post_claim = false
+            for i in 0u64..2u64 { let e = next.entries[i]; if e.active && e.fire + 2u8 < s.now { if e.rk != 0u8 { e.fire = s.now + 8u8 + e.rk; next.entries[i] = e } else { next.entries[i] = TimerRefEntry {} } } }
+            next.post_restore = true; next.post_claim = false
         }
     }
     .Some(next)
 }
-
 impl verify.Model<TimerRefState, TimerRefAction> for TimerRefModel {
-    fn init(_m: TimerRefModel, mut out: Vec<TimerRefState>) {
-        out.push(TimerRefState {})
-    }
+    fn init(_m: TimerRefModel, mut out: Vec<TimerRefState>) { out.push(TimerRefState {}) }
     fn actions(_m: TimerRefModel, s: TimerRefState, mut out: Vec<TimerRefAction>) {
-        for dc in 0u8..2u8 {
-            for rc in 0u8..2u8 {
-                let a = TimerRefAction.Set(dc, rc)
-                if timer_ref_step(s, a) is .Some(_) { out.push(a) }
-            }
-        }
+        for dc in 0u8..2u8 { for rc in 0u8..2u8 { let a = TimerRefAction.Set(dc, rc); if timer_ref_step(s, a) is .Some(_) { out.push(a) } } }
         for slot in 0u8..2u8 {
-            for dc in 0u8..2u8 {
-                for rc in 0u8..2u8 {
-                    let a = TimerRefAction.Update(slot, dc, rc)
-                    if timer_ref_step(s, a) is .Some(_) { out.push(a) }
-                }
-            }
-            let a = TimerRefAction.Cancel(slot)
-            if timer_ref_step(s, a) is .Some(_) { out.push(a) }
+            for dc in 0u8..2u8 { for rc in 0u8..2u8 { let a = TimerRefAction.Update(slot, dc, rc); if timer_ref_step(s, a) is .Some(_) { out.push(a) } } }
+            let a = TimerRefAction.Cancel(slot); if timer_ref_step(s, a) is .Some(_) { out.push(a) }
         }
-        for dt in 1u8..3u8 {
-            let a = TimerRefAction.Advance(dt)
-            if timer_ref_step(s, a) is .Some(_) { out.push(a) }
-        }
-        out.push(.Claim)
-        out.push(.Restore)
+        for dt in 1u8..3u8 { let a = TimerRefAction.Advance(dt); if timer_ref_step(s, a) is .Some(_) { out.push(a) } }
+        out.push(.Claim); out.push(.Restore)
     }
-    fn step(_m: TimerRefModel, s: TimerRefState, a: TimerRefAction) -> Option<TimerRefState> {
-        timer_ref_step(s, a)
-    }
+    fn step(_m: TimerRefModel, s: TimerRefState, a: TimerRefAction) -> Option<TimerRefState> { timer_ref_step(s, a) }
     fn check(_m: TimerRefModel, s: TimerRefState, mut broken: Vec<verify.FailureId>) {
         let total: u8 = 0u8
         for i in 0u64..2u64 {
-            let e = s.entries[i]
-            if !e.active { continue }
+            let e = s.entries[i]; if !e.active { continue }
             total = total + 1u8
-            if e.rk >= 2u8 {
-                broken.push(verify.FailureId.invariant("timers", .Custom("entry-domain")))
-            }
-            if s.post_claim && !(e.fire > s.now) {
-                broken.push(verify.FailureId.invariant("timers", .Custom("post-claim-future")))
-            }
-            if s.post_restore && e.fire + 2u8 < s.now {
-                broken.push(verify.FailureId.invariant("timers", .Custom("post-restore-expired")))
-            }
+            if e.rk >= 2u8 { broken.push(verify.FailureId.invariant("timers", .Custom("entry-domain"))) }
+            if s.post_claim && !(e.fire > s.now) { broken.push(verify.FailureId.invariant("timers", .Custom("post-claim-future"))) }
+            if s.post_restore && e.fire + 2u8 < s.now { broken.push(verify.FailureId.invariant("timers", .Custom("post-restore-expired"))) }
         }
-        if total > 2u8 {
-            broken.push(verify.FailureId.invariant("timers", .Custom("capacity")))
-        }
+        if total > 2u8 { broken.push(verify.FailureId.invariant("timers", .Custom("capacity"))) }
     }
 }
-
 test "verify: timer scheduler reference model exhaustive proof" {
     let sp = verify.spec<TimerRefModel, TimerRefState, TimerRefAction>(TimerRefModel {})
     let _space = sp.explore(verify.ExploreOptions { max_states: .Some(200_000u64), max_depth: .Some(64u64), deadlock: true })
 }
-
 priv fn timer_norm_label(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
-
 priv fn timer_list_ok(mut db: lark_db.LarkDb) -> bool needs { std.sys.Fs } {
-    let rows = match (try db.list_timers(.None)) {
-        .Ok(r) => r,
-        .Err(_) => return false,
-    }
-    let kitchen: u64 = 0u64
-    let office: u64 = 0u64
-    for row in rows {
-        if row.station_id == "kitchen" { kitchen += 1u64 }
-        else if row.station_id == "office" { office += 1u64 }
-    }
+    let rows = match (try db.list_timers(.None)) { .Ok(r) => r, .Err(_) => return false }
+    let kitchen: u64 = 0u64; let office: u64 = 0u64
+    for row in rows { if row.station_id == "kitchen" { kitchen += 1u64 } else if row.station_id == "office" { office += 1u64 } }
     rows.len() <= 32u64 && kitchen <= 8u64 && office <= 8u64
 }
-
 priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { lark_db.DbError, TimerError } {
-    let db = lark_db.LarkDb.open_memory()?
-    defer lark_db.LarkDb.close(move db)
+    let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
     let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
     let now: i64 = 1_795_651_200_000i64
     for step in 0u64..12u64 {
@@ -1539,8 +862,7 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
             let delay_s = match t.pick(4u64) { 0u64 => 30u64, 1u64 => 60u64, 2u64 => 75u64, _ => 240u64 }
             let rk = match t.pick(4u64) { 0u64 => "", 1u64 => "daily", 2u64 => "weekdays", _ => "weekends" }
             let target_fire = now + delay_s.to_i64() * 1000i64
-            let before_ids: Vec<str> = []
-            let matched_id: Option<str> = .None
+            let before_ids: Vec<str> = []; let matched_id: Option<str> = .None
             let before_list = sched.list(mut db, .None, now)?
             for st in before_list {
                 before_ids.push(st.id.clone())
@@ -1550,24 +872,15 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
                     if diff <= TIMER_DEDUP_WINDOW_MS && matched_id is .None { matched_id = .Some(old.id.clone()) }
                 }
             }
-            let res = try sched.set(mut db, SetTimerInput {
-                station_id: station.clone(),
-                edit: TimerEdit { in_seconds: .Some(delay_s.to_f64()), label: .Some(label.clone()), say: .Some("say-${step}"), r#recur: .Some(rk.clone()) },
-            }, now)
+            let res = try sched.set(mut db, SetTimerInput { station_id: station.clone(), edit: TimerEdit { in_seconds: .Some(delay_s.to_f64()), label: .Some(label.clone()), say: .Some("say-${step}"), r#recur: .Some(rk.clone()) } }, now)
             match res {
                 .Ok(state) => {
                     let after = sched.list(mut db, .None, now)?
                     match matched_id {
-                        .Some(mid) => {
-                            if state.id != mid || after.len() != before_ids.len() { return false }
-                        }
-                        .None => {
-                            if before_ids.contains(state.id) || after.len() != before_ids.len() + 1u64 { return false }
-                        }
+                        .Some(mid) => if state.id != mid || after.len() != before_ids.len() { return false },
+                        .None => if before_ids.contains(state.id) || after.len() != before_ids.len() + 1u64 { return false },
                     }
-                    if state.label != label.trim() { return false }
-                    if !rk.is_empty() && state.r#recur != .Some(rk) { return false }
-                    if state.remaining_s <= 0i64 { return false }
+                    if state.label != label.trim() || (!rk.is_empty() && state.r#recur != .Some(rk)) || state.remaining_s <= 0i64 { return false }
                 }
                 .Err(e) => {
                     if e.status != 409u16 || matched_id is .Some { return false }
@@ -1580,27 +893,20 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
         } else if op == 1u64 {
             let items = sched.list(mut db, .None, now)?
             if !items.is_empty() {
-                let pick = t.uint_span(0u64, items.len() - 1u64)
-                let id = items[pick].id.clone()
+                let pick = t.uint_span(0u64, items.len() - 1u64); let id = items[pick].id.clone()
                 let delay_s = if t.bool() { 45u64 } else { 300u64 }
-                let updated = sched.update(mut db, id.clone(), "kitchen", TimerEdit {
-                    in_seconds: .Some(delay_s.to_f64()), label: .Some("Upd${step}"), r#recur: .Some(if t.bool() { "daily" } else { "" }),
-                }, now)?
-                if updated.id != id || updated.remaining_s <= 0i64 { return false }
-                let after = sched.list(mut db, .None, now)?
-                if after.len() != items.len() { return false }
+                let updated = sched.update(mut db, id.clone(), "kitchen", TimerEdit { in_seconds: .Some(delay_s.to_f64()), label: .Some("Upd${step}"), r#recur: .Some(if t.bool() { "daily" } else { "" }) }, now)?
+                if updated.id != id || updated.remaining_s <= 0i64 || sched.list(mut db, .None, now)?.len() != items.len() { return false }
             }
         } else if op == 2u64 {
             let items = sched.list(mut db, .None, now)?
             if !items.is_empty() && t.bool() {
-                let pick = t.uint_span(0u64, items.len() - 1u64)
-                let id = items[pick].id.clone()
+                let pick = t.uint_span(0u64, items.len() - 1u64); let id = items[pick].id.clone()
                 let removed = sched.cancel(mut db, "kitchen", .Some(id.clone()), false, now)?
                 if removed.len() != 1u64 || removed[0u64] != id || sched.get(mut db, id)?.is_some() { return false }
             } else if t.bool() {
                 let removed = sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, now)?
-                let after = sched.list(mut db, .None, now)?
-                if removed.len() != items.len() || !after.is_empty() { return false }
+                if removed.len() != items.len() || !sched.list(mut db, .None, now)?.is_empty() { return false }
             }
         } else if op == 3u64 {
             now += t.uint_span(0u64, 600u64).to_i64() * 1000i64
@@ -1609,168 +915,100 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
                 let still = sched.get(mut db, f.id)?
                 if f.r#recur.is_empty() {
                     if still is .Some { return false }
-                } else {
-                    match still {
-                        .Some(t2) => if !(t2.fire_at_ms > now && t2.fire_at_ms > f.fire_at_ms) { return false }
-                        .None => return false,
-                    }
-                }
+                } else if still is .Some(t2) {
+                    if !(t2.fire_at_ms > now && t2.fire_at_ms > f.fire_at_ms) { return false }
+                } else { return false }
             }
-            let remaining = sched.list(mut db, .None, now)?
-            for st in remaining {
+            for st in sched.list(mut db, .None, now)? {
                 let .Some(t2) = sched.get(mut db, st.id)? else { return false }
                 if t2.fire_at_ms <= now { return false }
             }
         } else {
             now += t.uint_span(0u64, 300u64).to_i64() * 1000i64
             let old: Vec<Timer> = []
-            let pre = sched.list(mut db, .None, now)?
-            for st in pre {
+            for st in sched.list(mut db, .None, now)? {
                 let .Some(tr) = sched.get(mut db, st.id)? else { return false }
                 old.push(tr)
             }
             let active = sched.restore(mut db, now)?
-            let after = sched.list(mut db, .None, now)?
-            if after.len() != active { return false }
+            if sched.list(mut db, .None, now)?.len() != active { return false }
             for tr in old {
                 let expired = tr.fire_at_ms - now < -TIMER_EXPIRY_MS
                 let cur = sched.get(mut db, tr.id)?
                 if expired {
                     if tr.r#recur.is_empty() {
                         if cur is .Some { return false }
-                    } else {
-                        match cur {
-                            .Some(t2) => if !(t2.fire_at_ms > now && t2.fire_at_ms > tr.fire_at_ms) { return false }
-                            .None => return false,
-                        }
-                    }
-                } else {
-                    match cur {
-                        .Some(t2) => if t2.fire_at_ms != tr.fire_at_ms { return false }
-                        .None => return false,
-                    }
-                }
+                    } else if cur is .Some(t2) {
+                        if !(t2.fire_at_ms > now && t2.fire_at_ms > tr.fire_at_ms) { return false }
+                    } else { return false }
+                } else if cur is .Some(t2) {
+                    if t2.fire_at_ms != tr.fire_at_ms { return false }
+                } else { return false }
             }
         }
         if !timer_list_ok(mut db) { return false }
     }
     true
 }
-
 priv layer CounterRandom(ctr: Shared<Mutex<u64>>): std.sys.Random {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        let idx: u64 = Shared.with_mutex(ctr) { mut st =>
-            let v = st
-            st = st + 1u64
-            v
-        }
+        let idx: u64 = Shared.with_mutex(ctr) { mut st => let v = st; st = st + 1u64; v }
         let out: Vec<u8> = Vec.with_capacity(n)
-        for i in 0u64..n {
-            out.push(((idx * 37u64 + i * 17u64 + 1u64) & 0xffu64).to_u8())
-        }
+        for i in 0u64..n { out.push(((idx * 37u64 + i * 17u64 + 1u64) & 0xffu64).to_u8()) }
         out
     }
 }
-
 priv fn timer_scheduler_trial(mut t: std.Tape) -> bool {
-    let ctr: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
-    defer Shared.release_mutex(move ctr)
+    let ctr: Shared<Mutex<u64>> = Shared.new_mutex(0u64); defer Shared.release_mutex(move ctr)
     provide { std.sys.MemFs, std.sys.Clock.Fixed, CounterRandom(ctr) } {
-        let ok: bool = try {
-            timer_scheduler_trial_body(mut t)?
-        } catch {
+        let ok: bool = try { timer_scheduler_trial_body(mut t)? } catch {
             lark_db.DbError.Sql { .. } | lark_db.DbError.VersionConflict { .. } | lark_db.DbError.SizeExceeded { .. } | lark_db.DbError.InvalidJson { .. } => false,
             TimerError { .. } => false,
         }
         ok
     }
 }
-
 test "property: timer scheduler dedup, caps, recurring claims, and restore pruning" {
     verify.property(seed: 0x7213_e25u64, trials: 40u64) { mut t => timer_scheduler_trial(mut t) }
 }
-
 priv fn next_recurring_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let day_ms: i64 = 86_400_000i64
     let base: i64 = 1_795_651_200_000i64 + t.uint_span(0u64, 365u64).to_i64() * day_ms
-    let prev = base - t.uint_span(0u64, 300u64).to_i64() * 60_000i64
-    let now = base + t.uint_span(0u64, 200u64).to_i64() * 60_000i64
+    let prev = base - t.uint_span(0u64, 300u64).to_i64() * 60_000i64; let now = base + t.uint_span(0u64, 200u64).to_i64() * 60_000i64
     let rk = match t.pick(3u64) { 0u64 => "daily", 1u64 => "weekdays", _ => "weekends" }
     let max_gap = match rk { "daily" => day_ms, "weekdays" => 3i64 * day_ms, _ => 6i64 * day_ms }
     let next = next_recurring_fire_at(prev, rk, now, .Some(0i32), .Some("UTC"))
     if next <= now || next <= prev || next - now > max_gap { return false }
     let next2 = next_recurring_fire_at(next, rk, next, .Some(0i32), .Some("UTC"))
-    if next2 <= next || next2 - next > max_gap { return false }
-    true
+    next2 > next && next2 - next <= max_gap
 }
-
 test "property: recurring timers strictly advance within recurrence bound" {
-    verify.property(seed: 0x2ec0_22u64, trials: 64u64) { mut t =>
-        provide { std.sys.Host } { next_recurring_trial(mut t) }
-    }
+    verify.property(seed: 0x2ec0_22u64, trials: 64u64) { mut t => provide { std.sys.Host } { next_recurring_trial(mut t) } }
 }
 priv fn ics_recurrence_trial(mut t: std.Tape) -> bool {
-    let base_day = date.ymd_to_days(2026i64, 4i64, 1i64)
-    let span = t.uint_span(1u64, 14u64)
+    let base_day = date.ymd_to_days(2026i64, 4i64, 1i64); let span = t.uint_span(1u64, 14u64)
     let start_day = base_day + t.uint_span(0u64, 10u64).to_i64()
-    let (by, bm, bd) = date.days_to_ymd(base_day)
-    let from_ymd = date.format_ymd(by, bm, bd)
-    let (sy, sm, sd) = date.days_to_ymd(start_day)
-    let start_ymd = date.format_ymd(sy, sm, sd)
-    let compact = start_ymd.replace("-", "")
-    let tag = t.uint_span(0u64, 9999u64)
-    let style = t.pick(4u64)
+    let (by, bm, bd) = date.days_to_ymd(base_day); let from_ymd = date.format_ymd(by, bm, bd)
+    let (sy, sm, sd) = date.days_to_ymd(start_day); let start_ymd = date.format_ymd(sy, sm, sd)
+    let compact = start_ymd.replace("-", ""); let tag = t.uint_span(0u64, 9999u64); let style = t.pick(4u64)
     let day_codes: [str; 7] = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
-    let by_mask = t.uint_span(1u64, 127u64)
-    let by_upper = ""
+    let by_mask = t.uint_span(1u64, 127u64); let by_upper = ""
     if style == 2u64 {
         for i in 0u64..7u64 {
-            if ((by_mask >> i) & 1u64) != 0u64 {
-                if !by_upper.is_empty() { by_upper.push(",") }
-                by_upper.push(day_codes[i])
-            }
+            if ((by_mask >> i) & 1u64) != 0u64 { if !by_upper.is_empty() { by_upper.push(",") }; by_upper.push(day_codes[i]) }
         }
     }
-    let rrule = if style == 1u64 {
-        "RRULE:FREQ=DAILY\r\n"
-    } else if style == 2u64 {
-        "RRULE:FREQ=WEEKLY;BYDAY=${by_upper}\r\n"
-    } else if style == 3u64 {
-        "RRULE:FREQ=WEEKLY\r\n"
-    } else {
-        ""
-    }
+    let rrule = if style == 1u64 { "RRULE:FREQ=DAILY\r\n" } else if style == 2u64 { "RRULE:FREQ=WEEKLY;BYDAY=${by_upper}\r\n" } else if style == 3u64 { "RRULE:FREQ=WEEKLY\r\n" } else { "" }
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Ev ${tag}\r\nDTSTART:${compact}T093000Z\r\n${rrule}END:VEVENT\r\nEND:VCALENDAR\r\n"
     let parsed = parse_ics_calendar(ics)
     if parsed.len() != 1u64 { return false }
     let ev = parsed[0u64]
-    if ev.title != "Ev ${tag}" || ev.start_date != start_ymd || ev.start_time != "09:30" { return false }
-    if style == 0u64 {
-        if ev.r#recur != "none" { return false }
-    } else if style == 1u64 {
-        if ev.r#recur != "daily" { return false }
-    } else if style == 2u64 {
-        if ev.r#recur != "weekly" || ev.recur_days != std.text.ascii_lower_str(by_upper) { return false }
-    } else if ev.r#recur != "weekly" || !ev.recur_days.is_empty() {
-        return false
-    }
+    if ev.title != "Ev ${tag}" || ev.start_date != start_ymd || ev.start_time != "09:30" || (style == 0u64 && ev.r#recur != "none") || (style == 1u64 && ev.r#recur != "daily") || (style == 2u64 && (ev.r#recur != "weekly" || ev.recur_days != std.text.ascii_lower_str(by_upper))) || (style == 3u64 && (ev.r#recur != "weekly" || !ev.recur_days.is_empty())) { return false }
     let expected_dates: Vec<str> = []
     for off in 0u64..span {
-        let day = base_day + off.to_i64()
-        let dow = date.days_to_dow(day)
-        let (y, m, d) = date.days_to_ymd(day)
-        let occurs = if day < start_day {
-            false
-        } else if style == 1u64 {
-            true
-        } else if style == 2u64 {
-            let bit_idx = if dow == 0i64 { 6u64 } else { (dow - 1i64).to_u64() }
-            ((by_mask >> bit_idx) & 1u64) != 0u64
-        } else if style == 3u64 {
-            dow == date.days_to_dow(start_day)
-        } else {
-            day == start_day
-        }
+        let day = base_day + off.to_i64(); let dow = date.days_to_dow(day); let (y, m, d) = date.days_to_ymd(day)
+        let bit_idx = if dow == 0i64 { 6u64 } else { (dow - 1i64).to_u64() }
+        let occurs = if day < start_day { false } else if style == 1u64 { true } else if style == 2u64 { ((by_mask >> bit_idx) & 1u64) != 0u64 } else if style == 3u64 { dow == date.days_to_dow(start_day) } else { day == start_day }
         if occurs { expected_dates.push(date.format_ymd(y, m, d)) }
     }
     let occs = lark_db.expand_calendar_occurrences(parsed.view_of(), from_ymd, span.to_i64())
@@ -1783,47 +1021,32 @@ priv fn ics_recurrence_trial(mut t: std.Tape) -> bool {
     }
     true
 }
-
 test "property: ICS RRULE parsing and calendar recurrence expansion" {
     verify.property(seed: 0x1c5_eec0u64, trials: 80u64) { mut t => ics_recurrence_trial(mut t) }
 }
-
 priv fn playback_key_trial(mut t: std.Tape) -> bool {
     let imdb = if t.bool() { "tt${t.uint_span(1u64, 9_999_999u64)}" } else { "" }
-    let season = t.uint_span(0u64, 12u64).to_u32()
-    let episode = t.uint_span(0u64, 30u64).to_u32()
-    let kind = t.ascii(12u64)
-    let title = t.ascii(24u64)
+    let season = t.uint_span(0u64, 12u64).to_u32(); let episode = t.uint_span(0u64, 30u64).to_u32()
+    let kind = t.ascii(12u64); let title = t.ascii(24u64)
     let url_base = if t.bool() { "https://cdn.example/${t.uint_span(0u64, 9999u64)}/video.mp4" } else { "" }
     let noise = if t.bool() { "?token=${t.uint_span(0u64, 9999u64)}#t=${t.uint_span(0u64, 999u64)}" } else if t.bool() { "#frag" } else { "" }
-    let url = "${url_base}${noise}"
-    let imdb_trim = imdb.trim()
-    let title_norm = std.text.ascii_lower_str(title.trim())
+    let url = "${url_base}${noise}"; let imdb_trim = imdb.trim(); let title_norm = std.text.ascii_lower_str(title.trim())
     let expected: str = if !imdb_trim.is_empty() {
         if season > 0u32 || episode > 0u32 { "imdb:${imdb_trim}:s${season}:e${episode}" } else { "imdb:${imdb_trim}" }
-    } else if !url_base.is_empty() {
-        "url:${url_base}"
-    } else if !title_norm.is_empty() {
-        "title:${title_norm}"
-    } else {
-        ""
-    }
+    } else if !url_base.is_empty() { "url:${url_base}" } else if !title_norm.is_empty() { "title:${title_norm}" } else { "" }
     let k1 = playback_media_key(kind, imdb, season, episode, url, title)
     if k1 != expected { return false }
     let k2 = playback_media_key(kind, imdb, season, episode, "  ${url_base}?other=${t.uint_span(0u64, 99u64)}#frag  ", title)
-    if k2 != expected { return false }
     let k3 = playback_media_key(kind, " ${imdb_trim} ", season, episode, url, title)
-    if k3 != expected { return false }
-
-    let dur = t.uint_span(0u64, 500u64).to_f64() / 10.0
-    let pos = t.uint_span(0u64, 600u64).to_f64() / 10.0
+    if k2 != expected || k3 != expected { return false }
+    let dur = t.uint_span(0u64, 500u64).to_f64() / 10.0; let pos = t.uint_span(0u64, 600u64).to_f64() / 10.0
     let fin = playback_is_finished(pos, dur)
     if dur <= 0.0 && fin { return false }
     if fin && !playback_is_finished(pos + 1.0, dur) { return false }
     if pos > 0.0 && playback_is_finished(pos - 1.0, dur) && !fin { return false }
     true
 }
-
 test "property: normalize_playback_key canonicalizes URLs and is idempotent" {
     verify.property(seed: 0x9ab_cdefu64, trials: 80u64) { mut t => playback_key_trial(mut t) }
 }
+

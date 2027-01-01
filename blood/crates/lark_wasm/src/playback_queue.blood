@@ -13,11 +13,9 @@ priv fn handle_playback_queue_reply(mut s: State, reply: web.FetchReply, mut cmd
     s.pb_queue_busy = false
     let rep = decode_reply<lark_api.PlaybackQueueReply>(reply) ?? lark_api.PlaybackQueueReply {}
     if reply.status < 200u32 || reply.status >= 300u32 || !rep.ok {
-        s.pb_queue_status = playback_err_msg(rep.error, rep.message, "Queue update failed")
-        return true
+        s.pb_queue_status = playback_err_msg(rep.error, rep.message, "Queue update failed"); return true
     }
-    s.playback_queue = std.arena.Arena.from_vec(move rep.queue)
-    if rep.playbacks is .Some(pbs) && !pbs.is_empty() { s.snapshot.media_playback = pbs }
+    s.playback_queue = std.arena.Arena.from_vec(move rep.queue); if rep.playbacks is .Some(pbs) && !pbs.is_empty() { s.snapshot.media_playback = pbs }
     if rep.outcome is .Some(out) {
         s.pb_queue_status = "Playing next: ${out.title} on ${out.target_name}"
         if out.listen is .Some(lp) { load_listen_browser_playback(mut s, lp, mut cmds) }
@@ -46,10 +44,8 @@ priv fn draw_playback_queue_card(s: State, mut v: web.View<Msg>) {
     card(mut v, "card playback-queue-card") { v =>
         card_head(mut v, "Up Next Queue (${s.playback_queue.len()})") { v =>
             v.div { v =>
-                v.class("media-toolbar-group")
-                if !s.playback_queue.is_empty() {
-                    btn(mut v, "btn-primary btn-sm", "Play Next", .PlaybackQueuePlayNext, s.pb_queue_busy)
-                    btn(mut v, "btn-ghost btn-sm", "Clear", .PlaybackQueueClear, s.pb_queue_busy)
+                v.class("media-toolbar-group"); if !s.playback_queue.is_empty() {
+                    btn(mut v, "btn-primary btn-sm", "Play Next", .PlaybackQueuePlayNext, s.pb_queue_busy); btn(mut v, "btn-ghost btn-sm", "Clear", .PlaybackQueueClear, s.pb_queue_busy)
                 }
             }
         }
@@ -58,21 +54,15 @@ priv fn draw_playback_queue_card(s: State, mut v: web.View<Msg>) {
         }
         if !s.playback_queue.is_empty() {
             v.ul { v =>
-                v.class("list-rows")
-                for i in 0u64..s.playback_queue.len() {
+                v.class("list-rows"); for i in 0u64..s.playback_queue.len() {
                     let idx = QueueIndex { raw: i.to_u32() }
-                    let q = s.playback_queue.at_view(idx)
-                    v.li { v =>
-                        v.key("upnext-${q.id}"); v.class("now-playing-row")
-                        v.div { v =>
-                            v.class("item-title-row")
-                            badge(mut v, "muted", playback_kind_badge(q.kind))
-                            v.strong { v => v.text(q.title) }
+                    let q = s.playback_queue.at_view(idx); v.li { v =>
+                        v.key("upnext-${q.id}"); v.class("now-playing-row"); v.div { v =>
+                            v.class("item-title-row"); badge(mut v, "muted", playback_kind_badge(q.kind)); v.strong { v => v.text(q.title) }
                             if !q.subtitle.is_empty() { v.span { v => v.class("meta-line"); v.text(q.subtitle) } }
                         }
                         v.div { v =>
-                            v.class("media-toolbar-group")
-                            if i > 0u64 { btn(mut v, "btn-ghost btn-sm", "Up", .PlaybackQueueMove(idx, -1i8), s.pb_queue_busy) }
+                            v.class("media-toolbar-group"); if i > 0u64 { btn(mut v, "btn-ghost btn-sm", "Up", .PlaybackQueueMove(idx, -1i8), s.pb_queue_busy) }
                             if i + 1u64 < s.playback_queue.len() { btn(mut v, "btn-ghost btn-sm", "Down", .PlaybackQueueMove(idx, 1i8), s.pb_queue_busy) }
                             btn(mut v, "btn-danger btn-sm", "Remove", .PlaybackQueueRemove(idx), s.pb_queue_busy)
                         }

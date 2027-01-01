@@ -14,31 +14,23 @@ priv const TOKEN_WAKER: u64 = 2
 
 priv struct ConnWaker { pub conn_id: u64, pub waker: std.sys.Waker }
 priv struct WakerTable { pub accept_waker: Option<std.sys.Waker>, pub conns: Vec<ConnWaker> }
-
 priv fn new_waker_table() -> WakerTable { WakerTable { accept_waker: .None, conns: Vec.new_linear() } }
-
 priv fn release_waker_table(move tbl: WakerTable) {
     let WakerTable { accept_waker, conns } = tbl
     if move accept_waker is .Some(w) { std.sys.Waker.release(move w) }
     conns.drain_with { move cw => std.sys.Waker.release(move cw.waker) }
 }
-
 priv fn replace_accept_waker(wakers: view Shared<Mutex<WakerTable>>, move next: Option<std.sys.Waker>) {
     Shared.with_mutex(wakers) { mut tbl =>
-        if move (std.mem.replace(mut tbl.accept_waker, move next)) is .Some(old) {
-            std.sys.Waker.release(move old)
-        }
+        if move (std.mem.replace(mut tbl.accept_waker, move next)) is .Some(old) { std.sys.Waker.release(move old) }
     }
 }
-
 priv fn register_conn_waker(wakers: view Shared<Mutex<WakerTable>>, conn_id: u64, move waker: std.sys.Waker) {
     Shared.with_mutex(wakers) { mut tbl => tbl.conns.push_linear(ConnWaker { conn_id, waker: move waker }) }
 }
-
 priv fn unwrap_edge<T>(move r: Result<T, EdgeError>) -> T fails { EdgeError } {
     match move r { .Ok(v) => v, .Err(e) => fail e }
 }
-
 priv fn unregister_conn_waker(wakers: view Shared<Mutex<WakerTable>>, conn_id: u64) {
     Shared.with_mutex(wakers) { mut tbl =>
         let old = std.mem.replace(mut tbl.conns, Vec.new_linear())
@@ -47,13 +39,11 @@ priv fn unregister_conn_waker(wakers: view Shared<Mutex<WakerTable>>, conn_id: u
         }
     }
 }
-
 priv fn wake_conn(wakers: view Shared<Mutex<WakerTable>>, conn_id: u64) {
     Shared.with_mutex(wakers) { mut tbl =>
         for cw in tbl.conns.view_linear() { if cw.conn_id == conn_id { cw.waker.wake() } }
     }
 }
-
 priv fn wake_all(wakers: view Shared<Mutex<WakerTable>>) {
     Shared.with_mutex(wakers) { mut tbl =>
         if tbl.accept_waker is .Some(w) { w.wake() }
@@ -63,30 +53,21 @@ priv fn wake_all(wakers: view Shared<Mutex<WakerTable>>) {
 
 priv struct PlaybackCancelEntry { pub terminal_id: str, pub stream_id: u32, pub source: std.tasks.CancelSource }
 priv struct PlaybackCancelTable { pub entries: Vec<PlaybackCancelEntry> }
-
 priv fn new_playback_cancel_table() -> PlaybackCancelTable { PlaybackCancelTable { entries: Vec.new_linear() } }
-
 priv fn release_playback_cancel_table(move tbl: PlaybackCancelTable) {
     let PlaybackCancelTable { entries } = tbl
     entries.drain_with { move e => e.source.cancel(); std.tasks.CancelSource.close(move e.source) }
 }
-
 priv fn drain_playback_cancels_locked(mut tbl: PlaybackCancelTable, match_all: bool, terminal_id: str) {
     let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
     old.drain_with { move e =>
         if match_all || e.terminal_id == terminal_id {
-            e.source.cancel()
-            std.tasks.CancelSource.close(move e.source)
-        } else {
-            tbl.entries.push_linear(move e)
-        }
+            e.source.cancel(); std.tasks.CancelSource.close(move e.source)
+        } else { tbl.entries.push_linear(move e) }
     }
 }
-
 priv fn install_playback_cancel(
-    tbl_shared: view Shared<Mutex<PlaybackCancelTable>>,
-    terminal_id: str,
-    stream_id: u32,
+    tbl_shared: view Shared<Mutex<PlaybackCancelTable>>, terminal_id: str, stream_id: u32,
 ) -> std.tasks.CancelSource {
     let src = std.tasks.CancelSource.new()
     let handle = src.share()
@@ -96,26 +77,19 @@ priv fn install_playback_cancel(
     }
     handle
 }
-
 priv fn share_playback_cancel(
-    tbl_shared: view Shared<Mutex<PlaybackCancelTable>>,
-    terminal_id: str,
-    stream_id: u32,
+    tbl_shared: view Shared<Mutex<PlaybackCancelTable>>, terminal_id: str, stream_id: u32,
 ) -> Option<std.tasks.CancelSource> {
     Shared.with_mutex(tbl_shared) { mut tbl =>
         for e in tbl.entries.view_linear() {
-            if e.terminal_id == terminal_id && (stream_id == 0 || e.stream_id == stream_id) {
-                return .Some(e.source.share())
-            }
+            if e.terminal_id == terminal_id && (stream_id == 0 || e.stream_id == stream_id) { return .Some(e.source.share()) }
         }
         .None
     }
 }
-
 priv fn cancel_playback_for(tbl_shared: view Shared<Mutex<PlaybackCancelTable>>, terminal_id: str) {
     Shared.with_mutex(tbl_shared) { mut tbl => drain_playback_cancels_locked(mut tbl, false, terminal_id) }
 }
-
 priv fn cancel_all_playback(tbl_shared: view Shared<Mutex<PlaybackCancelTable>>) {
     Shared.with_mutex(tbl_shared) { mut tbl => drain_playback_cancels_locked(mut tbl, true, "") }
 }
@@ -123,118 +97,75 @@ priv fn cancel_all_playback(tbl_shared: view Shared<Mutex<PlaybackCancelTable>>)
 // ---- Shared affine terminal registry ---------------------------------------
 
 priv struct TerminalState {
-    pub conn_id: u64
-    pub info: TerminalInfo
-    pub closed: bool = false
-    pub replaced: bool = false
-    pub asleep: bool = false
-    pub rev: u32 = 0
-    pub action_rev: u16 = 0
-    pub has_action_rev: bool = false
-    pub active_ui_state: Option<lark_ui.UiState> = .None
-    pub sent_rev: u32 = 0
-    pub tx_seq: u16 = 0
-    pub ctrl_out: Vec<Vec<u8>> = []
-    pub pcm_out: Vec<Vec<u8>> = []
-    pub rec_seq: u16 = 0
-    pub active_capture: Option<CaptureSession> = .None
-    pub room_floor: f64 = 0.0
-    pub room_floor_ready: bool = false
-    pub last_tap_speech_rms: f64 = 0.0
-    pub active_stream_id: u32 = 0
-    pub active_voice: str = lark_api.DEFAULT_VOICE
-    pub await_ack_id: u32 = 0
-    pub last_meter_ms: u64 = 0
-    pub last_telemetry: Option<TerminalTelemetry> = .None
-    pub last_sensors: Option<TerminalSensors> = .None
+    pub conn_id: u64, pub info: TerminalInfo, pub closed: bool = false, pub replaced: bool = false,
+    pub asleep: bool = false, pub rev: u32 = 0, pub action_rev: u16 = 0, pub has_action_rev: bool = false,
+    pub active_ui_state: Option<lark_ui.UiState> = .None, pub sent_rev: u32 = 0, pub tx_seq: u16 = 0,
+    pub ctrl_out: Vec<Vec<u8>> = [], pub pcm_out: Vec<Vec<u8>> = [], pub rec_seq: u16 = 0,
+    pub active_capture: Option<CaptureSession> = .None, pub room_floor: f64 = 0.0,
+    pub room_floor_ready: bool = false, pub last_tap_speech_rms: f64 = 0.0,
+    pub active_stream_id: u32 = 0, pub active_voice: str = lark_api.DEFAULT_VOICE,
+    pub await_ack_id: u32 = 0, pub last_meter_ms: u64 = 0,
+    pub last_telemetry: Option<TerminalTelemetry> = .None, pub last_sensors: Option<TerminalSensors> = .None,
 }
 
 /// In-process STT backend attached to `Edge`.
-pub enum SttBackend {
-    Ears { engine: SttEngine }
-    Synthetic { transcript: str }
-}
-
+pub enum SttBackend { Ears { engine: SttEngine }, Synthetic { transcript: str } }
 priv fn release_stt_handle(move handle: Shared<SttBackend>) {
     Shared.release_with(move handle) { move b =>
         match move b { .Ears { engine } => SttEngine.close(move engine), .Synthetic { .. } => () }
     }
 }
-
 priv fn release_stt_slot(move slot: Shared<Mutex<Option<Shared<SttBackend>>>>) {
     Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(h) { release_stt_handle(move h) } }
 }
 
 /// In-process TTS backend attached to `Edge`.
-pub enum TtsBackend {
-    Phonon { engine: phonon.PhononEngine }
-    Synthetic { pcm16: Vec<u8> }
-}
-
+pub enum TtsBackend { Phonon { engine: phonon.PhononEngine }, Synthetic { pcm16: Vec<u8> } }
 priv fn release_phonon_handle(move handle: Shared<phonon.PhononEngine>) {
     Shared.release_with(move handle) { move eng => phonon.PhononEngine.close(move eng) }
 }
-
 priv fn release_phonon_slot(move slot: Shared<Mutex<Option<Shared<phonon.PhononEngine>>>>) {
     Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(h) { release_phonon_handle(move h) } }
 }
-
 priv fn release_silero_slot(move slot: Shared<Mutex<Option<vad.SileroEngine>>>) {
     Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(e) { vad.SileroEngine.close(move e) } }
 }
-
 priv fn release_smart_turn_slot(move slot: Shared<Mutex<Option<vad.SmartTurnEngine>>>) {
     Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(e) { vad.SmartTurnEngine.close(move e) } }
 }
 
 priv struct FinalTranscribeJob {
-    pub terminal_id: str
-    pub pcm: Vec<u8>
-    pub speech_at_ms: u64
-    pub audio_ms: u64
-    pub turn_seq: u64
-    pub had_speech: bool
-    pub follow_up: bool
+    pub terminal_id: str, pub pcm: Vec<u8>, pub speech_at_ms: u64, pub audio_ms: u64,
+    pub turn_seq: u64, pub had_speech: bool, pub follow_up: bool,
 }
 
 priv enum CaptureJob {
-    QuietProbe { terminal_id: str, conn_id: u64, session: u16, probed_voiced_at_ms: u64, pcm: Vec<u8> }
-    FinalTranscribe { job: FinalTranscribeJob }
+    QuietProbe { terminal_id: str, conn_id: u64, session: u16, probed_voiced_at_ms: u64, pcm: Vec<u8> },
+    FinalTranscribe { job: FinalTranscribeJob },
 }
 
 priv linear struct ConnDeps {
-    pub reg: Shared<Mutex<ServerRegistry>>
-    pub silero: Shared<Mutex<Option<vad.SileroEngine>>>
-    pub wakers: Shared<Mutex<WakerTable>>
-    pub cancels: Shared<Mutex<PlaybackCancelTable>>
-    pub events: std.sync.Sink<EdgeEvent>
-    pub jobs: std.sync.Sink<CaptureJob>
+    pub reg: Shared<Mutex<ServerRegistry>>, pub silero: Shared<Mutex<Option<vad.SileroEngine>>>,
+    pub wakers: Shared<Mutex<WakerTable>>, pub cancels: Shared<Mutex<PlaybackCancelTable>>,
+    pub events: std.sync.Sink<EdgeEvent>, pub jobs: std.sync.Sink<CaptureJob>,
 }
-
 priv fn release_conn_deps(move deps: ConnDeps) {
     let ConnDeps { reg, silero, wakers, cancels, events, jobs } = deps
-    Shared.release_mutex(move reg)
-    release_silero_slot(move silero)
+    Shared.release_mutex(move reg); release_silero_slot(move silero)
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
-    std.sync.Sink.release(move events)
-    std.sync.Sink.release(move jobs)
+    std.sync.Sink.release(move events); std.sync.Sink.release(move jobs)
 }
-
 priv fn release_edge_shared_handles(
-    move reg: Shared<Mutex<ServerRegistry>>,
-    move silero: Shared<Mutex<Option<vad.SileroEngine>>>,
-    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>,
-    move wakers: Shared<Mutex<WakerTable>>,
+    move reg: Shared<Mutex<ServerRegistry>>, move silero: Shared<Mutex<Option<vad.SileroEngine>>>,
+    move smart_turn: Shared<Mutex<Option<vad.SmartTurnEngine>>>, move wakers: Shared<Mutex<WakerTable>>,
     move cancels: Shared<Mutex<PlaybackCancelTable>>,
 ) {
-    release_silero_slot(move silero)
-    release_smart_turn_slot(move smart_turn)
+    release_silero_slot(move silero); release_smart_turn_slot(move smart_turn)
     Shared.release_mutex(move reg)
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
 }
-
 priv fn snapshot_capture_pcm(cap: CaptureSession) -> Vec<u8> {
     let raw = cap.pcm_bytes()
     // For long monologue captures (>20 s), align the end boundary to the quietest 200 ms valley.
@@ -246,20 +177,13 @@ priv fn snapshot_capture_pcm(cap: CaptureSession) -> Vec<u8> {
     }
     lark_proto.copy_bytes(raw)
 }
-
 priv fn save_capture_stats(mut st: TerminalState, cap: CaptureSession) {
     if cap.room_floor() is .Some(rf) { st.room_floor = rf; st.room_floor_ready = true }
     if !cap.follow_up() && cap.is_voiced() && cap.speech_rms() > 0.0 { st.last_tap_speech_rms = cap.speech_rms() }
 }
-
 priv fn finalize_capture_locked(
-    mut r: ServerRegistry,
-    mut st: TerminalState,
-    move cap: CaptureSession,
-    terminal_id: str,
-    aud_ms: u64,
-    discard: bool,
-    send_stop: bool,
+    mut r: ServerRegistry, mut st: TerminalState, move cap: CaptureSession,
+    terminal_id: str, aud_ms: u64, discard: bool, send_stop: bool,
 ) -> (Option<EdgeEvent>, Option<FinalTranscribeJob>) {
     save_capture_stats(mut st, cap)
     if send_stop { let _ = push_rec_ctrl(mut st, lark_proto.REC_OP_STOP, cap.session) }
@@ -288,9 +212,8 @@ pub struct TerminalSlotId { pub raw: u32 }
 
 /// Dense arena-backed terminal table keyed by `TerminalSlotId` with free-slot reuse.
 pub struct TerminalTable {
-    priv slots: std.arena.Arena<TerminalSlotId, Option<TerminalState>>
-    priv index: Map<str, TerminalSlotId>
-    priv free: Vec<TerminalSlotId>
+    priv slots: std.arena.Arena<TerminalSlotId, Option<TerminalState>>,
+    priv index: Map<str, TerminalSlotId>, priv free: Vec<TerminalSlotId>,
 }
 
 pub fn TerminalTable.new() -> TerminalTable {
@@ -302,19 +225,15 @@ pub fn TerminalTable.slot_of(t: TerminalTable, id: str) -> Option<TerminalSlotId
 pub fn TerminalTable.stream_info(t: TerminalTable, id: str, stream_id: u32) -> Result<(str, bool), EdgeError> {
     let .Some(sid) = t.slot_of(id) else { return .Err(.NotFound { id: id.clone() }) }
     match t.slots.get_view(sid) {
-        .Some(.Some(st)) => {
-            if stream_id != 0 && st.active_stream_id != stream_id { return .Err(.Cancelled) }
-            .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
-        }
+        .Some(.Some(st)) => if stream_id != 0 && st.active_stream_id != stream_id {
+            .Err(.Cancelled)
+        } else { .Ok((st.active_voice.clone(), st.info.capabilities.local_anim)) }
         _ => .Err(.NotFound { id: id.clone() }),
     }
 }
 
 pub fn TerminalTable.insert(mut t: TerminalTable, id: str, move st: TerminalState) {
-    if t.index.lookup(id) is .Some(sid) {
-        t.slots.set_at(sid, .Some(move st))
-        return
-    }
+    if t.index.lookup(id) is .Some(sid) { t.slots.set_at(sid, .Some(move st)); return }
     let sid = match (try t.free.pop()) {
         .Ok(reused) => { t.slots.set_at(reused, .Some(move st)); reused }
         .Err(_) => t.slots.alloc(.Some(move st)),
@@ -326,35 +245,17 @@ pub fn TerminalTable.remove(mut t: TerminalTable, id: str) -> Option<TerminalSta
     let .Some(sid) = t.index.remove(id) else { return .None }
     let taken: Option<TerminalState> = .None
     t.slots.update_at(sid) { mut slot => taken = std.mem.replace(mut slot, .None) }
-    t.free.push(sid)
-    taken
+    t.free.push(sid); taken
 }
 
 priv struct ServerRegistry {
-    pub token: str
-    pub max_connections: u64
-    pub handshake_timeout_ms: u64
-    pub read_idle_timeout_ms: u64
-    pub ping_interval_ms: u64
-    pub started: bool = false
-    pub closed: bool = false
-    pub bound_port: u16 = 0
-    pub next_conn_id: u64 = 0
-    pub next_turn_seq: u64 = 0
-    pub known_ids: Set<str>
-    pub reconnects: Map<str, u64>
-    pub terminals: TerminalTable
-    pub pcm_pool: audio_dsp.PcmFramePool
-    pub stt_model: str
-    pub stt_lang: str
-    pub stt_status: ModelStatus
-    pub stt_hotwords: Vec<str> = []
-    pub tts_lang: str
-    pub tts_status: ModelStatus
-    pub silero_status: ModelStatus
-    pub smart_turn_status: ModelStatus
+    pub token: str, pub max_connections: u64, pub handshake_timeout_ms: u64, pub read_idle_timeout_ms: u64,
+    pub ping_interval_ms: u64, pub started: bool = false, pub closed: bool = false, pub bound_port: u16 = 0,
+    pub next_conn_id: u64 = 0, pub next_turn_seq: u64 = 0, pub known_ids: Set<str>, pub reconnects: Map<str, u64>,
+    pub terminals: TerminalTable, pub pcm_pool: audio_dsp.PcmFramePool, pub stt_model: str, pub stt_lang: str,
+    pub stt_status: ModelStatus, pub stt_hotwords: Vec<str> = [], pub tts_lang: str, pub tts_status: ModelStatus,
+    pub silero_status: ModelStatus, pub smart_turn_status: ModelStatus,
 }
-
 priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
     let model_state = ModelStatus { state: if cfg.disable_models { "disabled" } else { "loading" } }
     ServerRegistry {
@@ -363,8 +264,8 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         handshake_timeout_ms: if cfg.handshake_timeout_ms == 0 { 5000 } else { cfg.handshake_timeout_ms },
         read_idle_timeout_ms: if cfg.read_idle_timeout_ms == 0 { 75000 } else { cfg.read_idle_timeout_ms },
         ping_interval_ms: if cfg.ping_interval_ms == 0 { 12000 } else { cfg.ping_interval_ms },
-        known_ids: Set.new(), reconnects: Map.new(),
-        terminals: TerminalTable.new(), pcm_pool: audio_dsp.PcmFramePool.new_default(),
+        known_ids: Set.new(), reconnects: Map.new(), terminals: TerminalTable.new(),
+        pcm_pool: audio_dsp.PcmFramePool.new_default(),
         stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_STT_MODEL } else { cfg.stt_model.trim() },
         stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_STT_LANG } else { cfg.stt_lang.trim() },
         stt_status: model_state.clone(),
@@ -381,19 +282,15 @@ pub fn verify_device_token(got: str, expected: str) -> bool {
 
 @overflow(wrap)
 priv fn next_tx_seq(mut st: TerminalState) -> u16 {
-    let seq = st.tx_seq
-    st.tx_seq = seq + 1u16
-    seq
+    let seq = st.tx_seq; st.tx_seq = seq + 1u16; seq
 }
 
 @overflow(wrap)
 priv fn next_rec_session(mut st: TerminalState) -> u16 {
     let s = st.rec_seq + 1u16
     let eff = if s == 0 { 1u16 } else { s }
-    st.rec_seq = eff
-    eff
+    st.rec_seq = eff; eff
 }
-
 priv fn encode_wire_packet(msg_type: u8, seq: u16, payload: [u8]) -> Option<Vec<u8>> {
     if msg_type == lark_proto.MSG_TTS_PCM {
         let buf = std.bytes.Bytes.with_capacity(lark_proto.PROTO_HDR_LEN + payload.len())
@@ -404,7 +301,6 @@ priv fn encode_wire_packet(msg_type: u8, seq: u16, payload: [u8]) -> Option<Vec<
     }
     (try lark_proto.encode_envelope(msg_type, seq, payload)).ok()
 }
-
 priv fn push_queued_packet(mut st: TerminalState, to_pcm: bool, cap: u64, msg_type: u8, payload: [u8]) -> bool {
     let len = if to_pcm { st.pcm_out.len() } else { st.ctrl_out.len() }
     if st.closed || len >= cap { return false }
@@ -413,21 +309,17 @@ priv fn push_queued_packet(mut st: TerminalState, to_pcm: bool, cap: u64, msg_ty
     if to_pcm { st.pcm_out.push(move bytes) } else { st.ctrl_out.push(move bytes) }
     true
 }
-
 priv fn push_ctrl_packet(mut st: TerminalState, msg_type: u8, payload: [u8]) -> bool {
     push_queued_packet(mut st, false, CTRL_QUEUE_CAP, msg_type, payload)
 }
-
 priv fn push_rec_ctrl(mut st: TerminalState, op: u8, session: u16) -> bool {
     let payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg { op, session })
     push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, payload.view_of())
 }
-
 priv fn push_tts_ctrl(mut st: TerminalState, to_pcm: bool, cap: u64, op: u8, audio_id: u32) -> bool {
     let payload = lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg { op, audio_id })
     push_queued_packet(mut st, to_pcm, cap, lark_proto.MSG_TTS_CTRL, payload.view_of())
 }
-
 priv fn emit_event(sink: view std.sync.Sink<EdgeEvent>, move ev: EdgeEvent) {
     let _ = sink.try_send(move ev)
 }
@@ -446,56 +338,39 @@ pub fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { Edg
 // ---- Registry lookup & mutation helpers ------------------------------------
 
 priv fn with_terminal_locked<T>(
-    mut r: ServerRegistry,
-    terminal_id: str,
-    f: (mut TerminalState) -> Result<T, EdgeError>,
+    mut r: ServerRegistry, terminal_id: str, f: (mut TerminalState) -> Result<T, EdgeError>,
 ) -> Result<(u64, T), EdgeError> {
     if r.closed { return .Err(.Closed) }
-    let .Some(st) = r.terminals.remove(terminal_id) else {
-        return .Err(.NotFound { id: terminal_id.clone() })
-    }
-    let out = f(mut st)
-    let cid = st.conn_id
+    let .Some(st) = r.terminals.remove(terminal_id) else { return .Err(.NotFound { id: terminal_id.clone() }) }
+    let out = f(mut st); let cid = st.conn_id
     r.terminals.insert(terminal_id, move st)
     match move out { .Ok(v) => .Ok((cid, move v)), .Err(e) => .Err(e) }
 }
-
 priv fn with_conn_locked<T>(
-    mut r: ServerRegistry,
-    terminal_id: str,
-    conn_id: u64,
+    mut r: ServerRegistry, terminal_id: str, conn_id: u64,
     f: (mut ServerRegistry, mut TerminalState) -> Option<T>,
 ) -> Option<T> {
     let .Some(st) = r.terminals.remove(terminal_id) else { return .None }
     let out: Option<T> = if st.conn_id == conn_id { f(mut r, mut st) } else { .None }
-    r.terminals.insert(terminal_id, move st)
-    move out
+    r.terminals.insert(terminal_id, move st); move out
 }
-
 priv fn wake_result<T>(
-    wakers: view Shared<Mutex<WakerTable>>,
-    move res: Result<(u64, T), EdgeError>,
+    wakers: view Shared<Mutex<WakerTable>>, move res: Result<(u64, T), EdgeError>,
 ) -> T fails { EdgeError } {
-    let (cid, val) = unwrap_edge(move res)?
-    wake_conn(wakers, cid)
-    val
+    let (cid, val) = unwrap_edge(move res)?; wake_conn(wakers, cid); val
 }
 
 // ---- Registry operations shared by TerminalServer and Edge -----------------
 
 priv fn registry_send_ctrl(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    terminal_id: str,
-    msg_type: u8,
-    payload: [u8],
+    reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>,
+    terminal_id: str, msg_type: u8, payload: [u8],
 ) -> () fails { EdgeError } {
     wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         if push_ctrl_packet(mut st, msg_type, payload) { .Ok(()) }
         else { .Err(.Io { msg: "control output queue full for $terminal_id" }) }
     }})?
 }
-
 priv fn compute_ticker_speed_px_s(caption: str, strip_w: u16) -> u16 {
     let chars: u64 = 0u64
     for _ in caption.chars() { chars += 1u64 }
@@ -504,47 +379,32 @@ priv fn compute_ticker_speed_px_s(caption: str, strip_w: u16) -> u16 {
     let raw = (17.5 * strip_w.to_f64() / chars.to_f64()).to_i64()
     if raw < 130i64 { 130u16 } else if raw > 280i64 { 280u16 } else { raw.to_u16() }
 }
-
 priv fn registry_send_pcm_ordered(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    terminal_id: str,
-    msg_type: u8,
-    payload: [u8],
+    reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>,
+    terminal_id: str, msg_type: u8, payload: [u8],
 ) -> bool {
     let res = try wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         if push_queued_packet(mut st, true, PCM_QUEUE_CAP, msg_type, payload) { .Ok(()) } else { .Err(.Closed) }
     }})
     res.is_ok()
 }
-
 priv fn registry_rec_finish_ctrl(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    terminal_id: str,
-    op: u8,
+    reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, op: u8,
 ) -> () fails { EdgeError } {
     wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         let session = match st.active_capture { .Some(cap) => cap.session, .None => st.rec_seq }
         if op == lark_proto.REC_OP_CANCEL { st.active_capture = .None }
-        let _ = push_rec_ctrl(mut st, op, session)
-        .Ok(())
+        let _ = push_rec_ctrl(mut st, op, session); .Ok(())
     }})?
 }
-
 priv fn registry_stop_audio(
-    reg: view Shared<Mutex<ServerRegistry>>,
-    wakers: view Shared<Mutex<WakerTable>>,
-    cancels: view Shared<Mutex<PlaybackCancelTable>>,
-    events: view std.sync.Sink<EdgeEvent>,
-    terminal_id: str,
+    reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>,
+    cancels: view Shared<Mutex<PlaybackCancelTable>>, events: view std.sync.Sink<EdgeEvent>, terminal_id: str,
 ) -> () fails { EdgeError } {
     cancel_playback_for(cancels, terminal_id)
     let stopped_id = wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         let sid = if st.active_stream_id != 0 { st.active_stream_id } else { st.await_ack_id }
-        st.active_stream_id = 0
-        st.await_ack_id = 0
-        st.pcm_out.clear()
+        st.active_stream_id = 0; st.await_ack_id = 0; st.pcm_out.clear()
         if sid != 0 { let _ = push_tts_ctrl(mut st, false, CTRL_QUEUE_CAP, lark_proto.TTS_OP_STOP, sid) }
         .Ok(sid)
     }})?

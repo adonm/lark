@@ -1,51 +1,70 @@
 /// Comprehensive unit tests for all pure-Blood ESP-VoCat firmware modules.
 namespace lark_fw
 
+priv fn make_test_app_desc(version: str, project: str) -> [u8; 256] {
+    let buf: [u8; 256] = [0u8; 256]
+    buf[0u64] = 0x32u8; buf[1u64] = 0x54u8; buf[2u64] = 0xcdu8; buf[3u64] = 0xabu8
+    let vb: [u8] = version
+    for i in 0u64..vb.len() { if i < 32u64 { buf[16u64 + i] = vb[i] } }
+    let pb: [u8] = project
+    for i in 0u64..pb.len() { if i < 32u64 { buf[48u64 + i] = pb[i] } }
+    buf
+}
+
+priv fn shift_push16(mut dl: [i16], v: i16) {
+    let k = dl.len() - 1u64
+    while k > 0u64 { dl[k] = dl[k - 1u64]; k -= 1u64 }
+    dl[0u64] = v
+}
+
+priv fn aec_fill_frame(mut dl: [i16], mut spk_ref: [i16], mut stereo: [i16], mut rng: u32, scale: i32, voice: bool, frame: u64) -> u64 {
+    let ref_sq: u64 = 0u64
+    for i in 0u64..160u64 {
+        rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let s = ((rng >> 17u32).to_i32() - 16384i32) / scale
+        let s16 = s.to_i16()
+        spk_ref[i] = s16; shift_push16(mut dl, s16)
+        let echo = (dl[6u64].to_i32() * 65i32) / 100i32
+        let m = if voice { echo + (if ((frame * 160u64 + i) / 18u64) % 2u64 == 0u64 { 6500i32 } else { -6500i32 }) } else { echo }
+        let m16 = if m > 32767i32 { 32767i16 } else if m < -32768i32 { -32768i16 } else { m.to_i16() }
+        stereo[i * 2u64] = m16; stereo[i * 2u64 + 1u64] = m16
+        ref_sq += (s * s).to_u64()
+    }
+    ref_sq
+}
+
 test "lark_fw: frame union, strip copy, offline gfx, touch & display policy" {
-    // 1. Word-aligned dirty bounds union
-    let bounds: Vec<i32> = [0i32, 0i32, 0i32, 0i32]
-    lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 3u16, 10u16, 5u16, 7u16)
+    let bounds: [i32; 4] = [0i32; 4]
+    lark_fw_frame_union(mut bounds, 3u16, 10u16, 5u16, 7u16)
     assert bounds[0u64] == 2i32 && bounds[1u64] == 10i32 && bounds[2u64] == 8i32 && bounds[3u64] == 17i32
-    // Out-of-bounds rect ignored
-    lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 358u16, 0u16, 10u16, 5u16)
+    lark_fw_frame_union(mut bounds, 358u16, 0u16, 10u16, 5u16)
     assert bounds[2u64] == 8i32
 
-    // 2. Strip copy from framebuffer into SPI DMA buffer
     let fb: Vec<u16> = Vec.filled(FRAME_PIXELS, 0u16)
-    fb[2u64 * FRAME_WIDTH + 4u64] = 0x1234u16
-    fb[3u64 * FRAME_WIDTH + 5u64] = 0x0403u16
-    let strip: Vec<u16> = Vec.filled(4u64, 0u16)
-    assert lark_fw_frame_copy_strip(mut strip.items.slice_mut(0u64, 4u64), fb.view_of(), 4i32, 2i32, 6i32, 4i32, 2i32, 2i32)
+    fb[2u64 * FRAME_WIDTH + 4u64] = 0x1234u16; fb[3u64 * FRAME_WIDTH + 5u64] = 0x0403u16
+    let strip: [u16; 4] = [0u16; 4]
+    assert lark_fw_frame_copy_strip(mut strip, fb.view_of(), 4i32, 2i32, 6i32, 4i32, 2i32, 2i32)
     assert strip[0u64] == 0x1234u16 && strip[3u64] == 0x0403u16
 
-    // 4. Offline screen renders non-zero pixels cleanly
     lark_fw_gfx_offline(mut fb.items.slice_mut(0u64, FRAME_PIXELS))
     assert fb[0u64] != 0u16 && fb[180u64 * FRAME_WIDTH + 180u64] != 0u16
 
-    // 5. Touch gesture state machine: press, single missed poll debounce, release -> tap, drag -> no tap
-    let tg: Vec<u16> = [0u16, 0u16, 0u16, 0u16, 0u16]
-    let ev: Vec<u16> = [0u16, 0u16, 0u16]
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 100u16, 120u16, mut ev.items.slice_mut(0u64, 3u64))
+    let tg: [u16; 5] = [0u16; 5]
+    let ev: [u16; 3] = [0u16; 3]
+    lark_fw_touch_update(mut tg, true, 100u16, 120u16, mut ev)
     assert ev[0u64] == TOUCH_PRESS.to_u16() && ev[1u64] == 100u16 && ev[2u64] == 120u16
-    // Single missing poll ignored
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
     assert ev[0u64] == TOUCH_NONE.to_u16()
-    // Second release poll emits TAP at origin
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
     assert ev[0u64] == TOUCH_TAP.to_u16() && ev[1u64] == 100u16 && ev[2u64] == 120u16
-
-    // Drag >= 10px suppresses TAP
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 50u16, 50u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg, true, 50u16, 50u16, mut ev)
     assert ev[0u64] == TOUCH_PRESS.to_u16()
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 56u16, 55u16, mut ev.items.slice_mut(0u64, 3u64))
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
-    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg, true, 56u16, 55u16, mut ev)
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev); lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
     assert ev[0u64] == TOUCH_NONE.to_u16()
 
-    // 6. Display strip & sleep policy (plugged-in stays on; battery-only auto-offs after idle_ms)
     assert lark_fw_display_strip_rows(10i32, 30i32, 20i32, 24i32) == 10i32
-    assert lark_fw_display_level_is_sleeping(12i32)
-    assert !lark_fw_display_level_is_sleeping(85i32)
+    assert lark_fw_display_level_is_sleeping(12i32) && !lark_fw_display_level_is_sleeping(85i32)
     assert !lark_fw_display_idle_dimmed(false, true, false, 200_000u32, 0u32, 120_000u32)
     assert !lark_fw_display_idle_dimmed(false, false, false, 200_000u32, 0u32, 120_000u32)
     assert !lark_fw_display_idle_dimmed(true, true, false, 119_999u32, 0u32, 120_000u32)
@@ -53,10 +72,9 @@ test "lark_fw: frame union, strip copy, offline gfx, touch & display policy" {
 }
 
 test "lark_fw: audio tone synthesis, fade-in/out & chime mixing, and TTS filters" {
-    assert lark_fw_audio_tone_length(AUDIO_TONE_START) == 640u32
-    assert lark_fw_audio_tone_length(AUDIO_TONE_HAPPY) == 1600u32
-    let tone_buf: Vec<i16> = Vec.filled(160u64, 0i16)
-    lark_fw_audio_tone_render(AUDIO_TONE_START, 0u32, mut tone_buf.items.slice_mut(0u64, 160u64))
+    assert lark_fw_audio_tone_length(AUDIO_TONE_START) == 640u32 && lark_fw_audio_tone_length(AUDIO_TONE_HAPPY) == 1600u32
+    let tone_buf: [i16; 160] = [0i16; 160]
+    lark_fw_audio_tone_render(AUDIO_TONE_START, 0u32, mut tone_buf)
     assert tone_buf[0u64] == 0i16
     let peak: i32 = 0i32
     for i in 0u64..160u64 {
@@ -66,729 +84,388 @@ test "lark_fw: audio tone synthesis, fade-in/out & chime mixing, and TTS filters
     }
     assert peak > 3000i32 && peak <= 4800i32
 
-    // Mix chunk with fade-in + happy chime overlay
-    let pcm_in: Vec<i16> = Vec.filled(80u64, 10000i16)
-    let pcm_out: Vec<i16> = Vec.filled(80u64, 0i16)
-    let st: Vec<u32> = [0u32, 1600u32]
-    let last = lark_fw_audio_mix_chunk(pcm_in.view_of(), mut pcm_out.items.slice_mut(0u64, 80u64), mut st.items.slice_mut(0u64, 2u64), 1600u32)
-    assert pcm_out[0u64] == 0i16
-    assert pcm_out[40u64] == 5000i16
+    let pcm_in: [i16; 80] = [10000i16; 80]
+    let pcm_out: [i16; 80] = [0i16; 80]
+    let st: [u32; 2] = [0u32, 1600u32]
+    let last = lark_fw_audio_mix_chunk(pcm_in, mut pcm_out, mut st, 1600u32)
+    assert pcm_out[0u64] == 0i16 && pcm_out[40u64] == 5000i16
     assert last == pcm_out[79u64] && st[0u64] == 80u32
 
-    // Fade-out ramp
-    let fade_buf: Vec<i16> = Vec.filled(160u64, 99i16)
-    lark_fw_audio_fade_out_frame(8000i16, mut fade_buf.items.slice_mut(0u64, 160u64))
+    let fade_buf: [i16; 160] = [99i16; 160]
+    lark_fw_audio_fade_out_frame(8000i16, mut fade_buf)
     assert fade_buf[0u64] == 7900i16 && fade_buf[79u64] == 0i16 && fade_buf[100u64] == 0i16
 
     assert lark_fw_audio_read_waited(3000i64) && !lark_fw_audio_read_waited(2999i64)
-    assert lark_fw_audio_tts_id_matches(true, 42u32, 0u32)
-    assert lark_fw_audio_tts_id_matches(true, 42u32, 42u32)
-    assert !lark_fw_audio_tts_id_matches(true, 42u32, 43u32)
-    assert !lark_fw_audio_tts_id_matches(false, 42u32, 0u32)
+    assert lark_fw_audio_tts_id_matches(true, 42u32, 0u32) && lark_fw_audio_tts_id_matches(true, 42u32, 42u32)
+    assert !lark_fw_audio_tts_id_matches(true, 42u32, 43u32) && !lark_fw_audio_tts_id_matches(false, 42u32, 0u32)
 }
 
 test "lark_fw: wire protocol v2 framing, edge URL parser, and net watchdog/backoff policy" {
-    let hdr: Vec<u8> = Vec.filled(8u64, 0u8)
-    assert lark_fw_proto_pack_hdr(mut hdr.items.slice_mut(0u64, 8u64), 0x90u8, 0x1234u16, 1024u32)
-    let fields: Vec<u32> = [0u32, 0u32, 0u32]
-    assert lark_fw_proto_unpack_hdr(hdr.view_of(), mut fields.items.slice_mut(0u64, 3u64))
+    let hdr: [u8; 8] = [0u8; 8]
+    assert lark_fw_proto_pack_hdr(mut hdr, 0x90u8, 0x1234u16, 1024u32)
+    let fields: [u32; 3] = [0u32; 3]
+    assert lark_fw_proto_unpack_hdr(hdr, mut fields)
     assert fields[0u64] == 0x90u32 && fields[1u64] == 0x1234u32 && fields[2u64] == 1024u32
-
-    // Bad magic rejected
     hdr[0u64] = 0x00u8
-    assert !lark_fw_proto_unpack_hdr(hdr.view_of(), mut fields.items.slice_mut(0u64, 3u64))
+    assert !lark_fw_proto_unpack_hdr(hdr, mut fields)
 
-    // Edge URL parsing: lark:// with custom port, http:// ignores port, bracketed IPv6
-    let host: Vec<u8> = Vec.filled(64u64, 0u8)
-    let port: Vec<u16> = [0u16]
-    let u1 = std.bytes.of_str("lark://192.168.8.10:9001/ws")
-    assert lark_fw_proto_parse_edge_url(u1.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    let host: [u8; 64] = [0u8; 64]
+    let port: [u16; 1] = [0u16]
+    assert lark_fw_proto_parse_edge_url(b"lark://192.168.8.10:9001/ws", mut host, mut port)
     assert port[0u64] == 9001u16 && host[0u64] == '1' && host[12u64] == 0u8
-
-    let u2 = std.bytes.of_str("http://lark.local:8765")
-    assert lark_fw_proto_parse_edge_url(u2.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    assert lark_fw_proto_parse_edge_url(b"http://lark.local:8765", mut host, mut port)
     assert port[0u64] == DEFAULT_DEVICE_PORT
-
-    let u3 = std.bytes.of_str("lark://[::1]:7777")
-    assert lark_fw_proto_parse_edge_url(u3.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    assert lark_fw_proto_parse_edge_url(b"lark://[::1]:7777", mut host, mut port)
     assert port[0u64] == 7777u16 && host[0u64] == ':' && host[3u64] == 0u8
+    assert !lark_fw_proto_parse_edge_url(b"https://lark.local", mut host, mut port)
 
-    let bad_u = std.bytes.of_str("https://lark.local")
-    assert !lark_fw_proto_parse_edge_url(bad_u.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
-
-    // Backoff & watchdogs
-    assert lark_fw_net_backoff_next(1000i32) == 2000i32
-    assert lark_fw_net_backoff_next(16000i32) == 30000i32
-    assert lark_fw_net_backoff_next(30000i32) == 30000i32
-    assert lark_fw_net_rx_timeout_ms(false, false) == 5000i64
-    assert lark_fw_net_rx_timeout_ms(true, false) == 35000i64
-    assert lark_fw_net_rx_timeout_ms(true, true) == 75000i64
+    assert lark_fw_net_backoff_next(1000i32) == 2000i32 && lark_fw_net_backoff_next(16000i32) == 30000i32 && lark_fw_net_backoff_next(30000i32) == 30000i32
+    assert lark_fw_net_rx_timeout_ms(false, false) == 5000i64 && lark_fw_net_rx_timeout_ms(true, false) == 35000i64 && lark_fw_net_rx_timeout_ms(true, true) == 75000i64
     assert lark_fw_net_offline_check(130_000_000i64, 10_000_000i64, false) == NET_OFFLINE_CYCLE_WIFI
     assert lark_fw_net_offline_check(310_000_000i64, 10_000_000i64, true) == NET_OFFLINE_REBOOT
 }
 
 test "lark_fw: peripherals IMU/sensors/LED, telemetry, low-battery, and debug JSON parsers" {
-    // IMU shake + flip
-    let imu: Vec<u32> = Vec.filled(6u64, 0u32)
-    let ev: Vec<u8> = [0u8, 0u8, 0u8]
-    assert lark_fw_peripherals_imu_update(mut imu.items.slice_mut(0u64, 6u64), 2.5f32, 0.0f32, 0.0f32, 1000u32, mut ev.items.slice_mut(0u64, 3u64))
+    let imu: [u32; 6] = [0u32; 6]
+    let ev: [u8; 3] = [0u8; 3]
+    assert lark_fw_peripherals_imu_update(mut imu, 2.5f32, 0.0f32, 0.0f32, 1000u32, mut ev)
     assert ev[0u64] == INPUT_IMU_SHAKE && ev[2u64] > 0u8
-    // Cooldown suppresses immediate second shake
-    assert !lark_fw_peripherals_imu_update(mut imu.items.slice_mut(0u64, 6u64), 2.5f32, 0.0f32, 0.0f32, 1500u32, mut ev.items.slice_mut(0u64, 3u64))
+    assert !lark_fw_peripherals_imu_update(mut imu, 2.5f32, 0.0f32, 0.0f32, 1500u32, mut ev)
 
-    // Pack sensors
-    let sb: Vec<u8> = Vec.filled(8u64, 0u8)
-    assert lark_fw_peripherals_pack_sensors(true, 23.45f32, 55.2f32, 4120u16, true, false, mut sb.items.slice_mut(0u64, 8u64))
+    let sb: [u8; 8] = [0u8; 8]
+    assert lark_fw_peripherals_pack_sensors(true, 23.45f32, 55.2f32, 4120u16, true, false, mut sb)
     assert (sb[6u64] & SENSOR_ENV_VALID) != 0u8 && (sb[6u64] & SENSOR_MUTED) != 0u8
 
-    // LED normalize
-    let led_out: Vec<u16> = [0u16, 0u16]
-    lark_fw_peripherals_led_normalize(LED_BLINK_FAST, 0u16, mut led_out.items.slice_mut(0u64, 2u64))
+    let led_out: [u16; 2] = [0u16; 2]
+    lark_fw_peripherals_led_normalize(LED_BLINK_FAST, 0u16, mut led_out)
     assert led_out[0u64] == LED_BLINK_FAST.to_u16() && led_out[1u64] == LED_DEFAULT_FAST_MS
 
-    // Telemetry + low battery
-    assert lark_fw_telemetry_cpu_pct(1000u64, 250u64) == 75u32
-    assert lark_fw_telemetry_status_interval_ms(true) == 15000i32
-    let strikes: Vec<u32> = [0u32]
-    assert !lark_fw_power_low_battery_update(mut strikes.items.slice_mut(0u64, 1u64), 1i32, 3300u32, false)
-    assert lark_fw_power_low_battery_update(mut strikes.items.slice_mut(0u64, 1u64), 1i32, 3300u32, false)
+    assert lark_fw_telemetry_cpu_pct(1000u64, 250u64) == 75u32 && lark_fw_telemetry_status_interval_ms(true) == 15000i32
+    let strikes: [u32; 1] = [0u32]
+    assert !lark_fw_power_low_battery_update(mut strikes, 1i32, 3300u32, false) && lark_fw_power_low_battery_update(mut strikes, 1i32, 3300u32, false)
 
-    // Debug JSON parsers
-    let xy: Vec<u16> = [0u16, 0u16]
-    let t_ok = std.bytes.of_str(" { \"y\" : 180 , \"x\" : 42 } ")
-    assert lark_fw_debug_parse_tap(t_ok.view_of(), 360u16, 360u16, mut xy.items.slice_mut(0u64, 2u64))
+    let xy: [u16; 2] = [0u16; 2]
+    assert lark_fw_debug_parse_tap(b" { \"y\" : 180 , \"x\" : 42 } ", 360u16, 360u16, mut xy)
     assert xy[0u64] == 42u16 && xy[1u64] == 180u16
-    let t_bad = std.bytes.of_str("{\"x\":400,\"y\":10}")
-    assert !lark_fw_debug_parse_tap(t_bad.view_of(), 360u16, 360u16, mut xy.items.slice_mut(0u64, 2u64))
+    assert !lark_fw_debug_parse_tap(b"{\"x\":400,\"y\":10}", 360u16, 360u16, mut xy)
 
-    let lvl: Vec<i32> = [0i32]
-    let l_ok = std.bytes.of_str("{\"level\": 78}")
-    assert lark_fw_debug_parse_level(l_ok.view_of(), mut lvl.items.slice_mut(0u64, 1u64))
-    assert lvl[0u64] == 78i32
-    let l_bad = std.bytes.of_str("{\"level\": 101}")
-    assert !lark_fw_debug_parse_level(l_bad.view_of(), mut lvl.items.slice_mut(0u64, 1u64))
+    let lvl: [i32; 1] = [0i32]
+    assert lark_fw_debug_parse_level(b"{\"level\": 78}", mut lvl) && lvl[0u64] == 78i32
+    assert !lark_fw_debug_parse_level(b"{\"level\": 101}", mut lvl)
     assert lark_fw_debug_mic_len_valid(320u64, 1024u64) && !lark_fw_debug_mic_len_valid(321u64, 1024u64)
 
-    // Display dirty-rev state machine
-    let ds: Vec<i32> = Vec.filled(8u64, 0i32)
-    let plan: Vec<i32> = Vec.filled(7u64, 0i32)
-    let shown: Vec<u16> = [0u16]
-    lark_fw_display_state_set_link(mut ds.items.slice_mut(0u64, 8u64), true)
+    let ds: [i32; 8] = [0i32; 8]
+    let plan: [i32; 7] = [0i32; 7]
+    let shown: [u16; 1] = [0u16]
+    lark_fw_display_state_set_link(mut ds, true)
     assert ds[7u64] == 1i32 && ds[6u64] == 1i32
-    assert lark_fw_display_state_note_frame(mut ds.items.slice_mut(0u64, 8u64), 1u32, 77u16)
-    lark_fw_display_state_take_blit(mut ds.items.slice_mut(0u64, 8u64), mut plan.items.slice_mut(0u64, 7u64))
-    assert lark_fw_display_state_finish_blit(mut ds.items.slice_mut(0u64, 8u64), plan.view_of(), mut shown.items.slice_mut(0u64, 1u64))
-    assert shown[0u64] == 77u16
+    assert lark_fw_display_state_note_frame(mut ds, 1u32, 77u16)
+    lark_fw_display_state_take_blit(mut ds, mut plan)
+    assert lark_fw_display_state_finish_blit(mut ds, plan, mut shown) && shown[0u64] == 77u16
 
-    // Net ack state machine (completed ack not overwritten by abort)
-    let ack: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
-    lark_fw_net_ack_submit(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, false)
-    lark_fw_net_ack_submit(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, true)
+    let ack: [u32; 4] = [0u32; 4]
+    lark_fw_net_ack_submit(mut ack, 1u32, 9u32, false)
+    lark_fw_net_ack_submit(mut ack, 1u32, 9u32, true)
     assert ack[0u64] == 1u32 && ack[1u64] == 0u32
-    lark_fw_net_ack_sent(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, false)
+    lark_fw_net_ack_sent(mut ack, 1u32, 9u32, false)
     assert ack[0u64] == 0u32
 
-    // Telemetry gap accumulator & debug_mic generational state
-    let gap: Vec<i64> = [0i64, 0i64]
-    lark_fw_telemetry_gap_update(mut gap.items.slice_mut(0u64, 2u64), 1_000_000i64, true)
-    lark_fw_telemetry_gap_update(mut gap.items.slice_mut(0u64, 2u64), 1_025_000i64, false)
+    let gap: [i64; 2] = [0i64; 2]
+    lark_fw_telemetry_gap_update(mut gap, 1_000_000i64, true)
+    lark_fw_telemetry_gap_update(mut gap, 1_025_000i64, false)
     assert gap[0u64] == 0i64 && gap[1u64] == 25i64
 
-    let dm: Vec<u64> = [0u64, 0u64, 0u64]
-    let g1 = lark_fw_debug_mic_invalidate(mut dm.items.slice_mut(0u64, 3u64))
-    assert g1 == 1u32
-    assert lark_fw_debug_mic_load_ok(mut dm.items.slice_mut(0u64, 3u64), g1, 0u64, 320u64, 320u64, 1024u64, true)
-    assert dm[0u64] == 320u64
-    lark_fw_debug_mic_abort(mut dm.items.slice_mut(0u64, 3u64), g1)
+    let dm: [u64; 3] = [0u64; 3]
+    let g1 = lark_fw_debug_mic_invalidate(mut dm)
+    assert g1 == 1u32 && lark_fw_debug_mic_load_ok(mut dm, g1, 0u64, 320u64, 320u64, 1024u64, true) && dm[0u64] == 320u64
+    lark_fw_debug_mic_abort(mut dm, g1)
     assert dm[0u64] == 0u64 && dm[2u64] == 2u64
 }
 
 test "lark_fw: wire v2 codecs, select scheduler, OTA header/token, BQ27220 gauge, anim validators & audio RMS" {
-    // Wire HELLO encode
-    let hbuf: Vec<u8> = Vec.filled(64u64, 0u8)
-    let id = std.bytes.of_str("vocat-1234")
-    let brd = std.bytes.of_str("esp-vocat")
-    let fw = std.bytes.of_str("0.35.0")
-    let tok = std.bytes.of_str("tok")
-    let n = lark_fw_proto_encode_hello(
-        mut hbuf.items.slice_mut(0u64, 64u64),
-        2u8, 0x83u8, 360u16, 360u16, 0u8,
-        id.view_of(), brd.view_of(), fw.view_of(), tok.view_of(),
-    )
-    assert n == 11u64 + 10u64 + 9u64 + 6u64 + 3u64
-    assert hbuf[0u64] == 2u8 && hbuf[1u64] == 0x83u8 && hbuf[7u64] == 10u8 && hbuf[10u64] == 3u8
+    let hbuf: [u8; 64] = [0u8; 64]
+    let id = b"vocat-1234"; let brd = b"esp-vocat"; let fw = b"0.35.0"; let tok = b"tok"
+    let n = lark_fw_proto_encode_hello(mut hbuf, 2u8, 0x83u8, 360u16, 360u16, 0u8, id, brd, fw, tok)
+    assert n == 11u64 + 10u64 + 9u64 + 6u64 + 3u64 && hbuf[0u64] == 2u8 && hbuf[1u64] == 0x83u8 && hbuf[7u64] == 10u8 && hbuf[10u64] == 3u8
 
-    // REC_PCM encode & TELEMETRY pack
-    let rbuf: Vec<u8> = Vec.filled(16u64, 0u8)
+    let rbuf: [u8; 16] = [0u8; 16]
     let pcm: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-    assert lark_fw_proto_encode_rec_pcm(mut rbuf.items.slice_mut(0u64, 16u64), 0x0201u16, pcm) == 6u64
-    assert rbuf[0u64] == 0x01u8 && rbuf[1u64] == 0x02u8 && rbuf[5u64] == 4u8
+    assert lark_fw_proto_encode_rec_pcm(mut rbuf, 0x0201u16, pcm) == 6u64 && rbuf[0u64] == 0x01u8 && rbuf[1u64] == 0x02u8 && rbuf[5u64] == 4u8
 
-    let tbuf: Vec<u8> = Vec.filled(12u64, 0u8)
-    assert lark_fw_proto_pack_telemetry(mut tbuf.items.slice_mut(0u64, 12u64), -55i32, 85i32, 120u32, true, true, 123456u32, 99u32)
-    assert tbuf[2u64] == 100u8 && tbuf[3u64] == 3u8
+    let tbuf: [u8; 12] = [0u8; 12]
+    assert lark_fw_proto_pack_telemetry(mut tbuf, -55i32, 85i32, 120u32, true, true, 123456u32, 99u32) && tbuf[2u64] == 100u8 && tbuf[3u64] == 3u8
 
-    // REJECT decode
     let rej_wire: [u8; 5] = [1u8, 3u8, 'b', 'a', 'd']
-    let rej_r: Vec<u8> = [0u8]
-    let rej_m: Vec<u8> = Vec.filled(8u64, 0u8)
-    assert lark_fw_proto_decode_reject(rej_wire, mut rej_r.items.slice_mut(0u64, 1u64), mut rej_m.items.slice_mut(0u64, 8u64))
-    assert rej_r[0u64] == 1u8 && rej_m[0u64] == 'b' && rej_m[3u64] == 0u8
+    let rej_r: [u8; 1] = [0u8]; let rej_m: [u8; 8] = [0u8; 8]
+    assert lark_fw_proto_decode_reject(rej_wire, mut rej_r, mut rej_m) && rej_r[0u64] == 1u8 && rej_m[0u64] == 'b' && rej_m[3u64] == 0u8
 
-    // Select timeout scheduler
-    let rem = lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, false, true)
-    assert rem == 5_000i64
-    let rem_ack = lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, true, true)
-    assert rem_ack == 20i64
+    assert lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, false, true) == 5_000i64
+    assert lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, true, true) == 20i64
 
-    // Constant-time OTA token & image header validator
-    let t1 = std.bytes.of_str("secret-token-1")
-    let t2 = std.bytes.of_str("secret-token-2")
-    assert lark_fw_ota_token_eq(t1.view_of(), t1.view_of())
-    assert !lark_fw_ota_token_eq(t1.view_of(), t2.view_of())
+    assert lark_fw_ota_token_eq(b"secret-token-1", b"secret-token-1") && !lark_fw_ota_token_eq(b"secret-token-1", b"secret-token-2")
+    let desc = make_test_app_desc("", "lark")
+    assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc, b"lark") == 0u8 && lark_fw_ota_validate_header(100u64, 300u64, 4_000_000u64, desc, b"lark") == 1u8 && lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc, b"other") == 3u8
 
-    let desc: Vec<u8> = Vec.filled(80u64, 0u8)
-    desc[0u64] = 0x32u8
-    desc[1u64] = 0x54u8
-    desc[2u64] = 0xcdu8
-    desc[3u64] = 0xabu8
-    desc[48u64] = 'l'
-    desc[49u64] = 'a'
-    desc[50u64] = 'r'
-    desc[51u64] = 'k'
-    let proj = std.bytes.of_str("lark")
-    assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc.view_of(), proj.view_of()) == 0u8
-    assert lark_fw_ota_validate_header(100u64, 300u64, 4_000_000u64, desc.view_of(), proj.view_of()) == 1u8
-    let other = std.bytes.of_str("other")
-    assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc.view_of(), other.view_of()) == 3u8
+    let gout: [i32; 3] = [0i32; 3]
+    assert lark_fw_power_decode_gauge(true, 4120u16, 94u16, 250u16, mut gout) && gout[0u64] == 94i32 && gout[1u64] == 4120i32 && gout[2u64] == 1i32
+    assert lark_fw_power_decode_gauge(true, 4195u16, 100u16, 0u16, mut gout) && gout[0u64] == 100i32 && gout[2u64] == 1i32
+    assert lark_fw_power_decode_gauge(true, 3920u16, 72u16, (-180i16).to_u16(), mut gout) && gout[0u64] == 72i32 && gout[2u64] == 0i32
+    assert !lark_fw_power_decode_gauge(true, 4120u16, 105u16, 0u16, mut gout) && gout[0u64] == -1i32
 
-    // BQ27220 gauge decode: positive mA (charging) and 0 mA (full-charge USB standby) -> plugged in; negative mA -> battery only
-    let gout: Vec<i32> = [0i32, 0i32, 0i32]
-    assert lark_fw_power_decode_gauge(true, 4120u16, 94u16, 250u16, mut gout.items.slice_mut(0u64, 3u64))
-    assert gout[0u64] == 94i32 && gout[1u64] == 4120i32 && gout[2u64] == 1i32
-    assert lark_fw_power_decode_gauge(true, 4195u16, 100u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
-    assert gout[0u64] == 100i32 && gout[2u64] == 1i32
-    assert lark_fw_power_decode_gauge(true, 3920u16, 72u16, (-180i16).to_u16(), mut gout.items.slice_mut(0u64, 3u64))
-    assert gout[0u64] == 72i32 && gout[2u64] == 0i32
-    assert !lark_fw_power_decode_gauge(true, 4120u16, 105u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
-    assert gout[0u64] == -1i32
+    assert lark_fw_display_paint_wait_ms(true, false, false) == 0u32 && lark_fw_display_paint_wait_ms(false, true, false) == 16u32 && lark_fw_display_paint_wait_ms(false, false, true) == 250u32 && lark_fw_display_paint_wait_ms(false, false, false) == 500u32
 
-    // Display paint wait
-    assert lark_fw_display_paint_wait_ms(true, false, false) == 0u32
-    assert lark_fw_display_paint_wait_ms(false, true, false) == 16u32
-    assert lark_fw_display_paint_wait_ms(false, false, true) == 250u32
-    assert lark_fw_display_paint_wait_ms(false, false, false) == 500u32
-
-    // Audio limit, fade plan, mix sample, and exact integer RMS
     assert lark_fw_audio_record_limit() == 960_000u64
-    let fp: Vec<u64> = [0u64, 0u64]
-    lark_fw_audio_fade_plan(false, 500i16, mut fp.items.slice_mut(0u64, 2u64))
-    assert fp[0u64] == 1u64 && fp[1u64] == 1440u64
-    assert lark_fw_audio_mix_sample(30000i32, 100u32, true, 10000i16) == 32767i16
-    assert lark_fw_audio_rms_u32(1000u64 * 1000u64 * 100u64, 100u32) == 1000u32
+    let fp: [u64; 2] = [0u64; 2]
+    lark_fw_audio_fade_plan(false, 500i16, mut fp)
+    assert fp[0u64] == 1u64 && fp[1u64] == 1440u64 && lark_fw_audio_mix_sample(30000i32, 100u32, true, 10000i16) == 32767i16 && lark_fw_audio_rms_u32(1000u64 * 1000u64 * 100u64, 100u32) == 1000u32
 }
 
 test "lark_fw: dual-mic beamforming, NLMS AEC convergence, and echo-cancelled barge-in" {
-    let st: Vec<f32> = Vec.filled(AUDIO_DSP_STATE_LEN, 0.0f32)
-    lark_fw_audio_dsp_reset(mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN))
-
-    // 1. Verify NLMS AEC learns a delayed speaker echo (delay=6 samples, gain=0.65) and suppresses it!
-    let delay_line: Vec<i16> = Vec.filled(64u64, 0i16)
-    let stereo: Vec<i16> = Vec.filled(320u64, 0i16)
-    let spk_ref: Vec<i16> = Vec.filled(160u64, 0i16)
-    let mono_out: Vec<i16> = Vec.filled(160u64, 0i16)
+    let st: [f32; 136] = [0.0f32; 136] // AUDIO_DSP_STATE_LEN
+    lark_fw_audio_dsp_reset(mut st)
+    let delay_line: [i16; 64] = [0i16; 64]
+    let stereo: [i16; 320] = [0i16; 320]
+    let spk_ref: [i16; 160] = [0i16; 160]
+    let mono_out: [i16; 160] = [0i16; 160]
     let rng: u32 = 0x1234_5678u32
-    let last_err_sq: u64 = 0u64
-    let last_ref_sq: u64 = 0u64
-    let false_barge = false
+    let last_err_sq: u64 = 0u64; let last_ref_sq: u64 = 0u64; let false_barge = false
 
     for frame in 0u64..80u64 {
-        let err_sq: u64 = 0u64
-        let ref_sq: u64 = 0u64
-        for i in 0u64..160u64 {
-            rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
-            let s = ((rng >> 17u32).to_i32() - 16384i32) / 2i32
-            let s16 = s.to_i16()
-            spk_ref[i] = s16
-            // Shift simulated acoustic room delay (6 samples)
-            let k = 63u64
-            while k > 0u64 {
-                delay_line[k] = delay_line[k - 1u64]
-                k -= 1u64
-            }
-            delay_line[0u64] = s16
-            let echo = ((delay_line[6u64].to_i32() * 65i32) / 100i32).to_i16()
-            stereo[i * 2u64] = echo
-            stereo[i * 2u64 + 1u64] = echo
-            ref_sq += (s * s).to_u64()
-        }
+        let ref_sq = aec_fill_frame(mut delay_line, mut spk_ref, mut stereo, mut rng, 2i32, false, frame)
         if frame < 35u64 {
-            lark_fw_audio_dual_mic_process(
-                stereo.view_of(),
-                spk_ref.view_of(),
-                mut mono_out.items.slice_mut(0u64, 160u64),
-                mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
-                true,
-            )
-            for i in 0u64..160u64 {
-                let v = mono_out[i].to_i32()
-                err_sq += (v * v).to_u64()
-            }
-            last_err_sq = err_sq
-            last_ref_sq = ref_sq
-        } else {
-            // Pure speaker echo must NEVER trigger barge-in!
-            if lark_fw_audio_barge_in_step(
-                stereo.view_of(),
-                spk_ref.view_of(),
-                mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
-            ) {
-                false_barge = true
-            }
+            lark_fw_audio_dual_mic_process(stereo, spk_ref, mut mono_out, mut st, true)
+            let err_sq: u64 = 0u64
+            for i in 0u64..160u64 { let v = mono_out[i].to_i32(); err_sq += (v * v).to_u64() }
+            last_err_sq = err_sq; last_ref_sq = ref_sq
+        } else if lark_fw_audio_barge_in_step(stereo, spk_ref, mut st) {
+            false_barge = true
         }
     }
-    assert !false_barge
-    // After 350 ms of NLMS adaptation, residual energy must be < 5% of speaker echo energy (>13 dB ERLE).
-    assert last_err_sq * 20u64 < last_ref_sq
+    assert !false_barge && last_err_sq * 20u64 < last_ref_sq
 
-    // 2. Now inject near-field human speech (uncorrelated sine wave, amp 7000) over the speaker echo -> must trigger barge-in!
     let triggered = false
     for frame in 0u64..60u64 {
-        for i in 0u64..160u64 {
-            rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
-            let s = ((rng >> 17u32).to_i32() - 16384i32) / 4i32
-            let s16 = s.to_i16()
-            spk_ref[i] = s16
-            let k = 63u64
-            while k > 0u64 {
-                delay_line[k] = delay_line[k - 1u64]
-                k -= 1u64
-            }
-            delay_line[0u64] = s16
-            let echo = (delay_line[6u64].to_i32() * 65i32) / 100i32
-            // Strong alternating near-field speech signal (~450 Hz square/tone)
-            let voice = if ((frame * 160u64 + i) / 18u64) % 2u64 == 0u64 { 6500i32 } else { -6500i32 }
-            let mix = echo + voice
-            let mix16 = if mix > 32767i32 { 32767i16 } else if mix < -32768i32 { -32768i16 } else { mix.to_i16() }
-            stereo[i * 2u64] = mix16
-            stereo[i * 2u64 + 1u64] = mix16
-        }
-        if lark_fw_audio_barge_in_step(
-            stereo.view_of(),
-            spk_ref.view_of(),
-            mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
-        ) {
-            triggered = true
-            break
-        }
+        let _ = aec_fill_frame(mut delay_line, mut spk_ref, mut stereo, mut rng, 4i32, true, frame)
+        if lark_fw_audio_barge_in_step(stereo, spk_ref, mut st) { triggered = true; break }
     }
     assert triggered
 }
 
 test "lark_fw: RFC 6762 mDNS query builder and _lark._tcp.local SRV/A response parser" {
-    let qbuf: Vec<u8> = Vec.filled(64u64, 0u8)
-    let qlen = lark_fw_mdns_build_query(mut qbuf.items.slice_mut(0u64, 64u64))
-    assert qlen == 34u64
-    assert qbuf[5u64] == 1u8 && qbuf[12u64] == 5u8 && qbuf[13u64] == '_' && qbuf[14u64] == 'l'
-    assert qbuf[30u64] == 0u8 && qbuf[31u64] == 12u8 // QTYPE=PTR
-
-    // Build synthetic mDNS response matching lark_daemon/mdns.blood (SRV port=8766 + A 192.168.8.42)
+    let qbuf: [u8; 34] = [0u8; 34]
+    let qlen = lark_fw_mdns_build_query(mut qbuf)
+    assert qlen == 34u64 && qbuf[5u64] == 1u8 && qbuf[12u64] == 5u8 && qbuf[13u64] == '_' && qbuf[14u64] == 'l' && qbuf[30u64] == 0u8 && qbuf[31u64] == 12u8
     let resp: Vec<u8> = [
-        // Header: id=0, flags=0x8400, qd=0, an=2, ns=0, ar=0
         0u8, 0u8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
-        // RR1: SRV lark._lark._tcp.local -> lark.local:8766 (0x223e), ttl=120
-        4u8, 'l', 'a', 'r', 'k',
-        5u8, '_', 'l', 'a', 'r', 'k',
-        4u8, '_', 't', 'c', 'p',
-        5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
-        0u8, 33u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 18u8,
-        0u8, 0u8, 0u8, 0u8, 0x22u8, 0x3eu8,
+        4u8, 'l', 'a', 'r', 'k', 5u8, '_', 'l', 'a', 'r', 'k', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 33u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 18u8, 0u8, 0u8, 0u8, 0u8, 0x22u8, 0x3eu8,
         4u8, 'l', 'a', 'r', 'k', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
-        // RR2: A lark.local -> 192.168.8.42, ttl=120
         4u8, 'l', 'a', 'r', 'k', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
-        0u8, 1u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
-        192u8, 168u8, 8u8, 42u8,
+        0u8, 1u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8, 192u8, 168u8, 8u8, 42u8,
     ]
-    let out: Vec<u32> = [0u32, 0u32]
-    assert lark_fw_mdns_parse_response(resp.view_of(), mut out.items.slice_mut(0u64, 2u64))
-    assert out[0u64] == 0xc0a8_082au32
-    assert out[1u64] == 8766u32
-
-    // TTL=0 goodbye packet must be ignored!
-    resp[41u64] = 0u8
-    resp[resp.len() - 7u64] = 0u8
-    assert !lark_fw_mdns_parse_response(resp.view_of(), mut out.items.slice_mut(0u64, 2u64))
-
-    // Query packet (QR=0) must be rejected by response parser
-    assert !lark_fw_mdns_parse_response(qbuf.items.slice(0u64, 34u64), mut out.items.slice_mut(0u64, 2u64))
-}
-
-priv fn make_test_app_desc(version: str, project: str) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
-    buf[0u64] = 0x32u8
-    buf[1u64] = 0x54u8
-    buf[2u64] = 0xcdu8
-    buf[3u64] = 0xabu8
-    let vb: [u8] = version
-    for i in 0u64..vb.len() {
-        if i < 32u64 { buf[16u64 + i] = vb[i] }
-    }
-    let pb: [u8] = project
-    for i in 0u64..pb.len() {
-        if i < 32u64 { buf[48u64 + i] = pb[i] }
-    }
-    buf
+    let out: [u32; 2] = [0u32; 2]
+    assert lark_fw_mdns_parse_response(resp.view_of(), mut out) && out[0u64] == 0xc0a8_082au32 && out[1u64] == 8766u32
+    resp[41u64] = 0u8; resp[resp.len() - 7u64] = 0u8
+    assert !lark_fw_mdns_parse_response(resp.view_of(), mut out)
+    assert !lark_fw_mdns_parse_response(qbuf, mut out)
 }
 
 test "lark_fw: OTA range, app_desc version validation, and upload FSM" {
     assert lark_fw_ota_check_range(288u64, 288u64, 4_000_000u64) == OTA_ERR_NONE
-    assert lark_fw_ota_check_range(287u64, 288u64, 4_000_000u64) == OTA_ERR_RANGE_SMALL
-    assert lark_fw_ota_check_range(4_000_001u64, 288u64, 4_000_000u64) == OTA_ERR_RANGE_LARGE
-    assert lark_fw_ota_check_range(1024u64, 0u64, 4_000_000u64) == OTA_ERR_RANGE_SMALL
+    assert lark_fw_ota_check_range(287u64, 288u64, 4_000_000u64) == OTA_ERR_RANGE_SMALL && lark_fw_ota_check_range(4_000_001u64, 288u64, 4_000_000u64) == OTA_ERR_RANGE_LARGE && lark_fw_ota_check_range(1024u64, 0u64, 4_000_000u64) == OTA_ERR_RANGE_SMALL
 
-    let proj: [u8] = "lark"
-    let run_v: [u8] = "0.37.0"
-    let good = make_test_app_desc("0.38.0", "lark")
-    assert lark_fw_ota_validate_app_desc(good.view_of(), proj, run_v, false) == OTA_ERR_NONE
-
+    let proj: [u8] = b"lark"; let run_v: [u8] = b"0.37.0"
+    assert lark_fw_ota_validate_app_desc(make_test_app_desc("0.38.0", "lark"), proj, run_v, false) == OTA_ERR_NONE
     let same = make_test_app_desc("0.37.0", "lark")
-    assert lark_fw_ota_validate_app_desc(same.view_of(), proj, run_v, true) == OTA_ERR_NONE
-    assert lark_fw_ota_validate_app_desc(same.view_of(), proj, run_v, false) == OTA_ERR_VERSION_DOWNGRADE
+    assert lark_fw_ota_validate_app_desc(same, proj, run_v, true) == OTA_ERR_NONE && lark_fw_ota_validate_app_desc(same, proj, run_v, false) == OTA_ERR_VERSION_DOWNGRADE
+    assert lark_fw_ota_validate_app_desc(make_test_app_desc("0.36.9", "lark"), proj, run_v, false) == OTA_ERR_VERSION_DOWNGRADE
+    assert lark_fw_ota_validate_app_desc(make_test_app_desc("v0.39.0-rc1", "lark"), proj, run_v, false) == OTA_ERR_NONE
+    assert lark_fw_ota_validate_app_desc(make_test_app_desc("", "lark"), proj, run_v, true) == OTA_ERR_BAD_VERSION
+    assert lark_fw_ota_validate_app_desc(make_test_app_desc("0.38.0", "other"), proj, run_v, true) == OTA_ERR_BOARD_MISMATCH
+    let bad_magic = make_test_app_desc("0.38.0", "lark"); bad_magic[0u64] = 0u8
+    assert lark_fw_ota_validate_app_desc(bad_magic, proj, run_v, true) == OTA_ERR_BAD_MAGIC
 
-    let older = make_test_app_desc("0.36.9", "lark")
-    assert lark_fw_ota_validate_app_desc(older.view_of(), proj, run_v, false) == OTA_ERR_VERSION_DOWNGRADE
-
-    let pre = make_test_app_desc("v0.39.0-rc1", "lark")
-    assert lark_fw_ota_validate_app_desc(pre.view_of(), proj, run_v, false) == OTA_ERR_NONE
-
-    let bad_ver = make_test_app_desc("", "lark")
-    assert lark_fw_ota_validate_app_desc(bad_ver.view_of(), proj, run_v, true) == OTA_ERR_BAD_VERSION
-
-    let wrong_board = make_test_app_desc("0.38.0", "other")
-    assert lark_fw_ota_validate_app_desc(wrong_board.view_of(), proj, run_v, true) == OTA_ERR_BOARD_MISMATCH
-
-    let bad_magic = make_test_app_desc("0.38.0", "lark")
-    bad_magic[0u64] = 0u8
-    assert lark_fw_ota_validate_app_desc(bad_magic.view_of(), proj, run_v, true) == OTA_ERR_BAD_MAGIC
-
-    // Full upload FSM: IDLE -> RECEIVING -> HEADER_OK -> COMPLETE -> VERIFIED
     let fsm: [u64; 4] = [0u64; 4]
-    assert lark_fw_ota_session_begin(mut fsm, 5000u64, 288u64, 65536u64) == OTA_ERR_NONE
-    assert fsm[0u64] == OTA_PHASE_RECEIVING
+    assert lark_fw_ota_session_begin(mut fsm, 5000u64, 288u64, 65536u64) == OTA_ERR_NONE && fsm[0u64] == OTA_PHASE_RECEIVING
     assert lark_fw_ota_session_chunk(mut fsm, 2048u64, true) == OTA_PHASE_HEADER_OK.to_u8()
     assert lark_fw_ota_session_chunk(mut fsm, 2048u64, false) == OTA_PHASE_HEADER_OK.to_u8()
     assert lark_fw_ota_session_chunk(mut fsm, 904u64, false) == OTA_PHASE_COMPLETE.to_u8()
-    assert lark_fw_ota_session_finish(mut fsm, true, true) == OTA_ERR_NONE
-    assert fsm[0u64] == OTA_PHASE_VERIFIED
+    assert lark_fw_ota_session_finish(mut fsm, true, true) == OTA_ERR_NONE && fsm[0u64] == OTA_PHASE_VERIFIED
 
-    // Overflow & verification failures
     let fsm2: [u64; 4] = [0u64; 4]
     assert lark_fw_ota_session_begin(mut fsm2, 1000u64, 288u64, 4096u64) == OTA_ERR_NONE
-    assert lark_fw_ota_session_chunk(mut fsm2, 1001u64, true) == OTA_PHASE_ERROR.to_u8()
-    assert fsm2[3u64] == OTA_ERR_CHUNK_OVERFLOW.to_u64()
+    assert lark_fw_ota_session_chunk(mut fsm2, 1001u64, true) == OTA_PHASE_ERROR.to_u8() && fsm2[3u64] == OTA_ERR_CHUNK_OVERFLOW.to_u64()
 
     let fsm3: [u64; 4] = [0u64; 4]
     assert lark_fw_ota_session_begin(mut fsm3, 512u64, 288u64, 4096u64) == OTA_ERR_NONE
-    assert lark_fw_ota_session_chunk(mut fsm3, 512u64, true) == OTA_PHASE_COMPLETE.to_u8()
-    assert lark_fw_ota_session_finish(mut fsm3, false, true) == OTA_ERR_VERIFY_FAILED
-    assert lark_fw_ota_status_http(OTA_ERR_NONE) == 200u16
-    assert lark_fw_ota_status_http(OTA_ERR_BOARD_MISMATCH) == 400u16
-    assert lark_fw_ota_status_http(OTA_ERR_AUTH) == 401u16
-    assert lark_fw_ota_status_http(OTA_ERR_TIMEOUT) == 408u16
-    assert lark_fw_ota_status_http(OTA_ERR_UNAVAILABLE) == 503u16
-    assert lark_fw_ota_status_http(OTA_ERR_INTERNAL) == 500u16
-    assert lark_fw_ota_body_len_valid(1u64, 64u64)
-    assert !lark_fw_ota_body_len_valid(0u64, 64u64)
-    assert !lark_fw_ota_body_len_valid(64u64, 64u64)
-    assert lark_fw_ota_next_chunk_len(5000u64, 2048u64) == 2048u64
-    assert lark_fw_ota_next_chunk_len(904u64, 2048u64) == 904u64
+    assert lark_fw_ota_session_chunk(mut fsm3, 512u64, true) == OTA_PHASE_COMPLETE.to_u8() && lark_fw_ota_session_finish(mut fsm3, false, true) == OTA_ERR_VERIFY_FAILED
+    for (err, http) in [(OTA_ERR_NONE, 200u16), (OTA_ERR_BOARD_MISMATCH, 400u16), (OTA_ERR_AUTH, 401u16), (OTA_ERR_TIMEOUT, 408u16), (OTA_ERR_UNAVAILABLE, 503u16), (OTA_ERR_INTERNAL, 500u16)] {
+        assert lark_fw_ota_status_http(err) == http
+    }
+    assert lark_fw_ota_body_len_valid(1u64, 64u64) && !lark_fw_ota_body_len_valid(0u64, 64u64) && !lark_fw_ota_body_len_valid(64u64, 64u64)
+    assert lark_fw_ota_next_chunk_len(5000u64, 2048u64) == 2048u64 && lark_fw_ota_next_chunk_len(904u64, 2048u64) == 904u64
 }
 
 test "lark_fw: power gauge bytes, LiPo curve, CPU telemetry, BSSID, and /status JSON" {
-    // 3850 mV (0x0f0a), 72% (0x0048), -150 mA (0xff6a)
     let raw_dis: [u8; 6] = [0x0au8, 0x0fu8, 0x48u8, 0x00u8, 0x6au8, 0xffu8]
     let dec: [i32; 3] = [0i32; 3]
-    assert lark_fw_power_decode_gauge_bytes(true, raw_dis, mut dec)
-    assert dec[0u64] == 72i32 && dec[1u64] == 3850i32 && dec[2u64] == 0i32
-
-    // 4120 mV (0x1018), 95% (0x005f), +420 mA (0x01a4)
+    assert lark_fw_power_decode_gauge_bytes(true, raw_dis, mut dec) && dec[0u64] == 72i32 && dec[1u64] == 3850i32 && dec[2u64] == 0i32
     let raw_chg: [u8; 6] = [0x18u8, 0x10u8, 0x5fu8, 0x00u8, 0xa4u8, 0x01u8]
-    assert lark_fw_power_decode_gauge_bytes(true, raw_chg, mut dec)
-    assert dec[0u64] == 95i32 && dec[1u64] == 4120i32 && dec[2u64] == 1i32
+    assert lark_fw_power_decode_gauge_bytes(true, raw_chg, mut dec) && dec[0u64] == 95i32 && dec[1u64] == 4120i32 && dec[2u64] == 1i32
+    assert !lark_fw_power_decode_gauge_bytes(false, raw_chg, mut dec) && dec[0u64] == -1i32
 
-    assert !lark_fw_power_decode_gauge_bytes(false, raw_chg, mut dec)
-    assert dec[0u64] == -1i32
+    assert lark_fw_power_source_changed(-1i32, false, 80i32, false) && !lark_fw_power_source_changed(80i32, false, 79i32, false) && lark_fw_power_source_changed(79i32, false, 79i32, true)
+    assert lark_fw_power_wake_pin_ok(true, 1i32) && !lark_fw_power_wake_pin_ok(true, 0i32) && !lark_fw_power_wake_pin_ok(false, 1i32)
 
-    assert lark_fw_power_source_changed(-1i32, false, 80i32, false)
-    assert !lark_fw_power_source_changed(80i32, false, 79i32, false)
-    assert lark_fw_power_source_changed(79i32, false, 79i32, true)
-    assert lark_fw_power_wake_pin_ok(true, 1i32)
-    assert !lark_fw_power_wake_pin_ok(true, 0i32)
-    assert !lark_fw_power_wake_pin_ok(false, 1i32)
+    for (mv, pct) in [(2400u32, -1i32), (3300u32, 0i32), (3600u32, 10i32), (3750u32, 35i32), (3900u32, 65i32), (4050u32, 88i32), (4200u32, 100i32), (5100u32, -1i32)] {
+        assert lark_fw_power_lipo_mv_to_pct(mv) == pct
+    }
 
-    assert lark_fw_power_lipo_mv_to_pct(2400u32) == -1i32
-    assert lark_fw_power_lipo_mv_to_pct(3300u32) == 0i32
-    assert lark_fw_power_lipo_mv_to_pct(3600u32) == 10i32
-    assert lark_fw_power_lipo_mv_to_pct(3750u32) == 35i32
-    assert lark_fw_power_lipo_mv_to_pct(3900u32) == 65i32
-    assert lark_fw_power_lipo_mv_to_pct(4050u32) == 88i32
-    assert lark_fw_power_lipo_mv_to_pct(4200u32) == 100i32
-    assert lark_fw_power_lipo_mv_to_pct(5100u32) == -1i32
+    assert lark_fw_telemetry_cpu_sample_due(100u64, 0u64, false) && !lark_fw_telemetry_cpu_sample_due(4_999_999u64, 1_000_000u64, false) && lark_fw_telemetry_cpu_sample_due(6_000_000u64, 1_000_000u64, false)
+    assert !lark_fw_telemetry_cpu_sample_due(6_000_000u64, 1_000_000u64, true) && lark_fw_telemetry_cpu_finish_sample(6_000_000u64, 1_000_000u64, 1_000_000u64, 8_500_000u64, 2u32) == 25u32
 
-    // CPU sampling cadence & calculation
-    assert lark_fw_telemetry_cpu_sample_due(100u64, 0u64, false)
-    assert !lark_fw_telemetry_cpu_sample_due(4_999_999u64, 1_000_000u64, false)
-    assert lark_fw_telemetry_cpu_sample_due(6_000_000u64, 1_000_000u64, false)
-    assert !lark_fw_telemetry_cpu_sample_due(6_000_000u64, 1_000_000u64, true)
-    assert lark_fw_telemetry_cpu_finish_sample(6_000_000u64, 1_000_000u64, 1_000_000u64, 8_500_000u64, 2u32) == 25u32
-
-    // Reset reason & BSSID formatting
     let rr_buf: [u8; 16] = [0u8; 16]
     let rr_n = lark_fw_telemetry_reset_reason(9i32, mut rr_buf)
     assert rr_n == 8u64 && rr_buf[0u64] == 'b' && rr_buf[7u64] == 't' && rr_buf[8u64] == 0u8
-    let rr_other = lark_fw_telemetry_reset_reason(99i32, mut rr_buf)
-    assert rr_other == 5u64 && rr_buf[0u64] == 'o'
+    assert lark_fw_telemetry_reset_reason(99i32, mut rr_buf) == 5u64 && rr_buf[0u64] == 'o'
 
     let mac: [u8; 6] = [0xa4u8, 0x0bu8, 0xc3u8, 0x12u8, 0xffu8, 0x09u8]
     let bssid: [u8; 18] = [0u8; 18]
-    assert lark_fw_telemetry_format_bssid(true, mac, mut bssid) == 17u64
-    assert bssid[0u64] == 'a' && bssid[1u64] == '4' && bssid[2u64] == ':' && bssid[15u64] == '0' && bssid[16u64] == '9' && bssid[17u64] == 0u8
+    assert lark_fw_telemetry_format_bssid(true, mac, mut bssid) == 17u64 && bssid[0u64] == 'a' && bssid[1u64] == '4' && bssid[2u64] == ':' && bssid[15u64] == '0' && bssid[16u64] == '9' && bssid[17u64] == 0u8
     assert lark_fw_telemetry_format_bssid(false, mac, mut bssid) == 0u64 && bssid[0u64] == 0u8
 
-    // Full /status JSON serialization (including battery present & absent null handling)
     let strs: [u8] = "kallsup-aabb\0Lark\0aa:bb:cc:dd:ee:ff\0192.168.8.50\0a4:0b:c3:12:ff:09\00.38.0\0ota_0\0lark-kallsup\0"
-    let scalars: [i64; 18] = [
-        -52i64, 6i64, 180000i64, 140000i64, 7000000i64, 3600i64, 14i64, 1i64,
-        360i64, 360i64, 1i64, 75i64, -1i64, 0i64, 0i64, 0i64, 1i64, 0i64,
-    ]
-    let io: [i64; 16] = [
-        42i64, 8i64, 0i64, 1i64, 0i64, 1200i64, 2400i64, 12i64,
-        300i64, 7500i64, 1800i64, 32000i64, 2i64, -15i64, 3i64, -104i64,
-    ]
+    let scalars: [i64; 18] = [-52i64, 6i64, 180000i64, 140000i64, 7000000i64, 3600i64, 14i64, 1i64, 360i64, 360i64, 1i64, 75i64, -1i64, 0i64, 0i64, 0i64, 1i64, 0i64]
+    let io: [i64; 16] = [42i64, 8i64, 0i64, 1i64, 0i64, 1200i64, 2400i64, 12i64, 300i64, 7500i64, 1800i64, 32000i64, 2i64, -15i64, 3i64, -104i64]
     let jbuf: Vec<u8> = Vec.filled(1152u64, 0u8)
     let jlen = lark_fw_telemetry_format_status_json(strs, scalars, io, mut jbuf.items.slice_mut(0u64, 1152u64))
     assert jlen > 200u64 && jbuf[0u64] == '{' && jbuf[jlen - 1u64] == '}' && jbuf[jlen] == 0u8
     let jstr = (try std.text.from_utf8_slice(jbuf.items.slice(0u64, jlen))).ok() ?? ""
-    assert jstr.contains("\"device\":\"kallsup-aabb\"")
-    assert jstr.contains("\"board\":\"lark-kallsup\"")
-    assert jstr.contains("\"reset_reason\":\"poweron\"")
+    assert jstr.contains("\"device\":\"kallsup-aabb\"") && jstr.contains("\"board\":\"lark-kallsup\"") && jstr.contains("\"reset_reason\":\"poweron\"")
     assert jstr.contains("\"battery_pct\":null,\"battery_mv\":null,\"charging\":false")
     assert jstr.contains("\"last_wifi_reason\":-15,\"reconnects\":3,\"last_net_errno\":-104}")
 
-    // Too-small output buffer returns 0 safely
     let tiny: [u8; 32] = [0u8; 32]
     assert lark_fw_telemetry_format_status_json(strs, scalars, io, mut tiny) == 0u64
 }
 
 test "lark_fw: KALLSUP seesaw crown FSM, mute switch debounce, and 12-LED SK6812RGBW halo" {
-    // Capability flags & LED effect mapping
     let flags = lark_fw_peripherals_hello_flags(true, true, false, false, true)
     assert flags == (HELLO_FLAG_LED | HELLO_FLAG_BUTTONS | HELLO_FLAG_MUTE_SWITCH)
     let eff: [i32; 3] = [0i32; 3]
-    assert lark_fw_peripherals_led_effect(LED_PULSE, 0u16, 0i32, mut eff)
-    assert eff[0u64] == 2i32 && eff[1u64] == LED_PULSE.to_i32() && eff[2u64] == 1200i32
+    assert lark_fw_peripherals_led_effect(LED_PULSE, 0u16, 0i32, mut eff) && eff[0u64] == 2i32 && eff[1u64] == LED_PULSE.to_i32() && eff[2u64] == 1200i32
     assert !lark_fw_peripherals_led_effect(LED_BLINK_SLOW, 800u16, 2i32, mut eff)
 
-    // Seesaw big-endian decoders
     let pos_d: [u8; 4] = [0u8, 0u8, 0u8, 3u8]
-    let neg_d: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xfcu8] // -4
-    assert lark_fw_seesaw_decode_delta(pos_d) == 3i32
-    assert lark_fw_seesaw_decode_delta(neg_d) == -4i32
-    let btn_high: [u8; 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8] // bit 24 = 1 (released)
-    let btn_low: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]  // bit 24 = 0 (pressed)
-    assert !lark_fw_seesaw_decode_btn(btn_high, 24u8)
-    assert lark_fw_seesaw_decode_btn(btn_low, 24u8)
+    let neg_d: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xfcu8]
+    assert lark_fw_seesaw_decode_delta(pos_d) == 3i32 && lark_fw_seesaw_decode_delta(neg_d) == -4i32
+    let btn_high: [u8; 4] = [0x01u8, 0u8, 0u8, 0u8]
+    let btn_low: [u8; 4] = [0u8; 4]
+    assert !lark_fw_seesaw_decode_btn(btn_high, 24u8) && lark_fw_seesaw_decode_btn(btn_low, 24u8)
 
-    // Rotary crown FSM: click, long-press, glitch rejection, and signed i8 rotary delta
     let cst: [i32; 6] = [0i32; 6]
     let evs: [u8; 6] = [0u8; 6]
-    // Single-poll glitch ignored
-    assert lark_fw_crown_update(mut cst, 0i32, true, 100u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 120u32, mut evs) == 0u8
-    // Debounced short press + release -> INPUT_BUTTON_CLICK (0)
-    assert lark_fw_crown_update(mut cst, 0i32, true, 200u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, true, 220u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 300u32, mut evs) == 0u8
+    assert lark_fw_crown_update(mut cst, 0i32, true, 100u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 120u32, mut evs) == 0u8
+    assert lark_fw_crown_update(mut cst, 0i32, true, 200u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 220u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 300u32, mut evs) == 0u8
     let n1 = lark_fw_crown_update(mut cst, -3i32, false, 320u32, mut evs)
-    assert n1 == 2u8
-    assert evs[0u64] == INPUT_ROTARY_DELTA && evs[1u64] == 0u8 && evs[2u64].to_i8() == -3i8
-    assert evs[3u64] == INPUT_BUTTON_CLICK && evs[4u64] == 0u8 && evs[5u64] == 1u8
-
-    // Long press >= 600 ms -> INPUT_BUTTON_LONG (1), and subsequent release does NOT emit click
-    assert lark_fw_crown_update(mut cst, 0i32, true, 1000u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, true, 1020u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, true, 1600u32, mut evs) == 0u8
+    assert n1 == 2u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[1u64] == 0u8 && evs[2u64].to_i8() == -3i8 && evs[3u64] == INPUT_BUTTON_CLICK && evs[4u64] == 0u8 && evs[5u64] == 1u8
+    assert lark_fw_crown_update(mut cst, 0i32, true, 1000u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 1020u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 1600u32, mut evs) == 0u8
     let n2 = lark_fw_crown_update(mut cst, 0i32, true, 1620u32, mut evs)
     assert n2 == 1u8 && evs[0u64] == INPUT_BUTTON_LONG && evs[2u64] == 1u8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 1700u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 1720u32, mut evs) == 0u8
+    assert lark_fw_crown_update(mut cst, 0i32, false, 1700u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 1720u32, mut evs) == 0u8
+    assert lark_fw_crown_update(mut cst, 200i32, false, 1800u32, mut evs) == 1u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 127i8
+    assert lark_fw_crown_update(mut cst, 0i32, false, 1820u32, mut evs) == 1u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 73i8
 
-    // Fast spin (+200 detents) chunks cleanly across 2 polls (127 + 73)
-    assert lark_fw_crown_update(mut cst, 200i32, false, 1800u32, mut evs) == 1u8
-    assert evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 127i8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 1820u32, mut evs) == 1u8
-    assert evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 73i8
-
-    // Hardware mute switch debounce (GPIO43 LOW = muted)
     let mst: [u32; 4] = [0u32; 4]
     let mev: [u8; 3] = [0u8; 3]
-    // First 3 polls settle initial state (unmuted) without emitting an event
-    assert !lark_fw_mute_switch_update(mut mst, false, mut mev)
-    assert !lark_fw_mute_switch_update(mut mst, false, mut mev)
-    assert !lark_fw_mute_switch_update(mut mst, false, mut mev)
+    for _ in 0u64..3u64 { assert !lark_fw_mute_switch_update(mut mst, false, mut mev) }
     assert mst[0u64] == 1u32 && mst[1u64] == 0u32
-    // 2-poll bounce ignored
-    assert !lark_fw_mute_switch_update(mut mst, true, mut mev)
-    assert !lark_fw_mute_switch_update(mut mst, true, mut mev)
-    assert !lark_fw_mute_switch_update(mut mst, false, mut mev)
-    // 3 consecutive LOW polls -> INPUT_MUTE_CHANGED (2), value=1
-    assert !lark_fw_mute_switch_update(mut mst, true, mut mev)
-    assert !lark_fw_mute_switch_update(mut mst, true, mut mev)
-    assert lark_fw_mute_switch_update(mut mst, true, mut mev)
-    assert mev[0u64] == INPUT_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == 1u8
-    assert mst[1u64] == 1u32
+    for st in [true, true, false, true, true] { assert !lark_fw_mute_switch_update(mut mst, st, mut mev) }
+    assert lark_fw_mute_switch_update(mut mst, true, mut mev) && mev[0u64] == INPUT_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == 1u8 && mst[1u64] == 1u32
     let sraw: [u8; 8] = [0u8; 8]
-    assert lark_fw_peripherals_pack_sensors(false, 0.0f32, 0.0f32, 3900u16, mst[1u64] != 0u32, false, mut sraw)
-    assert (sraw[6u64] & SENSOR_MUTED) != 0u8
+    assert lark_fw_peripherals_pack_sensors(false, 0.0f32, 0.0f32, 3900u16, mst[1u64] != 0u32, false, mut sraw) && (sraw[6u64] & SENSOR_MUTED) != 0u8
 
-    // 12-LED SK6812RGBW warm halo GRBW rendering
     let grbw: [u8; 48] = [0u8; 48]
-    // Pure white -> pure warm-white channel W=255, G=R=B=0
-    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw)
-    assert grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 255u8
-    assert grbw[44u64] == 0u8 && grbw[45u64] == 0u8 && grbw[46u64] == 0u8 && grbw[47u64] == 255u8
-    // Warm amber (R=255, G=160, B=40) -> W=40, G=120, R=215, B=0
-    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 160u8, 40u8, 0u16, 0u32, mut grbw)
-    assert grbw[0u64] == 120u8 && grbw[1u64] == 215u8 && grbw[2u64] == 0u8 && grbw[3u64] == 40u8
-    // BLINK_FAST: first half on, second half off
-    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 100u32, mut grbw)
-    assert grbw[0u64] == 68u8 && grbw[1u64] == 255u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
-    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 300u32, mut grbw)
-    assert grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
-    // PULSE: dim warm floor at t=0, peak at t=period/2
+    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 255u8 && grbw[44u64] == 0u8 && grbw[45u64] == 0u8 && grbw[46u64] == 0u8 && grbw[47u64] == 255u8
+    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 160u8, 40u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 120u8 && grbw[1u64] == 215u8 && grbw[2u64] == 0u8 && grbw[3u64] == 40u8
+    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 100u32, mut grbw) && grbw[0u64] == 68u8 && grbw[1u64] == 255u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
+    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 300u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
     assert lark_fw_halo_render_grbw(LED_PULSE, 255u8, 255u8, 255u8, 1200u16, 0u32, mut grbw)
     let w_low = grbw[3u64]
     assert lark_fw_halo_render_grbw(LED_PULSE, 255u8, 255u8, 255u8, 1200u16, 600u32, mut grbw)
     let w_peak = grbw[3u64]
     assert w_low == 20u8 && w_peak == 255u8
-    // OFF: all 48 bytes zero
     assert lark_fw_halo_render_grbw(LED_OFF, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw)
-    for i in 0u64..48u64 {
-        assert grbw[i] == 0u8
-    }
+    for i in 0u64..48u64 { assert grbw[i] == 0u8 }
 }
 
 test "lark_fw: Phase R5 display overlay/backlight and media jitter/pacing policies" {
-    // Backlight policy: USB never dims, battery dims after idle, explicit sleep disables wifi low-latency
-    let bl: [i32; 3] = [0i32, 0i32, 0i32]
+    let bl: [i32; 3] = [0i32; 3]
     lark_fw_display_backlight_policy(true, true, true, false, 85i32, 200_000u32, 0u32, 120_000u32, mut bl)
     assert bl[0u64] == DISPLAY_LEVEL_DIM && bl[1u64] == 1i32 && bl[2u64] == 0i32
     lark_fw_display_backlight_policy(true, false, true, false, 85i32, 200_000u32, 0u32, 120_000u32, mut bl)
     assert bl[0u64] == 85i32 && bl[1u64] == 0i32 && bl[2u64] == 1i32
-    assert lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, true) == DISPLAY_LEVEL_BRIGHT
-    assert lark_fw_display_power_source_level(0i32, true) == 0i32
-    assert lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, false) == DISPLAY_LEVEL_DIM
+    assert lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, true) == DISPLAY_LEVEL_BRIGHT && lark_fw_display_power_source_level(0i32, true) == 0i32 && lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, false) == DISPLAY_LEVEL_DIM
 
-    // Caption slice bounds check resists overflow
-    assert lark_fw_display_caption_slice_valid(10u64, 5u64, 15u64)
-    assert !lark_fw_display_caption_slice_valid(10u64, 6u64, 15u64)
-    assert !lark_fw_display_caption_slice_valid(0u64, 0u64, 15u64)
+    assert lark_fw_display_caption_slice_valid(10u64, 5u64, 15u64) && !lark_fw_display_caption_slice_valid(10u64, 6u64, 15u64) && !lark_fw_display_caption_slice_valid(0u64, 0u64, 15u64)
 
-    // UI render step & press expiry + render metadata application
     let ui_st: [i64; 8] = [1i64, 0i64, 1i64, 1i64, 1_000_000i64, 0i64, 2i64, 1_150_000i64]
-    let step_out: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
-    // Before press expiry -> anim tick, pressed_idx stays 2
+    let step_out: [i64; 4] = [0i64; 4]
     lark_fw_display_ui_plan_step(mut ui_st, 1_100_000i64, true, mut step_out)
     assert step_out[0u64] == DISPLAY_UI_STEP_ANIM && step_out[1u64] == 100i64 && step_out[2u64] == 1i64 && step_out[3u64] == 2i64
-    // After press expiry -> clears pressed_idx=-1, marks dirty -> FULL render
     lark_fw_display_ui_plan_step(mut ui_st, 1_200_000i64, true, mut step_out)
     assert step_out[0u64] == DISPLAY_UI_STEP_FULL && step_out[3u64] == -1i64 && ui_st[6u64] == -1i64
 
-    let cap_st: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_st: [u64; 5] = [0u64; 5]
     let meta: [u16; 12] = [10u16, 20u16, 110u16, 120u16, 2u16, 1u16, 42u16, 500u16, 19u16, 4u16, 30u16, 800u16]
-    let json_hdr: [u8; 23] = [
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0x34u8, 0x12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        65u8, 66u8, 67u8, 68u8,
-    ]
+    let json_hdr: [u8; 23] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x34u8, 0x12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 65u8, 66u8, 67u8, 68u8]
     let disp_st: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 1i32, 1i32]
     assert lark_fw_display_ui_apply_render_meta(mut ui_st, mut cap_st, meta, json_hdr, 2_000_000i64, true, mut disp_st)
-    assert ui_st[1u64] == 0i64 && ui_st[2u64] == 2i64 && ui_st[5u64] == 2_500_000i64
-    assert cap_st[0u64] == 19u64 && cap_st[1u64] == 4u64 && cap_st[4u64] == 0x1234u64
-    assert disp_st[0u64] == 10i32 && disp_st[2u64] == 110i32
+    assert ui_st[1u64] == 0i64 && ui_st[2u64] == 2i64 && ui_st[5u64] == 2_500_000i64 && cap_st[0u64] == 19u64 && cap_st[1u64] == 4u64 && cap_st[4u64] == 0x1234u64 && disp_st[0u64] == 10i32 && disp_st[2u64] == 110i32
 
-    // Media TTS chunk backpressure, chime route, prefill, energy, debug mic copy len
-    assert lark_fw_media_tts_chunk_policy(false, false, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT
-    assert lark_fw_media_tts_chunk_policy(true, true, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT
-    assert lark_fw_media_tts_chunk_policy(true, false, 512u64, 512u64, 0i64, 100i64) == MEDIA_TTS_SEND
-    assert lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 50i64, 100i64) == MEDIA_TTS_WAIT
-    assert lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 100i64, 100i64) == MEDIA_TTS_DROP_TIMEOUT
-    assert lark_fw_media_chime_route(true, false, 0u8, 0u8) == MEDIA_CHIME_IGNORE
-    assert lark_fw_media_chime_route(false, true, 3u8, 3u8) == MEDIA_CHIME_MIX_INLINE
-    assert lark_fw_media_chime_route(false, true, 1u8, 3u8) == MEDIA_CHIME_ENQUEUE
-    assert lark_fw_media_prefill_should_wait(true, false, 100u64, 512u64)
-    assert !lark_fw_media_prefill_should_wait(true, false, 512u64, 512u64)
-    assert !lark_fw_media_prefill_should_wait(true, true, 100u64, 512u64)
+    assert lark_fw_media_tts_chunk_policy(false, false, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT && lark_fw_media_tts_chunk_policy(true, true, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT
+    assert lark_fw_media_tts_chunk_policy(true, false, 512u64, 512u64, 0i64, 100i64) == MEDIA_TTS_SEND && lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 50i64, 100i64) == MEDIA_TTS_WAIT && lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 100i64, 100i64) == MEDIA_TTS_DROP_TIMEOUT
+    assert lark_fw_media_chime_route(true, false, 0u8, 0u8) == MEDIA_CHIME_IGNORE && lark_fw_media_chime_route(false, true, 3u8, 3u8) == MEDIA_CHIME_MIX_INLINE && lark_fw_media_chime_route(false, true, 1u8, 3u8) == MEDIA_CHIME_ENQUEUE
+    assert lark_fw_media_prefill_should_wait(true, false, 100u64, 512u64) && !lark_fw_media_prefill_should_wait(true, false, 512u64, 512u64) && !lark_fw_media_prefill_should_wait(true, true, 100u64, 512u64)
     let pcm: [i16; 3] = [3i16, -4i16, 10i16]
-    assert lark_fw_media_chunk_energy(pcm) == 125u64
-    assert lark_fw_media_debug_mic_copy_len(100u64, 150u64, 320u64) == 50u64
-    assert lark_fw_media_debug_mic_copy_len(0u64, 1000u64, 320u64) == 320u64
-    assert lark_fw_media_debug_mic_copy_len(150u64, 150u64, 320u64) == 0u64
+    assert lark_fw_media_chunk_energy(pcm) == 125u64 && lark_fw_media_debug_mic_copy_len(100u64, 150u64, 320u64) == 50u64 && lark_fw_media_debug_mic_copy_len(0u64, 1000u64, 320u64) == 320u64 && lark_fw_media_debug_mic_copy_len(150u64, 150u64, 320u64) == 0u64
 }
 
 test "lark_fw: Phase B6 migrated OTA status/error, audio VU/interleave, and net host/session/chime policies" {
-    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
-    let n200 = lark_fw_ota_http_status_str(200u16, mut buf.items.slice_mut(0u64, 64u64))
+    let buf: [u8; 64] = [0u8; 64]
+    let n200 = lark_fw_ota_http_status_str(200u16, mut buf)
     assert n200 == 6u64 && buf[0] == '2' && buf[6] == 0u8
-    let n401 = lark_fw_ota_http_status_str(401u16, mut buf.items.slice_mut(0u64, 64u64))
+    let n401 = lark_fw_ota_http_status_str(401u16, mut buf)
     assert n401 == 16u64 && buf[0] == '4' && buf[16] == 0u8
-    let nerr = lark_fw_ota_err_msg(OTA_ERR_BOARD_MISMATCH, mut buf.items.slice_mut(0u64, 64u64))
+    let nerr = lark_fw_ota_err_msg(OTA_ERR_BOARD_MISMATCH, mut buf)
     assert nerr > 10u64 && buf[0] == 'F' && buf[nerr] == 0u8
 
-    assert lark_fw_audio_vu_is_stale(200_000i64, 0i64, 140_000i64)
-    assert lark_fw_audio_vu_is_stale(300_000i64, 100_000i64, 140_000i64)
-    assert !lark_fw_audio_vu_is_stale(200_000i64, 100_000i64, 140_000i64)
-    let mono: Vec<i16> = [100i16, -200i16, 300i16]
-    let stereo: Vec<i16> = Vec.filled(6u64, 0i16)
-    let written = lark_fw_audio_interleave_stereo(mono.view_of(), mut stereo.items.slice_mut(0u64, 6u64))
-    assert written == 3u64
-    assert stereo[0] == 100i16 && stereo[1] == 100i16 && stereo[2] == -200i16 && stereo[3] == -200i16
+    assert lark_fw_audio_vu_is_stale(200_000i64, 0i64, 140_000i64) && lark_fw_audio_vu_is_stale(300_000i64, 100_000i64, 140_000i64) && !lark_fw_audio_vu_is_stale(200_000i64, 100_000i64, 140_000i64)
+    let mono: [i16; 3] = [100i16, -200i16, 300i16]
+    let stereo: [i16; 6] = [0i16; 6]
+    assert lark_fw_audio_interleave_stereo(mono, mut stereo) == 3u64 && stereo[0] == 100i16 && stereo[1] == 100i16 && stereo[2] == -200i16 && stereo[3] == -200i16
 
-    assert lark_fw_net_is_mdns_host([])
-    assert lark_fw_net_is_mdns_host(std.bytes.of_str("mdns").view_of())
-    assert lark_fw_net_is_mdns_host(std.bytes.of_str("lark.local").view_of())
-    assert !lark_fw_net_is_mdns_host(std.bytes.of_str("192.168.1.50").view_of())
-    assert lark_fw_net_next_session_id(0u32) == 1u32
-    assert lark_fw_net_next_session_id(0xFFFF_FFFFu32) == 1u32
-    assert lark_fw_net_chime_to_tone(0u8) == 0u8
-    assert lark_fw_net_chime_to_tone(4u8) == 4u8
-    assert lark_fw_net_chime_to_tone(99u8) == 0xFFu8
+    assert lark_fw_net_is_mdns_host([]) && lark_fw_net_is_mdns_host(b"mdns") && lark_fw_net_is_mdns_host(b"lark.local") && !lark_fw_net_is_mdns_host(b"192.168.1.50")
+    assert lark_fw_net_next_session_id(0u32) == 1u32 && lark_fw_net_next_session_id(0xFFFF_FFFFu32) == 1u32
+    assert lark_fw_net_chime_to_tone(0u8) == 0u8 && lark_fw_net_chime_to_tone(4u8) == 4u8 && lark_fw_net_chime_to_tone(99u8) == 0xFFu8
 }
 
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
     assert lark_fw_blood_version() == 0x0000_2400u32
-
-    // Perceptual VU update on silence decays smoothly; loud speech ramps smoothly into 0..100.
-    let quiet: Vec<i16> = Vec.filled(120u64, 0i16)
-    let loud: Vec<i16> = Vec.filled(120u64, 6000i16)
-    let bars: Vec<u8> = Vec.filled(12u64, 0u8)
-    lark_fw_anim_vu_update(loud.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    let quiet: [i16; 120] = [0i16; 120]; let loud: [i16; 120] = [6000i16; 120]; let bars: [u8; 12] = [0u8; 12]
+    lark_fw_anim_vu_update(loud, mut bars)
     assert bars[5u64] > 40u8 && bars[5u64] <= 100u8
     let peak = bars[5u64]
-    lark_fw_anim_vu_update(quiet.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    lark_fw_anim_vu_update(quiet, mut bars)
     assert bars[5u64] < peak
-
-    // Ticker & VU framebuffer compositing into 360x360 RGB565.
     let _fb: Vec<u16> = Vec.filled(FRAME_WIDTH * FRAME_HEIGHT, 0u16)
     let _strip: Vec<u16> = Vec.filled(300u64 * 20u64, 0x1234u16)
 }
 
 test "lark_fw: zero-alloc hot path for OTA bounds, chunking, and 60 FPS ticker scroll" {
     assert ota_check_range_impl(1_200_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_NONE
-    assert ota_check_range_impl(100u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_SMALL
-    assert ota_check_range_impl(4_000_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_LARGE
-    assert lark_fw_ota_next_chunk_len(12_000u64, 4_096u64) == 4_096u64
-    assert lark_fw_ota_next_chunk_len(512u64, 4_096u64) == 512u64
+    assert ota_check_range_impl(100u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_SMALL && ota_check_range_impl(4_000_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_LARGE
+    assert lark_fw_ota_next_chunk_len(12_000u64, 4_096u64) == 4_096u64 && lark_fw_ota_next_chunk_len(512u64, 4_096u64) == 512u64
 }

@@ -4,11 +4,8 @@ namespace lark_edge
 // ---- Protocol, audio, and local speech constants ---------------------------
 
 pub const DEFAULT_DEVICE_PORT: u16 = lark_proto.DEFAULT_DEVICE_PORT
-/// Maximum lead time (ms) server-paced TTS audio may run ahead of playback (5 s inside 12 s ring).
 pub const TTS_MAX_LEAD_MS: u64 = 5000u64
-/// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
 pub const TTS_BUFFER_MS: u64 = 12000u64
-/// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS).
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
 pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
 pub const DEFAULT_STT_LANG: str = "en"
@@ -17,9 +14,7 @@ pub const AUDIO_BAR_COUNT: u64 = 12u64
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
     for cp in text.chars() {
-        if (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp >= 128u32 {
-            return true
-        }
+        if (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp >= 128u32 { return true }
     }
     false
 }
@@ -29,36 +24,18 @@ pub fn has_speakable_text(text: str) -> bool {
 /// Unified error type returned by `lark_edge` operations.
 @derive(Eq, Show)
 pub enum EdgeError {
-    Io { msg: str }
-    Proto { msg: str }
-    Pixel { msg: str }
-    Dsp { msg: str }
-    Onnx { msg: str }
-    Http { msg: str }
-    Stt { msg: str }
-    Tts { msg: str }
-    NotFound { id: str }
-    Closed
-    Cancelled
-    Timeout { msg: str }
-    InvalidConfig { msg: str }
+    Io { msg: str }, Proto { msg: str }, Pixel { msg: str }, Dsp { msg: str }, Onnx { msg: str }, Http { msg: str },
+    Stt { msg: str }, Tts { msg: str }, NotFound { id: str }, Closed, Cancelled,
+    Timeout { msg: str }, InvalidConfig { msg: str },
 }
 
 pub fn EdgeError.message(err: EdgeError) -> str {
     match err {
-        .Io { msg } => "io: $msg"
-        .Proto { msg } => "proto: $msg"
-        .Pixel { msg } => "pixel: $msg"
-        .Dsp { msg } => "dsp: $msg"
-        .Onnx { msg } => "onnx: $msg"
-        .Http { msg } => "http: $msg"
-        .Stt { msg } => "stt: $msg"
-        .Tts { msg } => "tts: $msg"
-        .NotFound { id } => "terminal not found: $id"
-        .Closed => "edge is closed"
-        .Cancelled => "operation cancelled"
-        .Timeout { msg } => "timeout: $msg"
-        .InvalidConfig { msg } => "invalid config: $msg"
+        .Io { msg } => "io: $msg", .Proto { msg } => "proto: $msg", .Pixel { msg } => "pixel: $msg",
+        .Dsp { msg } => "dsp: $msg", .Onnx { msg } => "onnx: $msg", .Http { msg } => "http: $msg",
+        .Stt { msg } => "stt: $msg", .Tts { msg } => "tts: $msg", .NotFound { id } => "terminal not found: $id",
+        .Closed => "edge is closed", .Cancelled => "operation cancelled",
+        .Timeout { msg } => "timeout: $msg", .InvalidConfig { msg } => "invalid config: $msg"
     }
 }
 
@@ -67,15 +44,9 @@ pub fn EdgeError.message(err: EdgeError) -> str {
 /// Decoded `MSG_HELLO` hardware capability bitmask.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TerminalCapabilities {
-    pub battery: bool = false
-    pub audio: bool = false
-    pub led: bool = false
-    pub buttons: bool = false
-    pub imu: bool = false
-    pub env_sensor: bool = false
-    pub mute_switch: bool = false
-    pub local_anim: bool = false
-    pub native_ui: bool = false
+    pub battery: bool = false, pub audio: bool = false, pub led: bool = false, pub buttons: bool = false,
+    pub imu: bool = false, pub env_sensor: bool = false, pub mute_switch: bool = false,
+    pub local_anim: bool = false, pub native_ui: bool = false,
 }
 
 /// Returns `true` when firmware advertises `local_anim` and semver is `>= 0.32.0`.
@@ -93,14 +64,10 @@ pub fn firmware_supports_native_ui(fw: str, local_anim: bool) -> bool {
 /// Parses `lark_proto` `HELLO_FLAG_*` bits into a `TerminalCapabilities` struct.
 pub fn capabilities_from_flags(flags: u8) -> TerminalCapabilities {
     TerminalCapabilities {
-        battery: (flags & lark_proto.HELLO_FLAG_BATTERY) != 0,
-        audio: (flags & lark_proto.HELLO_FLAG_AUDIO) != 0,
-        led: (flags & lark_proto.HELLO_FLAG_LED) != 0,
-        buttons: (flags & lark_proto.HELLO_FLAG_BUTTONS) != 0,
-        imu: (flags & lark_proto.HELLO_FLAG_IMU) != 0,
-        env_sensor: (flags & lark_proto.HELLO_FLAG_ENV_SENSOR) != 0,
-        mute_switch: (flags & lark_proto.HELLO_FLAG_MUTE_SWITCH) != 0,
-        local_anim: (flags & lark_proto.HELLO_FLAG_LOCAL_ANIM) != 0,
+        battery: (flags & lark_proto.HELLO_FLAG_BATTERY) != 0, audio: (flags & lark_proto.HELLO_FLAG_AUDIO) != 0,
+        led: (flags & lark_proto.HELLO_FLAG_LED) != 0, buttons: (flags & lark_proto.HELLO_FLAG_BUTTONS) != 0,
+        imu: (flags & lark_proto.HELLO_FLAG_IMU) != 0, env_sensor: (flags & lark_proto.HELLO_FLAG_ENV_SENSOR) != 0,
+        mute_switch: (flags & lark_proto.HELLO_FLAG_MUTE_SWITCH) != 0, local_anim: (flags & lark_proto.HELLO_FLAG_LOCAL_ANIM) != 0,
         native_ui: false,
     }
 }
@@ -108,194 +75,115 @@ pub fn capabilities_from_flags(flags: u8) -> TerminalCapabilities {
 /// Parses `MSG_HELLO` flags + firmware semver into full `TerminalCapabilities`.
 pub fn capabilities_from_hello(flags: u8, firmware: str) -> TerminalCapabilities {
     let caps = capabilities_from_flags(flags)
-    caps.native_ui = firmware_supports_native_ui(firmware, caps.local_anim)
-    caps
+    caps.native_ui = firmware_supports_native_ui(firmware, caps.local_anim); caps
 }
 
 /// Connected ESP32-S3 board identity and geometry.
 @derive(Eq, Show, std.Json)
 pub struct TerminalInfo {
-    pub id: str
-    pub board: str
-    pub firmware: str
-    pub width: u16
-    pub height: u16
-    pub round: bool
-    pub flags: u8 = 0
-    pub ip: str = ""
-    pub reconnects: u64 = 0
-    pub capabilities: TerminalCapabilities = TerminalCapabilities {}
+    pub id: str, pub board: str, pub firmware: str, pub width: u16, pub height: u16,
+    pub round: bool, pub flags: u8 = 0, pub ip: str = "", pub reconnects: u64 = 0,
+    pub capabilities: TerminalCapabilities = TerminalCapabilities {},
 }
 
 /// Periodic board telemetry decoded from `MSG_TELEMETRY`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TerminalTelemetry {
-    pub wifi_rssi: i8 = 0
-    pub battery_pct: i8 = 0
-    pub charging: bool = false
-    pub sleeping: bool = false
-    pub cpu_pct: u8 = 0
-    pub free_heap: u32 = 0
-    pub uptime_s: u32 = 0
+    pub wifi_rssi: i8 = 0, pub battery_pct: i8 = 0, pub charging: bool = false, pub sleeping: bool = false,
+    pub cpu_pct: u8 = 0, pub free_heap: u32 = 0, pub uptime_s: u32 = 0,
 }
 
 /// Environmental, battery, and mute switch sensor reading decoded from `MSG_SENSORS`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TerminalSensors {
-    pub temp_c: Option<f64> = .None
-    pub humidity_pct: Option<f64> = .None
-    pub battery_mv: Option<u16> = .None
-    pub muted: bool = false
-    pub env_valid: bool = false
-    pub imu_valid: bool = false
+    pub temp_c: Option<f64> = .None, pub humidity_pct: Option<f64> = .None, pub battery_mv: Option<u16> = .None,
+    pub muted: bool = false, pub env_valid: bool = false, pub imu_valid: bool = false,
 }
 
 /// LED animation mode for `MSG_LED`.
-@derive(Copy, Eq, Show, std.Json)
-pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
+@derive(Copy, Eq, Show, std.Json) pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
 
 pub fn LedMode.code(mode: LedMode) -> u8 {
     match mode {
-        .Off => lark_proto.LED_MODE_OFF
-        .On => lark_proto.LED_MODE_ON
-        .BlinkSlow => lark_proto.LED_MODE_BLINK_SLOW
-        .BlinkFast => lark_proto.LED_MODE_BLINK_FAST
-        .Pulse => lark_proto.LED_MODE_PULSE
+        .Off => lark_proto.LED_MODE_OFF, .On => lark_proto.LED_MODE_ON, .BlinkSlow => lark_proto.LED_MODE_BLINK_SLOW,
+        .BlinkFast => lark_proto.LED_MODE_BLINK_FAST, .Pulse => lark_proto.LED_MODE_PULSE
     }
 }
 
 /// Board LED command parameters.
 @derive(Copy, Eq, Show, std.Json)
 pub struct LedCommand {
-    pub mode: LedMode = .Off
-    pub r: u8 = 0
-    pub g: u8 = 0
-    pub b: u8 = 0
-    pub period_ms: u16 = 0
+    pub mode: LedMode = .Off, pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub period_ms: u16 = 0,
 }
 
 /// Built-in hardware chime kind for `MSG_CHIME` and procedural chime synthesis.
-@derive(Copy, Eq, Show, std.Json)
-pub enum ChimeKind { Tap, Think, Cancel, Intercom, Celebrate, Ring }
+@derive(Copy, Eq, Show, std.Json) pub enum ChimeKind { Tap, Think, Cancel, Intercom, Celebrate, Ring }
 
 pub fn ChimeKind.code(kind: ChimeKind) -> u8 {
     match kind {
-        .Tap => lark_proto.CHIME_TAP
-        .Think => lark_proto.CHIME_THINK
-        .Cancel => lark_proto.CHIME_CANCEL
-        .Intercom | .Celebrate => lark_proto.CHIME_INTERCOM
-        .Ring => lark_proto.CHIME_RING
+        .Tap => lark_proto.CHIME_TAP, .Think => lark_proto.CHIME_THINK, .Cancel => lark_proto.CHIME_CANCEL,
+        .Intercom | .Celebrate => lark_proto.CHIME_INTERCOM, .Ring => lark_proto.CHIME_RING
     }
 }
 
 /// Lifecycle state of an individual speech/VAD/turn model backend.
 @derive(Eq, Show, std.Json)
-pub struct ModelStatus {
-    pub state: str = "disabled"
-    pub error: str = ""
-}
+pub struct ModelStatus { pub state: str = "disabled", pub error: str = "" }
 
 /// Configuration for the unified `Edge` runtime and its TCP terminal server.
 @derive(Eq, Show, std.Json)
 pub struct EdgeConfig {
-    pub host: str = "0.0.0.0"
-    pub port: u16 = DEFAULT_DEVICE_PORT
-    pub device_token: str = ""
-    pub data_dir: str = ""
-    pub stt_model: str = DEFAULT_STT_MODEL
-    pub stt_lang: str = DEFAULT_STT_LANG
-    pub tts_lang: str = "en"
-    pub disable_models: bool = false
-    pub max_connections: u64 = 16
-    pub handshake_timeout_ms: u64 = 5000
-    pub read_idle_timeout_ms: u64 = 75000
-    pub ping_interval_ms: u64 = 12000
+    pub host: str = "0.0.0.0", pub port: u16 = DEFAULT_DEVICE_PORT, pub device_token: str = "", pub data_dir: str = "",
+    pub stt_model: str = DEFAULT_STT_MODEL, pub stt_lang: str = DEFAULT_STT_LANG, pub tts_lang: str = "en",
+    pub disable_models: bool = false, pub max_connections: u64 = 16, pub handshake_timeout_ms: u64 = 5000,
+    pub read_idle_timeout_ms: u64 = 75000, pub ping_interval_ms: u64 = 12000,
 }
 
 // ---- High-level screen descriptor & renderer -------------------------------
 
-@derive(Copy, Eq, Show)
-pub enum HomeStatus { Idle, Recording, Thinking, Speaking, Sleeping }
-
-@derive(Copy, Eq, Show)
-pub enum CardAccent { Mint, Peach, Sky, Warn, Danger }
+@derive(Copy, Eq, Show) pub enum HomeStatus { Idle, Recording, Thinking, Speaking, Sleeping }
+@derive(Copy, Eq, Show) pub enum CardAccent { Mint, Peach, Sky, Warn, Danger }
 
 /// Parameters for `CustomCard` readouts and non-takeover `HomeState.banner`.
 pub struct CustomCardParams {
-    pub title: str = ""
-    pub heading: str = ""
-    pub body: str = ""
-    pub accent: CardAccent = .Peach
-    pub progress: Option<u8> = .None
-    pub station_name: str = ""
-    pub clock_text: str = ""
+    pub title: str = "", pub heading: str = "", pub body: str = "", pub accent: CardAccent = .Peach,
+    pub progress: Option<u8> = .None, pub station_name: str = "", pub clock_text: str = "",
 }
 
 /// Parameters for the Braun / TE Home instrument face.
 pub struct HomeState {
-    pub status: HomeStatus = .Idle
-    pub station_name: str = "Lark"
-    pub clock_text: str = "--:--"
-    pub date_text: str = ""
-    pub weather_text: str = ""
-    pub timer_text: str = ""
-    pub status_label: str = ""
-    pub caption: str = ""
-    pub subtle_listen: bool = false
-    pub banner: Option<CustomCardParams> = .None
-    pub show_intercom: bool = true
-    pub auto_listen: bool = true
-    pub unix_ms: i64 = 0i64
-    pub tz_offset_secs: i64 = 0i64
-    pub timer_label: str = ""
-    pub timer_end_ms: i64 = 0i64
-    pub battery_pct: i8 = -1i8
-    pub charging: bool = false
+    pub status: HomeStatus = .Idle, pub station_name: str = "Lark", pub clock_text: str = "--:--",
+    pub date_text: str = "", pub weather_text: str = "", pub timer_text: str = "", pub status_label: str = "",
+    pub caption: str = "", pub subtle_listen: bool = false, pub banner: Option<CustomCardParams> = .None,
+    pub show_intercom: bool = true, pub auto_listen: bool = true, pub unix_ms: i64 = 0i64,
+    pub tz_offset_secs: i64 = 0i64, pub timer_label: str = "", pub timer_end_ms: i64 = 0i64,
+    pub battery_pct: i8 = -1i8, pub charging: bool = false,
 }
 
 /// Item entry for Menu, Intercom, and Timers screens.
 pub struct ListItem {
-    pub id: str
-    pub label: str
-    pub detail: str = ""
-    pub action: str = ""
-    pub arg: str = ""
-    pub tag: str = ""
+    pub id: str, pub label: str, pub detail: str = "", pub action: str = "", pub arg: str = "", pub tag: str = "",
 }
 
 /// Key/value entry for Stats screens.
-pub struct StatItem {
-    pub label: str
-    pub value: str
-}
+pub struct StatItem { pub label: str, pub value: str }
 
 /// High-level Braun / TE instrument screen specification encoded to `lark_ui.UiState` (`MSG_UI_STATE`).
 pub enum ScreenSpec {
-    Home { state: HomeState }
-    TimerAlert { label: str, remaining: str = "00:00", ringing: bool = true }
-    Menu { title: str = "Menu", items: Vec<ListItem>, page: u32 = 0, active_id: str = "" }
-    List { title: str, items: Vec<ListItem>, empty_text: str = "", page: u32 = 0 }
-    Detail { title: str, body: str, page: u32 = 0 }
-    Volume { level: u8 }
-    Pair { label: str = "Pair Lark", invite: str = "" }
-    Stats { stats: Vec<StatItem>, page: u32 = 0 }
-    CustomCard { params: CustomCardParams }
-    Listening { title: str, subtitle: str = "", playing: bool = true, progress: i32 = 0i32, volume: u8 = 55u8 }
+    Home { state: HomeState }, TimerAlert { label: str, remaining: str = "00:00", ringing: bool = true },
+    Menu { title: str = "Menu", items: Vec<ListItem>, page: u32 = 0, active_id: str = "" },
+    List { title: str, items: Vec<ListItem>, empty_text: str = "", page: u32 = 0 },
+    Detail { title: str, body: str, page: u32 = 0 }, Volume { level: u8 },
+    Pair { label: str = "Pair Lark", invite: str = "" }, Stats { stats: Vec<StatItem>, page: u32 = 0 },
+    CustomCard { params: CustomCardParams },
+    Listening { title: str, subtitle: str = "", playing: bool = true, progress: i32 = 0i32, volume: u8 = 55u8 },
 }
 
 priv fn card_accent_str(a: CardAccent) -> str {
-    match a {
-        .Mint => "mint"
-        .Peach => "orange"
-        .Sky => "sky"
-        .Warn => "warn"
-        .Danger => "danger"
-    }
+    match a { .Mint => "mint", .Peach => "orange", .Sky => "sky", .Warn => "warn", .Danger => "danger" }
 }
 
-priv fn opt_progress(p: Option<u8>) -> i32 {
-    match p { .Some(v) => v.to_i32(), .None => -1i32 }
-}
+priv fn opt_progress(p: Option<u8>) -> i32 { match p { .Some(v) => v.to_i32(), .None => -1i32 } }
 
 priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
     let trimmed = invite.trim()
@@ -325,21 +213,17 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
     match screen {
         .Home { state } => {
             let status = match state.status {
-                .Idle | .Sleeping => "idle"
-                .Recording => "recording"
-                .Thinking => "thinking"
-                .Speaking => "speaking"
+                .Idle | .Sleeping => "idle", .Recording => "recording", .Thinking => "thinking", .Speaking => "speaking"
             }
             let vu_mode: u8 = match state.status {
-                .Speaking => lark_proto.VU_MODE_SPEAKER
-                .Recording if !state.subtle_listen => lark_proto.VU_MODE_MIC
+                .Speaking => lark_proto.VU_MODE_SPEAKER,
+                .Recording if !state.subtle_listen => lark_proto.VU_MODE_MIC,
                 _ => lark_proto.VU_MODE_OFF
             }
             let cap = state.caption.trim()
             let clean_wx = state.weather_text.trim()
             let ui = lark_ui.UiState {
-                screen: "home", rev, status,
-                station_name: state.station_name.clone(),
+                screen: "home", rev, status, station_name: state.station_name.clone(),
                 unix_ms: state.unix_ms, tz_offset_secs: state.tz_offset_secs,
                 weather_text: clean_wx.clone(), weather_icon: lark_ui.weather_icon_for_summary(clean_wx),
                 timer_label: state.timer_label.clone(), timer_end_ms: state.timer_end_ms,
@@ -351,12 +235,8 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
                 has_banner: false, battery_pct: state.battery_pct, charging: state.charging,
             }
             if state.banner is .Some(b) {
-                ui.has_banner = true
-                ui.title = b.title.clone()
-                ui.heading = b.heading.clone()
-                ui.body = b.body.clone()
-                ui.accent = card_accent_str(b.accent)
-                ui.progress = opt_progress(b.progress)
+                ui.has_banner = true; ui.title = b.title.clone(); ui.heading = b.heading.clone()
+                ui.body = b.body.clone(); ui.accent = card_accent_str(b.accent); ui.progress = opt_progress(b.progress)
             }
             ui
         }
@@ -364,22 +244,16 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             screen: "timer_alert", rev, timer_label: label.clone(), heading: remaining.clone(), ringing,
         }
         .Menu { title, items, page, active_id } => lark_ui.UiState {
-            screen: "menu", rev, title: title.clone(), page, active_id: active_id.clone(),
-            items: to_ui_items(items.view_of()),
+            screen: "menu", rev, title: title.clone(), page, active_id: active_id.clone(), items: to_ui_items(items.view_of()),
         }
         .List { title, items, empty_text, page } => lark_ui.UiState {
-            screen: "list", rev, title: title.clone(), empty_text: empty_text.clone(), page,
-            items: to_ui_items(items.view_of()),
+            screen: "list", rev, title: title.clone(), empty_text: empty_text.clone(), page, items: to_ui_items(items.view_of()),
         }
-        .Detail { title, body, page } => lark_ui.UiState {
-            screen: "card", rev, title: title.clone(), body: body.clone(), page,
-        }
+        .Detail { title, body, page } => lark_ui.UiState { screen: "card", rev, title: title.clone(), body: body.clone(), page }
         .Volume { level } => lark_ui.UiState { screen: "volume", rev, volume: level }
         .Listening { title, subtitle, playing, progress, volume } => lark_ui.UiState {
-            screen: "listening", rev,
-            status: if playing { "playing" } else { "paused" },
-            title: if playing { "NOW PLAYING" } else { "PAUSED" },
-            heading: title.clone(), body: subtitle.clone(),
+            screen: "listening", rev, status: if playing { "playing" } else { "paused" },
+            title: if playing { "NOW PLAYING" } else { "PAUSED" }, heading: title.clone(), body: subtitle.clone(),
             accent: if playing { "mint" } else { "warn" }, progress, volume,
         }
         .Pair { label, invite } => {
@@ -392,9 +266,9 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
             lark_ui.UiState { screen: "stats", rev, page, stats: move ui_stats }
         }
         .CustomCard { params } => lark_ui.UiState {
-            screen: "card", rev, station_name: params.station_name.clone(),
-            title: params.title.clone(), heading: params.heading.clone(), body: params.body.clone(),
-            accent: card_accent_str(params.accent), progress: opt_progress(params.progress),
+            screen: "card", rev, station_name: params.station_name.clone(), title: params.title.clone(),
+            heading: params.heading.clone(), body: params.body.clone(), accent: card_accent_str(params.accent),
+            progress: opt_progress(params.progress),
         }
     }
 }
@@ -415,16 +289,13 @@ priv fn to_ui_items(items: [ListItem]) -> Vec<lark_ui.UiItem> {
 /// Events pushed onto `Edge`'s event channel for `lark_core` consumption.
 @derive(Eq, Show)
 pub enum EdgeEvent {
-    Connected { info: TerminalInfo }
-    Disconnected { terminal_id: str, reason: str }
-    Tap { terminal_id: str, action: str, arg: str, x: u16, y: u16 }
-    Input { terminal_id: str, kind: u8, id: u8, value: u8 }
-    Telemetry { terminal_id: str, telemetry: TerminalTelemetry }
-    Sensors { terminal_id: str, sensors: TerminalSensors }
-    RecStart { terminal_id: str, session: u16 }
-    RecEnd { terminal_id: str, session: u16, cancelled: bool }
-    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false }
-    Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false }
-    NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false }
-    PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool }
+    Connected { info: TerminalInfo }, Disconnected { terminal_id: str, reason: str },
+    Tap { terminal_id: str, action: str, arg: str, x: u16, y: u16 },
+    Input { terminal_id: str, kind: u8, id: u8, value: u8 },
+    Telemetry { terminal_id: str, telemetry: TerminalTelemetry }, Sensors { terminal_id: str, sensors: TerminalSensors },
+    RecStart { terminal_id: str, session: u16 }, RecEnd { terminal_id: str, session: u16, cancelled: bool },
+    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false },
+    Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false },
+    NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false },
+    PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool },
 }

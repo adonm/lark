@@ -51,65 +51,36 @@ priv fn WireReader.rest(w: WireReader) -> Vec<u8> {
 
 @derive(Eq, Show)
 pub struct HelloMsg {
-    pub proto_version: u8,
-    pub flags: u8,
-    pub width: u16,
-    pub height: u16,
-    pub shape: u8,
-    pub id: str,
-    pub board: str,
-    pub firmware: str,
-    pub token: str,
+    pub proto_version: u8, pub flags: u8, pub width: u16, pub height: u16, pub shape: u8,
+    pub id: str, pub board: str, pub firmware: str, pub token: str,
 }
 
 @derive(Copy, Eq, Show)
 pub struct TelemetryMsg {
-    pub wifi_rssi: i8,
-    pub battery_pct: i8,
-    pub cpu_pct: u8,
-    pub flags: u8,
-    pub free_heap: u32,
-    pub uptime_s: u32,
+    pub wifi_rssi: i8, pub battery_pct: i8, pub cpu_pct: u8, pub flags: u8,
+    pub free_heap: u32, pub uptime_s: u32,
 }
 
-@derive(Copy, Eq, Show)
-pub struct TapMsg { pub x: u16, pub y: u16, pub rev_lo: u16 }
-@derive(Eq, Show)
-pub struct RecPcmMsg { pub session: u16, pub pcm: Vec<u8> }
-@derive(Copy, Eq, Show)
-pub struct RecEndMsg { pub session: u16, pub cancelled: bool }
-@derive(Copy, Eq, Show)
-pub struct TtsAckMsg { pub aborted: bool, pub audio_id: u32 }
-@derive(Copy, Eq, Show)
-pub struct InputMsg { pub kind: u8, pub id: u8, pub value: u8 }
-
-@derive(Copy, Eq, Show)
-pub struct SensorsMsg {
-    pub temp_c_x100: i16,
-    pub humidity_x100: u16,
-    pub battery_mv: u16,
-    pub flags: u8,
-    pub reserved: u8 = 0,
+@derive(Copy, Eq, Show) pub struct TapMsg { pub x: u16, pub y: u16, pub rev_lo: u16 }
+@derive(Eq, Show) pub struct RecPcmMsg { pub session: u16, pub pcm: Vec<u8> }
+@derive(Copy, Eq, Show) pub struct RecEndMsg { pub session: u16, pub cancelled: bool }
+@derive(Copy, Eq, Show) pub struct TtsAckMsg { pub aborted: bool, pub audio_id: u32 }
+@derive(Copy, Eq, Show) pub struct InputMsg { pub kind: u8, pub id: u8, pub value: u8 }
+@derive(Copy, Eq, Show) pub struct SensorsMsg {
+    pub temp_c_x100: i16, pub humidity_x100: u16, pub battery_mv: u16,
+    pub flags: u8, pub reserved: u8 = 0,
 }
 
 // ---- Edge -> Terminal message structs --------------------------------------
 
-@derive(Copy, Eq, Show)
-pub struct WelcomeMsg { pub proto_version: u8 = PROTO_VERSION }
-@derive(Eq, Show)
-pub struct RejectMsg { pub reason: u8, pub msg: str }
-@derive(Copy, Eq, Show)
-pub struct RecCtrlMsg { pub op: u8, pub session: u16 }
-@derive(Copy, Eq, Show)
-pub struct TtsCtrlMsg { pub op: u8, pub audio_id: u32 }
-@derive(Copy, Eq, Show)
-pub struct ChimeMsg { pub kind: u8 }
-@derive(Copy, Eq, Show)
-pub struct PowerMsg { pub level: u8 }
-@derive(Copy, Eq, Show)
-pub struct VolumeMsg { pub level: u8 }
-@derive(Copy, Eq, Show)
-pub struct LedMsg { pub mode: u8, pub r: u8, pub g: u8, pub b: u8, pub period_ms: u16 }
+@derive(Copy, Eq, Show) pub struct WelcomeMsg { pub proto_version: u8 = PROTO_VERSION }
+@derive(Eq, Show) pub struct RejectMsg { pub reason: u8, pub msg: str }
+@derive(Copy, Eq, Show) pub struct RecCtrlMsg { pub op: u8, pub session: u16 }
+@derive(Copy, Eq, Show) pub struct TtsCtrlMsg { pub op: u8, pub audio_id: u32 }
+@derive(Copy, Eq, Show) pub struct ChimeMsg { pub kind: u8 }
+@derive(Copy, Eq, Show) pub struct PowerMsg { pub level: u8 }
+@derive(Copy, Eq, Show) pub struct VolumeMsg { pub level: u8 }
+@derive(Copy, Eq, Show) pub struct LedMsg { pub mode: u8, pub r: u8, pub g: u8, pub b: u8, pub period_ms: u16 }
 
 // ---- Terminal -> Edge codecs -----------------------------------------------
 
@@ -119,14 +90,10 @@ pub fn encode_hello(m: HelloMsg) -> Vec<u8> {
     let fw_n = clip_str8_len(m.firmware)
     let tk_n = clip_str8_len(m.token)
     WireWriter.new(11 + id_n + bd_n + fw_n + tk_n)
-        .bytes([m.proto_version, m.flags])
-        .u16s([m.width, m.height])
+        .bytes([m.proto_version, m.flags]).u16s([m.width, m.height])
         .bytes([m.shape, id_n.to_u8(), bd_n.to_u8(), fw_n.to_u8(), tk_n.to_u8()])
-        .str_clip(m.id, id_n)
-        .str_clip(m.board, bd_n)
-        .str_clip(m.firmware, fw_n)
-        .str_clip(m.token, tk_n)
-        .finish()
+        .str_clip(m.id, id_n).str_clip(m.board, bd_n)
+        .str_clip(m.firmware, fw_n).str_clip(m.token, tk_n).finish()
 }
 pub fn decode_hello(buf: [u8]) -> HelloMsg fails { ProtoError } {
     let r = WireReader.new(buf)
@@ -147,9 +114,7 @@ pub fn decode_hello(buf: [u8]) -> HelloMsg fails { ProtoError } {
 pub fn encode_telemetry(m: TelemetryMsg) -> Vec<u8> {
     WireWriter.new(12)
         .bytes([m.wifi_rssi.to_u8(), m.battery_pct.to_u8(), m.cpu_pct, m.flags])
-        .u32(m.free_heap)
-        .u32(m.uptime_s)
-        .finish()
+        .u32(m.free_heap).u32(m.uptime_s).finish()
 }
 pub fn decode_telemetry(buf: [u8]) -> TelemetryMsg fails { ProtoError } {
     let r = WireReader.new(buf)
@@ -198,8 +163,7 @@ pub fn decode_input(buf: [u8]) -> InputMsg fails { ProtoError } {
 pub fn encode_sensors(m: SensorsMsg) -> Vec<u8> {
     WireWriter.new(8)
         .u16s([m.temp_c_x100.to_u16(), m.humidity_x100, m.battery_mv])
-        .bytes([m.flags, m.reserved])
-        .finish()
+        .bytes([m.flags, m.reserved]).finish()
 }
 pub fn decode_sensors(buf: [u8]) -> SensorsMsg fails { ProtoError } {
     let r = WireReader.new(buf)
@@ -227,8 +191,7 @@ pub fn encode_reject(m: RejectMsg) -> Vec<u8> {
 pub fn decode_reject(buf: [u8]) -> RejectMsg fails { ProtoError } {
     let r = WireReader.new(buf)
     let reason = r.u8()?
-    let n = r.u8()?.to_u64()
-    RejectMsg { reason, msg: r.str_n(n)? }
+    RejectMsg { reason, msg: r.str_n(r.u8()?.to_u64())? }
 }
 
 pub fn encode_rec_ctrl(m: RecCtrlMsg) -> Vec<u8> { WireWriter.new(3).u8(m.op).u16(m.session).finish() }
@@ -252,7 +215,9 @@ pub fn decode_power(buf: [u8]) -> PowerMsg fails { ProtoError } { PowerMsg { lev
 pub fn encode_volume(m: VolumeMsg) -> Vec<u8> { [clamp_pct(m.level)] }
 pub fn decode_volume(buf: [u8]) -> VolumeMsg fails { ProtoError } { VolumeMsg { level: read_u8(buf)? } }
 
-pub fn encode_led(m: LedMsg) -> Vec<u8> { WireWriter.new(6).bytes([m.mode, m.r, m.g, m.b]).u16(m.period_ms).finish() }
+pub fn encode_led(m: LedMsg) -> Vec<u8> {
+    WireWriter.new(6).bytes([m.mode, m.r, m.g, m.b]).u16(m.period_ms).finish()
+}
 pub fn decode_led(buf: [u8]) -> LedMsg fails { ProtoError } {
     let r = WireReader.new(buf)
     LedMsg { mode: r.u8()?, r: r.u8()?, g: r.u8()?, b: r.u8()?, period_ms: r.u16()? }

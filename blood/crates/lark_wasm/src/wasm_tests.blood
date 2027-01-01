@@ -1,743 +1,338 @@
-/// Native unit tests for the lark_wasm blood-web `/remote` island, state parsing, reducers,
+/// Native unit tests for the lark_wasm blood-web \`/remote\` island, state parsing, reducers,
 /// Canvas2D command emission, and VoCat hit-testing.
 namespace lark_wasm
-
 priv fn sample_init_json() -> str {
     r#"{"token":"tok-1","active_tab":"plan","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=plan","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
 }
-
-priv fn render_static(st: State) -> str {
-    let v = web.View.new<Msg>()
-    draw(st, mut v)
-    v.render_html(.Static)
-}
-
+priv fn render_static(st: State) -> str { let v = web.View.new<Msg>(); draw(st, mut v); v.render_html(.Static) }
 priv fn make_vocat_state(ui: lark_ui.UiState) -> State {
-    let st = State {}
-    let wire = lark_ui.encode_ui_state(ui)
-    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
-    st.target = "virtual"
-    st
+    let st = State {}; let wire = lark_ui.encode_ui_state(ui)
+    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard)); st.target = "virtual"; st
 }
-
-priv fn send_msg(mut st: State, move msg: Msg, ev: web.Event) -> (bool, web.Cmds<Msg>) {
-    let cmds = web.Cmds.new<Msg>()
-    let dirty = on(mut st, move msg, ev, mut cmds)
-    (dirty, cmds)
-}
-
-priv fn send_ok(mut st: State, req_id: u32, body: str) -> (bool, web.Cmds<Msg>) {
-    let cmds = web.Cmds.new<Msg>()
-    let dirty = notify(mut st, .FetchOk(req_id, web.FetchReply { status: 200u32, body: body.clone() }), mut cmds)
-    (dirty, cmds)
-}
-
-priv fn send_port(mut st: State, event: str, data: str) -> (bool, web.Cmds<Msg>) {
-    let cmds = web.Cmds.new<Msg>()
-    let dirty = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: event.clone(), data: data.clone() }), mut cmds)
-    (dirty, cmds)
-}
-
+priv fn send_msg(mut st: State, move msg: Msg, ev: web.Event) -> (bool, web.Cmds<Msg>) { let cmds = web.Cmds.new<Msg>(); (on(mut st, move msg, ev, mut cmds), cmds) }
+priv fn send_ok(mut st: State, req_id: u32, body: str) -> (bool, web.Cmds<Msg>) { let cmds = web.Cmds.new<Msg>(); (notify(mut st, .FetchOk(req_id, web.FetchReply { status: 200u32, body: body.clone() }), mut cmds), cmds) }
+priv fn send_port(mut st: State, event: str, data: str) -> (bool, web.Cmds<Msg>) { let cmds = web.Cmds.new<Msg>(); (notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: event.clone(), data: data.clone() }), mut cmds), cmds) }
 priv fn find_host_cmd_text(cmds: web.Cmds<Msg>, kind: u8) -> Option<str> {
-    for i in 0..cmds.host.len() {
-        if cmds.host[i].kind == kind { return .Some(std.text.from_utf8_lossy(cmds.host[i].payload.view_of())) }
-    }
+    for i in 0..cmds.host.len() { if cmds.host[i].kind == kind { return .Some(std.text.from_utf8_lossy(cmds.host[i].payload.view_of())) } }
     .None
 }
-
 test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
     let st = init_state(sample_init_json())
     assert st.token == "tok-1" && st.active_tab == "plan" && st.flash_msg == "Timer set."
-    assert st.snapshot.stations.len() == 1u64 && st.snapshot.stations[0].name == "Kitchen"
-    assert st.snapshot.stations[0].volume == .Some(60i64)
-    assert st.calendar.tomorrow == "2026-05-04" && st.metrics.turns_total == 4u64
-    assert st.ui_states.len() == 1u64 && st.assets.hook == "/remote/remote-hook.js?v=def"
-
+    assert st.snapshot.stations.len() == 1 && st.snapshot.stations[0].name == "Kitchen" && st.snapshot.stations[0].volume == .Some(60i64)
+    assert st.calendar.tomorrow == "2026-05-04" && st.metrics.turns_total == 4 && st.ui_states.len() == 1 && st.assets.hook == "/remote/remote-hook.js?v=def"
     let out = render_static(st)
-    for needle in [
-        "lark-remote", "data-bw-hook=\"lark-remote\"", "/remote/remote-hook.js?v=def",
-        "Kitchen", "Pasta", "groceries", "milk, bread", "Soccer", "Timer set.",
-        "Voice Latency Waterfall", "Turns: 4 · Timers fired: 0", "data-state=\"charging\"", "82%",
-    ] { assert out.contains(needle) }
+    for needle in ["lark-remote", "data-bw-hook=\"lark-remote\"", "/remote/remote-hook.js?v=def", "Kitchen", "Pasta", "groceries", "milk, bread", "Soccer", "Timer set.", "Voice Latency Waterfall", "Turns: 4 · Timers fired: 0", "data-state=\"charging\"", "82%"] { assert out.contains(needle) }
     assert !out.contains("grocery")
 }
-
 test "lark_wasm: reducers switch tabs, switch plan subtabs, and add calendar events" {
-    let st = init_state(sample_init_json())
-    let cmds = web.Cmds.new<Msg>()
+    let st = init_state(sample_init_json()); let cmds = web.Cmds.new<Msg>()
     assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds) && st.active_tab == "listen"
     assert on(mut st, .Tab(3u8), web.Event.empty(), mut cmds) && st.active_tab == "plan"
     assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds) && st.plan_sub == "notes"
-    cmds.clear()
-    assert !on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, "Dentist"), mut cmds)
-    assert !on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, "2026-05-04"), mut cmds)
-    assert st.cal_title == "Dentist"
-    cmds.clear()
-    assert on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds)
-    assert st.cal_title.is_empty() && cmds.host.len() == 1u64 && cmds.host[0].kind == web.CMD_FETCH_EX
+    cmds.clear(); assert !on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, "Dentist"), mut cmds)
+    assert !on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, "2026-05-04"), mut cmds) && st.cal_title == "Dentist"
+    cmds.clear(); assert on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds)
+    assert st.cal_title.is_empty() && cmds.host.len() == 1 && cmds.host[0].kind == web.CMD_FETCH_EX
 }
-
 test "lark_wasm: VoCat renders BWC2 Canvas2D frames, ticks, and routes hit boxes" {
-    let st = make_vocat_state(lark_ui.UiState {
-        screen: "home", rev: 3u16, status: "idle", station_name: "Kitchen",
-        unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR",
-        show_intercom: true, auto_listen: true, volume: 60u8,
-    })
-    let cmds = web.Cmds.new<Msg>()
-    init(mut st, mut cmds)
-    assert st.booted && st.vocat.hits.len() > 0u64
-    assert st.vocat.ui.station_name == "Kitchen" && st.vocat.ui.volume == 60u8
-    assert find_host_cmd_text(cmds, web.CMD_CANVAS2D).is_some()
-    assert vocat_hit_index(st.vocat, 180i32, 150i32) >= 0i32
-    let .Some((action, arg)) = vocat_hit_at(st.vocat, 230i32, 285i32) else { assert false; return }
+    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 3u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR", show_intercom: true, auto_listen: true, volume: 60u8 })
+    let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds)
+    assert st.booted && st.vocat.hits.len() > 0 && st.vocat.ui.station_name == "Kitchen" && st.vocat.ui.volume == 60
+    assert find_host_cmd_text(cmds, web.CMD_CANVAS2D).is_some() && vocat_hit_index(st.vocat, 180, 150) >= 0
+    let .Some((action, arg)) = vocat_hit_at(st.vocat, 230, 285) else { assert false; return }
     assert action == "menu-open" && arg == "menu"
-
-    vocat_set_local_status(mut st.vocat, 3u8, "Dinner is ready.")
-    st.vocat.vu_dirty = true
-    let cmds2 = web.Cmds.new<Msg>()
-    let flags = vocat_tick_cmd(mut st, mut cmds2, false, 16.0)
-    assert (flags & VOCAT_TICK_DIRTY) != 0u32 && (flags & VOCAT_TICK_NEEDS_ANIM) != 0u32 && (flags & VOCAT_TICK_VU_SPEAKER) != 0u32
+    vocat_set_local_status(mut st.vocat, 3u8, "Dinner is ready."); st.vocat.vu_dirty = true
+    let cmds2 = web.Cmds.new<Msg>(); let flags = vocat_tick_cmd(mut st, mut cmds2, false, 16.0)
+    assert (flags & VOCAT_TICK_DIRTY) != 0 && (flags & VOCAT_TICK_NEEDS_ANIM) != 0 && (flags & VOCAT_TICK_VU_SPEAKER) != 0
     vocat_set_vu_text(mut st.vocat, "120,120,120,120,120,120,120,120,120,120,120,120")
-    assert st.vocat.vu_dirty && st.vocat.vu_bars[0] == 120u8
+    assert st.vocat.vu_dirty && st.vocat.vu_bars[0] == 120
 }
-
 test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" {
     let st = init_state(sample_init_json())
     let snap = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen 2","online":false}],"timers":[],"memories":[]}"#
     assert send_port(mut st, "state", snap).0 && st.snapshot.stations[0].name == "Kitchen 2"
-
-    st.active_tab = "home"
-    let c2 = web.Cmds.new<Msg>()
-    init(mut st, mut c2)
+    st.active_tab = "home"; let c2 = web.Cmds.new<Msg>(); init(mut st, mut c2)
     assert !send_msg(mut st, .PointerDown, web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0")).0
-    assert send_msg(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0")).0
-    assert st.phase == "recording"
-
-    assert send_port(mut st, "pcm", "AAAA").0
-    assert st.phase == "thinking" && st.voice_req != 0u32 && st.caption.contains("Transcribing")
+    assert send_msg(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0")).0 && st.phase == "recording"
+    assert send_port(mut st, "pcm", "AAAA").0 && st.phase == "thinking" && st.voice_req != 0 && st.caption.contains("Transcribing")
     assert !send_port(mut st, "pcm", "AAAA").0
     let body = r#"{"ok":true,"transcript":"hi","reply":"Hello","audio_wav_b64":"","audio_chunks_b64":[],"ui_state_b64":""}"#
-    assert send_ok(mut st, st.voice_req, body).0
-    assert st.phase == "idle" && st.caption.contains("\"hi\" -> Hello")
+    assert send_ok(mut st, st.voice_req, body).0 && st.phase == "idle" && st.caption.contains("\"hi\" -> Hello")
 }
-
 test "lark_wasm: Cmds.clock anchors wall time without timeout drift and Canvas2d sets smoothing(false)" {
-    let st = make_vocat_state(lark_ui.UiState {
-        screen: "home", rev: 4u16, status: "idle", station_name: "Kitchen",
-        unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR",
-    })
-    st.dock_compact = false
-    let cmds = web.Cmds.new<Msg>()
-    init(mut st, mut cmds)
-    assert st.clock_pending
-
-    let saw_clock = false
-    let saw_smoothing_off = false
+    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 4u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR" }); st.dock_compact = false
+    let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); assert st.clock_pending
+    let saw_clock = false; let saw_smoothing_off = false
     for i in 0..cmds.host.len() {
         let h = cmds.host[i]
         if h.kind == web.CMD_CLOCK && h.req_id == REQ_WALL_CLOCK { saw_clock = true }
-        if h.kind == web.CMD_CANVAS2D && h.payload.len() >= 18u64 && h.payload[16] == web.C2D_OP_SMOOTHING && h.payload[17] == 0u8 {
-            saw_smoothing_off = true
-        }
+        if h.kind == web.CMD_CANVAS2D && h.payload.len() >= 18 && h.payload[16] == web.C2D_OP_SMOOTHING && h.payload[17] == 0 { saw_smoothing_off = true }
     }
     assert saw_clock && saw_smoothing_off
-
-    let c1 = web.Cmds.new<Msg>()
-    let clk0 = web.ClockEvent { epoch_ms: 1_766_700_000_250.0, tz_offset_min: -480i32, hour: 14u32, minute: 0u32, second: 0u32, ms: 250u32 }
-    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk0), mut c1)
-    assert !st.clock_pending && st.vocat.clock_anchor_ms == 1_766_700_000_250i64 && st.vocat.elapsed_ms == 0u64
-
-    let c2 = web.Cmds.new<Msg>()
-    assert !notify(mut st, .Timeout(REQ_CLOCK), mut c2)
-    assert st.clock_pending && st.timeout_ms_pending == 0u64
-
-    let c3 = web.Cmds.new<Msg>()
-    let clk1 = web.ClockEvent { epoch_ms: 1_766_700_300_250.0, tz_offset_min: -480i32, hour: 14u32, minute: 5u32, second: 0u32, ms: 250u32 }
-    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk1), mut c3)
-    assert !st.clock_pending && st.vocat.elapsed_ms == 300_000u64 && st.timeout_ms_pending == CLOCK_POLL_MS.to_u64()
-
-    let empty_v = VocatState {}
-    vocat_sync_clock(mut empty_v, clk1)
-    assert empty_v.ui.unix_ms == 1_766_700_300_250i64 && empty_v.ui.tz_offset_secs == 28_800i64
+    let c1 = web.Cmds.new<Msg>(); let clk0 = web.ClockEvent { epoch_ms: 1_766_700_000_250.0, tz_offset_min: -480i32, hour: 14u32, minute: 0u32, second: 0u32, ms: 250u32 }
+    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk0), mut c1) && !st.clock_pending && st.vocat.clock_anchor_ms == 1_766_700_000_250 && st.vocat.elapsed_ms == 0
+    let c2 = web.Cmds.new<Msg>(); assert !notify(mut st, .Timeout(REQ_CLOCK), mut c2) && st.clock_pending && st.timeout_ms_pending == 0
+    let c3 = web.Cmds.new<Msg>(); let clk1 = web.ClockEvent { epoch_ms: 1_766_700_300_250.0, tz_offset_min: -480i32, hour: 14u32, minute: 5u32, second: 0u32, ms: 250u32 }
+    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk1), mut c3) && !st.clock_pending && st.vocat.elapsed_ms == 300_000 && st.timeout_ms_pending == CLOCK_POLL_MS.to_u64()
+    let empty_v = VocatState {}; vocat_sync_clock(mut empty_v, clk1)
+    assert empty_v.ui.unix_ms == 1_766_700_300_250 && empty_v.ui.tz_offset_secs == 28_800
 }
-
 test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calendar/history revs bump" {
-    let host = web.IslandHost.new<State, Msg>(init_state(sample_init_json()))
-    let out: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
-    let ssr = web.View.new<Msg>()
-    draw(host.state, mut ssr)
-    let html = ssr.render_html(.Resumable)
+    let host = web.IslandHost.new<State, Msg>(init_state(sample_init_json())); let out: Vec<u8> = Vec.filled(65_536, 0); let ssr = web.View.new<Msg>()
+    draw(host.state, mut ssr); let html = ssr.render_html(.Resumable)
     assert html.contains("Lark Household") && html.contains("Voice Latency Waterfall") && html.contains("Signed in as Sam")
-
-    assert host.resume_with(init, draw, mut out) > 0u32
-    assert host.state.snapshot_rev == 1u64 && host.state.calendar_rev == 1u64 && host.state.history_rev == 1u64
-    assert host.dispatch_msg(.PlanSubTab(1u8), web.Event.empty(), on, draw, mut out) > 0u32
-    assert host.dispatch_msg(.PlanSubTab(0u8), web.Event.empty(), on, draw, mut out) > 0u32
-    assert host.state.snapshot_rev == 1u64 && host.state.calendar_rev == 1u64
-
-    let snap = r#"{"household":{"voice":"edwin","weather_location":"Sydney","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen","online":true}],"timers":[],"memories":[{"scope":"household","key":"wifi","value":"hunter2"}]}"#
-    host.cmds.clear()
+    assert host.resume_with(init, draw, mut out) > 0 && host.state.snapshot_rev == 1 && host.state.calendar_rev == 1 && host.state.history_rev == 1
+    assert host.dispatch_msg(.PlanSubTab(1u8), web.Event.empty(), on, draw, mut out) > 0 && host.dispatch_msg(.PlanSubTab(0u8), web.Event.empty(), on, draw, mut out) > 0 && host.state.snapshot_rev == 1 && host.state.calendar_rev == 1
+    let snap = r#"{"household":{"voice":"edwin","weather_location":"Sydney","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen","online":true}],"timers":[],"memories":[{"scope":"household","key":"wifi","value":"hunter2"}]}"#; host.cmds.clear()
     let dirty = notify(mut host.state, .Port(web.PortEvent { id: "remote-hook", event: "state", data: snap }), mut host.cmds)
-    assert dirty && host.state.snapshot_rev == 2u64
-    assert host.settle(dirty, on, draw, mut out) > 0u32
+    assert dirty && host.state.snapshot_rev == 2 && host.settle(dirty, on, draw, mut out) > 0
 }
-
 test "lark_wasm: Watch tab renders target selector bar and maps all tab indices" {
     let init_json = r#"{"token":"tok-media","active_tab":"watch","member_name":"Sam","snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"living","name":"Living Room","online":true}],"timers":[],"memories":[],"media":{"sources":[{"id":"pm-1","provider":"premiumize","label":"Home PM","has_api_key":true,"key_hint":"••••9876","endpoint_hint":"","enabled":true,"status":"ok","status_detail":"Premium active","checked_at_ms":1000}],"cast_targets":[{"id":"ap-1","name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"location_url":"","model":"AppleTV14,1","device_id":"","station_id":"living","enabled":true,"airplay_requires_pin":true,"airplay_paired":true}],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p"}}}"#
-    let st = init_state(init_json)
-    assert st.active_tab == "watch"
-    for (idx, name) in [(0u8, "home"), (1u8, "listen"), (2u8, "watch"), (3u8, "plan"), (4u8, "system")] {
-        assert tab_index(name) == idx && tab_name(idx) == name
-    }
-    let html0 = render_static(st)
-    for needle in ["Active Target TV", "Apple TV (AirPlay 2)", "Watch &amp; Cast to TV", "role=\"status\""] {
-        assert html0.contains(needle)
-    }
+    let st = init_state(init_json); assert st.active_tab == "watch"
+    for (idx, name) in [(0u8, "home"), (1u8, "listen"), (2u8, "watch"), (3u8, "plan"), (4u8, "system")] { assert tab_index(name) == idx && tab_name(idx) == name }
+    let html0 = render_static(st); for needle in ["Active Target TV", "Apple TV (AirPlay 2)", "Watch &amp; Cast to TV", "role=\"status\""] { assert html0.contains(needle) }
     assert !html0.contains("Stream &amp; Debrid Sources") && !html0.contains("Sign in to YouTube")
     assert send_msg(mut st, .MediaWatchTarget, web.Event.text(web.EVENT_CHANGE, "ap-1")).0 && st.watch_target == "ap-1"
 }
-
 test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispatches search/play/control" {
     let init_json = r#"{"token":"tok-media","active_tab":"watch","snapshot":{"stations":[],"timers":[],"memories":[],"media":{"sources":[{"id":"pm-1","provider":"premiumize","label":"PM","has_api_key":true,"key_hint":"••••1234","enabled":true,"status":"ok"}],"cast_targets":[{"id":"tv-1","name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323,"enabled":true}],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p"},"media_playback":[{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing","position_secs":90.0,"duration_secs":2832.0,"volume":42,"muted":false,"source_label":"Premiumize","quality_label":"1080p"}]}}"#
-    let st = init_state(init_json)
-    let html0 = render_static(st)
-    for needle in [
-        "Now Playing &amp; TV Controls", "Watch &amp; Cast to TV", "Breaking Bad S05E03",
-        "role=\"toolbar\"", "focusgroup=\"toolbar wrap\"", "aria-pressed=\"false\"",
-        "<search>", "type=\"search\"", "type=\"range\"",
-    ] { assert html0.contains(needle) }
-
+    let st = init_state(init_json); let html0 = render_static(st)
+    for needle in ["Now Playing &amp; TV Controls", "Watch &amp; Cast to TV", "Breaking Bad S05E03", "role=\"toolbar\"", "focusgroup=\"toolbar wrap\"", "aria-pressed=\"false\"", "<search>", "type=\"search\"", "type=\"range\""] { assert html0.contains(needle) }
     let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .MediaWatchQuery, web.Event.text(web.EVENT_INPUT, "Breaking Bad s5ep3"), mut cmds)
-    assert on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds) && st.watch_in_flight
+    assert on(mut st, .MediaWatchQuery, web.Event.text(web.EVENT_INPUT, "Breaking Bad s5ep3"), mut cmds) && on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds) && st.watch_in_flight
     let s_body = r#"{"ok":true,"query":"Breaking Bad s5ep3","parsed_title":"Breaking Bad","season":5,"episode":3,"titles":[{"id":"tt0903747","kind":"series","name":"Breaking Bad","year":2008}]}"#
-    assert send_ok(mut st, st.search_req, s_body).0
-    assert !st.watch_in_flight && st.watch_results.len() == 1u64 && st.watch_season == "5" && st.watch_episode == "3"
+    assert send_ok(mut st, st.search_req, s_body).0 && !st.watch_in_flight && st.watch_results.len() == 1 && st.watch_season == "5" && st.watch_episode == "3"
     assert render_static(st).contains("Cast S5E3")
-    assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds) && st.watch_in_flight && st.play_req != 0u32
+    assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds) && st.watch_in_flight && st.play_req != 0
 }
-
 test "media tab renders Recent Playback history and dispatches resume, restart, and remove" {
     let init_json = r#"{"token":"tok-hist","active_tab":"watch","snapshot":{"media":{"sources":[],"cast_targets":[{"id":"tv-1","name":"Living Room TV","protocol":"dlna","enabled":true}],"protocol_priority":["dlna"],"prefer_cached_only":true,"max_quality":"2160p"},"media_playback":[],"media_history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":90.0,"duration_secs":2832.0,"updated_at_ms":1000},{"media_key":"imdb:tt1254207","title":"Big Buck Bunny","kind":"movie","imdb_id":"tt1254207","season":0,"episode":0,"position_secs":0.0,"duration_secs":0.0,"updated_at_ms":900}]}}"#
-    let st = init_state(init_json)
-    assert st.snapshot.media_history.len() == 2u64
-    let html0 = render_static(st)
-    for needle in ["Recent Playback", "2 saved", "Breaking Bad S05E03", "S5E3", "1:30 / 47:12", "Resume", "Restart", "Remove", "Big Buck Bunny"] {
-        assert html0.contains(needle)
-    }
-
-    assert send_msg(mut st, .MediaHistoryResume(0u32), web.Event.empty()).0
-    assert st.watch_in_flight && st.play_req != 0u32 && st.watch_status.contains("Resuming")
+    let st = init_state(init_json); assert st.snapshot.media_history.len() == 2
+    let html0 = render_static(st); for needle in ["Recent Playback", "2 saved", "Breaking Bad S05E03", "S5E3", "1:30 / 47:12", "Resume", "Restart", "Remove", "Big Buck Bunny"] { assert html0.contains(needle) }
+    assert send_msg(mut st, .MediaHistoryResume(0u32), web.Event.empty()).0 && st.watch_in_flight && st.play_req != 0 && st.watch_status.contains("Resuming")
     let r1 = r#"{"ok":true,"message":"Resuming 'Breaking Bad S05E03'.","playback":{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing","position_secs":90.0,"duration_secs":2832.0},"playbacks":[],"history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":90.0,"duration_secs":2832.0,"updated_at_ms":2000}]}"#
-    assert send_ok(mut st, st.play_req, r1).0
-    assert !st.watch_in_flight && st.snapshot.media_history.len() == 1u64 && st.snapshot.media_history[0u64].updated_at_ms == 2000i64
-
-    assert send_msg(mut st, .MediaHistoryRestart(0u32), web.Event.empty()).0
-    assert st.watch_in_flight && st.play_req != 0u32 && st.watch_status.contains("Restarting")
+    assert send_ok(mut st, st.play_req, r1).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].updated_at_ms == 2000
+    assert send_msg(mut st, .MediaHistoryRestart(0u32), web.Event.empty()).0 && st.watch_in_flight && st.play_req != 0 && st.watch_status.contains("Restarting")
     let r2 = r#"{"ok":true,"message":"Restarting.","history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":0.0,"duration_secs":2832.0,"updated_at_ms":3000}]}"#
-    assert send_ok(mut st, st.play_req, r2).0
-    assert !st.watch_in_flight && st.snapshot.media_history.len() == 1u64 && st.snapshot.media_history[0u64].position_secs == 0.0
-
-    assert send_msg(mut st, .MediaHistoryRemove(0u32), web.Event.empty()).0
-    assert st.media_busy && st.media_req != 0u32 && st.media_notice.contains("Removing")
-    assert send_ok(mut st, st.media_req, r#"{"ok":true,"message":"Removed from playback history.","history":[]}"#).0
-    assert !st.media_busy && st.snapshot.media_history.is_empty()
+    assert send_ok(mut st, st.play_req, r2).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].position_secs == 0.0
+    assert send_msg(mut st, .MediaHistoryRemove(0u32), web.Event.empty()).0 && st.media_busy && st.media_req != 0 && st.media_notice.contains("Removing")
+    assert send_ok(mut st, st.media_req, r#"{"ok":true,"message":"Removed from playback history.","history":[]}"#).0 && !st.media_busy && st.snapshot.media_history.is_empty()
 }
-
 test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses when compact or hidden" {
-    let st = make_vocat_state(lark_ui.UiState {
-        screen: "home", rev: 5u16, status: "idle", station_name: "Kitchen",
-        unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64,
-        timer_label: "Pasta", timer_end_ms: 1_766_700_060_000i64,
-    })
-    assert st.dock_compact
-    st.dock_compact = false
-    let cmds = web.Cmds.new<Msg>()
-    init(mut st, mut cmds)
-    assert !st.raf_pending && st.timeout_ms_pending == TIMER_POLL_MS.to_u64()
-
-    st.timeout_ms_pending = 0u64
-    let (d2, cmds2) = send_msg(mut st, .ToggleDock, web.Event.empty())
-    assert d2 && st.dock_compact
-    vocat_schedule(mut st, mut cmds2, VOCAT_TICK_TIMER)
-    assert !st.raf_pending && st.timeout_ms_pending == 0u64
-
-    let (d3, cmds3) = send_msg(mut st, .ToggleDock, web.Event.empty())
-    assert d3 && !st.dock_compact
-    let _ = notify(mut st, .Visibility(false), mut cmds3)
-    assert st.page_hidden
-    st.timeout_ms_pending = 0u64
-    vocat_schedule(mut st, mut cmds3, VOCAT_TICK_NEEDS_ANIM)
-    assert !st.raf_pending
+    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 5u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, timer_label: "Pasta", timer_end_ms: 1_766_700_060_000i64 })
+    assert st.dock_compact; st.dock_compact = false
+    let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); assert !st.raf_pending && st.timeout_ms_pending == TIMER_POLL_MS.to_u64()
+    st.timeout_ms_pending = 0; let (d2, cmds2) = send_msg(mut st, .ToggleDock, web.Event.empty()); assert d2 && st.dock_compact
+    vocat_schedule(mut st, mut cmds2, VOCAT_TICK_TIMER); assert !st.raf_pending && st.timeout_ms_pending == 0
+    let (d3, cmds3) = send_msg(mut st, .ToggleDock, web.Event.empty()); assert d3 && !st.dock_compact
+    let _ = notify(mut st, .Visibility(false), mut cmds3); assert st.page_hidden; st.timeout_ms_pending = 0
+    vocat_schedule(mut st, mut cmds3, VOCAT_TICK_NEEDS_ANIM); assert !st.raf_pending
 }
-
 test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media state isolation" {
-    let st = init_state(sample_init_json())
-    let cmds = web.Cmds.new<Msg>()
-    assert !st.flash_msg.is_empty()
+    let st = init_state(sample_init_json()); let cmds = web.Cmds.new<Msg>(); assert !st.flash_msg.is_empty()
     assert on(mut st, .Tab(0u8), web.Event.empty(), mut cmds) && st.active_tab == "home" && st.flash_msg.is_empty()
     assert notify(mut st, .PopState("/remote?tab=plan"), mut cmds) && st.active_tab == "plan" && st.plan_sub == "calendar"
-
-    assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds) && st.ui_action_req != 0u32 && st.ui_busy
-    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id == "e1" && st.cal_mut_req == 0u32
-    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id.is_empty() && st.cal_mut_req != 0u32
-
+    assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds) && st.ui_action_req != 0 && st.ui_busy
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id == "e1" && st.cal_mut_req == 0
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id.is_empty() && st.cal_mut_req != 0
     assert on(mut st, .NoteEdit(0u32), web.Event.empty(), mut cmds) && st.note_key == "groceries"
-    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.confirm_revoke && st.revoke_req == 0u32
-    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.revoke_req != 0u32
-
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.confirm_revoke && st.revoke_req == 0
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.revoke_req != 0
     let sse = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true}}"#
     assert send_port(mut st, "state", sse).0 && st.snapshot.media.max_quality == "2160p"
 }
-
 test "lark_wasm: Listen tab SSR IDs, podcast search, RSS direct play, and TV device casting" {
-    let st = init_state(sample_init_json())
-    let html0 = render_static(st)
-    assert html0.contains("id=\"panel-listen\"") && html0.contains("id=\"listen-mini-player\"") && html0.contains("id=\"listen-audio\"")
-    assert !html0.contains("id=\"listen-player-dialog\"") && !html0.contains("id=\"media-listen-card\"")
-
-    assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0 && st.active_tab == "listen" && st.listen.hist_req != 0u32
-    assert send_msg(mut st, .ListenSearchSubmit, web.Event.empty()).0
-    assert st.listen.status == "Enter a podcast name or RSS feed URL." && st.listen.search_req == 0u32
-
+    let st = init_state(sample_init_json()); let html0 = render_static(st)
+    assert html0.contains("id=\"panel-listen\"") && html0.contains("id=\"listen-mini-player\"") && html0.contains("id=\"listen-audio\"") && !html0.contains("id=\"listen-player-dialog\"") && !html0.contains("id=\"media-listen-card\"")
+    assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0 && st.active_tab == "listen" && st.listen.hist_req != 0
+    assert send_msg(mut st, .ListenSearchSubmit, web.Event.empty()).0 && st.listen.status == "Enter a podcast name or RSS feed URL." && st.listen.search_req == 0
     assert !send_msg(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "Dune")).0
-    let (d_s, c_s) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty())
-    assert d_s && st.listen.search_req != 0u32
-    let sf = find_host_cmd_text(c_s, web.CMD_FETCH_EX) ?? ""
-    assert sf.contains("/remote/api/listen/search") && sf.contains("Dune")
-
+    let (d_s, c_s) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty()); assert d_s && st.listen.search_req != 0
+    let sf = find_host_cmd_text(c_s, web.CMD_FETCH_EX) ?? ""; assert sf.contains("/remote/api/listen/search") && sf.contains("Dune")
     let s_body = r#"{"ok":true,"result":{"query":"Dune","items":[{"media_type":"podcast","id":"p1","title":"Dune Cast","author":"Host","feed_url":"https://feeds.example/dune.xml","source":"apple_podcasts"}]}}"#
-    assert send_ok(mut st, st.listen.search_req, s_body).0 && st.listen.results.len() == 1u64
-    let html_res = render_static(st)
-    assert html_res.contains("Dune Cast") && html_res.contains("Play Latest") && html_res.contains("Episodes")
-
+    assert send_ok(mut st, st.listen.search_req, s_body).0 && st.listen.results.len() == 1
+    let html_res = render_static(st); assert html_res.contains("Dune Cast") && html_res.contains("Play Latest") && html_res.contains("Episodes")
     let _ = send_msg(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "https://example.org/show/feed.xml"))
-    let (d_rss, c_rss) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty())
-    assert d_rss && (find_host_cmd_text(c_rss, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
-
+    let (d_rss, c_rss) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty()); assert d_rss && (find_host_cmd_text(c_rss, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
     assert send_msg(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "tv")).0 && st.listen.device == "tv"
-    let (d_cast, c_cast) = send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty())
-    assert d_cast && st.listen.play_req != 0u32 && st.listen.status == "Casting to TV…"
+    let (d_cast, c_cast) = send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()); assert d_cast && st.listen.play_req != 0 && st.listen.status == "Casting to TV…"
     assert (find_host_cmd_text(c_cast, web.CMD_FETCH_EX) ?? "").contains("\"device\":\"tv\"")
     let tv_body = r#"{"ok":true,"browser":false,"tv":{"title":"Dune Cast Ep 1","target_name":"Living Room TV"},"listen_history":[]}"#
-    assert send_ok(mut st, st.listen.play_req, tv_body).0
-    assert st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
+    assert send_ok(mut st, st.listen.play_req, tv_body).0 && st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
 }
-
 test "lark_wasm: Listen browser podcast playback port commands, checkpoints, speed/sleep, and history" {
     let st = init_state(sample_init_json())
-    st.listen.results = [
-        lark_api.ListenSearchItem { media_type: "podcast", id: "p1", title: "Lark Radio", author: "Ada", feed_url: "https://feeds.example/lark.xml" },
-    ]
-    assert send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()).0 && st.listen.play_req != 0u32
+    st.listen.results = [lark_api.ListenSearchItem { media_type: "podcast", id: "p1", title: "Lark Radio", author: "Ada", feed_url: "https://feeds.example/lark.xml" }]
+    assert send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()).0 && st.listen.play_req != 0
     let pb_body = r#"{"ok":true,"browser":true,"playback":{"media_key":"podcast:https://feeds.example/lark.xml|ep1","kind":"podcast","title":"Episode 1","author":"Lark Radio","feed_url":"https://feeds.example/lark.xml","episode_guid":"ep1","files":[{"url":"https://cdn.example/ep1.mp3","title":"Episode 1","duration_secs":600.0}],"index":0,"position_secs":95.0,"duration_secs":600.0,"source_label":"Podcast RSS"},"listen_history":[]}"#
     let (d_pb, c_pb) = send_ok(mut st, st.listen.play_req, pb_body)
-    assert d_pb && st.listen.now_title == "Episode 1" && st.listen.status.contains("01:35")
-    assert (find_host_cmd_text(c_pb, web.CMD_PORT) ?? "").contains("remote-hook\nlisten-load\nhttps://cdn.example/ep1.mp3\n95")
-
+    assert d_pb && st.listen.now_title == "Episode 1" && st.listen.status.contains("01:35") && (find_host_cmd_text(c_pb, web.CMD_PORT) ?? "").contains("remote-hook\nlisten-load\nhttps://cdn.example/ep1.mp3\n95")
     assert send_port(mut st, "listen-time", "125\t600").0 && listen_now_time_text(st.listen) == "02:05 / 10:00"
-    let (d_chk, c_chk) = send_port(mut st, "listen-checkpoint", "130\t600")
-    let chk_f = find_host_cmd_text(c_chk, web.CMD_FETCH_EX) ?? ""
+    let (d_chk, c_chk) = send_port(mut st, "listen-checkpoint", "130\t600"); let chk_f = find_host_cmd_text(c_chk, web.CMD_FETCH_EX) ?? ""
     assert d_chk && chk_f.contains("/remote/api/listen/progress") && chk_f.contains("\"finished\":false")
-
-    let (d_end, c_end) = send_port(mut st, "listen-ended", "600\t600")
-    assert d_end && st.listen.status == "Finished 'Episode 1'." && (find_host_cmd_text(c_end, web.CMD_PORT) ?? "") == "remote-hook\nlisten-clear"
-
-    let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds) && st.listen.rate == 1.25
-    cmds.clear()
-    assert on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds) && st.listen.sleep_mins == 15u32 && st.listen.sleep_remaining_secs == 900i64
-    st.listen.sleep_remaining_secs = 2i64
-    cmds.clear()
-    assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds) && st.listen.sleep_remaining_secs == 1i64
-    cmds.clear()
-    assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds) && st.listen.sleep_mins == 0u32 && !st.listen.playing
-
+    let (d_end, c_end) = send_port(mut st, "listen-ended", "600\t600"); assert d_end && st.listen.status == "Finished 'Episode 1'." && (find_host_cmd_text(c_end, web.CMD_PORT) ?? "") == "remote-hook\nlisten-clear"
+    let cmds = web.Cmds.new<Msg>(); assert on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds) && st.listen.rate == 1.25
+    cmds.clear(); assert on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds) && st.listen.sleep_mins == 15 && st.listen.sleep_remaining_secs == 900
+    st.listen.sleep_remaining_secs = 2; cmds.clear(); assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds) && st.listen.sleep_remaining_secs == 1
+    cmds.clear(); assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds) && st.listen.sleep_mins == 0 && !st.listen.playing
     assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0
     let hist_body = r#"{"ok":true,"history":[{"media_key":"pod:1","kind":"podcast","title":"Hardcore History","author":"Dan Carlin","feed_url":"https://feeds.example/hh.xml","position_secs":310.0,"duration_secs":3600.0,"file_index":0,"file_count":1,"finished":false}]}"#
-    assert send_ok(mut st, st.listen.hist_req, hist_body).0 && st.listen.history.len() == 1u64
-
-    let (d_res, c_res) = send_msg(mut st, .ListenHistoryResume(0u32), web.Event.empty())
-    assert d_res && (find_host_cmd_text(c_res, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/handoff")
-    let (d_rst, c_rst) = send_msg(mut st, .ListenHistoryRestart(0u32), web.Event.empty())
-    assert d_rst && (find_host_cmd_text(c_rst, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
-    assert send_msg(mut st, .ListenHistoryRemove(0u32), web.Event.empty()).0
-    assert send_ok(mut st, st.listen.remove_req, r#"{"ok":true,"removed":true,"listen_history":[]}"#).0 && st.listen.history.is_empty()
+    assert send_ok(mut st, st.listen.hist_req, hist_body).0 && st.listen.history.len() == 1
+    let (d_res, c_res) = send_msg(mut st, .ListenHistoryResume(0u32), web.Event.empty()); assert d_res && (find_host_cmd_text(c_res, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/handoff")
+    let (d_rst, c_rst) = send_msg(mut st, .ListenHistoryRestart(0u32), web.Event.empty()); assert d_rst && (find_host_cmd_text(c_rst, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
+    assert send_msg(mut st, .ListenHistoryRemove(0u32), web.Event.empty()).0 && send_ok(mut st, st.listen.remove_req, r#"{"ok":true,"removed":true,"listen_history":[]}"#).0 && st.listen.history.is_empty()
 }
-
 @budget(max_heap_allocs: 0)
 priv fn hot_path_vocat_hit_lookup(v: VocatState, x: i32, y: i32) -> i32 { vocat_hit_index(v, x, y) }
-
 test "lark_wasm: typed HitId Arena hit lookup allocates 0 heap bytes and QueueIndex Arena enforces bounds" {
-    let st = State {}
-    st.vocat.ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen" }
-    let cmds: web.Cmds<Msg> = web.Cmds.new()
-    let _ = vocat_tick_cmd(mut st, mut cmds, true, 0.0)
-    assert st.vocat.hits.len() > 0u64
-    let idx = hot_path_vocat_hit_lookup(st.vocat, 180i32, 140i32)
-    assert idx >= 0i32 && st.vocat.hits.get_view(lark_ui.HitId { raw: idx.to_u32() }).is_some()
-
+    let st = State {}; st.vocat.ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen" }
+    let cmds: web.Cmds<Msg> = web.Cmds.new(); let _ = vocat_tick_cmd(mut st, mut cmds, true, 0.0)
+    assert st.vocat.hits.len() > 0
+    let idx = hot_path_vocat_hit_lookup(st.vocat, 180, 140); assert idx >= 0 && st.vocat.hits.get_view(lark_ui.HitId { raw: idx.to_u32() }).is_some()
     let q: std.arena.Arena<QueueIndex, lark_api.PlaybackItem> = std.arena.Arena.new()
     let q0 = q.alloc(lark_api.PlaybackItem { id: "q1", kind: "podcast", title: "Episode 1" })
-    assert q0 == QueueIndex { raw: 0u32 }
-    assert q.get_view(q0) is .Some(it) && it.title == "Episode 1"
-    assert q.get_view(QueueIndex { raw: 9u32 }).is_none()
+    assert q0 == QueueIndex { raw: 0u32 }; assert q.get_view(q0) is .Some(it) && it.title == "Episode 1"; assert q.get_view(QueueIndex { raw: 9u32 }).is_none()
 }
-
 // ---- Seeded property & simulation tests ------------------------------------
-
 priv fn fuzz_str(mut t: std.Tape) -> str { t.utf8(16u64) }
-
-priv fn fuzz_opt_str(mut t: std.Tape) -> Option<str> {
-    if t.bool() { .Some(t.utf8(16u64)) } else { .None }
-}
-
+priv fn fuzz_opt_str(mut t: std.Tape) -> Option<str> { if t.bool() { .Some(t.utf8(16u64)) } else { .None } }
 priv fn fuzz_snapshot(mut t: std.Tape) -> SnapshotView {
     SnapshotView {
-        household: HouseholdView {
-            voice: fuzz_str(mut t), weather_location: fuzz_str(mut t),
-            weather_lat: fuzz_str(mut t), weather_lon: fuzz_str(mut t),
-            dc_account_id: t.int_span(-1000i64, 1000i64), dc_address: fuzz_str(mut t),
-            weather: if t.bool() {
-                .Some(WeatherView {
-                    location: fuzz_str(mut t), temp_c: t.int_span(-40i64, 60i64).to_i32(),
-                    code: t.draw<i32>(), summary: fuzz_str(mut t), updated_ms: t.int_span(-1000i64, 100000i64),
-                })
-            } else { .None },
-        },
-        stations: t.vec(2u64, |mut tt: std.Tape| -> StationView {
-            StationView {
-                id: fuzz_str(mut tt), name: fuzz_str(mut tt), owner_name: fuzz_str(mut tt),
-                voice: fuzz_str(mut tt), effective_voice: fuzz_str(mut tt),
-                auto_listen: tt.bool(), online: tt.bool(), live_state: fuzz_str(mut tt),
-                terminal_id: fuzz_opt_str(mut tt),
-                volume: if tt.bool() { .Some(tt.int_span(0i64, 100i64)) } else { .None },
-                battery_pct: if tt.bool() { .Some(tt.int_span(-10i64, 120i64)) } else { .None },
-                charging: if tt.bool() { .Some(tt.bool()) } else { .None },
-            }
-        }),
-        timers: t.vec(2u64, |mut tt: std.Tape| -> TimerView {
-            TimerView {
-                id: fuzz_str(mut tt), station_id: fuzz_str(mut tt), label: fuzz_str(mut tt),
-                say: fuzz_str(mut tt), chime: fuzz_str(mut tt), fire_at: fuzz_str(mut tt),
-                fire_at_local: fuzz_str(mut tt), remaining_s: tt.int_span(-100i64, 100000i64),
-                r#recur: fuzz_opt_str(mut tt),
-            }
-        }),
-        memories: t.vec(2u64, |mut tt: std.Tape| -> MemoryView {
-            MemoryView {
-                scope: fuzz_str(mut tt), key: fuzz_str(mut tt),
-                value: if tt.bool() { std.json.Value.Str { value: fuzz_str(mut tt) } } else { std.json.Value.Null },
-                version: tt.int_span(-10i64, 100i64), updated_at: tt.int_span(-1000i64, 100000i64),
-                updated_by: fuzz_opt_str(mut tt),
-            }
-        }),
-        media: lark_api.MediaConfigPublic {},
-        media_playback: [],
-        media_history: [],
+        household: HouseholdView { voice: fuzz_str(mut t), weather_location: fuzz_str(mut t), weather_lat: fuzz_str(mut t), weather_lon: fuzz_str(mut t), dc_account_id: t.int_span(-1000, 1000), dc_address: fuzz_str(mut t), weather: if t.bool() { .Some(WeatherView { location: fuzz_str(mut t), temp_c: t.int_span(-40, 60).to_i32(), code: t.draw<i32>(), summary: fuzz_str(mut t), updated_ms: t.int_span(-1000, 100000) }) } else { .None } },
+        stations: t.vec(2u64, |mut tt: std.Tape| -> StationView { StationView { id: fuzz_str(mut tt), name: fuzz_str(mut tt), owner_name: fuzz_str(mut tt), voice: fuzz_str(mut tt), effective_voice: fuzz_str(mut tt), auto_listen: tt.bool(), online: tt.bool(), live_state: fuzz_str(mut tt), terminal_id: fuzz_opt_str(mut tt), volume: if tt.bool() { .Some(tt.int_span(0, 100)) } else { .None }, battery_pct: if tt.bool() { .Some(tt.int_span(-10, 120)) } else { .None }, charging: if tt.bool() { .Some(tt.bool()) } else { .None } } }),
+        timers: t.vec(2u64, |mut tt: std.Tape| -> TimerView { TimerView { id: fuzz_str(mut tt), station_id: fuzz_str(mut tt), label: fuzz_str(mut tt), say: fuzz_str(mut tt), chime: fuzz_str(mut tt), fire_at: fuzz_str(mut tt), fire_at_local: fuzz_str(mut tt), remaining_s: tt.int_span(-100, 100000), r#recur: fuzz_opt_str(mut tt) } }),
+        memories: t.vec(2u64, |mut tt: std.Tape| -> MemoryView { MemoryView { scope: fuzz_str(mut tt), key: fuzz_str(mut tt), value: if tt.bool() { std.json.Value.Str { value: fuzz_str(mut tt) } } else { std.json.Value.Null }, version: tt.int_span(-10, 100), updated_at: tt.int_span(-1000, 100000), updated_by: fuzz_opt_str(mut tt) } }),
+        media: lark_api.MediaConfigPublic {}, media_playback: [], media_history: [],
     }
 }
-
 priv fn apply_fuzz_snapshot(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) -> bool {
-    let json = std.json.encode(fuzz_snapshot(mut t))
-    notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: json }), mut cmds)
+    let json = std.json.encode(fuzz_snapshot(mut t)); notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: json }), mut cmds)
 }
-
+priv fn fuzz_act(mut st: State, move msg: Msg, mut cmds: web.Cmds<Msg>) { let _ = on(mut st, move msg, web.Event.empty(), mut cmds) }
+priv fn fuzz_input(mut st: State, move msg: Msg, ev: u8, text: str, mut cmds: web.Cmds<Msg>) { let _ = on(mut st, move msg, web.Event.text(ev, text), mut cmds) }
 priv fn apply_fuzz_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
-    match t.pick(34u64) {
-        0u64 => { let _ = on(mut st, .Tab(t.pick(8u64).to_u8()), web.Event.empty(), mut cmds) }
-        1u64 => { let _ = on(mut st, .PlanSubTab(t.pick(4u64).to_u8()), web.Event.empty(), mut cmds) }
-        2u64 => { let _ = on(mut st, .SysSubTab(t.pick(2u64).to_u8()), web.Event.empty(), mut cmds) }
-        3u64 => { let _ = on(mut st, .ToggleDock, web.Event.empty(), mut cmds) }
-        4u64 => { let _ = on(mut st, .DismissFlash, web.Event.empty(), mut cmds) }
-        5u64 => { let _ = on(mut st, .TargetPick, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
-        6u64 => { let _ = on(mut st, .Talk, web.Event.empty(), mut cmds) }
-        7u64 => { let _ = on(mut st, .Stop, web.Event.empty(), mut cmds) }
-        8u64 => { let i = t.draw<u32>(); let _ = on(mut st, .VolumeInput(i), web.Event.text(web.EVENT_INPUT, t.utf8(8u64)), mut cmds) }
-        9u64 => { let i = t.draw<u32>(); let _ = on(mut st, .VolumeCommit(i), web.Event.empty(), mut cmds) }
-        10u64 => { let i = t.draw<u32>(); let _ = on(mut st, .RenameInput(i), web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
-        11u64 => { let i = t.draw<u32>(); let _ = on(mut st, .RenameSubmit(i), web.Event.empty(), mut cmds) }
-        12u64 => { let _ = on(mut st, .IntercomTo, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
-        13u64 => { let _ = on(mut st, .IntercomText, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
-        14u64 => { let _ = on(mut st, .IntercomSubmit, web.Event.empty(), mut cmds) }
-        15u64 => { let _ = on(mut st, .TimerLabelInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
-        16u64 => { let _ = on(mut st, .TimerMinsInput, web.Event.text(web.EVENT_INPUT, t.utf8(8u64)), mut cmds) }
-        17u64 => { let _ = on(mut st, .TimerAddSubmit, web.Event.empty(), mut cmds) }
-        18u64 => { let _ = on(mut st, .QuickTimer(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        19u64 => { let _ = on(mut st, .TimerCancel(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        20u64 => { let _ = on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
-        21u64 => { let _ = on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, t.utf8(16u64)), mut cmds) }
-        22u64 => { let _ = on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds) }
-        23u64 => { let _ = on(mut st, .CalDeleteClick(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        24u64 => { let _ = on(mut st, .NoteKeyInput, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
-        25u64 => { let _ = on(mut st, .NoteValInput, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
-        26u64 => { let _ = on(mut st, .NoteSaveSubmit, web.Event.empty(), mut cmds) }
-        27u64 => { let _ = on(mut st, .NoteEdit(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        28u64 => { let _ = on(mut st, .NoteDelete(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        29u64 => { let _ = on(mut st, .NoteRemoveItem(t.draw<u32>(), t.draw<u32>()), web.Event.empty(), mut cmds) }
-        30u64 => { let _ = on(mut st, .LogFilterSubmit, web.Event.empty(), mut cmds) }
-        31u64 => { let _ = on(mut st, .LogLoadMore, web.Event.empty(), mut cmds) }
-        32u64 => { let _ = on(mut st, .WeatherSubmit, web.Event.empty(), mut cmds) }
-        33u64 => { let _ = on(mut st, .RevokeClick, web.Event.empty(), mut cmds) }
-        _ => ()
+    match t.pick(34) {
+        0 => fuzz_act(mut st, .Tab(t.pick(8).to_u8()), mut cmds), 1 => fuzz_act(mut st, .PlanSubTab(t.pick(4).to_u8()), mut cmds), 2 => fuzz_act(mut st, .SysSubTab(t.pick(2).to_u8()), mut cmds), 3 => fuzz_act(mut st, .ToggleDock, mut cmds),
+        4 => fuzz_act(mut st, .DismissFlash, mut cmds), 5 => fuzz_input(mut st, .TargetPick, web.EVENT_INPUT, t.utf8(16), mut cmds), 6 => fuzz_act(mut st, .Talk, mut cmds), 7 => fuzz_act(mut st, .Stop, mut cmds),
+        8 => { let i = t.draw<u32>(); let _ = on(mut st, .VolumeInput(i), web.Event.text(web.EVENT_INPUT, t.utf8(8)), mut cmds) }, 9 => fuzz_act(mut st, .VolumeCommit(t.draw<u32>()), mut cmds), 10 => fuzz_input(mut st, .RenameInput(t.draw<u32>()), web.EVENT_INPUT, t.utf8(12), mut cmds), 11 => fuzz_act(mut st, .RenameSubmit(t.draw<u32>()), mut cmds),
+        12 => fuzz_input(mut st, .IntercomTo, web.EVENT_INPUT, t.utf8(12), mut cmds), 13 => fuzz_input(mut st, .IntercomText, web.EVENT_INPUT, t.utf8(24), mut cmds), 14 => fuzz_act(mut st, .IntercomSubmit, mut cmds), 15 => fuzz_input(mut st, .TimerLabelInput, web.EVENT_INPUT, t.utf8(16), mut cmds),
+        16 => fuzz_input(mut st, .TimerMinsInput, web.EVENT_INPUT, t.utf8(8), mut cmds), 17 => fuzz_act(mut st, .TimerAddSubmit, mut cmds), 18 => fuzz_act(mut st, .QuickTimer(t.draw<u32>()), mut cmds), 19 => fuzz_act(mut st, .TimerCancel(t.draw<u32>()), mut cmds),
+        20 => fuzz_input(mut st, .CalTitleInput, web.EVENT_INPUT, t.utf8(16), mut cmds), 21 => fuzz_input(mut st, .CalDateInput, web.EVENT_INPUT, t.utf8(16), mut cmds), 22 => fuzz_act(mut st, .CalAddSubmit, mut cmds), 23 => fuzz_act(mut st, .CalDeleteClick(t.draw<u32>()), mut cmds),
+        24 => fuzz_input(mut st, .NoteKeyInput, web.EVENT_INPUT, t.utf8(12), mut cmds), 25 => fuzz_input(mut st, .NoteValInput, web.EVENT_INPUT, t.utf8(24), mut cmds), 26 => fuzz_act(mut st, .NoteSaveSubmit, mut cmds), 27 => fuzz_act(mut st, .NoteEdit(t.draw<u32>()), mut cmds),
+        28 => fuzz_act(mut st, .NoteDelete(t.draw<u32>()), mut cmds), 29 => fuzz_act(mut st, .NoteRemoveItem(t.draw<u32>(), t.draw<u32>()), mut cmds), 30 => fuzz_act(mut st, .LogFilterSubmit, mut cmds), 31 => fuzz_act(mut st, .LogLoadMore, mut cmds),
+        32 => fuzz_act(mut st, .WeatherSubmit, mut cmds), 33 => fuzz_act(mut st, .RevokeClick, mut cmds),
+        _ => (),
     }
 }
-
 priv fn apply_fuzz_listen_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
-    match t.pick(20u64) {
-        0u64 => { let _ = on(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
-        1u64 => { let _ = on(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, t.utf8(12u64)), mut cmds) }
-        2u64 => { let _ = on(mut st, .ListenSearchSubmit, web.Event.empty(), mut cmds) }
-        3u64 => { let _ = on(mut st, .ListenResultPodcastLatest(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        4u64 => { let _ = on(mut st, .ListenResultPodcastResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        5u64 => { let _ = on(mut st, .ListenHistoryResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        6u64 => { let _ = on(mut st, .ListenHistoryRestart(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        7u64 => { let _ = on(mut st, .ListenHistoryRemove(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        8u64 => { let _ = on(mut st, .ListenQueuePrev, web.Event.empty(), mut cmds) }
-        9u64 => { let _ = on(mut st, .ListenQueueNext, web.Event.empty(), mut cmds) }
-        10u64 => { let _ = on(mut st, .ListenHandoffNow, web.Event.empty(), mut cmds) }
-        11u64 => { let _ = on(mut st, .ListenPlayToggle, web.Event.empty(), mut cmds) }
-        12u64 => { let _ = on(mut st, .ListenSkipBack, web.Event.empty(), mut cmds) }
-        13u64 => { let _ = on(mut st, .ListenSkipFwd, web.Event.empty(), mut cmds) }
-        14u64 => { let _ = on(mut st, .ListenSeekInput, web.Event.text(web.EVENT_INPUT, t.utf8(12u64)), mut cmds) }
-        15u64 => { let _ = on(mut st, .ListenSpeedCycle, web.Event.empty(), mut cmds) }
-        16u64 => { let _ = on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds) }
-        17u64 => { let _ = on(mut st, .ListenBrowseEpisodesResult(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        18u64 => { let _ = on(mut st, .ListenPlayEpisode(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        _ => { let _ = on(mut st, .ListenCloseEpisodes, web.Event.empty(), mut cmds) }
+    match t.pick(20) {
+        0 => fuzz_input(mut st, .ListenQueryInput, web.EVENT_INPUT, t.utf8(24), mut cmds), 1 => fuzz_input(mut st, .ListenDeviceChange, web.EVENT_CHANGE, t.utf8(12), mut cmds), 2 => fuzz_act(mut st, .ListenSearchSubmit, mut cmds), 3 => fuzz_act(mut st, .ListenResultPodcastLatest(t.draw<u32>()), mut cmds),
+        4 => fuzz_act(mut st, .ListenResultPodcastResume(t.draw<u32>()), mut cmds), 5 => fuzz_act(mut st, .ListenHistoryResume(t.draw<u32>()), mut cmds), 6 => fuzz_act(mut st, .ListenHistoryRestart(t.draw<u32>()), mut cmds), 7 => fuzz_act(mut st, .ListenHistoryRemove(t.draw<u32>()), mut cmds),
+        8 => fuzz_act(mut st, .ListenQueuePrev, mut cmds), 9 => fuzz_act(mut st, .ListenQueueNext, mut cmds), 10 => fuzz_act(mut st, .ListenHandoffNow, mut cmds), 11 => fuzz_act(mut st, .ListenPlayToggle, mut cmds),
+        12 => fuzz_act(mut st, .ListenSkipBack, mut cmds), 13 => fuzz_act(mut st, .ListenSkipFwd, mut cmds), 14 => fuzz_input(mut st, .ListenSeekInput, web.EVENT_INPUT, t.utf8(12), mut cmds), 15 => fuzz_act(mut st, .ListenSpeedCycle, mut cmds),
+        16 => fuzz_act(mut st, .ListenSleepCycle, mut cmds), 17 => fuzz_act(mut st, .ListenBrowseEpisodesResult(t.draw<u32>()), mut cmds), 18 => fuzz_act(mut st, .ListenPlayEpisode(t.draw<u32>()), mut cmds),
+        _ => fuzz_act(mut st, .ListenCloseEpisodes, mut cmds),
     }
 }
-
 priv fn apply_fuzz_media_queue_action(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
-    match t.pick(22u64) {
-        0u64 => { let _ = on(mut st, .MediaWatchQuery, web.Event.text(web.EVENT_INPUT, t.utf8(24u64)), mut cmds) }
-        1u64 => { let _ = on(mut st, .MediaWatchTarget, web.Event.text(web.EVENT_CHANGE, t.utf8(12u64)), mut cmds) }
-        2u64 => { let _ = on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds) }
-        3u64 => { let _ = on(mut st, .MediaQuickPlay, web.Event.empty(), mut cmds) }
-        4u64 => { let _ = on(mut st, .MediaCastTitle(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        5u64 => { let _ = on(mut st, .MediaHistoryResume(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        6u64 => { let _ = on(mut st, .MediaHistoryRestart(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        7u64 => { let _ = on(mut st, .MediaHistoryRemove(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        8u64 => { let _ = on(mut st, .MediaCtrlAction(t.draw<u32>(), t.pick(6u64).to_u8()), web.Event.empty(), mut cmds) }
-        9u64 => { let _ = on(mut st, .MediaHandoffTv(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        10u64 => { let _ = on(mut st, .PlaybackQueuePlayNext, web.Event.empty(), mut cmds) }
-        11u64 => { let _ = on(mut st, .PlaybackQueueClear, web.Event.empty(), mut cmds) }
-        12u64 => { let idx = QueueIndex { raw: t.draw<u32>() }; let _ = on(mut st, .PlaybackQueueRemove(idx), web.Event.empty(), mut cmds) }
-        13u64 => { let idx = QueueIndex { raw: t.draw<u32>() }; let d = t.int_span(-3i64, 3i64).to_i8(); let _ = on(mut st, .PlaybackQueueMove(idx, d), web.Event.empty(), mut cmds) }
-        14u64 => { let _ = on(mut st, .PlaybackQueueAddWatchHistory(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        15u64 => { let _ = on(mut st, .PointerDown, web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0"), mut cmds) }
-        16u64 => { let _ = on(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0"), mut cmds) }
-        17u64 => { let _ = on(mut st, .PointerCancel, web.Event.empty(), mut cmds) }
-        18u64 => { let _ = on(mut st, .CanvasKeyDown, web.Event.text(web.EVENT_KEYDOWN, t.utf8(8u64)), mut cmds) }
-        19u64 => { let _ = on(mut st, .PlaybackQueueMove(QueueIndex { raw: t.draw<u32>() }, -1i8), web.Event.empty(), mut cmds) }
-        20u64 => { let _ = on(mut st, .MediaCtrlVol(t.draw<u32>()), web.Event.empty(), mut cmds) }
-        _ => { let _ = on(mut st, .LogSortInput, web.Event.text(web.EVENT_CHANGE, t.utf8(8u64)), mut cmds) }
+    match t.pick(22) {
+        0 => fuzz_input(mut st, .MediaWatchQuery, web.EVENT_INPUT, t.utf8(24), mut cmds), 1 => fuzz_input(mut st, .MediaWatchTarget, web.EVENT_CHANGE, t.utf8(12), mut cmds), 2 => fuzz_act(mut st, .MediaSearchSubmit, mut cmds), 3 => fuzz_act(mut st, .MediaQuickPlay, mut cmds),
+        4 => fuzz_act(mut st, .MediaCastTitle(t.draw<u32>()), mut cmds), 5 => fuzz_act(mut st, .MediaHistoryResume(t.draw<u32>()), mut cmds), 6 => fuzz_act(mut st, .MediaHistoryRestart(t.draw<u32>()), mut cmds), 7 => fuzz_act(mut st, .MediaHistoryRemove(t.draw<u32>()), mut cmds),
+        8 => fuzz_act(mut st, .MediaCtrlAction(t.draw<u32>(), t.pick(6).to_u8()), mut cmds), 9 => fuzz_act(mut st, .MediaHandoffTv(t.draw<u32>()), mut cmds), 10 => fuzz_act(mut st, .PlaybackQueuePlayNext, mut cmds), 11 => fuzz_act(mut st, .PlaybackQueueClear, mut cmds),
+        12 => fuzz_act(mut st, .PlaybackQueueRemove(QueueIndex { raw: t.draw<u32>() }), mut cmds), 13 => { let idx = QueueIndex { raw: t.draw<u32>() }; let d = t.int_span(-3, 3).to_i8(); let _ = on(mut st, .PlaybackQueueMove(idx, d), web.Event.empty(), mut cmds) }, 14 => fuzz_act(mut st, .PlaybackQueueAddWatchHistory(t.draw<u32>()), mut cmds), 15 => fuzz_input(mut st, .PointerDown, web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0", mut cmds),
+        16 => fuzz_input(mut st, .PointerUp, web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0", mut cmds), 17 => fuzz_act(mut st, .PointerCancel, mut cmds), 18 => fuzz_input(mut st, .CanvasKeyDown, web.EVENT_KEYDOWN, t.utf8(8), mut cmds), 19 => fuzz_act(mut st, .PlaybackQueueMove(QueueIndex { raw: t.draw<u32>() }, -1i8), mut cmds),
+        20 => fuzz_act(mut st, .MediaCtrlVol(t.draw<u32>()), mut cmds),
+        _ => fuzz_input(mut st, .LogSortInput, web.EVENT_CHANGE, t.utf8(8), mut cmds),
     }
 }
-
 priv fn apply_fuzz_port_event(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
-    let name = match t.pick(8u64) {
-        0u64 => "ui_states", 1u64 => "pcm", 2u64 => "speak-done", 3u64 => "vu",
-        4u64 => "error", 5u64 => "listen-time", 6u64 => "listen-checkpoint", _ => "listen-ended",
-    }
-    let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: name, data: t.utf8(32u64) }), mut cmds)
+    let name = match t.pick(8) { 0 => "ui_states", 1 => "pcm", 2 => "speak-done", 3 => "vu", 4 => "error", 5 => "listen-time", 6 => "listen-checkpoint", _ => "listen-ended" }
+    let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: name, data: t.utf8(32) }), mut cmds)
 }
-
 priv fn apply_fuzz_notify(mut st: State, mut t: std.Tape, mut cmds: web.Cmds<Msg>) {
-    match t.pick(8u64) {
-        0u64 => { let _ = notify(mut st, .Visibility(t.bool()), mut cmds) }
-        1u64 => { let _ = notify(mut st, .PopState(t.utf8(24u64)), mut cmds) }
-        2u64 => { let _ = notify(mut st, .Storage(REQ_DOCK_STORE, t.utf8(8u64)), mut cmds) }
-        3u64 => { let _ = notify(mut st, .Timeout(t.pick(16u64).to_u32()), mut cmds) }
-        4u64 => {
-            let body = if t.bool() { "{}" } else { t.utf8(32u64) }
-            let status = match t.pick(3u64) { 0u64 => 200u32, 1u64 => 400u32, _ => 500u32 }
-            let _ = notify(mut st, .FetchOk(t.draw<u32>(), web.FetchReply { status, body }), mut cmds)
-        }
-        5u64 => { let _ = notify(mut st, .FetchErr(t.draw<u32>(), t.utf8(16u64)), mut cmds) }
-        6u64 => { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
-        _ => { let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: t.utf8(16u64) }), mut cmds) }
+    match t.pick(8) {
+        0 => { let _ = notify(mut st, .Visibility(t.bool()), mut cmds) }, 1 => { let _ = notify(mut st, .PopState(t.utf8(24)), mut cmds) }, 2 => { let _ = notify(mut st, .Storage(REQ_DOCK_STORE, t.utf8(8)), mut cmds) }, 3 => { let _ = notify(mut st, .Timeout(t.pick(16).to_u32()), mut cmds) },
+        4 => { let body = if t.bool() { "{}" } else { t.utf8(32) }; let status = match t.pick(3) { 0 => 200u32, 1 => 400u32, _ => 500u32 }; let _ = notify(mut st, .FetchOk(t.draw<u32>(), web.FetchReply { status, body }), mut cmds) },
+        5 => { let _ = notify(mut st, .FetchErr(t.draw<u32>(), t.utf8(16)), mut cmds) }, 6 => { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) },
+        _ => { let _ = notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: t.utf8(16) }), mut cmds) },
     }
 }
-
-priv fn snapshot_revs(st: State) -> (u64, u64, u64, u64, u64) {
-    (st.snapshot_rev, st.calendar_rev, st.history_rev, st.metrics_rev, st.dock_rev)
-}
-
-priv fn revs_monotonic(prev: (u64, u64, u64, u64, u64), cur: (u64, u64, u64, u64, u64)) -> bool {
-    cur.0 >= prev.0 && cur.1 >= prev.1 && cur.2 >= prev.2 && cur.3 >= prev.3 && cur.4 >= prev.4
-}
-
+priv fn snapshot_revs(st: State) -> (u64, u64, u64, u64, u64) { (st.snapshot_rev, st.calendar_rev, st.history_rev, st.metrics_rev, st.dock_rev) }
+priv fn revs_monotonic(prev: (u64, u64, u64, u64, u64), cur: (u64, u64, u64, u64, u64)) -> bool { cur.0 >= prev.0 && cur.1 >= prev.1 && cur.2 >= prev.2 && cur.3 >= prev.3 && cur.4 >= prev.4 }
 priv fn arena_bounds_ok(st: State, mut t: std.Tape) -> bool {
-    let qraw = t.draw<u32>()
-    let hraw = t.draw<u32>()
-    let qlen = st.playback_queue.len()
-    let hlen = st.vocat.hits.len()
-    let q_ok = st.playback_queue.get_view(QueueIndex { raw: qraw }).is_some() == (qraw.to_u64() < qlen)
-    let h_ok = st.vocat.hits.get_view(lark_ui.HitId { raw: hraw }).is_some() == (hraw.to_u64() < hlen)
-    q_ok && h_ok
+    let qraw = t.draw<u32>(); let hraw = t.draw<u32>()
+    st.playback_queue.get_view(QueueIndex { raw: qraw }).is_some() == (qraw.to_u64() < st.playback_queue.len()) && st.vocat.hits.get_view(lark_ui.HitId { raw: hraw }).is_some() == (hraw.to_u64() < st.vocat.hits.len())
 }
-
 priv fn seeded_fuzz_state() -> State {
-    let st = init_state(sample_init_json())
-    let ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen", volume: 60u8 }
-    let wire = lark_ui.encode_ui_state(ui)
-    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
-    st.target = "virtual"
-    st
+    let st = init_state(sample_init_json()); let ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen", volume: 60u8 }
+    let wire = lark_ui.encode_ui_state(ui); set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard)); st.target = "virtual"; st
 }
-
 priv fn run_reducer_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
-    let st = seeded_fuzz_state()
-    let cmds = web.Cmds.new<Msg>()
-    init(mut st, mut cmds)
-    cmds.clear()
-    let qcount = t.uint_span(0u64, 4u64)
-    for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
+    let st = seeded_fuzz_state(); let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); cmds.clear()
+    let qcount = t.uint_span(0, 4); for i in 0..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
     let revs = snapshot_revs(st)
-    for _step in 0u64..10u64 {
-        let op = t.pick(10u64)
-        if op == 0u64 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
-        else if op == 1u64 { apply_fuzz_port_event(mut st, mut t, mut cmds) }
-        else if op == 2u64 { apply_fuzz_notify(mut st, mut t, mut cmds) }
-        else if op == 3u64 { apply_fuzz_listen_action(mut st, mut t, mut cmds) }
-        else if op == 4u64 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) }
-        else { apply_fuzz_action(mut st, mut t, mut cmds) }
-        cmds.clear()
-        let cur = snapshot_revs(st)
-        if !rt.always("revisions-monotonic", revs_monotonic(revs, cur)) {
-            return verify.Check.fail("reducer", .Custom("revision-regression"), "state revision counter decreased")
-        }
-        if !rt.always("arena-index-bounds", arena_bounds_ok(st, mut t)) {
-            return verify.Check.fail("reducer", .Custom("arena-bounds"), "arena index out of bounds")
-        }
-        let x = t.int_span(-100i64, 500i64).to_i32()
-        let y = t.int_span(-100i64, 500i64).to_i32()
-        let hi = vocat_hit_index(st.vocat, x, y)
-        let hit_ok = hi < 0i32 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some()
-        if !rt.always("hit-index-bounds", hit_ok) {
-            return verify.Check.fail("reducer", .Custom("hit-bounds"), "vocat hit index out of bounds")
-        }
+    for _step in 0..10 {
+        let op = t.pick(10)
+        if op == 0 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) } else if op == 1 { apply_fuzz_port_event(mut st, mut t, mut cmds) } else if op == 2 { apply_fuzz_notify(mut st, mut t, mut cmds) } else if op == 3 { apply_fuzz_listen_action(mut st, mut t, mut cmds) } else if op == 4 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) } else { apply_fuzz_action(mut st, mut t, mut cmds) }
+        cmds.clear(); let cur = snapshot_revs(st)
+        if !rt.always("revisions-monotonic", revs_monotonic(revs, cur)) { return verify.Check.fail("reducer", .Custom("revision-regression"), "state revision counter decreased") }
+        if !rt.always("arena-index-bounds", arena_bounds_ok(st, mut t)) { return verify.Check.fail("reducer", .Custom("arena-bounds"), "arena index out of bounds") }
+        let x = t.int_span(-100, 500).to_i32(); let y = t.int_span(-100, 500).to_i32(); let hi = vocat_hit_index(st.vocat, x, y)
+        if !rt.always("hit-index-bounds", hi < 0 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some()) { return verify.Check.fail("reducer", .Custom("hit-bounds"), "vocat hit index out of bounds") }
         revs = cur
     }
     verify.Check.Pass
 }
-
 test "verify: lark_wasm reducer simulation keeps revisions monotonic and arena indices in bounds" {
-    verify.simulate("lark_wasm_reducer_invariants", verify.CampaignOptions { seed: 42u64, trials: 12u64, max_steps: 10u64 }) { mut t, mut rt =>
-        run_reducer_sim(mut t, mut rt)
-    }.assert_ok()
+    verify.simulate("lark_wasm_reducer_invariants", verify.CampaignOptions { seed: 42u64, trials: 12u64, max_steps: 10u64 }) { mut t, mut rt => run_reducer_sim(mut t, mut rt) }.assert_ok()
 }
-
-priv fn expected_memo_rev(st: State, key: u64) -> u64 {
-    match key {
-        1u64 | 2u64 | 4u64 => st.snapshot_rev,
-        3u64 => st.calendar_rev,
-        5u64 => st.history_rev,
-        6u64 => st.metrics_rev,
-        _ => 0u64,
-    }
-}
-
+priv fn expected_memo_rev(st: State, key: u64) -> u64 { match key { 1 | 2 | 4 => st.snapshot_rev, 3 => st.calendar_rev, 5 => st.history_rev, 6 => st.metrics_rev, _ => 0 } }
 priv fn check_memo_nodes(st: State, v: web.View<Msg>) -> bool {
     let found = false
-    for i in 0u64..v.nodes.len() {
-        let node = v.nodes[i]
-        if node.kind is .Memo {
-            let key = node.memo_key
-            if key >= 1u64 && key <= 6u64 {
-                found = true
-                if node.rev != expected_memo_rev(st, key) { return false }
-            }
-        }
-    }
+    for i in 0..v.nodes.len() { let node = v.nodes[i]; if node.kind is .Memo { let key = node.memo_key; if key >= 1 && key <= 6 { found = true; if node.rev != expected_memo_rev(st, key) { return false } } } }
     found
 }
-
 test "property: View.memo revisions stay aligned and monotonic across state updates" {
     verify.property(seed: 0x6d65_6d6fu64, trials: 12u64) { mut t =>
-        let host = web.IslandHost.new<State, Msg>(init_state(sample_init_json()))
-        let cmds = web.Cmds.new<Msg>()
-        init(mut host.state, mut cmds)
-        cmds.clear()
-        let out: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
-        let prev = snapshot_revs(host.state)
-        let v0 = host.begin_view()
-        draw(host.state, mut v0)
-        let ok = check_memo_nodes(host.state, v0)
-        host.mount(move v0, mut out)
-        for _step in 0u64..4u64 {
-            let op = t.pick(5u64)
-            if op == 0u64 { let _ = on(mut host.state, .Tab(t.pick(8u64).to_u8()), web.Event.empty(), mut cmds) }
-            else if op == 1u64 { let _ = apply_fuzz_snapshot(mut host.state, mut t, mut cmds) }
-            else if op == 2u64 {
-                host.state.cal_req = 777u32
-                let body = r#"{"today":"2026-01-01","tomorrow":"2026-01-02","upcoming":[]}"#
-                let _ = notify(mut host.state, .FetchOk(777u32, web.FetchReply { status: 200u32, body }), mut cmds)
-            }
-            else if op == 3u64 {
-                host.state.hist_req = 778u32
-                let body = r#"{"items":[],"has_more":false}"#
-                let _ = notify(mut host.state, .FetchOk(778u32, web.FetchReply { status: 200u32, body }), mut cmds)
-            }
+        let host = web.IslandHost.new<State, Msg>(init_state(sample_init_json())); let cmds = web.Cmds.new<Msg>(); init(mut host.state, mut cmds); cmds.clear()
+        let out: Vec<u8> = Vec.filled(65_536, 0); let prev = snapshot_revs(host.state); let v0 = host.begin_view(); draw(host.state, mut v0); let ok = check_memo_nodes(host.state, v0); host.mount(move v0, mut out)
+        for _step in 0..4 {
+            let op = t.pick(5)
+            if op == 0 { let _ = on(mut host.state, .Tab(t.pick(8).to_u8()), web.Event.empty(), mut cmds) }
+            else if op == 1 { let _ = apply_fuzz_snapshot(mut host.state, mut t, mut cmds) }
+            else if op == 2 { host.state.cal_req = 777u32; let body = r#"{"today":"2026-01-01","tomorrow":"2026-01-02","upcoming":[]}"#; let _ = notify(mut host.state, .FetchOk(777u32, web.FetchReply { status: 200u32, body }), mut cmds) }
+            else if op == 3 { host.state.hist_req = 778u32; let body = r#"{"items":[],"has_more":false}"#; let _ = notify(mut host.state, .FetchOk(778u32, web.FetchReply { status: 200u32, body }), mut cmds) }
             else { let _ = on(mut host.state, .PlanSubTab(1u8), web.Event.empty(), mut cmds) }
-            cmds.clear()
-            let cur = snapshot_revs(host.state)
+            cmds.clear(); let cur = snapshot_revs(host.state)
             if !revs_monotonic(prev, cur) { return false }
-            let v = host.begin_view()
-            draw(host.state, mut v)
-            let memo_ok = check_memo_nodes(host.state, v)
-            host.mount(move v, mut out)
+            let v = host.begin_view(); draw(host.state, mut v); let memo_ok = check_memo_nodes(host.state, v); host.mount(move v, mut out)
             if !memo_ok { return false }
             prev = cur
         }
         ok
     }
 }
-
 test "property: arbitrary HitId/QueueIndex arena lookups stay in bounds" {
     verify.property(seed: 0x7175_6575u64, trials: 48u64) { mut t =>
-        let st = seeded_fuzz_state()
-        let cmds = web.Cmds.new<Msg>()
-        init(mut st, mut cmds)
-        let qcount = t.uint_span(0u64, 6u64)
-        for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
-        let bounds_ok = arena_bounds_ok(st, mut t)
-        let idx = QueueIndex { raw: t.draw<u32>() }
-        let before = st.playback_queue.len()
-        let _ = on(mut st, .PlaybackQueueRemove(idx), web.Event.empty(), mut cmds)
-        let _ = on(mut st, .PlaybackQueueMove(idx, 1i8), web.Event.empty(), mut cmds)
-        let after = st.playback_queue.len()
-        let x = t.int_span(-200i64, 600i64).to_i32()
-        let y = t.int_span(-200i64, 600i64).to_i32()
-        let hi = vocat_hit_index(st.vocat, x, y)
-        let hit_ok = hi < 0i32 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some()
-        bounds_ok && before == after && hit_ok
+        let st = seeded_fuzz_state(); let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds)
+        let qcount = t.uint_span(0, 6); for i in 0..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "q${i}", kind: "movie", title: "Item ${i}" }) }
+        let bounds_ok = arena_bounds_ok(st, mut t); let idx = QueueIndex { raw: t.draw<u32>() }; let before = st.playback_queue.len()
+        let _ = on(mut st, .PlaybackQueueRemove(idx), web.Event.empty(), mut cmds); let _ = on(mut st, .PlaybackQueueMove(idx, 1i8), web.Event.empty(), mut cmds); let after = st.playback_queue.len()
+        let x = t.int_span(-200, 600).to_i32(); let y = t.int_span(-200, 600).to_i32(); let hi = vocat_hit_index(st.vocat, x, y)
+        bounds_ok && before == after && (hi < 0 || st.vocat.hits.get_view(lark_ui.HitId { raw: hi.to_u32() }).is_some())
     }
 }
-
 test "property: reducer tape fuzz keeps revisions monotonic and arena indices in bounds" (seed: u64, mut t: std.Tape) {
-    for _scenario in 0u64..3u64 {
-        let st = seeded_fuzz_state()
-        let cmds = web.Cmds.new<Msg>()
-        init(mut st, mut cmds)
-        cmds.clear()
-        let qcount = t.uint_span(0u64, 4u64)
-        for i in 0u64..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "fq${i}", kind: "movie", title: "Fuzz ${i}" }) }
+    for _scenario in 0..3 {
+        let st = seeded_fuzz_state(); let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); cmds.clear()
+        let qcount = t.uint_span(0, 4); for i in 0..qcount { let _ = st.playback_queue.alloc(lark_api.PlaybackItem { id: "fq${i}", kind: "movie", title: "Fuzz ${i}" }) }
         let revs = snapshot_revs(st)
-        for _step in 0u64..6u64 {
-            let op = t.pick(7u64)
-            if op == 0u64 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) }
-            else if op == 1u64 { apply_fuzz_port_event(mut st, mut t, mut cmds) }
-            else if op == 2u64 { apply_fuzz_notify(mut st, mut t, mut cmds) }
-            else if op == 3u64 { apply_fuzz_listen_action(mut st, mut t, mut cmds) }
-            else if op == 4u64 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) }
-            else { apply_fuzz_action(mut st, mut t, mut cmds) }
-            cmds.clear()
-            let cur = snapshot_revs(st)
-            assert revs_monotonic(revs, cur)
-            assert arena_bounds_ok(st, mut t)
-            revs = cur
+        for _step in 0..6 {
+            let op = t.pick(7)
+            if op == 0 { let _ = apply_fuzz_snapshot(mut st, mut t, mut cmds) } else if op == 1 { apply_fuzz_port_event(mut st, mut t, mut cmds) } else if op == 2 { apply_fuzz_notify(mut st, mut t, mut cmds) } else if op == 3 { apply_fuzz_listen_action(mut st, mut t, mut cmds) } else if op == 4 { apply_fuzz_media_queue_action(mut st, mut t, mut cmds) } else { apply_fuzz_action(mut st, mut t, mut cmds) }
+            cmds.clear(); let cur = snapshot_revs(st); assert revs_monotonic(revs, cur); assert arena_bounds_ok(st, mut t); revs = cur
         }
     }
 }

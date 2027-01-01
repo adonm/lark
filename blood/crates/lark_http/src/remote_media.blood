@@ -6,99 +6,94 @@ namespace lark_http
 
 priv fn media_pb_resp(router: lark_core.Router, message: str, move playback: lark_api.ActiveMediaPlayback) -> HttpResponse needs { std.sys.Fs } {
     json_ok(lark_api.MediaPlayReply {
-        ok: true,
-        message: message.clone(),
-        playback: .Some(move playback),
-        playbacks: router.media_playback_snapshot(),
-        history: .Some(router.media_history_snapshot()),
+        ok: true, message: message.clone(), playback: .Some(move playback),
+        playbacks: router.media_playback_snapshot(), history: .Some(router.media_history_snapshot()),
     })
 }
 
-/// Handles `GET /remote/api/media`.
 pub fn handle_remote_media_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
     json_ok(router.get_media_config_public())
 }
-
-/// Handles `GET /remote/api/media/status`.
 pub fn handle_remote_media_status_get(router: lark_core.Router) -> HttpResponse {
     json_ok(MediaStatusResp { playbacks: router.media_playback_snapshot() })
 }
-
-/// Handles `GET /remote/api/media/history`.
 pub fn handle_remote_media_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
     ok_history_response(router.media_history_snapshot())
 }
 
-/// Handles `POST` under `/remote/api/media/*` (after CSRF token & JSON guard).
+priv fn media_history_play_resp(router: lark_core.Router, req: HttpRequest, restart: bool) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaHistoryRequest>(req, true)?
+    let mk = req_str(b.media_key, 2300u64, "History media key is required")?
+    let tgt = bound_str(b.target, 120u64, "target")?
+    let sid = bound_str(b.station_id, 64u64, "station_id")?
+    let proto = bound_str(b.protocol, 24u64, "protocol")?
+    let pb = router.media_history_play(mk, restart, tgt, sid, proto) catch { e => fail map_core_error(e) }
+    let msg = if restart { "Restarting '${pb.title}' from the beginning on ${pb.target_name}." } else { "Resuming '${pb.title}' on ${pb.target_name}." }
+    media_pb_resp(router, msg, move pb)
+}
+
+priv fn media_history_remove_resp(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaHistoryRequest>(req, true)?
+    let removed = router.media_history_remove(req_str(b.media_key, 2300u64, "History media key is required")?)
+    let msg = if removed { "Removed from playback history." } else { "Already removed from playback history." }
+    json_ok(lark_api.MediaActionReply { ok: true, message: msg, history: .Some(router.media_history_snapshot()) })
+}
+
+priv fn media_search_resp(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaSearchRequest>(req, true)?
+    let lim = if b.limit < 1i64 { 12u64 } else if b.limit > 25i64 { 25u64 } else { b.limit.to_u64() }
+    let q = req_str(b.query, 240u64, "Enter a movie or show to search")?
+    let res = router.media_search(q, lim) catch { e => fail map_core_error(e) }
+    json_ok(lark_api.MediaSearchReply {
+        ok: true, query: res.query, parsed_title: res.parsed_title,
+        season: res.season.to_u64(), episode: res.episode.to_u64(), titles: res.titles,
+    })
+}
+
+priv fn media_play_resp(router: lark_core.Router, req: HttpRequest) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaPlayRequest>(req, true)?
+    let mreq = lark_core.MediaPlayRequest {
+        query: bound_str(b.query, 240u64, "query")?, imdb_id: bound_str(b.imdb_id, 32u64, "imdb_id")?,
+        kind: bound_str(b.kind, 16u64, "kind")?, title: bound_str(b.title, 240u64, "title")?,
+        season: if b.season > 0i64 { b.season.to_u32() } else { 0u32 },
+        episode: if b.episode > 0i64 { b.episode.to_u32() } else { 0u32 },
+        url: bound_str(b.url, 2048u64, "url")?, subtitle_url: bound_str(b.subtitle_url, 2048u64, "subtitle_url")?,
+        target: bound_str(b.target, 120u64, "target")?, station_id: bound_str(b.station_id, 64u64, "station_id")?,
+        protocol: bound_str(b.protocol, 24u64, "protocol")?, restart: b.restart ?? false,
+    }
+    let pb = router.media_play(mreq) catch { e => fail map_core_error(e) }
+    media_pb_resp(router, "Casting '${pb.title}' to ${pb.target_name}.", move pb)
+}
+
+priv fn media_control_resp(router: lark_core.Router, req: HttpRequest) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaControlRequest>(req, true)?
+    let tgt = bound_str(b.target, 120u64, "target")?
+    let sid = bound_str(b.station_id, 64u64, "station_id")?
+    let act = req_str(b.action, 24u64, "Action is required")?
+    let pb = router.media_control(tgt, sid, act, b.value) catch { e => fail map_core_error(e) }
+    media_pb_resp(router, "${pb.target_name}: ${pb.state}.", move pb)
+}
+
 pub fn handle_remote_media_mutation(
-    router: lark_core.Router,
-    req: HttpRequest,
-    _subpath: str,
+    router: lark_core.Router, req: HttpRequest, _subpath: str,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
-    if req.route_id == 128u32 || req.route_id == 129u32 {
+    let id = req.route_id
+    if id == 128u32 || id == 129u32 {
         if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
-        let b = decode_json_body<lark_api.MediaHistoryRequest>(req, true)?
-        let restart = req.route_id == 129u32
-        let mk = req_str(b.media_key, 2300u64, "History media key is required")?
-        let tgt = bound_str(b.target, 120u64, "target")?
-        let sid = bound_str(b.station_id, 64u64, "station_id")?
-        let proto = bound_str(b.protocol, 24u64, "protocol")?
-        let pb = router.media_history_play(mk, restart, tgt, sid, proto) catch { e => fail map_core_error(e) }
-        let msg = if restart { "Restarting '${pb.title}' from the beginning on ${pb.target_name}." } else { "Resuming '${pb.title}' on ${pb.target_name}." }
-        return media_pb_resp(router, msg, move pb)
+        return media_history_play_resp(router, req, id == 129u32)?
     }
-    if req.route_id == 130u32 {
+    if id == 130u32 {
         if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
-        let b = decode_json_body<lark_api.MediaHistoryRequest>(req, true)?
-        let removed = router.media_history_remove(req_str(b.media_key, 2300u64, "History media key is required")?)
-        let msg = if removed { "Removed from playback history." } else { "Already removed from playback history." }
-        return json_ok(lark_api.MediaActionReply {
-            ok: true, message: msg, history: .Some(router.media_history_snapshot()),
-        })
+        return media_history_remove_resp(router, req)?
     }
     if req.method != "POST" { fail http_error(404u16, "Not found") }
-    if req.route_id == 103u32 {
-        let b = decode_json_body<lark_api.MediaSearchRequest>(req, true)?
-        let lim = if b.limit < 1i64 { 12u64 } else if b.limit > 25i64 { 25u64 } else { b.limit.to_u64() }
-        let q = req_str(b.query, 240u64, "Enter a movie or show to search")?
-        let res = router.media_search(q, lim) catch { e => fail map_core_error(e) }
-        return json_ok(lark_api.MediaSearchReply {
-            ok: true,
-            query: res.query,
-            parsed_title: res.parsed_title,
-            season: res.season.to_u64(),
-            episode: res.episode.to_u64(),
-            titles: res.titles,
-        })
-    }
-    if req.route_id == 104u32 {
-        let b = decode_json_body<lark_api.MediaPlayRequest>(req, true)?
-        let mreq = lark_core.MediaPlayRequest {
-            query: bound_str(b.query, 240u64, "query")?,
-            imdb_id: bound_str(b.imdb_id, 32u64, "imdb_id")?,
-            kind: bound_str(b.kind, 16u64, "kind")?,
-            title: bound_str(b.title, 240u64, "title")?,
-            season: if b.season > 0i64 { b.season.to_u32() } else { 0u32 },
-            episode: if b.episode > 0i64 { b.episode.to_u32() } else { 0u32 },
-            url: bound_str(b.url, 2048u64, "url")?,
-            subtitle_url: bound_str(b.subtitle_url, 2048u64, "subtitle_url")?,
-            target: bound_str(b.target, 120u64, "target")?,
-            station_id: bound_str(b.station_id, 64u64, "station_id")?,
-            protocol: bound_str(b.protocol, 24u64, "protocol")?,
-            restart: b.restart ?? false,
-        }
-        let pb = router.media_play(mreq) catch { e => fail map_core_error(e) }
-        return media_pb_resp(router, "Casting '${pb.title}' to ${pb.target_name}.", move pb)
-    }
-    if req.route_id == 105u32 {
-        let b = decode_json_body<lark_api.MediaControlRequest>(req, true)?
-        let tgt = bound_str(b.target, 120u64, "target")?
-        let sid = bound_str(b.station_id, 64u64, "station_id")?
-        let act = req_str(b.action, 24u64, "Action is required")?
-        let pb = router.media_control(tgt, sid, act, b.value) catch { e => fail map_core_error(e) }
-        return media_pb_resp(router, "${pb.target_name}: ${pb.state}.", move pb)
-    }
+    if id == 103u32 { return media_search_resp(router, req)? }
+    if id == 104u32 { return media_play_resp(router, req)? }
+    if id == 105u32 { return media_control_resp(router, req)? }
     fail http_error(404u16, "Not found")
 }

@@ -1,5 +1,4 @@
-/// Lark binary wire protocol v2 (TCP-only, little-endian framing).
-/// Must stay byte-for-byte identical to `firmware/main/proto.h` (verified via `lark abi-gen` / `pkg/abi`).
+/// Lark binary wire protocol v2 (TCP-only, little-endian framing); byte-for-byte identical to `firmware/main/proto.h`.
 namespace lark_proto
 
 // Outer framing, transport & audio cadence (20 ms @ 16 kHz mono s16le = 320 samples)
@@ -100,11 +99,7 @@ pub const CHIME_RING: u8 = 4
 
 /// Decoded outer TCP envelope carrying message type, sequence number, and payload bytes.
 @derive(Eq, Show)
-pub struct WireEnvelope {
-    pub msg_type: u8,
-    pub seq: u16,
-    pub payload: Vec<u8>,
-}
+pub struct WireEnvelope { pub msg_type: u8, pub seq: u16, pub payload: Vec<u8> }
 
 /// Wire protocol encoding/decoding error.
 @derive(Eq, Show)
@@ -125,7 +120,7 @@ priv fn push_envelope(mut out: std.bytes.Bytes, msg_type: u8, seq: u16, payload:
     out.push_bytes(payload)
 }
 
-/// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into `out` (zero-alloc when pre-sized).
+/// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into `out`.
 pub fn encode_tts_pcm_frame_into(seq: u16, pcm: [u8], mut out: std.bytes.Bytes) fails { ProtoError }
     ensures { _ => out.len() == PROTO_HDR_LEN + pcm.len() } {
     if pcm.len() > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: pcm.len() } }
@@ -143,24 +138,17 @@ pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails {
 }
 
 /// Incremental TCP stream decoder for 8-byte `'L'` envelopes.
-pub struct EnvelopeDecoder {
-    priv buf: std.bytes.Bytes,
-}
+pub struct EnvelopeDecoder { priv buf: std.bytes.Bytes }
 
 /// Creates a fresh empty `EnvelopeDecoder`.
-pub fn EnvelopeDecoder.new() -> EnvelopeDecoder {
-    EnvelopeDecoder { buf: std.bytes.Bytes.new() }
-}
+pub fn EnvelopeDecoder.new() -> EnvelopeDecoder { EnvelopeDecoder { buf: std.bytes.Bytes.new() } }
 
 /// Clears all buffered partial bytes, retaining allocated buffer capacity.
-pub fn EnvelopeDecoder.clear(mut d: EnvelopeDecoder) {
-    d.buf.clear()
-}
+pub fn EnvelopeDecoder.clear(mut d: EnvelopeDecoder) { d.buf.clear() }
 
 /// Appends `chunk` and extracts every complete envelope available in order.
-/// Consumes all parsed frames before returning or failing on a subsequent malformed header.
 pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnvelope> fails { ProtoError } {
-    if chunk.len() > 0 { d.buf.push_bytes(chunk) }
+    if !chunk.is_empty() { d.buf.push_bytes(chunk) }
     let out: Vec<WireEnvelope> = []
     let pos: u64 = 0
     defer d.buf.consume(pos)
@@ -177,8 +165,7 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
         if avail < total { break }
         let start = pos + PROTO_HDR_LEN
         out.push(WireEnvelope {
-            msg_type: view[pos + 1],
-            seq: std.bytes.load_u16_le(view, pos + 2),
+            msg_type: view[pos + 1], seq: std.bytes.load_u16_le(view, pos + 2),
             payload: view[start..start + payload_len].to_vec(),
         })
         pos += total

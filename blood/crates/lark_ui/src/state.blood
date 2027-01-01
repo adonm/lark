@@ -1,145 +1,81 @@
-/// Declarative `UiState` binary wire contract (`MSG_UI_STATE = 0x90`, compact zero-JSON codec)
-/// plus pure calendar, clock, and countdown formatting shared between host and VoCat.
+/// Declarative `UiState` binary wire contract (`MSG_UI_STATE = 0x90`) plus shared clock/calendar helpers.
 namespace lark_ui
 
 priv const UI_WIRE_MAGIC: u8 = 0x55u8
 priv const UI_WIRE_VERSION: u8 = 1u8
 priv const UI_WIRE_HEADER_LEN: u64 = 53u64
-
 priv const WDAYS: [str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
 priv const MONTHS: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 priv const WEATHER_ICON_RULES: [(str, str); 15] = [
-    ("STORM", "storm"), ("THUNDER", "storm"),
-    ("SNOW", "snow"), ("SLEET", "snow"), ("HAIL", "snow"),
-    ("RAIN", "rain"), ("SHOWER", "rain"), ("DRIZZLE", "rain"),
-    ("FOG", "fog"), ("MIST", "fog"), ("HAZE", "fog"),
-    ("CLOUD", "cloud"), ("OVERCAST", "cloud"),
-    ("CLEAR", "sun"), ("SUN", "sun"),
+    ("STORM", "storm"), ("THUNDER", "storm"), ("SNOW", "snow"), ("SLEET", "snow"), ("HAIL", "snow"),
+    ("RAIN", "rain"), ("SHOWER", "rain"), ("DRIZZLE", "rain"), ("FOG", "fog"), ("MIST", "fog"),
+    ("HAZE", "fog"), ("CLOUD", "cloud"), ("OVERCAST", "cloud"), ("CLEAR", "sun"), ("SUN", "sun"),
 ]
 priv const PHASE_ICON_RULES: [(str, str); 13] = [
-    ("WEB", "search"), ("SEARCH", "search"), ("BROWSE", "search"),
-    ("TIMER", "bell"), ("ALARM", "bell"), ("CLOCK", "bell"),
-    ("WEATHER", "sun"),
-    ("INTERCOM", "speaker"), ("CALL", "speaker"), ("MSG", "speaker"),
-    ("NOTE", "note"), ("MEM", "note"), ("WIKI", "note"),
+    ("WEB", "search"), ("SEARCH", "search"), ("BROWSE", "search"), ("TIMER", "bell"), ("ALARM", "bell"),
+    ("CLOCK", "bell"), ("WEATHER", "sun"), ("INTERCOM", "speaker"), ("CALL", "speaker"),
+    ("MSG", "speaker"), ("NOTE", "note"), ("MEM", "note"), ("WIKI", "note"),
 ]
 
 /// Single menu tile or list row entry carried inside `UiState`.
 @derive(Eq, Show)
 pub struct UiItem {
-    pub id: str = ""
-    pub label: str = ""
-    pub detail: str = ""
-    pub action: str = ""
-    pub arg: str = ""
-    pub tag: str = ""
+    pub id: str = "", pub label: str = "", pub detail: str = "",
+    pub action: str = "", pub arg: str = "", pub tag: str = "",
 }
 
 /// Key/value telemetry row carried inside `UiState` for the Stats screen.
 @derive(Eq, Show)
-pub struct UiStatRow {
-    pub label: str = ""
-    pub value: str = ""
-}
+pub struct UiStatRow { pub label: str = "", pub value: str = "" }
 
-/// Complete declarative UI state pushed from `larkd` to a VoCat via `MSG_UI_STATE` (~120-350 B).
-/// The VoCat ticks the clock, counts down timers, scrolls the 60 FPS ticker, and animates
-/// the 100 Hz VU bars locally from this snapshot without needing per-frame host pixel pushes.
+/// Complete declarative UI state pushed from `larkd` to a VoCat via `MSG_UI_STATE`.
 @derive(Eq, Show)
 pub struct UiState {
-    pub screen: str = "home"
-    pub rev: u16 = 0u16
-    pub status: str = "idle"
-    pub station_name: str = "LARK"
-    pub unix_ms: i64 = 0i64
-    pub tz_offset_secs: i64 = 0i64
-    pub weather_text: str = ""
-    pub weather_icon: str = ""
-    pub timer_label: str = ""
-    pub timer_end_ms: i64 = 0i64
-    pub status_label: str = ""
-    pub caption: str = ""
-    pub ticker_speed_px_s: u16 = 175u16
-    pub ticker_hold_ms: u16 = 200u16
-    pub ticker_elapsed_ms: u64 = 0u64
-    pub vu_mode: u8 = 0u8
-    pub subtle_listen: bool = false
-    pub show_intercom: bool = true
-    pub auto_listen: bool = true
-    pub volume: u8 = 55u8
-    pub title: str = ""
-    pub heading: str = ""
-    pub body: str = ""
-    pub accent: str = "orange"
-    pub progress: i32 = -1i32
-    pub has_banner: bool = false
-    pub ringing: bool = false
-    pub page: u32 = 0u32
-    pub active_id: str = ""
-    pub empty_text: str = ""
-    pub items: Vec<UiItem> = []
-    pub stats: Vec<UiStatRow> = []
-    pub qr_size: u16 = 0u16
-    pub qr_bits_hex: str = ""
-    pub battery_pct: i8 = -1i8
-    pub charging: bool = false
+    pub screen: str = "home", pub rev: u16 = 0u16, pub status: str = "idle",
+    pub station_name: str = "LARK", pub unix_ms: i64 = 0i64, pub tz_offset_secs: i64 = 0i64,
+    pub weather_text: str = "", pub weather_icon: str = "", pub timer_label: str = "",
+    pub timer_end_ms: i64 = 0i64, pub status_label: str = "", pub caption: str = "",
+    pub ticker_speed_px_s: u16 = 175u16, pub ticker_hold_ms: u16 = 200u16,
+    pub ticker_elapsed_ms: u64 = 0u64, pub vu_mode: u8 = 0u8, pub subtle_listen: bool = false,
+    pub show_intercom: bool = true, pub auto_listen: bool = true, pub volume: u8 = 55u8,
+    pub title: str = "", pub heading: str = "", pub body: str = "", pub accent: str = "orange",
+    pub progress: i32 = -1i32, pub has_banner: bool = false, pub ringing: bool = false,
+    pub page: u32 = 0u32, pub active_id: str = "", pub empty_text: str = "",
+    pub items: Vec<UiItem> = [], pub stats: Vec<UiStatRow> = [],
+    pub qr_size: u16 = 0u16, pub qr_bits_hex: str = "", pub battery_pct: i8 = -1i8, pub charging: bool = false,
 }
 
 priv fn put_str16(mut out: std.bytes.Bytes, s: str) {
     let lim = if s.len() > 2048u64 { s.floor_char_boundary(2048u64) } else { s.len() }
-    out.push_u16_le(lim.to_u16())
-    out.push_str_range(s, 0u64, lim)
+    out.push_u16_le(lim.to_u16()); out.push_str_range(s, 0u64, lim)
 }
-
 priv fn put_str16_3(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
-    put_str16(mut out, a)
-    put_str16(mut out, b)
-    put_str16(mut out, c)
+    put_str16(mut out, a); put_str16(mut out, b); put_str16(mut out, c)
 }
-
 priv fn get_str16(mut r: std.bytes.Reader) -> Option<str> {
-    let n = r.u16_le()?.to_u64()
-    let slice = r.take(n)?
+    let n = r.u16_le()?.to_u64(); let slice = r.take(n)?
     if n == 0u64 { return .Some("") }
-    match (try std.text.from_utf8_slice(slice)) {
-        .Ok(t) => .Some(t),
-        .Err(_) => .None,
-    }
+    match (try std.text.from_utf8_slice(slice)) { .Ok(t) => .Some(t), .Err(_) => .None }
 }
-
 priv fn get_str16_3(mut r: std.bytes.Reader) -> Option<(str, str, str)> {
-    let a = get_str16(mut r)?
-    let b = get_str16(mut r)?
-    let c = get_str16(mut r)?
+    let a = get_str16(mut r)?; let b = get_str16(mut r)?; let c = get_str16(mut r)?
     .Some((a, b, c))
 }
+priv fn flag_bit(cond: bool, mask: u8) -> u8 { if cond { mask } else { 0u8 } }
 
-priv fn flag_bit(cond: bool, mask: u8) -> u8 {
-    if cond { mask } else { 0u8 }
-}
-
-/// Encodes a `UiState` into a caller-supplied `std.bytes.Bytes` buffer (reusable with zero heap allocations
-/// when the buffer already has enough capacity).
+/// Encodes a `UiState` into a caller-supplied `std.bytes.Bytes` buffer (reusable zero-alloc when pre-sized).
 pub fn encode_ui_state_into(state: UiState, mut out: std.bytes.Bytes) {
     out.clear()
-    out.push_byte(UI_WIRE_MAGIC)
-    out.push_byte(UI_WIRE_VERSION)
-    out.push_u16_le(state.rev)
+    out.push_byte(UI_WIRE_MAGIC); out.push_byte(UI_WIRE_VERSION); out.push_u16_le(state.rev)
     out.push_byte(state.vu_mode)
-    let flags: u8 =
-        flag_bit(state.subtle_listen, 1u8) | flag_bit(state.show_intercom, 2u8)
+    let flags: u8 = flag_bit(state.subtle_listen, 1u8) | flag_bit(state.show_intercom, 2u8)
         | flag_bit(state.auto_listen, 4u8) | flag_bit(state.has_banner, 8u8)
         | flag_bit(state.ringing, 16u8) | flag_bit(state.charging, 32u8)
-    out.push_byte(flags)
-    out.push_byte(state.volume)
-    out.push_u16_le(state.ticker_speed_px_s)
-    out.push_u16_le(state.ticker_hold_ms)
-    out.push_u64_le(state.ticker_elapsed_ms)
-    out.push_u64_le(state.unix_ms.to_u64())
-    out.push_u64_le(state.tz_offset_secs.to_u64())
-    out.push_u64_le(state.timer_end_ms.to_u64())
-    out.push_u32_le(state.progress.to_u32())
-    out.push_u32_le(state.page)
+    out.push_byte(flags); out.push_byte(state.volume)
+    out.push_u16_le(state.ticker_speed_px_s); out.push_u16_le(state.ticker_hold_ms)
+    out.push_u64_le(state.ticker_elapsed_ms); out.push_u64_le(state.unix_ms.to_u64())
+    out.push_u64_le(state.tz_offset_secs.to_u64()); out.push_u64_le(state.timer_end_ms.to_u64())
+    out.push_u32_le(state.progress.to_u32()); out.push_u32_le(state.page)
     out.push_u16_le(state.qr_size)
     put_str16_3(mut out, state.screen, state.status, state.station_name)
     put_str16_3(mut out, state.weather_text, state.weather_icon, state.timer_label)
@@ -155,12 +91,7 @@ pub fn encode_ui_state_into(state: UiState, mut out: std.bytes.Bytes) {
     }
     let n_stats = if state.stats.len() > 32u64 { 32u64 } else { state.stats.len() }
     out.push_u16_le(n_stats.to_u16())
-    for i in 0u64..n_stats {
-        let row = state.stats[i]
-        put_str16(mut out, row.label)
-        put_str16(mut out, row.value)
-    }
-    // Backwards-compatible trailing battery_pct byte (-1 when absent; ignored by older decoders).
+    for i in 0u64..n_stats { let row = state.stats[i]; put_str16(mut out, row.label); put_str16(mut out, row.value) }
     out.push_byte(state.battery_pct.to_u8())
 }
 
@@ -176,25 +107,16 @@ pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
     if b.len() < UI_WIRE_HEADER_LEN { return .None }
     let r = std.bytes.Reader.new(b)
     if r.u8()? != UI_WIRE_MAGIC || r.u8()? != UI_WIRE_VERSION { return .None }
-    let rev = r.u16_le()?
-    let vu_mode = r.u8()?
-    let flags = r.u8()?
-    let volume = r.u8()?
-    let ticker_speed_px_s = r.u16_le()?
-    let ticker_hold_ms = r.u16_le()?
-    let ticker_elapsed_ms = r.u64_le()?
-    let unix_ms = r.i64_le()?
-    let tz_offset_secs = r.i64_le()?
-    let timer_end_ms = r.i64_le()?
-    let progress = r.i32_le()?
-    let page = r.u32_le()?
-    let qr_size = r.u16_le()?
+    let rev = r.u16_le()?; let vu_mode = r.u8()?; let flags = r.u8()?; let volume = r.u8()?
+    let ticker_speed_px_s = r.u16_le()?; let ticker_hold_ms = r.u16_le()?
+    let ticker_elapsed_ms = r.u64_le()?; let unix_ms = r.i64_le()?
+    let tz_offset_secs = r.i64_le()?; let timer_end_ms = r.i64_le()?
+    let progress = r.i32_le()?; let page = r.u32_le()?; let qr_size = r.u16_le()?
     let (screen, status, station_name) = get_str16_3(mut r)?
     let (weather_text, weather_icon, timer_label) = get_str16_3(mut r)?
     let (status_label, caption, title) = get_str16_3(mut r)?
     let (heading, body, accent) = get_str16_3(mut r)?
     let (active_id, empty_text, qr_bits_hex) = get_str16_3(mut r)?
-
     let n_items = r.u16_le()?.to_u64()
     if n_items > 32u64 { return .None }
     let items: Vec<UiItem> = Vec.with_capacity(n_items)
@@ -207,12 +129,10 @@ pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
     if n_stats > 32u64 { return .None }
     let stats: Vec<UiStatRow> = Vec.with_capacity(n_stats)
     for _ in 0u64..n_stats {
-        let label = get_str16(mut r)?
-        let value = get_str16(mut r)?
+        let label = get_str16(mut r)?; let value = get_str16(mut r)?
         stats.push(UiStatRow { label, value })
     }
     let battery_pct: i8 = if r.remaining() > 0u64 { r.i8()? } else { -1i8 }
-
     .Some(UiState {
         screen, rev, status, station_name, unix_ms, tz_offset_secs,
         weather_text, weather_icon, timer_label, timer_end_ms, status_label, caption,
@@ -225,13 +145,9 @@ pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
     })
 }
 
-/// Returns `(offset, len)` of the `caption` UTF-8 bytes directly inside a binary `MSG_UI_STATE`
-/// buffer (zero allocations) so 60 FPS firmware ticker ticks never decode `UiState`.
+/// Returns `(offset, len)` of the `caption` UTF-8 bytes directly inside a binary `MSG_UI_STATE` buffer (zero-alloc).
 pub fn wire_caption_span(b: [u8]) -> (u16, u16) {
-    if b.len() < UI_WIRE_HEADER_LEN || b[0u64] != UI_WIRE_MAGIC || b[1u64] != UI_WIRE_VERSION {
-        return (0u16, 0u16)
-    }
-    // Fixed scalar header is 53 bytes; string 7 is `caption`.
+    if b.len() < UI_WIRE_HEADER_LEN || b[0u64] != UI_WIRE_MAGIC || b[1u64] != UI_WIRE_VERSION { return (0u16, 0u16) }
     let r = std.bytes.Reader.new(b)
     if r.skip(UI_WIRE_HEADER_LEN).is_none() { return (0u16, 0u16) }
     for idx in 0u64..8u64 {
@@ -243,9 +159,7 @@ pub fn wire_caption_span(b: [u8]) -> (u16, u16) {
     (0u16, 0u16)
 }
 
-/// Computes how many milliseconds until the next background clock/timer full redraw is needed
-/// (`0` = no periodic redraw needed; `<= 1000` when a countdown timer is active; exact ms until
-/// the next minute rollover otherwise, clamped to `250..=60000`).
+/// Computes ms until the next background clock/timer full redraw is needed.
 pub fn next_clock_redraw_ms(state: UiState, elapsed_ms: u64, linked: bool) -> u16 {
     if (linked && state.screen != "home") || state.unix_ms <= 0i64 { return 0u16 }
     let now_ms = state.unix_ms + elapsed_ms.to_i64()
@@ -264,14 +178,10 @@ priv fn match_icon_rules(text: str, rules: [(str, str)], fallback: str) -> str {
 }
 
 /// Maps Open-Meteo WMO weather code (or weather summary text) to a canonical icon id.
-pub fn weather_icon_for_summary(summary: str) -> str {
-    match_icon_rules(summary, WEATHER_ICON_RULES, "")
-}
+pub fn weather_icon_for_summary(summary: str) -> str { match_icon_rules(summary, WEATHER_ICON_RULES, "") }
 
 /// Maps a thinking/tool work-phase label to a canonical icon id.
-pub fn phase_icon_for_label(label: str) -> str {
-    match_icon_rules(label, PHASE_ICON_RULES, "spark")
-}
+pub fn phase_icon_for_label(label: str) -> str { match_icon_rules(label, PHASE_ICON_RULES, "spark") }
 
 priv fn push_two_digits(mut out: std.bytes.Bytes, v: i64) {
     let n = if v < 0i64 { 0i64 } else { v % 100i64 }
@@ -287,12 +197,11 @@ pub fn format_clock_hhmm(unix_ms: i64, tz_offset_secs: i64) -> str {
     let pos_s = if day_s < 0i64 { day_s + 86400i64 } else { day_s }
     let b = std.bytes.Bytes.with_capacity(5u64)
     push_two_digits(mut b, pos_s / 3600i64)
-    b.push_byte(':')
-    push_two_digits(mut b, (pos_s % 3600i64) / 60i64)
+    b.push_byte(':'); push_two_digits(mut b, (pos_s % 3600i64) / 60i64)
     b.to_str() ?? "--:--"
 }
 
-/// Formats short uppercase local date (`"THU 24 DEC"`) using Howard Hinnant's civil-from-days algorithm.
+/// Formats short uppercase local date (`"THU 24 DEC"`) using civil-from-days.
 pub fn format_date_short(unix_ms: i64, tz_offset_secs: i64) -> str {
     if unix_ms <= 0i64 { return "" }
     let local_s = (unix_ms / 1000i64) + tz_offset_secs
@@ -308,11 +217,7 @@ pub fn format_date_short(unix_ms: i64, tz_offset_secs: i64) -> str {
     let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
     let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
     let b = std.bytes.Bytes.with_capacity(12u64)
-    b.push_str(WDAYS[dow.to_u64()])
-    b.push_byte(' ')
-    b.push_i64(day)
-    b.push_byte(' ')
-    b.push_str(MONTHS[(month - 1i64).to_u64()])
+    b.push_str(WDAYS[dow.to_u64()]); b.push_byte(' '); b.push_i64(day); b.push_byte(' '); b.push_str(MONTHS[(month - 1i64).to_u64()])
     b.to_str() ?? ""
 }
 

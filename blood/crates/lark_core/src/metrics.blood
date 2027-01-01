@@ -4,18 +4,9 @@ namespace lark_core
 
 /// Shared lock-free `pkg/metrics` instrument registry owned by `Router`.
 pub linear struct LarkMetrics {
-    pub registry: metrics.Registry,
-    pub turns_total: metrics.Counter,
-    pub timers_fired_total: metrics.Counter,
-    pub intercom_sent_total: metrics.Counter,
-    pub terminals_online: metrics.Gauge,
-    pub stt_ms: metrics.Histogram,
-    pub endpoint_wait_ms: metrics.Histogram,
-    pub llm_ttft_ms: metrics.Histogram,
-    pub llm_turn_ms: metrics.Histogram,
-    pub tts_ttfb_ms: metrics.Histogram,
-    pub tts_turn_ms: metrics.Histogram,
-    pub turn_e2e_ms: metrics.Histogram,
+    pub registry: metrics.Registry, pub turns_total: metrics.Counter, pub timers_fired_total: metrics.Counter, pub intercom_sent_total: metrics.Counter,
+    pub terminals_online: metrics.Gauge, pub stt_ms: metrics.Histogram, pub endpoint_wait_ms: metrics.Histogram, pub llm_ttft_ms: metrics.Histogram,
+    pub llm_turn_ms: metrics.Histogram, pub tts_ttfb_ms: metrics.Histogram, pub tts_turn_ms: metrics.Histogram, pub turn_e2e_ms: metrics.Histogram,
 }
 
 priv fn make_counter(reg: metrics.Registry, name: str, help: str) -> metrics.Counter {
@@ -33,10 +24,8 @@ priv fn make_histogram(reg: metrics.Registry, name: str, help: str, buckets: [f6
 /// Initializes a fresh `LarkMetrics` registry with Lark's core counters, gauges, and histograms.
 pub fn LarkMetrics.new() -> LarkMetrics {
     let reg = metrics.Registry.new()
-    let stt_b: [f64; 7] = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 2000.0]
-    let ep_b: [f64; 6] = [180.0, 400.0, 800.0, 1200.0, 2200.0, 4000.0]
-    let ttft_b: [f64; 7] = [50.0, 150.0, 300.0, 600.0, 1200.0, 2500.0, 5000.0]
-    let llm_b: [f64; 8] = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
+    let stt_b: [f64; 7] = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 2000.0]; let ep_b: [f64; 6] = [180.0, 400.0, 800.0, 1200.0, 2200.0, 4000.0]
+    let ttft_b: [f64; 7] = [50.0, 150.0, 300.0, 600.0, 1200.0, 2500.0, 5000.0]; let llm_b: [f64; 8] = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
     let e2e_b: [f64; 7] = [250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
     let turns_total = make_counter(reg, "lark_turns_total", "Total voice turns processed.")
     let timers_fired_total = make_counter(reg, "lark_timers_fired_total", "Total household timers fired.")
@@ -61,21 +50,15 @@ pub fn LarkMetrics.new() -> LarkMetrics {
 /// Shares another lock-free handle to the same `LarkMetrics` instruments.
 pub fn LarkMetrics.share(m: LarkMetrics) -> LarkMetrics {
     LarkMetrics {
-        registry: m.registry.share(), turns_total: m.turns_total.share(),
-        timers_fired_total: m.timers_fired_total.share(), intercom_sent_total: m.intercom_sent_total.share(),
-        terminals_online: m.terminals_online.share(), stt_ms: m.stt_ms.share(),
-        endpoint_wait_ms: m.endpoint_wait_ms.share(), llm_ttft_ms: m.llm_ttft_ms.share(),
-        llm_turn_ms: m.llm_turn_ms.share(), tts_ttfb_ms: m.tts_ttfb_ms.share(),
-        tts_turn_ms: m.tts_turn_ms.share(), turn_e2e_ms: m.turn_e2e_ms.share(),
+        registry: m.registry.share(), turns_total: m.turns_total.share(), timers_fired_total: m.timers_fired_total.share(), intercom_sent_total: m.intercom_sent_total.share(),
+        terminals_online: m.terminals_online.share(), stt_ms: m.stt_ms.share(), endpoint_wait_ms: m.endpoint_wait_ms.share(), llm_ttft_ms: m.llm_ttft_ms.share(),
+        llm_turn_ms: m.llm_turn_ms.share(), tts_ttfb_ms: m.tts_ttfb_ms.share(), tts_turn_ms: m.tts_turn_ms.share(), turn_e2e_ms: m.turn_e2e_ms.share(),
     }
 }
 
 /// Releases this `LarkMetrics` handle.
 pub fn LarkMetrics.close(move m: LarkMetrics) {
-    let LarkMetrics {
-        registry, turns_total, timers_fired_total, intercom_sent_total, terminals_online,
-        stt_ms, endpoint_wait_ms, llm_ttft_ms, llm_turn_ms, tts_ttfb_ms, tts_turn_ms, turn_e2e_ms,
-    } = move m
+    let LarkMetrics { registry, turns_total, timers_fired_total, intercom_sent_total, terminals_online, stt_ms, endpoint_wait_ms, llm_ttft_ms, llm_turn_ms, tts_ttfb_ms, tts_turn_ms, turn_e2e_ms } = move m
     metrics.Histogram.close(move turn_e2e_ms)
     metrics.Histogram.close(move tts_turn_ms)
     metrics.Histogram.close(move tts_ttfb_ms)

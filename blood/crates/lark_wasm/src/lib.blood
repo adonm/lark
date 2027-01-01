@@ -6,15 +6,12 @@ namespace lark_wasm
 
 priv fn with_host(handle: u64, f: (mut web.IslandHost<State, Msg>) -> u32) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
-    let n = f(mut h)
-    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-    n
+    let n = f(mut h); let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h); n
 }
 
 @export("bw_open_entry")
 pub fn bw_open_entry(entry: [u8], state: [u8]) -> u64 {
-    let _entry_name = std.text.from_utf8_lossy(entry)
-    std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(init_state(std.text.from_utf8_lossy(state))))
+    let _entry_name = std.text.from_utf8_lossy(entry); std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(init_state(std.text.from_utf8_lossy(state))))
 }
 
 @export("bw_close")
@@ -34,17 +31,13 @@ pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
 
 @export("bw_event")
 pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
-    let value = std.text.from_utf8_lossy(payload)
-    with_host(handle) { mut h => h.dispatch(slot, value, on, draw, mut out) }
+    let value = std.text.from_utf8_lossy(payload); with_host(handle) { mut h => h.dispatch(slot, value, on, draw, mut out) }
 }
 
 @export("bw_notify")
 pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
-    let raw = std.text.from_utf8_lossy(payload)
-    with_host(handle) { mut h =>
-        h.cmds.clear()
-        let dirty = notify(mut h.state, web.HostEvent.decode(kind, req_id, raw), mut h.cmds)
-        h.settle(dirty, on, draw, mut out)
+    let raw = std.text.from_utf8_lossy(payload); with_host(handle) { mut h =>
+        h.cmds.clear(); let dirty = notify(mut h.state, web.HostEvent.decode(kind, req_id, raw), mut h.cmds); h.settle(dirty, on, draw, mut out)
     }
 }
 
@@ -58,12 +51,8 @@ pub fn root(flag: u32) -> u32 {
     if flag == 0x4257_4f50u32 {
         let empty: [u8; 0] = []
         let scratch: [u8; 64] = [0u8; 64]
-        let h = std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(State {}))
-        let _ = bw_mount(h, mut scratch)
-        let _ = bw_resume(h, mut scratch)
-        let _ = bw_event(h, 0u32, empty, mut scratch)
-        let _ = bw_notify(h, 0u32, 0u32, empty, mut scratch)
-        let _ = bw_flush(h, mut scratch)
+        let h = std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(State {})); let _ = bw_mount(h, mut scratch); let _ = bw_resume(h, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch); let _ = bw_notify(h, 0u32, 0u32, empty, mut scratch); let _ = bw_flush(h, mut scratch)
         let _ = bw_close(h)
     }
     0x4257_4f50u32

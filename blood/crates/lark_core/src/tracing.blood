@@ -4,24 +4,13 @@ namespace lark_core
 /// Stage timings for one completed voice turn (`tap -> vad -> endpoint -> stt -> llm.ttft -> tts.ttfb -> playback`).
 @derive(Copy, Eq, Show)
 priv struct VoiceTurnTrace {
-    pub start_unix_ns: u64 = 0u64,
-    pub vad_ms: f64 = 0.0,
-    pub endpoint_ms: f64 = 0.0,
-    pub stt_ms: f64 = 0.0,
-    pub llm_ttft_ms: f64 = 0.0,
-    pub tts_ttfb_ms: f64 = 0.0,
-    pub playback_ms: f64 = 0.0,
-    pub ok: bool = true,
+    pub start_unix_ns: u64 = 0u64, pub vad_ms: f64 = 0.0, pub endpoint_ms: f64 = 0.0, pub stt_ms: f64 = 0.0,
+    pub llm_ttft_ms: f64 = 0.0, pub tts_ttfb_ms: f64 = 0.0, pub playback_ms: f64 = 0.0, pub ok: bool = true,
 }
 
 /// Summary of one LAN media proxy MKV/MP4 -> HLS fMP4 remux session.
 @derive(Copy, Eq, Show)
-pub struct MediaRemuxTrace {
-    pub start_unix_ns: u64 = 0u64,
-    pub segments: u64 = 0u64,
-    pub duration_ms: f64 = 0.0,
-    pub ok: bool = true,
-}
+pub struct MediaRemuxTrace { pub start_unix_ns: u64 = 0u64, pub segments: u64 = 0u64, pub duration_ms: f64 = 0.0, pub ok: bool = true }
 
 /// Shared OpenTelemetry tracer & bounded batch processor attached to `Router` and `larkd`.
 pub linear struct LarkTracer {
@@ -92,17 +81,11 @@ priv fn record_voice_turn(t: LarkTracer, station_id: str, terminal_id: str, trac
         root.set_float("lark.llm_ttft_ms", trace.llm_ttft_ms)
         root.set_float("lark.tts_ttfb_ms", trace.tts_ttfb_ms)
         let parent_ctx = root.context.clone()
-        let stages: [(str, f64); 6] = [
-            ("lark.voice.vad", trace.vad_ms), ("lark.voice.endpoint", trace.endpoint_ms),
-            ("lark.voice.stt", trace.stt_ms), ("lark.voice.llm.ttft", trace.llm_ttft_ms),
-            ("lark.voice.tts.ttfb", trace.tts_ttfb_ms), ("lark.voice.playback", trace.playback_ms),
-        ]
-        let cursor = base_ns
-        let count: u64 = 1u64
+        let stages: [(str, f64); 6] = [("lark.voice.vad", trace.vad_ms), ("lark.voice.endpoint", trace.endpoint_ms), ("lark.voice.stt", trace.stt_ms), ("lark.voice.llm.ttft", trace.llm_ttft_ms), ("lark.voice.tts.ttfb", trace.tts_ttfb_ms), ("lark.voice.playback", trace.playback_ms)]
+        let cursor = base_ns; let count: u64 = 1u64
         for (name, dur_ms) in stages {
             let next = emit_child_stage(mut tr, t.batch, parent_ctx, name, cursor, dur_ms, station_id)
-            if next > cursor { count += 1u64 }
-            cursor = next
+            if next > cursor { count += 1u64 }; cursor = next
         }
         root.set_status(if trace.ok { otel.SpanStatus.Ok } else { otel.SpanStatus.Error("voice turn failed") })
         let _ = t.batch.end_span(move root, if cursor > base_ns { cursor } else { base_ns + 1_000_000u64 })
@@ -115,10 +98,8 @@ pub fn LarkTracer.record_media_remux(t: LarkTracer, token: str, container: str, 
     std.sync.Shared.with_mutex(t.tracer) { mut tr =>
         let base_ns = trace_base_ns(trace.start_unix_ns)
         let span = tr.start_root("lark.media.remux", base_ns)
-        span.set_str("lark.media.token", token)
-        span.set_str("lark.media.container", container)
-        span.set_int("lark.media.segments", trace.segments.to_i64())
-        span.set_float("lark.media.duration_ms", trace.duration_ms)
+        span.set_str("lark.media.token", token); span.set_str("lark.media.container", container)
+        span.set_int("lark.media.segments", trace.segments.to_i64()); span.set_float("lark.media.duration_ms", trace.duration_ms)
         span.set_status(if trace.ok { otel.SpanStatus.Ok } else { otel.SpanStatus.Error("remux failed") })
         let _ = t.batch.end_span(move span, base_ns + ms_to_ns(trace.duration_ms))
     }

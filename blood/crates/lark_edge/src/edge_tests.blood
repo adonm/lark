@@ -1,77 +1,57 @@
 /// Loopback TCP v2 server, pure-Blood STT/TTS backend wiring, playback pacing,
 /// StreamId monotonicity, and voice capture tests for `lark_edge`.
 namespace lark_edge
-
 priv const TTS_FRAME_BYTES: u64 = lark_proto.REC_PCM_BYTES
 
-// ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
+priv fn close_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>) needs { std.sys.Net } {
+    Shared.release_mutex_with(move box) { move opt => if move opt is .Some(r) { EdgeRunner.close(move r) } }
+}
 
-priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    defer Shared.release_mutex_with(move box) { move opt =>
-        if move opt is .Some(r) { EdgeRunner.close(move r) }
-    }
-    if move (Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }) is .Some(runner) {
-        runner.serve()
-    }
+priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer close_edge_runner_box(move box)
+    if move (Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }) is .Some(runner) { runner.serve() }
+}
+
+priv fn start_edge(edge: Edge) -> (u16, Shared<Mutex<Option<EdgeRunner>>>) needs { std.sys.Net } fails { EdgeError } {
+    let runner = edge.start()?; (edge.bound_port(), Shared.new_mutex(.Some(move runner)))
 }
 
 priv fn cancel_after_delay(move cs: std.tasks.CancelSource, delay_ms: i64) needs { std.sys.Clock } {
-    defer std.tasks.CancelSource.close(move cs)
-    std.sys.Clock.sleep(std.time.millis(delay_ms))
-    cs.cancel()
+    defer std.tasks.CancelSource.close(move cs); std.sys.Clock.sleep(std.time.millis(delay_ms)); cs.cancel()
 }
 
 priv fn make_sine_pcm16(sample_rate: u32, duration_ms: u64, freq_hz: f64, amp: f64) -> Vec<u8> {
-    let n = (sample_rate.to_u64() * duration_ms) / 1000
-    let sr = sample_rate.to_f64()
-    let out = std.bytes.Bytes.with_capacity(n * 2)
-    for i in 0..n {
-        let s = (amp * ((i.to_f64() * std.f64.TAU * freq_hz) / sr).sin()).round().to_i16()
-        out.push_u16_le(s.to_u16())
-    }
+    let n = (sample_rate.to_u64() * duration_ms) / 1000; let sr = sample_rate.to_f64(); let out = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0..n { let s = (amp * ((i.to_f64() * std.f64.TAU * freq_hz) / sr).sin()).round().to_i16(); out.push_u16_le(s.to_u16()) }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn sine16k(duration_ms: u64, amp: f64) -> Vec<u8> {
-    make_sine_pcm16(audio_dsp.SAMPLE_RATE, duration_ms, 300.0, amp)
-}
+priv fn sine16k(duration_ms: u64, amp: f64) -> Vec<u8> { make_sine_pcm16(audio_dsp.SAMPLE_RATE, duration_ms, 300.0, amp) }
 
-priv linear struct TestBoard {
-    pub fd: std.os.Fd
-    pub dec: lark_proto.EnvelopeDecoder
-    pub pending: Vec<lark_proto.WireEnvelope>
-    pub head: u64 = 0
-}
+priv fn io_err(op: str, kind: std.sys.IoKind) -> EdgeError { .Io { msg: "${op}: ${kind.message()}" } }
+
+priv fn proto_err(e: lark_proto.ProtoError) -> EdgeError { .Proto { msg: std.text.show(e) } }
+
+priv fn model_inv(model: str, name: str) -> verify.FailureId { verify.FailureId.invariant(model, .Custom(name.clone())) }
+
+priv linear struct TestBoard { pub fd: std.os.Fd, pub dec: lark_proto.EnvelopeDecoder, pub pending: Vec<lark_proto.WireEnvelope>, pub head: u64 = 0 }
 
 priv fn TestBoard.connect(port: u16) -> TestBoard needs { std.sys.Net } fails { EdgeError } {
-    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
-        std.sys.IoError { kind, .. } => fail .Io { msg: "client connect: ${kind.message()}" }
-    }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch { std.sys.IoError { kind, .. } => fail io_err("client connect", kind) }
     TestBoard { fd: move fd, dec: lark_proto.EnvelopeDecoder.new(), pending: [] }
 }
 
-priv fn TestBoard.close(move b: TestBoard) needs { std.sys.Net } {
-    let TestBoard { fd, .. } = b
-    std.sys.Net.close_quiet(move fd)
-}
+priv fn TestBoard.close(move b: TestBoard) needs { std.sys.Net } { let TestBoard { fd, .. } = b; std.sys.Net.close_quiet(move fd) }
 
 priv fn TestBoard.send(b: TestBoard, msg_type: u8, seq: u16, payload: [u8]) needs { std.sys.Net } fails { EdgeError } {
-    let wire = match move (try lark_proto.encode_envelope(msg_type, seq, payload)) {
-        .Ok(bytes) => move bytes
-        .Err(e) => fail .Proto { msg: std.text.show(e) }
-    }
-    try { std.sys.Net.send(b.fd, wire.view_of())? } catch {
-        std.sys.IoError { kind, .. } => fail .Io { msg: "client send: ${kind.message()}" }
-    }
+    let wire = match (try lark_proto.encode_envelope(msg_type, seq, payload)) { .Ok(bytes) => move bytes, .Err(e) => fail proto_err(e) }
+    try { std.sys.Net.send(b.fd, wire.view_of())? } catch { std.sys.IoError { kind, .. } => fail io_err("client send", kind) }
 }
 
-priv fn TestBoard.send_hello(b: TestBoard, id: str, board: str, fw: str, token: str, flags: u8)
-    needs { std.sys.Net } fails { EdgeError } {
+priv fn TestBoard.send_hello(b: TestBoard, id: str, board: str, fw: str, token: str, flags: u8) needs { std.sys.Net } fails { EdgeError } {
     let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
-        proto_version: lark_proto.PROTO_VERSION, flags, width: 360, height: 360,
-        shape: lark_proto.SHAPE_ROUND, id: id.clone(), board: board.clone(),
-        firmware: fw.clone(), token: token.clone(),
+        proto_version: lark_proto.PROTO_VERSION, flags, width: 360, height: 360, shape: lark_proto.SHAPE_ROUND,
+        id: id.clone(), board: board.clone(), firmware: fw.clone(), token: token.clone(),
     })
     b.send(lark_proto.MSG_HELLO, 1, hello.view_of())?
 }
@@ -80,170 +60,86 @@ priv fn TestBoard.recv(mut b: TestBoard) -> lark_proto.WireEnvelope needs { std.
     let rx = std.bytes.Bytes.with_capacity(16384)
     loop {
         if b.head < b.pending.len() {
-            let env = b.pending[b.head].clone()
-            b.head += 1
-            if b.head >= b.pending.len() { b.pending.clear(); b.head = 0 }
-            return env
+            let env = b.pending[b.head].clone(); b.head += 1
+            if b.head >= b.pending.len() { b.pending.clear(); b.head = 0 }; return env
         }
-        rx.clear()
-        let n = try { std.sys.Net.recv_upto(b.fd, mut rx, 16384)? } catch {
-            std.sys.IoError { kind, .. } => fail .Io { msg: "client recv: ${kind.message()}" }
-        }
+        rx.clear(); let n = try { std.sys.Net.recv_upto(b.fd, mut rx, 16384)? } catch { std.sys.IoError { kind, .. } => fail io_err("client recv", kind) }
         if n == 0 { fail .Io { msg: "client EOF before envelope" } }
-        let envs = match move (try b.dec.push(rx.view_of())) {
-            .Ok(v) => move v
-            .Err(e) => fail .Proto { msg: std.text.show(e) }
-        }
+        let envs = match (try b.dec.push(rx.view_of())) { .Ok(v) => move v, .Err(e) => fail proto_err(e) }
         for e in move envs { b.pending.push(move e) }
     }
 }
 
 priv fn TestBoard.expect(mut b: TestBoard, msg_type: u8) -> Vec<u8> needs { std.sys.Net } fails { EdgeError } {
-    let env = b.recv()?
-    assert env.msg_type == msg_type
-    env.payload
+    let env = b.recv()?; assert env.msg_type == msg_type; env.payload
 }
 
-priv fn TestBoard.connect_hello(port: u16, id: str, board: str, fw: str, token: str, flags: u8)
-    -> TestBoard needs { std.sys.Net } fails { EdgeError } {
-    let b = TestBoard.connect(port)?
-    errdefer TestBoard.close(move b)
-    b.send_hello(id, board, fw, token, flags)?
-    let p = b.expect(lark_proto.MSG_WELCOME)?
-    let w = match (try lark_proto.decode_welcome(p.view_of())) {
-        .Ok(v) => v
-        .Err(e) => fail .Proto { msg: std.text.show(e) }
-    }
-    assert w.proto_version == lark_proto.PROTO_VERSION
-    b
+priv fn TestBoard.connect_hello(port: u16, id: str, board: str, fw: str, token: str, flags: u8) -> TestBoard needs { std.sys.Net } fails { EdgeError } {
+    let b = TestBoard.connect(port)?; errdefer TestBoard.close(move b); b.send_hello(id, board, fw, token, flags)?
+    let w = match (try lark_proto.decode_welcome(b.expect(lark_proto.MSG_WELCOME)?.view_of())) { .Ok(v) => v, .Err(e) => fail proto_err(e) }
+    assert w.proto_version == lark_proto.PROTO_VERSION; b
 }
 
 priv fn find_menu_center(ui: lark_ui.UiState) -> (bool, u16, u16) {
-    for py in 0u16..360u16 {
-        let px: u16 = 0u16
-        while px < 360u16 {
-            if lark_ui.hit_test_ui(ui, 0u64, true, px, py) is .Some((_, h)) && h.id == "menu" {
-                return (true, h.x + h.w / 2u16, h.y + h.h / 2u16)
-            }
-            px += 12u16
-        }
-    }
+    for sy in 0u16..30u16 { for sx in 0u16..30u16 {
+        if lark_ui.hit_test_ui(ui, 0u64, true, sx * 12u16, sy * 12u16) is .Some((_, h)) && h.id == "menu" { return (true, h.x + h.w / 2u16, h.y + h.h / 2u16) }
+    } }
     (false, 0u16, 0u16)
 }
-
-// ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
 
 @tag("slow")
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let edge = Edge.new(EdgeConfig {
-            host: "127.0.0.1", port: 0, device_token: "lark-secret-42", disable_models: true, max_connections: 4,
-        })
-        defer Edge.release(move edge)
-        let runner = edge.start()?
-        let port = edge.bound_port()
-        assert port > 0
-        let runner_box: Shared<Mutex<Option<EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
-        defer Shared.release_mutex_with(move runner_box) { move opt =>
-            if move opt is .Some(r) { EdgeRunner.close(move r) }
-        }
-
+        let edge = Edge.new(EdgeConfig { host: "127.0.0.1", port: 0, device_token: "lark-secret-42", disable_models: true, max_connections: 4 })
+        defer Edge.release(move edge); let (port, runner_box) = start_edge(edge)?; assert port > 0; defer close_edge_runner_box(move runner_box)
         scope {
-            let srv_task = fork { run_edge_runner_box(runner_box.share()) }
-            defer std.tasks.Task.join_ok(move srv_task)
-            defer edge.close()
-
-            // 1. Bad token client -> MSG_REJECT(REJECT_BAD_TOKEN).
+            let srv_task = fork { run_edge_runner_box(runner_box.share()) }; defer std.tasks.Task.join_ok(move srv_task); defer edge.close()
             {
-                let bad = TestBoard.connect(port)?
-                defer TestBoard.close(move bad)
+                let bad = TestBoard.connect(port)?; defer TestBoard.close(move bad)
                 bad.send_hello("rogue-1", "vocat", "1.0.0", "wrong-token", lark_proto.HELLO_FLAG_AUDIO)?
-                let rej_p = bad.expect(lark_proto.MSG_REJECT)?
-                assert lark_proto.decode_reject(rej_p.view_of())?.reason == lark_proto.REJECT_BAD_TOKEN
+                assert lark_proto.decode_reject(bad.expect(lark_proto.MSG_REJECT)?.view_of())?.reason == lark_proto.REJECT_BAD_TOKEN
             }
-
-            // 2. Valid ESP32-S3 VoCat board connects with matching token.
             let flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED
-            let board = TestBoard.connect_hello(port, "vocat-1", "vocat", "2.1.0", "lark-secret-42", flags)?
-            defer TestBoard.close(move board)
-            let conn_ev = edge.recv_event_timeout(2000)
-            assert conn_ev is .Some(.Connected { .. })
-            if conn_ev is .Some(.Connected { info }) {
-                assert info.id == "vocat-1" && info.width == 360 && info.height == 360 && info.round
-                assert info.capabilities.audio && info.capabilities.battery && info.capabilities.led
-            }
-
-            // 3. Render Home -> MSG_UI_STATE; stale rev_lo tap ignored, valid tap emits Tap.
-            let rev_lo = edge.render("vocat-1", .Home { state: HomeState {} })?
-            assert rev_lo == 1
-            let ui_p = board.expect(lark_proto.MSG_UI_STATE)?
-            let .Some(decoded_ui) = lark_ui.decode_ui_state(ui_p.view_of()) else { assert false; return }
+            let board = TestBoard.connect_hello(port, "vocat-1", "vocat", "2.1.0", "lark-secret-42", flags)?; defer TestBoard.close(move board)
+            let .Some(.Connected { info }) = edge.recv_event_timeout(2000) else { assert false; return }
+            assert info.id == "vocat-1" && info.width == 360 && info.height == 360 && info.round
+            assert info.capabilities.audio && info.capabilities.battery && info.capabilities.led
+            let rev_lo = edge.render("vocat-1", .Home { state: HomeState {} })?; assert rev_lo == 1
+            let .Some(decoded_ui) = lark_ui.decode_ui_state(board.expect(lark_proto.MSG_UI_STATE)?.view_of()) else { assert false; return }
             assert decoded_ui.screen == "home" && decoded_ui.rev == rev_lo
-            let (found_menu, mx, my) = find_menu_center(decoded_ui)
-            assert found_menu
+            let (found_menu, mx, my) = find_menu_center(decoded_ui); assert found_menu
             board.send(lark_proto.MSG_TAP, 2, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo: rev_lo + 1 }).view_of())?
             board.send(lark_proto.MSG_TAP, 3, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo }).view_of())?
-            let tap_ev = edge.recv_event_timeout(2000)
-            assert tap_ev is .Some(.Tap { .. })
-            if tap_ev is .Some(.Tap { terminal_id, action, arg, x, y }) {
-                assert terminal_id == "vocat-1" && action == "menu-open" && arg == "menu" && x == mx && y == my
-            }
-
-            // 4. Ping -> Pong & second render rev bump.
-            let ping_ts: u32 = 0x1122_3344
-            board.send(lark_proto.MSG_PING, 4, lark_proto.encode_ping_pong(ping_ts).view_of())?
+            let .Some(.Tap { terminal_id, action, arg, x, y }) = edge.recv_event_timeout(2000) else { assert false; return }
+            assert terminal_id == "vocat-1" && action == "menu-open" && arg == "menu" && x == mx && y == my
+            let ping_ts: u32 = 0x1122_3344; board.send(lark_proto.MSG_PING, 4, lark_proto.encode_ping_pong(ping_ts).view_of())?
             assert lark_proto.decode_ping_pong(board.expect(lark_proto.MSG_PONG)?.view_of())? == ping_ts
-            assert edge.render("vocat-1", .Home { state: HomeState { clock_text: "23:19" } })? == rev_lo + 1
-            let _ = board.expect(lark_proto.MSG_UI_STATE)?
+            assert edge.render("vocat-1", .Home { state: HomeState { clock_text: "23:19" } })? == rev_lo + 1; let _ = board.expect(lark_proto.MSG_UI_STATE)?
 
-            // 5. Telemetry, Sensors, Input, RecCtrl, TTS playback, and device control commands.
-            let tel = lark_proto.encode_telemetry(lark_proto.TelemetryMsg {
-                wifi_rssi: -58, battery_pct: 84, cpu_pct: 12,
-                flags: lark_proto.TELEMETRY_FLAG_CHARGING, free_heap: 204800, uptime_s: 3600,
-            })
-            board.send(lark_proto.MSG_TELEMETRY, 5, tel.view_of())?
-            let tel_ev = edge.recv_event_timeout(2000)
-            assert tel_ev is .Some(.Telemetry { .. })
-            if tel_ev is .Some(.Telemetry { terminal_id, telemetry }) {
-                assert terminal_id == "vocat-1" && telemetry.wifi_rssi == -58 && telemetry.battery_pct == 84 && telemetry.charging
-            }
-
-            let sens = lark_proto.encode_sensors(lark_proto.SensorsMsg {
-                temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120,
-                flags: lark_proto.SENSOR_FLAG_ENV_VALID | lark_proto.SENSOR_FLAG_IMU_VALID,
-            })
-            board.send(lark_proto.MSG_SENSORS, 6, sens.view_of())?
-            let sens_ev = edge.recv_event_timeout(2000)
-            assert sens_ev is .Some(.Sensors { .. })
-            if sens_ev is .Some(.Sensors { sensors, .. }) {
-                assert sensors.env_valid && sensors.imu_valid && !sensors.muted && sensors.battery_mv is .Some(4120)
-            }
-
+            let tel = lark_proto.encode_telemetry(lark_proto.TelemetryMsg { wifi_rssi: -58, battery_pct: 84, cpu_pct: 12,
+                flags: lark_proto.TELEMETRY_FLAG_CHARGING, free_heap: 204800, uptime_s: 3600 }); board.send(lark_proto.MSG_TELEMETRY, 5, tel.view_of())?
+            let .Some(.Telemetry { terminal_id, telemetry }) = edge.recv_event_timeout(2000) else { assert false; return }
+            assert terminal_id == "vocat-1" && telemetry.wifi_rssi == -58 && telemetry.battery_pct == 84 && telemetry.charging
+            let sens = lark_proto.encode_sensors(lark_proto.SensorsMsg { temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120,
+                flags: lark_proto.SENSOR_FLAG_ENV_VALID | lark_proto.SENSOR_FLAG_IMU_VALID }); board.send(lark_proto.MSG_SENSORS, 6, sens.view_of())?
+            let .Some(.Sensors { sensors, .. }) = edge.recv_event_timeout(2000) else { assert false; return }
+            assert sensors.env_valid && sensors.imu_valid && !sensors.muted && sensors.battery_mv is .Some(4120)
             board.send(lark_proto.MSG_INPUT, 7, lark_proto.encode_input(lark_proto.InputMsg {
                 kind: lark_proto.INPUT_KIND_BUTTON_CLICK, id: 1, value: 1,
             }).view_of())?
             assert edge.recv_event_timeout(2000) is .Some(.Input { .. })
 
-            let rec_sid = edge.rec_start_mode("vocat-1", false)?
-            assert rec_sid > 0 && edge.recv_event_timeout(2000) is .Some(.RecStart { .. })
+            let rec_sid = edge.rec_start_mode("vocat-1", false)?; assert rec_sid > 0 && edge.recv_event_timeout(2000) is .Some(.RecStart { .. })
             let rec_env = board.recv()?
-            while rec_env.msg_type == lark_proto.MSG_UI_STATE {
-                assert lark_ui.decode_ui_state(rec_env.payload.view_of()).is_some()
-                rec_env = board.recv()?
-            }
-            assert rec_env.msg_type == lark_proto.MSG_REC_CTRL
-            let rec_ctrl = lark_proto.decode_rec_ctrl(rec_env.payload.view_of())?
+            while rec_env.msg_type == lark_proto.MSG_UI_STATE { assert lark_ui.decode_ui_state(rec_env.payload.view_of()).is_some(); rec_env = board.recv()? }
+            assert rec_env.msg_type == lark_proto.MSG_REC_CTRL; let rec_ctrl = lark_proto.decode_rec_ctrl(rec_env.payload.view_of())?
             assert rec_ctrl.op == lark_proto.REC_OP_START && rec_ctrl.session == rec_sid
             board.send(lark_proto.MSG_REC_END, 8, lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sid, cancelled: false }).view_of())?
-            assert edge.recv_event_timeout(2000) is .Some(.RecEnd { .. })
-            assert edge.recv_event_timeout(2000) is .Some(.NotCaught { .. })
+            assert edge.recv_event_timeout(2000) is .Some(.RecEnd { .. }); assert edge.recv_event_timeout(2000) is .Some(.NotCaught { .. })
 
-            // Stream chime: Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
-            let chime_pcm = audio_dsp.synth_chime("tap", audio_dsp.SAMPLE_RATE)
-            let sid = edge.next_stream_id()
+            let chime_pcm = audio_dsp.synth_chime("tap", audio_dsp.SAMPLE_RATE); let sid = edge.next_stream_id()
             assert edge.speak_start("vocat-1", sid, "")? == sid
-            let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
-            assert edge.speak_pcm_paced("vocat-1", sid, chime_pcm.view_of(), mut pacer)? == chime_pcm.len()
+            let pacer = TtsPacer.new(TTS_MAX_LEAD_MS); assert edge.speak_pcm_paced("vocat-1", sid, chime_pcm.view_of(), mut pacer)? == chime_pcm.len()
             edge.speak_end("vocat-1", sid)?
             let start_msg = lark_proto.decode_tts_ctrl(board.expect(lark_proto.MSG_TTS_CTRL)?.view_of())?
             assert start_msg.op == lark_proto.TTS_OP_START && start_msg.audio_id == sid
@@ -252,20 +148,14 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
                 let env = board.recv()?
                 if env.msg_type == lark_proto.MSG_TTS_PCM { pcm_rx += env.payload.len() }
                 else if env.msg_type == lark_proto.MSG_TTS_CTRL {
-                    let ctrl = lark_proto.decode_tts_ctrl(env.payload.view_of())?
-                    assert ctrl.op == lark_proto.TTS_OP_END && ctrl.audio_id == sid
-                    break
+                    let ctrl = lark_proto.decode_tts_ctrl(env.payload.view_of())?; assert ctrl.op == lark_proto.TTS_OP_END && ctrl.audio_id == sid; break
                 }
             }
             assert pcm_rx == chime_pcm.len()
             board.send(lark_proto.MSG_TTS_ACK, 9, lark_proto.encode_tts_ack(lark_proto.TtsAckMsg { aborted: false, audio_id: sid }).view_of())?
-            let pb_ev = edge.recv_event_timeout(2000)
-            assert pb_ev is .Some(.PlaybackDone { .. })
-            if pb_ev is .Some(.PlaybackDone { stream_id, aborted, .. }) { assert stream_id == sid && !aborted }
+            let .Some(.PlaybackDone { stream_id, aborted, .. }) = edge.recv_event_timeout(2000) else { assert false; return }; assert stream_id == sid && !aborted
 
-            edge.chime("vocat-1", .Intercom)?
-            edge.power("vocat-1", 85)?
-            edge.volume("vocat-1", 70)?
+            edge.chime("vocat-1", .Intercom)?; edge.power("vocat-1", 85)?; edge.volume("vocat-1", 70)?
             edge.led("vocat-1", LedCommand { mode: .Pulse, r: 10, g: 200, b: 120, period_ms: 800 })?
             assert lark_proto.decode_chime(board.expect(lark_proto.MSG_CHIME)?.view_of())?.kind == lark_proto.CHIME_INTERCOM
             assert lark_proto.decode_power(board.expect(lark_proto.MSG_POWER)?.view_of())?.level == 85
@@ -276,110 +166,68 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
     }
 }
 
-// ---- Test 2: In-process STT & TTS backend wiring ---------------------------
-
 test "in-process synthetic stt and tts backends enforce silence and speakable guards" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert !has_speakable_text("") && !has_speakable_text("   ... --- !!  ")
         assert has_speakable_text("Hello Lark!") && has_speakable_text("42") && has_speakable_text("café")
-        let edge = Edge.new(EdgeConfig { disable_models: true })
-        defer Edge.release(move edge)
-        edge.configure_stt(.Synthetic { transcript: "  hello from lark  " })
+        let edge = Edge.new(EdgeConfig { disable_models: true }); defer Edge.release(move edge); edge.configure_stt(.Synthetic { transcript: "  hello from lark  " })
         assert edge.transcribe_pcm(Vec.zeroed_u8(640).view_of())? == ""
         assert edge.transcribe_pcm(make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 440.0, 2000.0).view_of())? == "hello from lark"
-
-        let expected_tts = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 523.25, 12000.0)
-        edge.configure_tts(.Synthetic { pcm16: expected_tts.clone() })
-        let cancel_src = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cancel_src)
+        let expected_tts = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 100, 523.25, 12000.0); edge.configure_tts(.Synthetic { pcm16: expected_tts.clone() })
+        let cancel_src = std.tasks.CancelSource.new(); defer std.tasks.CancelSource.close(move cancel_src)
         assert edge.synthesize_tts("...", "juniper", cancel_src.token())?.is_empty()
         assert edge.synthesize_tts("Hello Lark!", "juniper", cancel_src.token())?.view_of().eq(expected_tts.view_of())
     }
 }
 
-// ---- Test 4: Playback lead pacing, StreamId monotonicity, & barge-in -------
-
 test "stream id allocator is strictly monotonic" {
-    let alloc = StreamIdAllocator.new()
-    let prev: u32 = 0
-    for _ in 0u64..128 {
-        let id = alloc.next()
-        assert id > prev
-        prev = id
-    }
+    let alloc = StreamIdAllocator.new(); let prev: u32 = 0
+    for _ in 0u64..128 { let id = alloc.next(); assert id > prev; prev = id }
     assert prev == 128
 }
 
 test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
-    assert TTS_MAX_LEAD_MS == 5000
-    let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
-    let huge = TtsPacer.new(99999)
-    for _ in 0u64..601 { assert huge.plan_delay_ms(1000) == 0; huge.commit_bytes(1000, TTS_FRAME_BYTES) }
-    assert huge.plan_delay_ms(1000) == 20
-    for _ in 0u64..251 { assert pacer.plan_delay_ms(1000) == 0; pacer.commit_bytes(1000, TTS_FRAME_BYTES) }
-    assert pacer.plan_delay_ms(1000) == 20
-    assert pacer.plan_delay_ms(9000) == 0
-    pacer.commit_bytes(9000, TTS_FRAME_BYTES)
-    assert pacer.plan_delay_ms(9000) == 0
+    assert TTS_MAX_LEAD_MS == 5000; let pacer = TtsPacer.new(TTS_MAX_LEAD_MS); let huge = TtsPacer.new(99999)
+    for _ in 0u64..601 { assert huge.plan_delay_ms(1000) == 0; huge.commit_bytes(1000, TTS_FRAME_BYTES) }; assert huge.plan_delay_ms(1000) == 20
+    for _ in 0u64..251 { assert pacer.plan_delay_ms(1000) == 0; pacer.commit_bytes(1000, TTS_FRAME_BYTES) }; assert pacer.plan_delay_ms(1000) == 20
+    assert pacer.plan_delay_ms(9000) == 0; pacer.commit_bytes(9000, TTS_FRAME_BYTES); assert pacer.plan_delay_ms(9000) == 0
 }
 
 @tag("slow")
 test "paced pcm streaming pacer and barge-in cancel preemption" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let chime = audio_dsp.synth_chime("celebrate", audio_dsp.SAMPLE_RATE)
-        assert chime.len() > 0 && chime.len() % 2 == 0
-        let barge_src = std.tasks.CancelSource.new()
-        let pacer = TtsPacer.new(20)
-        let committed: u64 = 0
+        let chime = audio_dsp.synth_chime("celebrate", audio_dsp.SAMPLE_RATE); assert chime.len() > 0 && chime.len() % 2 == 0
+        let barge_src = std.tasks.CancelSource.new(); let pacer = TtsPacer.new(20); let committed: u64 = 0
         let aborted = scope {
-            let killer = fork { cancel_after_delay(barge_src.share(), 15) }
-            defer std.tasks.Task.join_ok(move killer)
-            let tok = barge_src.token()
-            let stopped = false
+            let killer = fork { cancel_after_delay(barge_src.share(), 15) }; defer std.tasks.Task.join_ok(move killer)
+            let tok = barge_src.token(); let stopped = false
             for _ in 0u64..125u64 {
                 if !pacer.wait_and_commit(TTS_FRAME_BYTES, tok) { stopped = true; break }
                 committed += TTS_FRAME_BYTES
             }
             stopped
         }
-        assert aborted && committed < 125u64 * TTS_FRAME_BYTES
-        std.tasks.CancelSource.close(move barge_src)
-        let cancel_src = std.tasks.CancelSource.new()
-        cancel_src.cancel()
-        let pacer2 = TtsPacer.new(TTS_MAX_LEAD_MS)
-        assert !pacer2.wait_and_commit(TTS_FRAME_BYTES, cancel_src.token())
-        std.tasks.CancelSource.close(move cancel_src)
+        assert aborted && committed < 125u64 * TTS_FRAME_BYTES; std.tasks.CancelSource.close(move barge_src)
+        let cancel_src = std.tasks.CancelSource.new(); cancel_src.cancel(); let pacer2 = TtsPacer.new(TTS_MAX_LEAD_MS)
+        assert !pacer2.wait_and_commit(TTS_FRAME_BYTES, cancel_src.token()); std.tasks.CancelSource.close(move cancel_src)
     }
 }
 
-// ---- Test 5: Voice capture session, Smart Turn endpointing, & valid WAV ----
-
 test "capture session triggers smart turn commit, max guard, and valid wav" {
-    let cap = CaptureSession.new("vocat-1", 1, CaptureConfig {
-        max_utterance_ms: 2000, quiet_ms: 400, spec_quiet_ms: 180, cap_ms: 1200,
-    })
-    let step1 = cap.ingest_pcm_energy(sine16k(600, 5000.0).view_of(), 1000)
-    assert step1.voiced && step1.in_voice && !step1.decision.stops()
-    let step2 = cap.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 1600)
-    assert step2.should_check_smart_turn && !step2.decision.stops()
-    cap.observe_smart_turn_prob(0.96)
-    assert cap.ingest_pcm_energy(Vec.zeroed_u8(7040).view_of(), 1820).decision is .CommitQuiet
-
+    let cap = CaptureSession.new("vocat-1", 1, CaptureConfig { max_utterance_ms: 2000, quiet_ms: 400, spec_quiet_ms: 180, cap_ms: 1200 })
+    let step1 = cap.ingest_pcm_energy(sine16k(600, 5000.0).view_of(), 1000); assert step1.voiced && step1.in_voice && !step1.decision.stops()
+    let step2 = cap.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 1600); assert step2.should_check_smart_turn && !step2.decision.stops()
+    cap.observe_smart_turn_prob(0.96); assert cap.ingest_pcm_energy(Vec.zeroed_u8(7040).view_of(), 1820).decision is .CommitQuiet
     let decoded = audio_dsp.decode_wav16(audio_dsp.encode_wav16(cap.pcm_bytes(), audio_dsp.SAMPLE_RATE).view_of())?
     assert decoded.sample_rate == audio_dsp.SAMPLE_RATE && decoded.channels == 1
     assert decoded.pcm.len() == cap.pcm_bytes().len() && cap.is_voiced() && cap.audio_ms() >= 1000
     cap.close()
-
     let short_cap = CaptureSession.new("vocat-1", 2, CaptureConfig { max_utterance_ms: 200 })
-    assert short_cap.ingest_pcm_energy(sine16k(400, 4000.0).view_of(), 2000).decision is .CommitCap
-    assert short_cap.audio_ms() == 200
-    short_cap.close()
+    assert short_cap.ingest_pcm_energy(sine16k(400, 4000.0).view_of(), 2000).decision is .CommitCap; assert short_cap.audio_ms() == 200; short_cap.close()
 }
 
 test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs quiet PCM" {
-    let quiet_bars = pcm16_audio_bars(Vec.zeroed_u8(2560).view_of())
-    assert quiet_bars.len() == 12u64
-    for b in quiet_bars { assert b == 0u8 }
+    let quiet_bars = pcm16_audio_bars(Vec.zeroed_u8(2560).view_of()); assert quiet_bars.len() == 12u64; for b in quiet_bars { assert b == 0u8 }
     let loud_bars = pcm16_audio_bars(make_sine_pcm16(audio_dsp.SAMPLE_RATE, 80, 440.0, 5000.0).view_of())
     assert loud_bars.len() == 12u64 && loud_bars[5u64] > 40u8 && loud_bars[5u64] <= 100u8
 }
@@ -387,49 +235,26 @@ test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs qu
 @tag("slow")
 test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
-        let edge = Edge.new(EdgeConfig { host: "127.0.0.1", port: 0, device_token: "single-tok", disable_models: true })
-        defer Edge.release(move edge)
-        edge.configure_stt(.Synthetic { transcript: "hello lark" })
-        let runner = edge.start()?
-        let port = edge.bound_port()
-        let runner_box: Shared<Mutex<Option<EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
-        defer Shared.release_mutex_with(move runner_box) { move opt =>
-            if move opt is .Some(r) { EdgeRunner.close(move r) }
-        }
+        let edge = Edge.new(EdgeConfig { host: "127.0.0.1", port: 0, device_token: "single-tok", disable_models: true }); defer Edge.release(move edge)
+        edge.configure_stt(.Synthetic { transcript: "hello lark" }); let (port, runner_box) = start_edge(edge)?; defer close_edge_runner_box(move runner_box)
         scope {
-            let srv_task = fork { run_edge_runner_box(runner_box.share()) }
-            defer std.tasks.Task.join_ok(move srv_task)
-            defer edge.close()
-            let board = TestBoard.connect_hello(
-                port, "vocat-single", "esp-vocat", "0.38.0", "single-tok",
-                lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
-            )?
-            defer TestBoard.close(move board)
-            assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
-
+            let srv_task = fork { run_edge_runner_box(runner_box.share()) }; defer std.tasks.Task.join_ok(move srv_task); defer edge.close()
+            let board = TestBoard.connect_hello(port, "vocat-single", "esp-vocat", "0.38.0", "single-tok",
+                lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM)?
+            defer TestBoard.close(move board); assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
             assert edge.render("vocat-single", .Home { state: HomeState { status: .Recording } })? == 1u16
             let .Some(ui_st) = lark_ui.decode_ui_state(board.expect(lark_proto.MSG_UI_STATE)?.view_of()) else { assert false; return }
             assert ui_st.status == "recording"
-
-            let rec_sess = edge.rec_start_mode("vocat-single", false)?
-            let _ = board.expect(lark_proto.MSG_REC_CTRL)?
-            let tone = audio_dsp.synth_chime("intercom", 16_000u32)
-            let off: u64 = 0u64
-            let seq: u16 = 2u16
+            let rec_sess = edge.rec_start_mode("vocat-single", false)?; let _ = board.expect(lark_proto.MSG_REC_CTRL)?
+            let tone = audio_dsp.synth_chime("intercom", 16_000u32); let off: u64 = 0u64; let seq: u16 = 2u16
             while off + 640u64 <= tone.len() {
-                let pcm_wire = lark_proto.encode_rec_pcm(lark_proto.RecPcmMsg {
-                    session: rec_sess, pcm: lark_proto.copy_bytes(tone.view_of()[off..(off + 640u64)]),
-                })
-                board.send(lark_proto.MSG_REC_PCM, seq, pcm_wire.view_of())?
-                off += 640u64
-                seq += 1u16
+                let pcm_wire = lark_proto.encode_rec_pcm(lark_proto.RecPcmMsg { session: rec_sess, pcm: lark_proto.copy_bytes(tone.view_of()[off..(off + 640u64)]) })
+                board.send(lark_proto.MSG_REC_PCM, seq, pcm_wire.view_of())?; off += 640u64; seq += 1u16
             }
             board.send(lark_proto.MSG_REC_END, seq, lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false }).view_of())?
             let saw_commit = false
             for _ in 0u64..16u64 {
-                if edge.recv_event_timeout(2000) is .Some(.Commit { transcript, .. }) {
-                    assert transcript == "hello lark"; saw_commit = true; break
-                }
+                if edge.recv_event_timeout(2000) is .Some(.Commit { transcript, .. }) { assert transcript == "hello lark"; saw_commit = true; break }
             }
             assert saw_commit
         }
@@ -440,59 +265,34 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
     let cfg = CaptureConfig.follow_up_profile(.Some(40.0), 4000.0)
     assert cfg.follow_up && cfg.idle_timeout_ms == FOLLOW_UP_IDLE_MS && cfg.min_speech_windows == FOLLOW_UP_MIN_SPEECH_WINDOWS
     assert cfg.min_voiced_frames == FOLLOW_UP_MIN_VOICED_FRAMES && cfg.min_speech_rms_floor == FOLLOW_UP_PROX_MAX_RMS
-
-    let cap_bg = CaptureSession.new("vocat-fu", 1, cfg.clone())
-    assert cap_bg.room_floor() == .Some(40.0)
-    let st_bg = cap_bg.ingest_pcm_energy(sine16k(600, 200.0).view_of(), 1000)
-    assert !st_bg.voiced && !st_bg.in_voice
-    cap_bg.close()
-
-    let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone())
-    let _ = cap_blip.ingest_pcm_energy(sine16k(60, 5000.0).view_of(), 2000)
-    assert cap_blip.ingest_pcm_energy(Vec.zeroed_u8(40000).view_of(), 3250).decision is .DiscardNoise
-    cap_blip.close()
-
+    let cap_bg = CaptureSession.new("vocat-fu", 1, cfg.clone()); assert cap_bg.room_floor() == .Some(40.0)
+    let st_bg = cap_bg.ingest_pcm_energy(sine16k(600, 200.0).view_of(), 1000); assert !st_bg.voiced && !st_bg.in_voice; cap_bg.close()
+    let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone()); let _ = cap_blip.ingest_pcm_energy(sine16k(60, 5000.0).view_of(), 2000)
+    assert cap_blip.ingest_pcm_energy(Vec.zeroed_u8(40000).view_of(), 3250).decision is .DiscardNoise; cap_blip.close()
     let cap_ok = CaptureSession.new("vocat-fu", 3, cfg)
     let st_sp = cap_ok.ingest_pcm_energy(sine16k(500, 5000.0).view_of(), 4000)
     assert st_sp.voiced && st_sp.in_voice
-    assert cap_ok.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 4700).should_check_smart_turn
-    assert cap_ok.begin_quiet_probe() && !cap_ok.begin_quiet_probe()
-    let probed_at = cap_ok.last_voiced_at_ms()
-    cap_ok.finish_quiet_probe(probed_at)
-    assert cap_ok.observe_smart_turn_prob_for(0.91, probed_at)
-    assert cap_ok.poll_silence(220).decision is .CommitQuiet
-    cap_ok.close()
+    assert cap_ok.ingest_pcm_energy(Vec.zeroed_u8(6400).view_of(), 4700).should_check_smart_turn; assert cap_ok.begin_quiet_probe() && !cap_ok.begin_quiet_probe()
+    let probed_at = cap_ok.last_voiced_at_ms(); cap_ok.finish_quiet_probe(probed_at); assert cap_ok.observe_smart_turn_prob_for(0.91, probed_at)
+    assert cap_ok.poll_silence(220).decision is .CommitQuiet; cap_ok.close()
 }
-
-// ---- Zero-alloc hot-path budget & pkg/verify voice FSM model checker --------
 
 @budget(max_heap_allocs: 0)
 priv fn hot_path_audio_bars(pcm: [u8], mut out: [u8]) { pcm16_audio_bars_into(pcm, mut out) }
 
 test "hot-path pcm16_audio_bars_into performs zero heap allocations" {
-    let pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 20, 440.0, 5000.0)
-    let bars: Vec<u8> = Vec.filled(AUDIO_BAR_COUNT, 0u8)
-    hot_path_audio_bars(pcm.view_of(), mut bars.slice_mut(0u64, AUDIO_BAR_COUNT))
-    assert bars[5u64] > 0u8 && bars[5u64] <= 100u8
+    let pcm = make_sine_pcm16(audio_dsp.SAMPLE_RATE, 20, 440.0, 5000.0); let bars: Vec<u8> = Vec.filled(AUDIO_BAR_COUNT, 0u8)
+    hot_path_audio_bars(pcm.view_of(), mut bars.slice_mut(0u64, AUDIO_BAR_COUNT)); assert bars[5u64] > 0u8 && bars[5u64] <= 100u8
 }
 
-@derive(Copy, Eq, Hash)
-priv enum VoiceCaptureMode { None, Tap, FollowUp }
-
-@derive(Copy, Eq, Hash)
-priv struct EdgeVoiceState {
-    pub connected: bool, pub capture: VoiceCaptureMode, pub voiced: bool,
-    pub playback_active: bool, pub await_ack: bool,
+@derive(Copy, Eq, Hash) priv enum VoiceCaptureMode { None, Tap, FollowUp }
+@derive(Copy, Eq, Hash) priv struct EdgeVoiceState {
+    pub connected: bool, pub capture: VoiceCaptureMode, pub voiced: bool, pub playback_active: bool, pub await_ack: bool
 }
-
-@derive(Copy, Eq)
-priv enum EdgeVoiceAction {
-    Connect, Disconnect, StartTapRec, StartFollowUpRec, MicSpeech,
-    MicEndpointCommit, CancelRec, StartPlayback, PlaybackFinish, PlaybackAck, BargeInTap,
+@derive(Copy, Eq) priv enum EdgeVoiceAction {
+    Connect, Disconnect, StartTapRec, StartFollowUpRec, MicSpeech, MicEndpointCommit, CancelRec, StartPlayback, PlaybackFinish, PlaybackAck, BargeInTap,
 }
-
-@derive(Copy)
-priv struct EdgeVoiceModel {}
+@derive(Copy) priv struct EdgeVoiceModel {}
 
 impl verify.Model<EdgeVoiceState, EdgeVoiceAction> for EdgeVoiceModel {
     fn init(_m: EdgeVoiceModel, mut out: Vec<EdgeVoiceState>) {
@@ -500,18 +300,14 @@ impl verify.Model<EdgeVoiceState, EdgeVoiceAction> for EdgeVoiceModel {
     }
     fn actions(_m: EdgeVoiceModel, s: EdgeVoiceState, mut out: Vec<EdgeVoiceAction>) {
         if !s.connected { out.push(.Connect); return }
-        out.push(.Disconnect)
-        if s.playback_active { out.push(.PlaybackFinish); out.push(.BargeInTap); return }
-        if s.await_ack { out.push(.PlaybackAck) }
+        out.push(.Disconnect); if s.playback_active { out.push(.PlaybackFinish); out.push(.BargeInTap); return }; if s.await_ack { out.push(.PlaybackAck) }
         match s.capture {
             .None => { out.push(.StartTapRec); out.push(.StartFollowUpRec); out.push(.StartPlayback) }
             .Tap | .FollowUp => { out.push(.MicSpeech); out.push(.MicEndpointCommit); out.push(.CancelRec) }
         }
     }
     fn step(_m: EdgeVoiceModel, s: EdgeVoiceState, a: EdgeVoiceAction) -> Option<EdgeVoiceState> {
-        let next = s
-        if a is .Connect { if s.connected { return .None }; next.connected = true; return .Some(next) }
-        if !s.connected { return .None }
+        let next = s; if a is .Connect { if s.connected { return .None }; next.connected = true; return .Some(next) }; if !s.connected { return .None }
         match a {
             .Connect => return .None
             .Disconnect => { next.connected = false; next.capture = .None; next.voiced = false; next.playback_active = false; next.await_ack = false }
@@ -523,19 +319,12 @@ impl verify.Model<EdgeVoiceState, EdgeVoiceAction> for EdgeVoiceModel {
             .PlaybackFinish => { if !s.playback_active { return .None }; next.playback_active = false }
             .PlaybackAck => { if s.playback_active || !s.await_ack { return .None }; next.await_ack = false }
             .BargeInTap => { if !s.playback_active { return .None }; next.playback_active = false; next.await_ack = false; next.capture = .Tap; next.voiced = false }
-        }
-        .Some(next)
+        }; .Some(next)
     }
     fn check(_m: EdgeVoiceModel, s: EdgeVoiceState, mut broken: Vec<verify.FailureId>) {
-        if !s.connected && (!(s.capture is .None) || s.voiced || s.playback_active || s.await_ack) {
-            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("disconnected-clean")))
-        }
-        if s.playback_active && !(s.capture is .None) {
-            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("no-capture-during-playback")))
-        }
-        if s.voiced && (s.capture is .None) {
-            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("voiced-requires-capture")))
-        }
+        if !s.connected && (!(s.capture is .None) || s.voiced || s.playback_active || s.await_ack) { broken.push(model_inv("voice_fsm", "disconnected-clean")) }
+        if s.playback_active && !(s.capture is .None) { broken.push(model_inv("voice_fsm", "no-capture-during-playback")) }
+        if s.voiced && (s.capture is .None) { broken.push(model_inv("voice_fsm", "voiced-requires-capture")) }
     }
 }
 
@@ -545,11 +334,8 @@ test "verify: exhaustive Edge voice capture, playback, barge-in, and disconnect 
 }
 
 test "ticker: Edwin speed cadence clamps cleanly across word lengths" {
-    let text100 = std.text.repeat("a", 100u64)
-    let spd = compute_ticker_speed_px_s(text100, 1350u16)
-    assert spd >= 230u16 && spd <= 245u16
-    assert compute_ticker_speed_px_s(text100, 200u16) == 130u16
-    assert compute_ticker_speed_px_s(text100, 3000u16) == 280u16
+    let text100 = std.text.repeat("a", 100u64); let spd = compute_ticker_speed_px_s(text100, 1350u16); assert spd >= 230u16 && spd <= 245u16
+    assert compute_ticker_speed_px_s(text100, 200u16) == 130u16; assert compute_ticker_speed_px_s(text100, 3000u16) == 280u16
 }
 
 priv layer EdgeCaptureLog(logs: Shared<Mutex<Vec<str>>>): std.Log {
@@ -562,21 +348,16 @@ priv layer EdgeCaptureLog(logs: Shared<Mutex<Vec<str>>>): std.Log {
 }
 
 test "lark_edge: handle_device_envelope emits structured std.Log warning on failed pong" {
-    let logs: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
-    defer Shared.release_mutex(move logs)
-    let reg = Shared.new_mutex(new_server_registry(EdgeConfig {}))
-    defer Shared.release_mutex(move reg)
-    let silero: Shared<Mutex<Option<vad.SileroEngine>>> = Shared.new_mutex(.None)
-    defer release_silero_slot(move silero)
+    let logs: Shared<Mutex<Vec<str>>> = Shared.new_mutex([]); defer Shared.release_mutex(move logs)
+    let reg = Shared.new_mutex(new_server_registry(EdgeConfig {})); defer Shared.release_mutex(move reg)
+    let silero: Shared<Mutex<Option<vad.SileroEngine>>> = Shared.new_mutex(.None); defer release_silero_slot(move silero)
     let wakers: Shared<Mutex<WakerTable>> = Shared.new_mutex(new_waker_table())
     defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     let cancels: Shared<Mutex<PlaybackCancelTable>> = Shared.new_mutex(new_playback_cancel_table())
     defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
-    let ev_ch: std.sync.Channel<EdgeEvent> = std.sync.Channel.new(8u64)
-    let ev_sink = ev_ch.sink()
+    let ev_ch: std.sync.Channel<EdgeEvent> = std.sync.Channel.new(8u64); let ev_sink = ev_ch.sink()
     defer { std.sync.Sink.release(move ev_sink); std.sync.Channel.close(ev_ch); std.sync.Channel.release(move ev_ch) }
-    let job_ch: std.sync.Channel<CaptureJob> = std.sync.Channel.new(4u64)
-    let job_sink = job_ch.sink()
+    let job_ch: std.sync.Channel<CaptureJob> = std.sync.Channel.new(4u64); let job_sink = job_ch.sink()
     defer { std.sync.Sink.release(move job_sink); std.sync.Channel.close(job_ch); std.sync.Channel.release(move job_ch) }
     let env = lark_proto.WireEnvelope { msg_type: lark_proto.MSG_PING, seq: 1u16, payload: [1u8, 2u8, 3u8, 4u8] }
     provide { EdgeCaptureLog(logs), std.sys.Clock.Test } {
@@ -587,41 +368,26 @@ test "lark_edge: handle_device_envelope emits structured std.Log warning on fail
 }
 
 test "lark_edge: audio_dsp.PcmFramePool reuses 640-byte frames LIFO and enforces bounded capacity" {
-    let p = audio_dsp.PcmFramePool.new(2u64, ENDPOINT_FRAME_BYTES)?
-    let f1 = p.acquire_copy([1u8, 2u8, 3u8, 4u8], 100u64)?
-    assert f1.data.len() == 4u64
+    let p = audio_dsp.PcmFramePool.new(2u64, ENDPOINT_FRAME_BYTES)?; let f1 = p.acquire_copy([1u8, 2u8, 3u8, 4u8], 100u64)?; assert f1.data.len() == 4u64
     match (try p.acquire(200u64)) {
         .Ok(f2) => {
-            let got_full = match (try p.acquire(300u64)) {
-                .Ok(extra) => { p.discard(move extra); false }
-                .Err(.Full) => true
-                .Err(_) => false
-            }
-            assert got_full
-            p.release(move f1, 400u64)
-            p.release(move f2, 500u64)
+            let got_full = match (try p.acquire(300u64)) { .Ok(extra) => { p.discard(move extra); false }, .Err(.Full) => true, .Err(_) => false }
+            assert got_full; p.release(move f1, 400u64); p.release(move f2, 500u64)
         }
         .Err(e) => { p.discard(move f1); fail e }
     }
-    let f3 = p.acquire(600u64)?
-    assert f3.data.is_empty()
-    let st = p.stats()
-    assert st.hits == 1u64 && st.misses == 2u64 && st.rejected_full == 1u64 && st.in_use == 1u64
-    p.discard(move f3)
-    assert p.stats().in_use == 0u64
+    let f3 = p.acquire(600u64)?; assert f3.data.is_empty()
+    let st = p.stats(); assert st.hits == 1u64 && st.misses == 2u64 && st.rejected_full == 1u64 && st.in_use == 1u64
+    p.discard(move f3); assert p.stats().in_use == 0u64
 }
 
 priv fn make_test_terminal_state(id: str, conn_id: u64) -> TerminalState {
-    TerminalState {
-        conn_id, active_voice: "",
-        info: TerminalInfo { id: id.clone(), board: "vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true },
-    }
+    TerminalState { conn_id, active_voice: "",
+        info: TerminalInfo { id: id.clone(), board: "vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true } }
 }
 
 test "lark_edge: TerminalTable assigns dense TerminalSlotId ordinals and reuses freed slots" {
-    let tbl = TerminalTable.new()
-    tbl.insert("kitchen", make_test_terminal_state("kitchen", 1u64))
-    tbl.insert("office", make_test_terminal_state("office", 2u64))
+    let tbl = TerminalTable.new(); tbl.insert("kitchen", make_test_terminal_state("kitchen", 1u64)); tbl.insert("office", make_test_terminal_state("office", 2u64))
     assert tbl.slot_of("kitchen") == .Some(TerminalSlotId { raw: 0u32 })
     assert tbl.slot_of("office") == .Some(TerminalSlotId { raw: 1u32 })
     assert tbl.remove("kitchen").is_some() && tbl.slot_of("kitchen").is_none()
@@ -633,162 +399,68 @@ test "lark_edge: TerminalTable assigns dense TerminalSlotId ordinals and reuses 
 @tag("sim")
 test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving under SimClock" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let cs = std.tasks.CancelSource.new()
-        let tok = cs.token()
-        let delay_ms = 20i64 + (seed % 5u64).to_i64() * 10i64
-        let done_flag = std.sync.Shared.new_atomic(false)
-        defer std.sync.Shared.release_atomic(move done_flag)
+        let cs = std.tasks.CancelSource.new(); let tok = cs.token(); let delay_ms = 20i64 + (seed % 5u64).to_i64() * 10i64
+        let done_flag = std.sync.Shared.new_atomic(false); defer std.sync.Shared.release_atomic(move done_flag)
         let (waited_ok, elapsed_ms) = scope {
             let t_barge = fork {
-                let cancel_h = cs.share()
-                let _slept: Option<()> = try std.tasks.sleep(std.time.millis(delay_ms))
-                cancel_h.cancel()
-                std.tasks.CancelSource.close(move cancel_h)
+                let cancel_h = cs.share(); let _slept: Option<()> = try std.tasks.sleep(std.time.millis(delay_ms))
+                cancel_h.cancel(); std.tasks.CancelSource.close(move cancel_h)
             }
-            let pacer = TtsPacer.new(40u64)
-            let t0 = std.sys.Clock.now()
-            pacer.commit_bytes(0u64, 6400u64)
-            let ok = pacer.wait_and_commit(640u64, tok)
-            let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
-            std.sync.Shared.with(done_flag) { f => f.store(true, .Release) }
-            std.tasks.Task.join_ok(move t_barge)
-            (ok, dt)
+            let pacer = TtsPacer.new(40u64); let t0 = std.sys.Clock.now(); pacer.commit_bytes(0u64, 6400u64)
+            let ok = pacer.wait_and_commit(640u64, tok); let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
+            std.sync.Shared.with(done_flag) { f => f.store(true, .Release) }; std.tasks.Task.join_ok(move t_barge); (ok, dt)
         }
-        std.tasks.CancelSource.close(move cs)
-        assert !waited_ok && elapsed_ms <= (delay_ms.to_u64() + 5u64)
+        std.tasks.CancelSource.close(move cs); assert !waited_ok && elapsed_ms <= (delay_ms.to_u64() + 5u64)
         assert std.sync.Shared.with(done_flag) { f => f.load(.Acquire) }
     }
 }
 
-// ---- pkg/verify TerminalTable arena model & TtsPacer lead-budget PBT -------
+@derive(Copy, Eq, Hash) priv struct TerminalRefState { pub used: u8 = 0u8, pub slots: [u8; 4] = [0u8; 4], pub free_len: u8 = 0u8, pub free: [u8; 4] = [0u8; 4] }
+@derive(Copy, Eq) priv enum TerminalRefAction { Insert(u8), Remove(u8), Reattach(u8) }
+@derive(Copy) priv struct TerminalRefModel {}
 
-@derive(Copy, Eq, Hash)
-priv struct TerminalRefState {
-    pub used: u8 = 0u8,
-    pub slots: [u8; 4] = [0u8; 4],
-    pub free_len: u8 = 0u8,
-    pub free: [u8; 4] = [0u8; 4],
-}
-
-@derive(Copy, Eq)
-priv enum TerminalRefAction {
-    Insert(u8),
-    Remove(u8),
-    Reattach(u8),
-}
-
-@derive(Copy)
-priv struct TerminalRefModel {}
-
-priv fn terminal_ref_find(s: TerminalRefState, id: u8) -> i64 {
-    for i in 0u64..s.used.to_u64() {
-        if s.slots[i] == id { return i.to_i64() }
-    }
-    -1i64
-}
+priv fn terminal_ref_find(s: TerminalRefState, id: u8) -> i64 { for i in 0u64..s.used.to_u64() { if s.slots[i] == id { return i.to_i64() } }; -1i64 }
 
 priv fn terminal_ref_step(s: TerminalRefState, a: TerminalRefAction) -> Option<TerminalRefState> {
-    let next = s
-    match a {
+    let next = s; match a {
         .Insert(id) | .Reattach(id) => {
-            if id == 0u8 || id > 3u8 { return .None }
-            let idx = terminal_ref_find(s, id)
-            if idx >= 0i64 {
-                // Reattach/insert of an existing id keeps its slot ordinal.
-                .Some(next)
-            } else {
-                if a is .Reattach(_) { return .None }
-                let slot: u8 = if s.free_len > 0u8 {
-                    let fl = s.free_len - 1u8
-                    next.free_len = fl
-                    s.free[fl.to_u64()]
-                } else {
-                    if s.used >= 4u8 { return .None }
-                    let u = s.used
-                    next.used = u + 1u8
-                    u
-                }
-                next.slots[slot.to_u64()] = id
-                .Some(next)
-            }
+            if id == 0u8 || id > 3u8 { return .None }; if terminal_ref_find(s, id) >= 0i64 { return .Some(next) }; if a is .Reattach(_) { return .None }
+            let slot: u8 = if s.free_len > 0u8 { let fl = s.free_len - 1u8; next.free_len = fl; s.free[fl.to_u64()] }
+                else { if s.used >= 4u8 { return .None }; let u = s.used; next.used = u + 1u8; u }
+            next.slots[slot.to_u64()] = id; .Some(next)
         }
         .Remove(id) => {
-            let idx = terminal_ref_find(s, id)
-            if idx < 0i64 { return .None }
-            let slot = idx.to_u8()
-            next.slots[slot.to_u64()] = 0u8
-            if s.free_len >= 4u8 { return .None }
-            next.free[s.free_len.to_u64()] = slot
-            next.free_len = s.free_len + 1u8
-            .Some(next)
+            let idx = terminal_ref_find(s, id); if idx < 0i64 { return .None }; let slot = idx.to_u8(); next.slots[slot.to_u64()] = 0u8
+            if s.free_len >= 4u8 { return .None }; next.free[s.free_len.to_u64()] = slot; next.free_len = s.free_len + 1u8; .Some(next)
         }
     }
 }
 
 impl verify.Model<TerminalRefState, TerminalRefAction> for TerminalRefModel {
-    fn init(_m: TerminalRefModel, mut out: Vec<TerminalRefState>) {
-        out.push(TerminalRefState {})
-    }
+    fn init(_m: TerminalRefModel, mut out: Vec<TerminalRefState>) { out.push(TerminalRefState {}) }
     fn actions(_m: TerminalRefModel, s: TerminalRefState, mut out: Vec<TerminalRefAction>) {
-        for id in 1u8..=3u8 {
-            out.push(.Insert(id))
-            if terminal_ref_find(s, id) >= 0i64 {
-                out.push(.Reattach(id))
-                out.push(.Remove(id))
-            }
-        }
+        for id in 1u8..=3u8 { out.push(.Insert(id)); if terminal_ref_find(s, id) >= 0i64 { out.push(.Reattach(id)); out.push(.Remove(id)) } }
     }
-    fn step(_m: TerminalRefModel, s: TerminalRefState, a: TerminalRefAction) -> Option<TerminalRefState> {
-        terminal_ref_step(s, a)
-    }
+    fn step(_m: TerminalRefModel, s: TerminalRefState, a: TerminalRefAction) -> Option<TerminalRefState> { terminal_ref_step(s, a) }
     fn check(_m: TerminalRefModel, s: TerminalRefState, mut broken: Vec<verify.FailureId>) {
-        if s.used > 4u8 || s.free_len > s.used {
-            broken.push(verify.FailureId.invariant("terminal_table", .Custom("arena-bounds")))
-        }
-        let live: u8 = 0u8
+        if s.used > 4u8 || s.free_len > s.used { broken.push(model_inv("terminal_table", "arena-bounds")) }; let live: u8 = 0u8
         for i in 0u64..4u64 {
-            let in_used = i < s.used.to_u64()
-            let id = s.slots[i]
-            if !in_used && id != 0u8 {
-                broken.push(verify.FailureId.invariant("terminal_table", .Custom("slot-outside-arena")))
-            }
+            let in_used = i < s.used.to_u64(); let id = s.slots[i]
+            if !in_used && id != 0u8 { broken.push(model_inv("terminal_table", "slot-outside-arena")) }
             if id != 0u8 {
-                live = live + 1u8
-                if id > 3u8 {
-                    broken.push(verify.FailureId.invariant("terminal_table", .Custom("id-domain")))
-                }
-                for j in (i + 1u64)..4u64 {
-                    if s.slots[j] == id {
-                        broken.push(verify.FailureId.invariant("terminal_table", .Custom("duplicate-id")))
-                    }
-                }
+                live += 1u8; if id > 3u8 { broken.push(model_inv("terminal_table", "id-domain")) }
+                for j in (i + 1u64)..4u64 { if s.slots[j] == id { broken.push(model_inv("terminal_table", "duplicate-id")) } }
             }
-            let is_free = false
-            for k in 0u64..s.free_len.to_u64() {
-                if s.free[k] == i.to_u8() { is_free = true }
-            }
-            if in_used && id == 0u8 && !is_free {
-                broken.push(verify.FailureId.invariant("terminal_table", .Custom("dense-slot")))
-            }
-            if is_free && id != 0u8 {
-                broken.push(verify.FailureId.invariant("terminal_table", .Custom("free-live-overlap")))
-            }
-            for k in (i + 1u64)..4u64 {
-                if k < s.free_len.to_u64() && s.free[i] == s.free[k] {
-                    broken.push(verify.FailureId.invariant("terminal_table", .Custom("duplicate-free")))
-                }
-            }
+            let is_free = false; for k in 0u64..s.free_len.to_u64() { if s.free[k] == i.to_u8() { is_free = true } }
+            if in_used && id == 0u8 && !is_free { broken.push(model_inv("terminal_table", "dense-slot")) }
+            if is_free && id != 0u8 { broken.push(model_inv("terminal_table", "free-live-overlap")) }
+            for k in (i + 1u64)..4u64 { if k < s.free_len.to_u64() && s.free[i] == s.free[k] { broken.push(model_inv("terminal_table", "duplicate-free")) } }
         }
-        if live + s.free_len != s.used {
-            broken.push(verify.FailureId.invariant("terminal_table", .Custom("accounting")))
-        }
+        if live + s.free_len != s.used { broken.push(model_inv("terminal_table", "accounting")) }
     }
 }
 
-priv fn terminal_ref_slot(s: TerminalRefState, id: u8) -> Option<u32> {
-    let idx = terminal_ref_find(s, id)
-    if idx < 0i64 { .None } else { .Some(idx.to_u32()) }
-}
+priv fn terminal_ref_slot(s: TerminalRefState, id: u8) -> Option<u32> { let idx = terminal_ref_find(s, id); if idx < 0i64 { .None } else { .Some(idx.to_u32()) } }
 
 test "verify: TerminalTable dense arena reference model exhaustive proof" {
     let sp = verify.spec<TerminalRefModel, TerminalRefState, TerminalRefAction>(TerminalRefModel {})
@@ -796,115 +468,52 @@ test "verify: TerminalTable dense arena reference model exhaustive proof" {
 }
 
 priv fn terminal_table_trial(mut t: std.Tape) -> bool {
-    let tbl = TerminalTable.new()
-    let state = TerminalRefState {}
-    let conn: u64 = 1u64
+    let tbl = TerminalTable.new(); let state = TerminalRefState {}; let conn: u64 = 1u64
     for _step in 0u64..18u64 {
-        let op = t.pick(3u64)
-        let id = t.uint_span(1u64, 3u64).to_u8()
-        let action: TerminalRefAction = if op == 0u64 {
-            .Insert(id)
-        } else if op == 1u64 {
-            .Reattach(id)
-        } else {
-            .Remove(id)
-        }
-        let next_opt = terminal_ref_step(state, action)
+        let op = t.pick(3u64); let id = t.uint_span(1u64, 3u64).to_u8()
+        let action: TerminalRefAction = match op { 0u64 => .Insert(id), 1u64 => .Reattach(id), _ => .Remove(id) }; let next_opt = terminal_ref_step(state, action)
         let real_ok = match action {
-            .Insert(i) => {
-                tbl.insert("term${i}", make_test_terminal_state("term${i}", conn))
-                true
-            }
-            .Reattach(i) => {
-                if terminal_ref_find(state, i) < 0i64 {
-                    false
-                } else {
-                    let info = make_test_terminal_state("term${i}", conn + 10u64)
-                    tbl.insert("term${i}", info)
-                    true
-                }
-            }
-            .Remove(i) => tbl.remove("term${i}").is_some(),
+            .Insert(i) => { tbl.insert("term${i}", make_test_terminal_state("term${i}", conn)); true }
+            .Reattach(i) => if terminal_ref_find(state, i) < 0i64 { false } else { tbl.insert("term${i}", make_test_terminal_state("term${i}", conn + 10u64)); true }
+            .Remove(i) => tbl.remove("term${i}").is_some()
         }
-        if real_ok != (next_opt is .Some) { return false }
-        if next_opt is .Some(ns) { state = ns }
+        if real_ok != (next_opt is .Some) { return false }; if next_opt is .Some(ns) { state = ns }
         for i in 1u8..=3u8 {
-            let want = terminal_ref_slot(state, i)
-            let got = tbl.slot_of("term${i}")
-            match (want, got) {
-                (.None, .None) => (),
-                (.Some(w), .Some(g)) => if w != g.raw { return false },
-                _ => return false,
-            }
-            if want is .Some(_) {
-                if tbl.stream_info("term${i}", 0u32) is .Err(_) { return false }
-            } else {
-                if tbl.stream_info("term${i}", 0u32) is .Ok(_) { return false }
-            }
+            let want = terminal_ref_slot(state, i); let got = tbl.slot_of("term${i}"); let got_raw: Option<u32> = if got is .Some(g) { .Some(g.raw) } else { .None }
+            if want != got_raw { return false }; if tbl.stream_info("term${i}", 0u32).is_ok() != (want is .Some(_)) { return false }
         }
-    }
-    true
+    }; true
 }
 
 test "property: TerminalTable register/remove/reattach sequences keep dense slots and freed reuse" {
     verify.property(seed: 0x7e12_71abu64, trials: 64u64) { mut t => terminal_table_trial(mut t) }
 }
 
+priv fn pacer_want_delay(play_until_ms: u64, now_ms: u64, max_lead: u64) -> u64 {
+    let lead = if play_until_ms > now_ms { play_until_ms - now_ms } else { 0u64 }; if max_lead == 0u64 || lead <= max_lead { 0u64 } else { lead - max_lead }
+}
+
 priv fn tts_pacer_trial_body(mut t: std.Tape) -> bool needs { std.sys.Clock, std.sys.Clock.TestControl } {
-    let max_lead_req = t.uint_span(1u64, 12_000u64)
-    let sample_rate = match t.pick(3u64) { 0u64 => 16_000u32, 1u64 => 8_000u32, _ => 44_100u32 }
-    let pacer = TtsPacer.with_sample_rate(max_lead_req, sample_rate)
-    let max_lead = if max_lead_req > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_req }
-    let t0 = std.sys.Clock.now()
-    let now_ms = t0 / 1_000_000u64
-    let advanced_ms: u64 = 0u64
-    let play_until_ms: u64 = 0u64
-
-    // Monotonic plan_delay check between commits.
-    let steps = 14u64
-    for _step in 0u64..steps {
-        let idle_ms = t.uint_span(0u64, 3_000u64)
-        std.sys.Clock.Test.advance(std.time.millis(idle_ms.to_i64()))
-        advanced_ms += idle_ms
-        now_ms = t0 / 1_000_000u64 + advanced_ms
-        let cur_now = std.sys.Clock.now() / 1_000_000u64
-        if cur_now < now_ms { return false }
-
-        let lead = if play_until_ms > cur_now { play_until_ms - cur_now } else { 0u64 }
-        let want_delay = if max_lead == 0u64 || lead <= max_lead { 0u64 } else { lead - max_lead }
-        let delay = pacer.plan_delay_ms(cur_now)
-        if delay != want_delay { return false }
-        if delay > 0u64 {
-            std.sys.Clock.Test.advance(std.time.millis(delay.to_i64()))
-            advanced_ms += delay
-            now_ms = t0 / 1_000_000u64 + advanced_ms
-        }
+    let max_lead_req = t.uint_span(1u64, 12_000u64); let sample_rate = match t.pick(3u64) { 0u64 => 16_000u32, 1u64 => 8_000u32, _ => 44_100u32 }
+    let pacer = TtsPacer.with_sample_rate(max_lead_req, sample_rate); let max_lead = if max_lead_req > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_req }
+    let t0 = std.sys.Clock.now(); let now_ms = t0 / 1_000_000u64; let advanced_ms: u64 = 0u64; let play_until_ms: u64 = 0u64
+    for _step in 0u64..14u64 {
+        let idle_ms = t.uint_span(0u64, 3_000u64); std.sys.Clock.Test.advance(std.time.millis(idle_ms.to_i64())); advanced_ms += idle_ms
+        now_ms = t0 / 1_000_000u64 + advanced_ms; let cur_now = std.sys.Clock.now() / 1_000_000u64; if cur_now < now_ms { return false }
+        let delay = pacer.plan_delay_ms(cur_now); if delay != pacer_want_delay(play_until_ms, cur_now, max_lead) { return false }
+        if delay > 0u64 { std.sys.Clock.Test.advance(std.time.millis(delay.to_i64())); advanced_ms += delay; now_ms = t0 / 1_000_000u64 + advanced_ms }
         let cur_now2 = std.sys.Clock.now() / 1_000_000u64
-        if pacer.plan_delay_ms(cur_now2) != 0u64 { return false }
-        if pacer.plan_delay_ms(cur_now2 + 1_000u64) != 0u64 { return false }
-
+        if pacer.plan_delay_ms(cur_now2) != 0u64 || pacer.plan_delay_ms(cur_now2 + 1_000u64) != 0u64 { return false }
         let pcm_bytes = if t.bool() { t.uint_span(0u64, 6_400u64) } else { t.uint_span(1u64, 1_280u64) }
-        let dur_ms = pcm16_duration_ms(pcm_bytes, sample_rate)
-        pacer.commit_bytes(cur_now2, pcm_bytes)
-        if pcm_bytes > 0u64 {
-            if play_until_ms < cur_now2 { play_until_ms = cur_now2 }
-            play_until_ms += dur_ms
-        }
+        let dur_ms = pcm16_duration_ms(pcm_bytes, sample_rate); pacer.commit_bytes(cur_now2, pcm_bytes)
+        if pcm_bytes > 0u64 { if play_until_ms < cur_now2 { play_until_ms = cur_now2 }; play_until_ms += dur_ms }
         let after_delay = pacer.plan_delay_ms(cur_now2)
-        let lead_after = if play_until_ms > cur_now2 { play_until_ms - cur_now2 } else { 0u64 }
-        let want_after = if max_lead == 0u64 || lead_after <= max_lead { 0u64 } else { lead_after - max_lead }
-        if after_delay != want_after { return false }
-        // Waiting out the lead budget before each chunk bounds overshoot to at most one chunk.
-        if after_delay > dur_ms { return false }
+        if after_delay != pacer_want_delay(play_until_ms, cur_now2, max_lead) { return false }; if after_delay > dur_ms { return false }
     }
-    let elapsed_ns = std.sys.Clock.now() - t0
-    if elapsed_ns != advanced_ms * 1_000_000u64 { return false }
-    true
+    if std.sys.Clock.now() - t0 != advanced_ms * 1_000_000u64 { return false }; true
 }
 
-priv fn tts_pacer_trial(mut t: std.Tape) -> bool {
-    provide { std.sys.Clock.Test } { tts_pacer_trial_body(mut t) }
-}
+priv fn tts_pacer_trial(mut t: std.Tape) -> bool { provide { std.sys.Clock.Test } { tts_pacer_trial_body(mut t) } }
 
 test "property: TtsPacer lead budget is never exceeded across chunk/idle sequences" {
     verify.property(seed: 0x7715_9aceu64, trials: 64u64) { mut t => tts_pacer_trial(mut t) }

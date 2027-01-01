@@ -1,5 +1,4 @@
-/// Pure-Blood host setup, deployment, verified HTTPS asset fetching, env/unit generation,
-/// and native `lark auth login` (API key + RFC 8628 OAuth 2.0 device flow).
+/// Pure-Blood host setup, deployment, verified HTTPS asset fetching, env/unit generation, and `lark auth login`.
 namespace lark_cli
 
 priv const DOWNLOAD_MAX_BYTES: u64 = 800u64 * 1024u64 * 1024u64
@@ -10,25 +9,13 @@ priv const LARK_OAUTH_CLIENT_ID: str = "opencode-cli"
 
 // ---- Shared subprocess & atomic file installation helpers -----------------
 
-priv struct ProcSpec {
-    cwd: str = "",
-    env_set: Vec<(str, str)> = [],
-    env_drop: Vec<str> = [],
-    inherit_io: bool = true,
-}
+priv struct ProcSpec { cwd: str = "", env_set: Vec<(str, str)> = [], env_drop: Vec<str> = [], inherit_io: bool = true }
 
-priv fn run_proc(
-    program: str,
-    args: Vec<str>,
-    spec: ProcSpec = ProcSpec {},
-) needs { std.sys.Env, std.sys.Process } fails { CliError } {
+priv fn run_proc(program: str, args: Vec<str>, spec: ProcSpec = ProcSpec {}) needs { std.sys.Env, std.sys.Process } fails { CliError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     if !spec.cwd.is_empty() { cmd.cwd = spec.cwd.clone() }
-    if spec.inherit_io {
-        cmd.stdout = std.sys.Stream.Inherit
-        cmd.stderr = std.sys.Stream.Inherit
-    }
+    if spec.inherit_io { cmd.stdout = std.sys.Stream.Inherit; cmd.stderr = std.sys.Stream.Inherit }
     if !spec.env_set.is_empty() || !spec.env_drop.is_empty() {
         let entries: Vec<str> = []
         for (k, v) in std.sys.Env.vars() {
@@ -36,9 +23,7 @@ priv fn run_proc(
             let overridden = spec.env_set.any { pair => pair.0 == k }
             if !overridden { entries.push("${k}=${v}") }
         }
-        for i in 0u64..spec.env_set.len() {
-            entries.push("${spec.env_set[i].0}=${spec.env_set[i].1}")
-        }
+        for i in 0u64..spec.env_set.len() { entries.push("${spec.env_set[i].0}=${spec.env_set[i].1}") }
         cmd.env = .Some(move entries)
     }
     let out = try { std.sys.Process.run_status(cmd)? } catch {
@@ -57,12 +42,9 @@ priv fn run_proc(
 
 priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CliError } {
     if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
-        try { std.sys.Fs.make_dir_all(parent)? } catch {
-            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create directory $parent" },
-        }
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create directory $parent" } }
     }
 }
-
 priv fn write_bytes_mode_atomic(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { CliError } {
     ensure_parent_dir(path)?
     let tmp = "${path}.new"
@@ -71,34 +53,24 @@ priv fn write_bytes_mode_atomic(path: str, data: [u8], mode: u32) needs { std.sy
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, mode)?
         let wr = try std.sys.Fs.write_all(fd, data)
         let cr = try std.sys.Fs.close(move fd)
-        wr?
-        cr?
+        wr?; cr?
         std.sys.Fs.rename(tmp, path)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to install $path: ${kind.message()}" },
-    }
+    } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to install $path: ${kind.message()}" } }
 }
-
 priv fn install_file_atomic(src: str, dst: str, mode: u32) needs { std.sys.Fs } fails { CliError } {
-    let data = try { std.sys.Fs.read(src)? } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to read $src: ${kind.message()}" },
-    }
+    let data = try { std.sys.Fs.read(src)? } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to read $src: ${kind.message()}" } }
     write_bytes_mode_atomic(dst, data.view_of(), mode)?
 }
-
 priv fn install_if_exists(src: str, dst: str, mode: u32) needs { std.sys.Fs } fails { CliError } {
     if (try std.sys.Fs.exists(src)).ok() ?? false { install_file_atomic(src, dst, mode)? }
 }
-
 priv fn symlink_atomic(target: str, link_path: str) needs { std.sys.Fs } fails { CliError } {
     let tmp = "${link_path}.new"
     try {
         let _ = (try std.sys.Fs.remove(tmp)).ok()
         std.sys.Fs.symlink(target, tmp)?
         std.sys.Fs.rename(tmp, link_path)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to symlink $link_path -> $target: ${kind.message()}" },
-    }
+    } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to symlink $link_path -> $target: ${kind.message()}" } }
 }
 
 // ---- Host binary, repo & SHA-256 helpers ----------------------------------
@@ -108,7 +80,6 @@ pub fn sha256_file_hex(path: str) -> Option<str> needs { std.sys.Fs } {
     let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
     .Some(std.enc.hex_str(digest))
 }
-
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     let .Ok(resolved) = (try std.sys.Fs.resolve(path)) else { return false }
     match (try std.sys.Fs.stat(resolved)) {
@@ -116,7 +87,6 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
         .Err(_) => false,
     }
 }
-
 pub fn resolve_host_binary(env_override: str, bin_name: str, fallbacks: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if env_nonempty(env_override) is .Some(v) && is_executable_file(v) { return .Some(v) }
     if std.sys.Env.var("PATH") is .Some(path_env) {
@@ -126,12 +96,9 @@ pub fn resolve_host_binary(env_override: str, bin_name: str, fallbacks: [str]) -
             if is_executable_file(cand) { return .Some(cand) }
         }
     }
-    for fb in fallbacks {
-        if !fb.is_empty() && is_executable_file(fb) { return .Some(fb.clone()) }
-    }
+    for fb in fallbacks { if !fb.is_empty() && is_executable_file(fb) { return .Some(fb.clone()) } }
     .None
 }
-
 pub fn resolve_repo_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     if env_nonempty("LARK_REPO_DIR") is .Some(v) {
         if (try std.sys.Fs.exists(std.path.join(v, "blood/workspace.blood"))).ok() ?? false { return v }
@@ -159,9 +126,7 @@ pub fn write_env_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } fai
     let base: str = match existing_opt {
         .Some(text) => text,
         .None => {
-            let tok_bytes = try { std.sys.Random.bytes(32u64)? } catch {
-                std.os.Errno { .. } => fail CliError.Io { msg: "failed to generate random token" },
-            }
+            let tok_bytes = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => fail CliError.Io { msg: "failed to generate random token" } }
             "LARK_HOST=0.0.0.0\nLARK_PORT=8765\nLARK_DEVICE_PORT=8766\nLARK_TOKEN=${std.enc.hex_str(tok_bytes.view_of())}\n"
         },
     }
@@ -177,8 +142,7 @@ pub fn write_env_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } fai
 }
 
 pub fn escape_systemd_value(value: str) -> str {
-    let out: str = ""
-    let bs: [u8] = value
+    let out: str = ""; let bs: [u8] = value
     for i in 0u64..bs.len() {
         let b = bs[i]
         if b == '\\' { out.push("\\\\") }
@@ -193,13 +157,7 @@ pub fn escape_systemd_value(value: str) -> str {
 }
 
 @derive(Eq, Show)
-pub struct SystemdUnitSpec {
-    pub repo: str,
-    pub data_home: str,
-    pub larkd_bin: str,
-    pub units_dir: str,
-    pub env_file: str,
-}
+pub struct SystemdUnitSpec { pub repo: str, pub data_home: str, pub larkd_bin: str, pub units_dir: str, pub env_file: str }
 
 priv const SYSTEMD_UNIT_TEMPLATE: str = """
 [Unit]
@@ -240,12 +198,7 @@ pub fn render_systemd_unit(spec: SystemdUnitSpec) -> str needs { std.sys.Fs } fa
 
 // ---- Verified HTTPS asset downloads ---------------------------------------
 
-priv struct AssetSpec {
-    url: str,
-    dest: str,
-    sha256: str,
-    label: str,
-}
+priv struct AssetSpec { url: str, dest: str, sha256: str, label: str }
 
 priv fn resolve_redirect_url(base_url: str, location: str) -> str {
     let loc = location.trim()
@@ -266,33 +219,22 @@ priv fn download_verified_asset(spec: AssetSpec) needs { std.sys.Fs, http.Client
     let want = std.text.lower(spec.sha256.trim())
     if sha256_file_hex(spec.dest) is .Some(have) && have == want { return }
     ensure_parent_dir(spec.dest)?
-    let cur_url = spec.url.clone()
-    let data: Vec<u8> = []
+    let cur_url = spec.url.clone(); let data: Vec<u8> = []
     let downloaded = for _hop in 0u64..DOWNLOAD_MAX_REDIRECTS {
-        let req = http.ClientRequest.get(cur_url)
-            .with_max_response_bytes(DOWNLOAD_MAX_BYTES)
+        let req = http.ClientRequest.get(cur_url).with_max_response_bytes(DOWNLOAD_MAX_BYTES)
             .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 180_000, idle_ms: 30_000 })
-        let resp = try { http.Client.execute(req)? } catch {
-            err => fail CliError.Io { msg: "download ${spec.label} failed: ${std.text.show(err)}" },
-        }
+        let resp = try { http.Client.execute(req)? } catch { err => fail CliError.Io { msg: "download ${spec.label} failed: ${std.text.show(err)}" } }
         if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 || resp.status == 307u16 || resp.status == 308u16 {
-            let .Some(loc) = resp.headers.get("location") else {
-                fail CliError.Io { msg: "download ${spec.label}: HTTP ${resp.status} without Location header" }
-            }
-            cur_url = resolve_redirect_url(cur_url, loc)
-            continue
+            let .Some(loc) = resp.headers.get("location") else { fail CliError.Io { msg: "download ${spec.label}: HTTP ${resp.status} without Location header" } }
+            cur_url = resolve_redirect_url(cur_url, loc); continue
         }
         if !resp.is_ok() { fail CliError.Io { msg: "download ${spec.label}: HTTP ${resp.status}" } }
-        data = resp.body
-        break true
+        data = resp.body; break true
     } else { false }
     if !downloaded { fail CliError.Io { msg: "download ${spec.label}: too many redirects" } }
-    let digest: [u8; 32] = std.crypto.sha256(data.view_of())
-    let got = std.enc.hex_str(digest)
+    let digest: [u8; 32] = std.crypto.sha256(data.view_of()); let got = std.enc.hex_str(digest)
     if got != want { fail CliError.Io { msg: "${spec.label} failed SHA-256 verification (got $got, expected $want)" } }
-    try { std.sys.Fs.write_atomic(spec.dest, data.view_of())? } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write ${spec.dest}" },
-    }
+    try { std.sys.Fs.write_atomic(spec.dest, data.view_of())? } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write ${spec.dest}" } }
 }
 
 // ---- Native Blood `lark auth login` ---------------------------------------
@@ -303,30 +245,17 @@ priv struct ApiKeyCred { r#type: str = "key", key: str }
 @derive(std.Json)
 priv struct OAuthCred {
     r#type: str = "oauth",
-    @std.Json(rename: "methodID")
-    method_id: str,
-    refresh: str,
-    access: str,
-    expires: i64,
+    @std.Json(rename: "methodID") method_id: str,
+    refresh: str, access: str, expires: i64,
 }
 
 @derive(std.Json)
 priv struct DeviceCodeResp {
-    device_code: str = "",
-    user_code: str = "",
-    verification_uri: str = "",
-    verification_uri_complete: str = "",
-    interval: i64 = 5i64,
-    expires_in: i64 = 600i64,
+    device_code: str = "", user_code: str = "", verification_uri: str = "",
+    verification_uri_complete: str = "", interval: i64 = 5i64, expires_in: i64 = 600i64,
 }
-
 @derive(std.Json)
-priv struct DeviceTokenResp {
-    access_token: str = "",
-    refresh_token: str = "",
-    expires_in: i64 = 3600i64,
-    error: str = "",
-}
+priv struct DeviceTokenResp { access_token: str = "", refresh_token: str = "", expires_in: i64 = 3600i64, error: str = "" }
 
 pub fn resolve_auth_cache_path() -> str needs { std.sys.Env } {
     let data_home = env_nonempty("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/share")
@@ -343,14 +272,11 @@ pub fn persist_auth_cache_entry(cache_path: str, provider: str, entry_json: str)
         }
     }
     existing.insert(provider.clone(), entry_json.clone())
-    let w = std.json.Writer.new()
-    w.begin_object()
+    let w = std.json.Writer.new(); w.begin_object()
     let keys: Vec<str> = []
     existing.for_each { k, _v => keys.push(k.clone()) }
     keys.sort()
-    for k in keys {
-        if existing.lookup(k) is .Some(raw_entry) { let _ = (try w.field_raw(k, raw_entry)).ok() }
-    }
+    for k in keys { if existing.lookup(k) is .Some(raw_entry) { let _ = (try w.field_raw(k, raw_entry)).ok() } }
     w.end_object()
     try { std.sys.Fs.write_atomic(cache_path, std.bytes.of_str("${w.finish()}\n").view_of())? } catch {
         std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write $cache_path: ${kind.message()}" },
@@ -374,8 +300,7 @@ priv fn run_native_device_oauth(provider: str, console_base: str, cache_path: st
     let dc = decode_json_or<DeviceCodeResp>(resp.bytes(), move DeviceCodeResp {})?
     if dc.device_code.is_empty() { fail CliError.Http { status: 0u16, msg: "OAuth response missing device_code" } }
     let verify_uri = if !dc.verification_uri_complete.is_empty() { dc.verification_uri_complete }
-        else if !dc.verification_uri.is_empty() { dc.verification_uri }
-        else { base.clone() }
+        else if !dc.verification_uri.is_empty() { dc.verification_uri } else { base.clone() }
     let _ = (try std.sys.Stdio.write_out("Open ${verify_uri} and enter code: ${dc.user_code}\nWaiting for authorization...\n")).ok()
     let poll_ms: u64 = (if dc.interval < 1i64 { 1i64 } else { dc.interval }).to_u64() * 1000u64
     let deadline_ns = std.sys.Clock.now() + (if dc.expires_in < 30i64 { 30i64 } else { dc.expires_in }).to_u64() * 1_000_000_000u64
@@ -391,24 +316,17 @@ priv fn run_native_device_oauth(provider: str, console_base: str, cache_path: st
             return "Saved OAuth credentials for '${provider}' to ${cache_path} (hot-reloaded by larkd).\n"
         }
         if tok.error == "slow_down" { poll_ms += 5000u64 }
-        else if tok.error != "authorization_pending" && !tok.error.is_empty() {
-            fail CliError.Http { status: 0u16, msg: "OAuth login rejected: ${tok.error}" }
-        }
+        else if tok.error != "authorization_pending" && !tok.error.is_empty() { fail CliError.Http { status: 0u16, msg: "OAuth login rejected: ${tok.error}" } }
     }
     fail CliError.Http { status: 0u16, msg: "OAuth device authorization timed out" }
 }
 
-pub fn run_auth_login(client: LarkClient, extra_args: Vec<str>) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { CliError } {
-    let provider: str = "opencode-go"
-    let api_key: Option<str> = .None
-    let i: u64 = 0u64
+pub fn run_auth_login(client: LarkClient, extra_args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { CliError } {
+    let provider: str = "opencode-go"; let api_key: Option<str> = .None; let i: u64 = 0u64
     while i < extra_args.len() {
         if extra_args[i] == "--key" || extra_args[i] == "-k" {
             if i + 1u64 >= extra_args.len() { fail CliError.Usage { msg: "Usage: lark auth login [provider] [--key <api-key>]" } }
-            api_key = .Some(extra_args[i + 1u64].trim())
-            i += 2u64
-            continue
+            api_key = .Some(extra_args[i + 1u64].trim()); i += 2u64; continue
         }
         if !extra_args[i].starts_with("-") { provider = extra_args[i].trim() }
         i += 1u64
@@ -464,41 +382,30 @@ priv fn download_all_models(models_dir: str) needs { std.sys.Fs, http.Client } f
     for (vname, vid, vsha) in voices {
         download_verified_asset(AssetSpec {
             url: "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/${vid}.safetensors",
-            dest: std.path.join(voices_dir, "${vname}.safetensors"),
-            sha256: vsha.clone(), label: "Phonon voice ${vname}",
+            dest: std.path.join(voices_dir, "${vname}.safetensors"), sha256: vsha.clone(), label: "Phonon voice ${vname}",
         })?
     }
 }
 
-pub fn run_host_deploy(models_only: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, http.Client } fails { CliError } {
+pub fn run_host_deploy(models_only: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, http.Client } fails { CliError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let config_home = env_nonempty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
     let data_home = env_nonempty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
-    let data_dir = std.path.join(data_home, "lark")
-    let models_dir = std.path.join(data_dir, "stt-models")
+    let data_dir = std.path.join(data_home, "lark"); let models_dir = std.path.join(data_dir, "stt-models")
     download_all_models(models_dir)?
     if models_only { return "Models verified in $models_dir\n" }
-
     let repo_dir = resolve_repo_dir()?
-    let .Some(blood_bin) = resolve_blood_bin() else {
-        fail CliError.Usage { msg: "Install Blood (~/.blood/bin/blood) before running deploy." }
-    }
+    let .Some(blood_bin) = resolve_blood_bin() else { fail CliError.Usage { msg: "Install Blood (~/.blood/bin/blood) before running deploy." } }
     run_proc("systemctl", ["--user", "show-environment"], ProcSpec { inherit_io: false })?
-
-    let blood_dir = std.path.join(repo_dir, "blood")
-    let blood_bin_dir = std.path.join(blood_dir, "bin")
-    let bin_dir = std.path.join(data_dir, "bin")
-    let units_dir = std.path.join(config_home, "systemd/user")
+    let blood_dir = std.path.join(repo_dir, "blood"); let blood_bin_dir = std.path.join(blood_dir, "bin")
+    let bin_dir = std.path.join(data_dir, "bin"); let units_dir = std.path.join(config_home, "systemd/user")
     let env_file = std.path.join(config_home, "lark/lark.env")
     try {
         for d in [blood_bin_dir.clone(), bin_dir.clone(), std.path.join(data_dir, "lib"), units_dir.clone(), std.path.join(config_home, "lark")] {
             std.sys.Fs.make_dir_all(d)?
         }
     } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create Lark install directories" } }
-
-    let built_larkd = std.path.join(blood_bin_dir, "larkd")
-    let built_lark = std.path.join(blood_bin_dir, "lark")
+    let built_larkd = std.path.join(blood_bin_dir, "larkd"); let built_lark = std.path.join(blood_bin_dir, "lark")
     let built_wasm = std.path.join(blood_bin_dir, "vocat.wasm")
     run_proc(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", built_larkd.clone()],
         ProcSpec { cwd: blood_dir.clone(), env_set: [("BLOOD_CPU", std.sys.Env.var("BLOOD_CPU") ?? "native")] })?
@@ -508,14 +415,11 @@ pub fn run_host_deploy(models_only: bool) -> str
         run_proc(blood_bin, ["build", "lark_wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "-o", built_wasm.clone()],
             ProcSpec { cwd: blood_dir, env_set: [("BLOOD_WASM_LD", wld)], env_drop: ["CC"] })?
     }
-
-    let inst_larkd = std.path.join(bin_dir, "larkd")
-    let inst_lark = std.path.join(bin_dir, "lark")
+    let inst_larkd = std.path.join(bin_dir, "larkd"); let inst_lark = std.path.join(bin_dir, "lark")
     let remote_dir = std.path.join(data_dir, "remote")
     install_file_atomic(built_larkd, inst_larkd, 0o700u32)?
     install_file_atomic(built_lark, inst_lark, 0o755u32)?
     symlink_atomic(inst_lark, std.path.join(data_dir, "lark"))?
-
     let remote_src = std.path.join(repo_dir, "assets/remote")
     for name in ["page.css", "blood-dom.js", "blood-canvas2d.js", "remote-hook.js", "voice-worklet.js"] {
         install_if_exists(std.path.join(remote_src, name), std.path.join(remote_dir, name), 0o644u32)?
@@ -523,24 +427,16 @@ pub fn run_host_deploy(models_only: bool) -> str
     install_if_exists(built_wasm, std.path.join(remote_dir, "vocat.wasm"), 0o644u32)?
     install_if_exists(std.path.join(repo_dir, "agents/lark.md"), std.path.join(data_dir, "agents/lark.md"), 0o644u32)?
     install_if_exists(std.path.join(repo_dir, "firmware/build/lark.bin"), std.path.join(data_dir, "firmware/lark.bin"), 0o644u32)?
-
     let _ = write_env_file(env_file)?
-    let _ = render_systemd_unit(SystemdUnitSpec {
-        repo: repo_dir, data_home, larkd_bin: inst_larkd, units_dir, env_file: env_file.clone(),
-    })?
+    let _ = render_systemd_unit(SystemdUnitSpec { repo: repo_dir, data_home, larkd_bin: inst_larkd, units_dir, env_file: env_file.clone() })?
     run_proc("systemctl", ["--user", "daemon-reload"], ProcSpec { inherit_io: false })?
     run_proc("systemctl", ["--user", "enable", "lark.service"], ProcSpec { inherit_io: false })?
     run_proc("systemctl", ["--user", "restart", "lark.service"], ProcSpec { inherit_io: false })?
-
-    let port = std.sys.Env.var("LARK_PORT") ?? "8765"
-    let health_url = "http://127.0.0.1:${port}/health"
+    let port = std.sys.Env.var("LARK_PORT") ?? "8765"; let health_url = "http://127.0.0.1:${port}/health"
     let ready = for _ in 0u64..40u64 {
-        let active_cmd = std.sys.command("systemctl")
-        active_cmd.args = ["--user", "is-active", "--quiet", "lark.service"]
+        let active_cmd = std.sys.command("systemctl"); active_cmd.args = ["--user", "is-active", "--quiet", "lark.service"]
         if (try std.sys.Process.run_status(active_cmd)) is .Ok(o) && o.status is .Code { code: 0u8 } {
-            let req = http.ClientRequest.get(health_url).with_timeout(http.ClientTimeout {
-                connect_ms: 1_500, headers_ms: 2_000, total_ms: 2_000, idle_ms: 2_000,
-            })
+            let req = http.ClientRequest.get(health_url).with_timeout(http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, total_ms: 2_000, idle_ms: 2_000 })
             if (try http.Client.execute(req)) is .Ok(r) && r.is_ok() { break true }
         }
         std.sys.Clock.sleep(std.time.millis(500i64))

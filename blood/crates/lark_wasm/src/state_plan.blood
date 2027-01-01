@@ -9,11 +9,8 @@ priv fn note_scope(m: MemoryView) -> str { if m.scope.is_empty() { "shared" } el
 
 priv fn encode_note_set(key: str, val_trim: str) -> str {
     if (val_trim.starts_with("[") || val_trim.starts_with("{")) && (try std.json.Value.parse(val_trim)) is .Ok(parsed) {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("op", "set"); w.field_str("scope", "shared"); w.field_str("key", key); w.field("value", parsed)
-        w.end_object()
-        return w.finish()
+        let w = std.json.Writer.new(); w.begin_object(); w.field_str("op", "set"); w.field_str("scope", "shared"); w.field_str("key", key); w.field("value", parsed)
+        w.end_object(); return w.finish()
     }
     std.json.encode(lark_api.MemoryPostRequest {
         op: .Some("set"), scope: .Some("shared"), key: key.clone(),
@@ -21,124 +18,134 @@ priv fn encode_note_set(key: str, val_trim: str) -> str {
     })
 }
 
-priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
-    handled = true
+priv fn on_plan_cal_inputs(mut s: State, msg: Msg, ev: web.Event) -> Option<bool> {
+    match msg {
+        .CalTitleInput => { s.cal_title = ev.value.clone(); .Some(false) }
+        .CalDateInput => { s.cal_date = ev.value.clone(); .Some(false) }
+        .CalTimeInput => { s.cal_time = ev.value.clone(); .Some(false) }
+        .CalRecurInput => { s.cal_recur = ev.value.clone(); .Some(false) }
+        .CalWhoInput => { s.cal_who = ev.value.clone(); .Some(false) }
+        .CalLocInput => { s.cal_loc = ev.value.clone(); .Some(false) }
+        _ => .None,
+    }
+}
+
+priv fn plan_cal_add_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let title = s.cal_title.trim(); let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
+    if title.is_empty() || date.is_empty() { return set_flash(mut s, "error", "Event title and date are required.") }
+    s.ui_busy = true
+    let payload = lark_api.CalendarEventRequest {
+        title, start_date: date, start_time: s.cal_time.trim(),
+        r#recur: s.cal_recur.trim(), who: s.cal_who.trim(), location: s.cal_loc.trim(),
+    }
+    s.cal_title = ""; s.cal_time = ""; s.cal_who = ""; s.cal_loc = ""
+    post_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar", payload); true
+}
+
+priv fn plan_cal_delete_click(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let i = idx.to_u64(); if i >= s.calendar.upcoming.len() { return false }
+    let ev_item = s.calendar.upcoming[i]
+    if !ev_item.r#recur.is_empty() && s.confirm_del_cal_id != ev_item.event_id {
+        s.confirm_del_cal_id = ev_item.event_id.clone(); s.calendar_rev += 1u64
+        return true
+    }
+    s.confirm_del_cal_id = ""
+    s.ui_busy = true
+    del_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}"); true
+}
+
+priv fn on_plan_cal_actions(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     match msg {
         .PlanSubTab(idx) => {
             let next = if idx == 1u8 { "notes" } else { "calendar" }
-            if s.plan_sub == next { return false }
-            s.plan_sub = next.clone()
-            if next == "calendar" { refresh_calendar(mut s, mut cmds) }
-            true
+            if s.plan_sub == next { return .Some(false) }
+            s.plan_sub = next.clone(); if next == "calendar" { refresh_calendar(mut s, mut cmds) }
+            .Some(true)
         }
-        .CalTitleInput => { s.cal_title = ev.value.clone(); false }
-        .CalDateInput => { s.cal_date = ev.value.clone(); false }
-        .CalTimeInput => { s.cal_time = ev.value.clone(); false }
-        .CalRecurInput => { s.cal_recur = ev.value.clone(); false }
-        .CalWhoInput => { s.cal_who = ev.value.clone(); false }
-        .CalLocInput => { s.cal_loc = ev.value.clone(); false }
-        .CalAddSubmit => {
-            cmds.prevent_default()
-            let title = s.cal_title.trim()
-            let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
-            if title.is_empty() || date.is_empty() { return set_flash(mut s, "error", "Event title and date are required.") }
-            s.ui_busy = true
-            let payload = lark_api.CalendarEventRequest {
-                title, start_date: date, start_time: s.cal_time.trim(),
-                r#recur: s.cal_recur.trim(), who: s.cal_who.trim(), location: s.cal_loc.trim(),
-            }
-            s.cal_title = ""; s.cal_time = ""; s.cal_who = ""; s.cal_loc = ""
-            post_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar", payload)
-            true
-        }
-        .CalDeleteClick(idx) => {
-            cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.calendar.upcoming.len() { return false }
-            let ev_item = s.calendar.upcoming[i]
-            if !ev_item.r#recur.is_empty() && s.confirm_del_cal_id != ev_item.event_id {
-                s.confirm_del_cal_id = ev_item.event_id.clone()
-                s.calendar_rev += 1u64
-                return true
-            }
-            s.confirm_del_cal_id = ""
-            s.ui_busy = true
-            del_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}")
-            true
-        }
-        .NoteKeyInput => { s.note_key = ev.value.clone(); false }
-        .NoteValInput => { s.note_val = ev.value.clone(); false }
-        .NoteSaveSubmit => {
-            cmds.prevent_default()
-            let key = s.note_key.trim()
-            if key.is_empty() { return set_flash(mut s, "error", "Enter a name for the note or list.") }
-            s.ui_busy = true
-            let payload = encode_note_set(key, s.note_val.trim())
-            s.note_key = ""; s.note_val = ""
-            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
-            true
-        }
-        .NoteEdit(idx) => {
-            let i = idx.to_u64()
-            if i >= s.snapshot.memories.len() { return false }
-            let m = s.snapshot.memories[i]
-            s.note_key = m.key.clone()
-            s.note_val = m.value.as_str() ?? m.value.encode()
-            true
-        }
-        .NoteDelete(idx) => {
-            cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.snapshot.memories.len() { return false }
-            let m = s.snapshot.memories[i]
-            s.ui_busy = true
-            del_json(mut s, mut cmds, .UiAction, "/remote/api/memories/${web.percent_encode(note_scope(m))}/${web.percent_encode(m.key)}")
-            true
-        }
-        .NoteAppendInput(idx) => {
-            let i = idx.to_u64()
-            if i < s.snapshot.memories.len() { set_draft_str(mut s.note_append_drafts, s.snapshot.memories[i].key.clone(), ev.value) }
-            false
-        }
-        .NoteAppendSubmit(idx) => {
-            cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.snapshot.memories.len() { return false }
-            let m = s.snapshot.memories[i].clone()
-            let item = draft_str(s.note_append_drafts.view_of(), m.key, "").trim()
-            if item.is_empty() { return false }
-            set_draft_str(mut s.note_append_drafts, m.key.clone(), "")
-            s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
-                op: .Some("append"), scope: .Some(note_scope(m)), key: m.key,
-                value: std.json.Value.Str { value: item },
-            })
-            true
-        }
-        .NoteRemoveItem(m_idx, item_idx) => {
-            cmds.prevent_default()
-            let mi = m_idx.to_u64()
-            if mi >= s.snapshot.memories.len() { return false }
-            let m = s.snapshot.memories[mi].clone()
-            if !m.value.is_array() { return false }
-            let .Some(elem) = m.value.at_view(item_idx.to_u64()) else { return false }
-            s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
-                op: .Some("remove"), scope: .Some(note_scope(m)), key: m.key,
-                value: std.json.Value.Str { value: elem.as_str() ?? elem.encode() },
-            })
-            true
-        }
-        _ => { handled = false; false }
+        .CalAddSubmit => .Some(plan_cal_add_submit(mut s, mut cmds)),
+        .CalDeleteClick(idx) => .Some(plan_cal_delete_click(mut s, idx, mut cmds)),
+        _ => .None,
     }
+}
+
+priv fn on_plan_note_inputs(mut s: State, msg: Msg, ev: web.Event) -> Option<bool> {
+    match msg {
+        .NoteKeyInput => { s.note_key = ev.value.clone(); .Some(false) }
+        .NoteValInput => { s.note_val = ev.value.clone(); .Some(false) }
+        .NoteAppendInput(idx) => {
+            let i = idx.to_u64(); if i < s.snapshot.memories.len() { set_draft_str(mut s.note_append_drafts, s.snapshot.memories[i].key.clone(), ev.value) }
+            .Some(false)
+        }
+        _ => .None,
+    }
+}
+
+priv fn plan_note_save_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let key = s.note_key.trim(); if key.is_empty() { return set_flash(mut s, "error", "Enter a name for the note or list.") }
+    s.ui_busy = true
+    let payload = encode_note_set(key, s.note_val.trim()); s.note_key = ""; s.note_val = ""
+    let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload); true
+}
+
+priv fn plan_note_edit(mut s: State, idx: u32) -> bool {
+    let i = idx.to_u64(); if i >= s.snapshot.memories.len() { return false }
+    let m = s.snapshot.memories[i]
+    s.note_key = m.key.clone(); s.note_val = m.value.as_str() ?? m.value.encode(); true
+}
+
+priv fn plan_note_delete(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.memories.len() { return false }
+    let m = s.snapshot.memories[i]
+    s.ui_busy = true
+    del_json(mut s, mut cmds, .UiAction, "/remote/api/memories/${web.percent_encode(note_scope(m))}/${web.percent_encode(m.key)}"); true
+}
+
+priv fn plan_note_append_submit(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.memories.len() { return false }
+    let m = s.snapshot.memories[i].clone(); let item = draft_str(s.note_append_drafts.view_of(), m.key, "").trim(); if item.is_empty() { return false }
+    set_draft_str(mut s.note_append_drafts, m.key, ""); s.ui_busy = true
+    post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+        op: .Some("append"), scope: .Some(note_scope(m)), key: m.key,
+        value: std.json.Value.Str { value: item },
+    }); true
+}
+
+priv fn plan_note_remove_item(mut s: State, m_idx: u32, item_idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
+    cmds.prevent_default(); let mi = m_idx.to_u64(); if mi >= s.snapshot.memories.len() { return false }
+    let m = s.snapshot.memories[mi].clone(); if !m.value.is_array() { return false }
+    let .Some(elem) = m.value.at_view(item_idx.to_u64()) else { return false }
+    s.ui_busy = true
+    post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+        op: .Some("remove"), scope: .Some(note_scope(m)), key: m.key,
+        value: std.json.Value.Str { value: elem.as_str() ?? elem.encode() },
+    }); true
+}
+
+priv fn on_plan_note_actions(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> Option<bool> {
+    match msg {
+        .NoteSaveSubmit => .Some(plan_note_save_submit(mut s, mut cmds)),
+        .NoteEdit(idx) => .Some(plan_note_edit(mut s, idx)),
+        .NoteDelete(idx) => .Some(plan_note_delete(mut s, idx, mut cmds)),
+        .NoteAppendSubmit(idx) => .Some(plan_note_append_submit(mut s, idx, mut cmds)),
+        .NoteRemoveItem(m_idx, item_idx) => .Some(plan_note_remove_item(mut s, m_idx, item_idx, mut cmds)),
+        _ => .None,
+    }
+}
+
+priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
+    handled = true
+    if on_plan_cal_inputs(mut s, msg, ev) is .Some(d) { return d }
+    if on_plan_cal_actions(mut s, msg, mut cmds) is .Some(d) { return d }
+    if on_plan_note_inputs(mut s, msg, ev) is .Some(d) { return d }
+    if on_plan_note_actions(mut s, msg, mut cmds) is .Some(d) { return d }
+    handled = false
+    false
 }
 
 priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
     if reply.status != 200u32 { return false }
     let .Some(cal) = decode_reply<CalendarView>(reply) else { return false }
-    let keep = s.calendar.tomorrow.clone()
-    let keep_tom = cal.tomorrow.is_empty() && !keep.is_empty()
-    s.calendar = move cal
+    let keep = s.calendar.tomorrow.clone(); let keep_tom = cal.tomorrow.is_empty() && !keep.is_empty(); s.calendar = move cal
     if keep_tom { s.calendar.tomorrow = keep }
     s.calendar_rev += 1u64
     true
@@ -152,8 +159,7 @@ priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: w
     if reply.status != 200u32 || !res.ok {
         return set_flash(mut s, "error", if !res.error.is_empty() { res.error } else { "Calendar update failed." })
     }
-    refresh_calendar(mut s, mut cmds)
-    set_flash(mut s, "ok", if !res.message.is_empty() { res.message } else { "Calendar updated." })
+    refresh_calendar(mut s, mut cmds); set_flash(mut s, "ok", if !res.message.is_empty() { res.message } else { "Calendar updated." })
 }
 
 priv fn notify_plan_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {

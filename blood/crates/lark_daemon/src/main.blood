@@ -19,8 +19,7 @@ priv fn write_stdout_and_exit(text: str, label: str) -> u8 needs { std.sys.Stdio
     0u8
 }
 
-priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>)
-    needs { std.sys.Signals, std.sys.Stdio } {
+priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
     if move w_opt is .Some(w) {
         if (try std.sys.SignalWatcher.close(move w)) is .Err(std.sys.IoError { kind, .. }) {
             std.sys.Stdio.eprintln("larkd: signal watcher close warning: ${kind.message()}")
@@ -29,30 +28,23 @@ priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>)
 }
 
 priv fn env_any_eq(names: [str], expected: str) -> bool needs { std.sys.Env } {
-    for name in names {
-        if (std.sys.Env.var(name) ?? "") == expected { return true }
-    }
+    for name in names { if (std.sys.Env.var(name) ?? "") == expected { return true } }
     false
 }
 
-priv fn run_cli_daemon(
-    flags: CliFlags,
-    move sig_watcher: Option<std.sys.SignalWatcher>,
-) -> u8
+priv fn run_cli_daemon(flags: CliFlags, move sig_watcher: Option<std.sys.SignalWatcher>) -> u8
     needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
     defer close_signal_watcher_opt(move sig_watcher)
-
     let cfg_res = if flags.data_dir.is_some() { try { load_runtime_config(flags)? } }
         else { try { apply_cli_flags(load_runtime_config()?, flags) } }
     let cfg = match cfg_res {
         .Ok(c) => c,
-        .Err(ConfigError { msg }) => { std.sys.Stdio.eprintln("larkd: config error: ${msg}"); return 1u8 }
+        .Err(ConfigError { msg }) => { std.sys.Stdio.eprintln("larkd: config error: ${msg}"); return 1u8 },
     }
     let daemon = match (try start_daemon(cfg)) {
         .Ok(d) => move d,
-        .Err(e) => { std.sys.Stdio.eprintln("larkd: startup failed: ${e.message()}"); return 1u8 }
+        .Err(e) => { std.sys.Stdio.eprintln("larkd: startup failed: ${e.message()}"); return 1u8 },
     }
-
     let http_port = daemon.http_port()
     let edge_port = daemon.edge_port()
     let handle = daemon.handle()
@@ -62,9 +54,7 @@ priv fn run_cli_daemon(
     lark_core.Router.release(move router)
     let slot = daemon.into_slot()
     defer release_daemon_slot(move slot)
-
     log_daemon("listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${station_count} station(s))")
-
     scope {
         let t_daemon = fork { run_daemon_slot(slot.share()) }
         let _ = handle.wait_ready(5_000_000_000u64)
@@ -75,23 +65,16 @@ priv fn run_cli_daemon(
                     handle.shutdown()
                     break
                 }
-            } else if handle.wait_timeout(SIGNAL_WAIT_SLICE_NS) {
-                break
-            }
+            } else if handle.wait_timeout(SIGNAL_WAIT_SLICE_NS) { break }
         }
         handle.shutdown()
         std.tasks.Task.join_ok(move t_daemon)
     }
-
     log_daemon("shutdown complete")
     0u8
 }
 
-priv fn run_with_reactor(
-    flags: CliFlags,
-    mut sig_slot: Option<std.sys.SignalWatcher>,
-    reactor_cfg: http.ClientReactorConfig,
-) -> u8
+priv fn run_with_reactor(flags: CliFlags, mut sig_slot: Option<std.sys.SignalWatcher>, reactor_cfg: http.ClientReactorConfig) -> u8
     needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
     provide { tls.Unaudited, http.Client.Reactor(reactor_cfg), lark_media.MediaFetcher.Live } {
         let sw = std.mem.replace(mut sig_slot, .None)
@@ -99,11 +82,7 @@ priv fn run_with_reactor(
     }
 }
 
-priv fn run_daemon_with_http_reactor(
-    flags: CliFlags,
-    move sig_watcher: Option<std.sys.SignalWatcher>,
-    reactor_cfg: http.ClientReactorConfig,
-) -> u8
+priv fn run_daemon_with_http_reactor(flags: CliFlags, move sig_watcher: Option<std.sys.SignalWatcher>, reactor_cfg: http.ClientReactorConfig) -> u8
     needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
     let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
     let exit_code = try {
@@ -128,26 +107,22 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("larkd: ${msg}")
                 std.sys.Stdio.eprintln("Run 'larkd --help' for usage.")
                 return 2u8
-            }
+            },
         }
         if flags.show_help { return write_stdout_and_exit(usage_text(), "help") }
         if flags.show_version { return write_stdout_and_exit(version_text(), "version") }
         if flags.print_openapi { return write_stdout_and_exit(lark_http.generate_openapi_json(), "openapi") }
-
-        // Open signal watcher BEFORE PoolTasks spawns worker threads so every Linux
-        // worker thread inherits the blocked SIGINT/SIGTERM mask for signalfd delivery.
-        let sig_watcher: Option<std.sys.SignalWatcher> =
-            (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
+        // Open signal watcher BEFORE PoolTasks spawns workers so they inherit the blocked signal mask.
+        let sig_watcher: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
         let reactor_cfg = http.ClientReactorConfig.default()
             .with_allow_http(true).with_allow_private_ips(true)
             .with_idle_pool_timeout_ms(90_000u64).with_max_idle_per_host(12u64).with_max_idle_total(48u64)
-
         provide { std.Log.Null } {
             provide {
                 log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }),
                 std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
             } {
-                // Confine `std.os.Libc` strictly to `FsWatchService.Live` (`onnx_vk` uses C11 trampolines; zero `std.Unsafe`).
+                // Confine `std.os.Libc` strictly to `FsWatchService.Live`.
                 provide { std.os.Libc } {
                     provide { FsWatchService.Live, lark_core.TunnelRunner.Live } {
                         let vk_opts = onnx_vk.VkOptions {

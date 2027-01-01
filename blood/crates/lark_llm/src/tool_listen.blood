@@ -2,29 +2,17 @@
 /// on a household TV, control playback, check status, and list listening history.
 namespace lark_llm
 
-priv const LISTEN_TOOL_KEYS: [str; 7] = [
-    "action", "query", "mode", "target", "protocol", "control", "value",
-]
+priv const LISTEN_TOOL_KEYS: [str; 7] = ["action", "query", "mode", "target", "protocol", "control", "value"]
 priv const LISTEN_ACTIONS: [str; 5] = ["search", "play_podcast", "control", "status", "history"]
 
 /// Typed payload passed from `lark_listen` to `ToolHost.listen_play_podcast`.
 @derive(std.Eq, std.Show)
-pub struct ListenPodcastPlayRequest {
-    pub query: str = "",
-    pub mode: str = "latest",
-    pub target: str = "",
-    pub station_id: str = "",
-    pub protocol: str = "",
-}
+pub struct ListenPodcastPlayRequest { pub query: str = "", pub mode: str = "latest", pub target: str = "", pub station_id: str = "", pub protocol: str = "" }
 
 priv fn run_listen_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let call = parse_playback_call(
-        args_json, LISTEN_TOOL_KEYS, LISTEN_ACTIONS, "listen",
-        "listen.action is required (search|play_podcast|control|status|history)", ctx,
-    )?
-    let raw = if run_playback_control_or_status(call)? is .Some(res) {
-        res
-    } else if call.action == "search" {
+    let call = parse_playback_call(args_json, LISTEN_TOOL_KEYS, LISTEN_ACTIONS, "listen", "listen.action is required (search|play_podcast|control|status|history)", ctx)?
+    let raw = if run_playback_control_or_status(call)? is .Some(res) { res }
+    else if call.action == "search" {
         let query = req_str_field(call.obj, "query", "listen", 1u64, 240u64, "listen.query is required for action=search")?
         ToolHost.listen_search(query, 8u64)?
     } else if call.action == "play_podcast" {
@@ -32,11 +20,7 @@ priv fn run_listen_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { 
         let mode = std.text.lower((opt_str_field(call.obj, "mode", "listen", 0u64, 16u64)? ?? "latest").trim())
         if !(mode == "latest" || mode == "resume") { fail tool_err("listen.mode must be latest or resume") }
         let protocol = opt_str_field(call.obj, "protocol", "listen", 0u64, 24u64)? ?? ""
-        ToolHost.listen_play_podcast(ListenPodcastPlayRequest {
-            query, mode, target: call.target, station_id: call.station_id, protocol,
-        })?
-    } else {
-        ToolHost.listen_history()?
-    }
+        ToolHost.listen_play_podcast(ListenPodcastPlayRequest { query, mode, target: call.target, station_id: call.station_id, protocol })?
+    } else { ToolHost.listen_history()? }
     ok_json(strip_media_image_urls(raw))
 }

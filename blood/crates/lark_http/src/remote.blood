@@ -19,11 +19,8 @@ priv fn authorize_remote_read(router: lark_core.Router, req: HttpRequest) -> (st
     (raw, scope)
 }
 
-/// Single centralized CSRF guard for ALL non-GET/HEAD `/remote/api/*` endpoints.
 pub fn enforce_remote_mutation(router: lark_core.Router, req: HttpRequest) -> lark_core.RemoteTokenScope fails { HttpError } {
-    let .Some(scope) = router.remote_verify_token(extract_remote_token(req, true)) else {
-        fail http_error(401u16, "Unauthorized")
-    }
+    let .Some(scope) = router.remote_verify_token(extract_remote_token(req, true)) else { fail http_error(401u16, "Unauthorized") }
     let needs_json_ct = req.method == "POST" || req.method == "PATCH" || req.method == "PUT"
     match req.header("content-type") {
         .Some(ct) if !is_json_content_type(ct) => fail http_error(415u16, "Unsupported media type; expected application/json"),
@@ -61,44 +58,26 @@ priv fn ok_state_response(router: lark_core.Router, message: str) -> HttpRespons
 
 // ---- Disk-backed, content-hashed & gzip-cached immutable remote assets ------
 
-/// Cached `/remote` static asset bytes, pre-compressed gzip blob, and BLAKE3 content tag.
 pub struct CachedRemoteAsset {
-    pub path: str,
-    pub len: u64,
-    pub mtime_ns: i64,
-    pub watch_gen: u64 = 0u64,
-    pub raw: Vec<u8>,
-    pub gzip: Vec<u8>,
-    pub tag: str,
+    pub path: str, pub len: u64, pub mtime_ns: i64, pub watch_gen: u64 = 0u64,
+    pub raw: Vec<u8>, pub gzip: Vec<u8>, pub tag: str,
 }
 
-/// Process-lifetime in-memory cache of `/remote` static assets keyed by filename + data_dir.
-pub struct RemoteAssetCache {
-    pub entries: Map<str, CachedRemoteAsset>,
-    pub watch_active: bool = false,
-    pub watch_gen: u64 = 0u64,
-}
+pub struct RemoteAssetCache { pub entries: Map<str, CachedRemoteAsset>, pub watch_active: bool = false, pub watch_gen: u64 = 0u64 }
 
-/// Creates an empty `/remote` static asset cache.
 pub fn RemoteAssetCache.new() -> RemoteAssetCache {
     RemoteAssetCache { entries: Map.new(), watch_active: false, watch_gen: 0u64 }
 }
 
-/// Returns candidate directories holding `/remote` static assets and `vocat.wasm` for `pkg/watch`.
 pub fn remote_asset_watch_dirs(data_dir: str) -> Vec<str> {
     let dirs: Vec<str> = []
     if !data_dir.trim().is_empty() {
-        dirs.push(std.path.join(data_dir, "remote"))
-        dirs.push(std.path.join(data_dir, "bin"))
+        dirs.push(std.path.join(data_dir, "remote")); dirs.push(std.path.join(data_dir, "bin"))
     }
-    dirs.push("assets/remote")
-    dirs.push("../assets/remote")
-    dirs.push("blood/bin")
-    dirs.push("bin")
+    dirs.push("assets/remote"); dirs.push("../assets/remote"); dirs.push("blood/bin"); dirs.push("bin")
     dirs
 }
 
-/// Returns `true` when the client's `Accept-Encoding` header advertises `gzip`.
 pub fn accepts_gzip(req: HttpRequest) -> bool {
     let .Some(ae) = req.header("accept-encoding") else { return false }
     std.text.ascii_lower_str(ae).contains("gzip")
@@ -110,12 +89,8 @@ priv fn remote_asset_candidates(data_dir: str, filename: str) -> Vec<str> {
         out.push(std.path.join(std.path.join(data_dir, "remote"), filename))
         if filename == "vocat.wasm" { out.push(std.path.join(std.path.join(data_dir, "bin"), filename)) }
     }
-    out.push(std.path.join("assets/remote", filename))
-    out.push(std.path.join("../assets/remote", filename))
-    if filename == "vocat.wasm" {
-        out.push("blood/bin/vocat.wasm")
-        out.push("bin/vocat.wasm")
-    }
+    out.push(std.path.join("assets/remote", filename)); out.push(std.path.join("../assets/remote", filename))
+    if filename == "vocat.wasm" { out.push("blood/bin/vocat.wasm"); out.push("bin/vocat.wasm") }
     out
 }
 
@@ -128,9 +103,7 @@ priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<(str, Vec
 
 priv fn find_remote_disk_asset_stat(data_dir: str, filename: str) -> Option<(str, u64, i64)> needs { std.sys.Fs } {
     for p in remote_asset_candidates(data_dir, filename) {
-        if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
-            return .Some((p.clone(), st.len, st.modified.ns))
-        }
+        if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind == .File && st.len > 0u64 { return .Some((p.clone(), st.len, st.modified.ns)) }
     }
     .None
 }
@@ -138,13 +111,8 @@ priv fn find_remote_disk_asset_stat(data_dir: str, filename: str) -> Option<(str
 priv fn asset_cache_key(data_dir: str, filename: str) -> str { "${data_dir}\n${filename}" }
 
 priv fn store_remote_asset(
-    cache: view Shared<Mutex<RemoteAssetCache>>,
-    key: str,
-    path: str,
-    len: u64,
-    mtime_ns: i64,
-    watch_gen: u64,
-    move raw: Vec<u8>,
+    cache: view Shared<Mutex<RemoteAssetCache>>, key: str, path: str, len: u64,
+    mtime_ns: i64, watch_gen: u64, move raw: Vec<u8>,
 ) -> str {
     let dig = std.hash.blake3(raw.view_of())
     let tag = std.enc.hex_str(dig[0u64..6u64])
@@ -156,9 +124,7 @@ priv fn store_remote_asset(
 }
 
 priv fn ensure_cached_remote_asset(
-    cache: view Shared<Mutex<RemoteAssetCache>>,
-    data_dir: str,
-    filename: str,
+    cache: view Shared<Mutex<RemoteAssetCache>>, data_dir: str, filename: str,
 ) -> Option<str> needs { std.sys.Fs } {
     let key = asset_cache_key(data_dir, filename)
     let (fast_hit, cur_gen): (Option<str>, u64) = Shared.with_mutex(cache) { c =>
@@ -173,10 +139,7 @@ priv fn ensure_cached_remote_asset(
             if c.entries.get_view(key) is .Some(e) && e.path == path && e.len == len && e.mtime_ns == mtime_ns {
                 let tag = e.tag.clone()
                 if e.watch_gen != cur_gen {
-                    if c.entries.remove(key) is .Some(old) {
-                        old.watch_gen = cur_gen
-                        c.entries.insert(key.clone(), move old)
-                    }
+                    if c.entries.remove(key) is .Some(old) { old.watch_gen = cur_gen; c.entries.insert(key.clone(), move old) }
                 }
                 .Some(tag)
             } else { .None }
@@ -191,7 +154,6 @@ priv fn ensure_cached_remote_asset(
     .Some(store_remote_asset(cache, key, path, raw_len, 0i64, cur_gen, move raw))
 }
 
-/// Returns `/remote/<filename>?v=<blake3_12>` using the shared in-memory asset cache.
 pub fn remote_asset_url_cached(cache: view Shared<Mutex<RemoteAssetCache>>, data_dir: str, filename: str) -> str needs { std.sys.Fs } {
     match ensure_cached_remote_asset(cache, data_dir, filename) {
         .Some(tag) if !tag.is_empty() => "${REMOTE_PATH}/${filename}?v=${tag}",
@@ -219,21 +181,15 @@ priv fn remote_asset_headers(etag: str, cache_ctrl: str) -> Vec<HttpHeader> {
 }
 
 priv fn serve_embedded_asset(
-    cache: view Shared<Mutex<RemoteAssetCache>>,
-    config: HttpConfig,
-    req: HttpRequest,
-    rel: str,
+    cache: view Shared<Mutex<RemoteAssetCache>>, config: HttpConfig, req: HttpRequest, rel: str,
 ) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     if req.method != "GET" && req.method != "HEAD" { fail http_error(404u16, "Not found") }
     let decoded = percent_decode(rel)?
     let .Some(ct) = remote_asset_content_type(decoded) else { fail http_error(404u16, "Not found") }
-    let .Some(tag) = ensure_cached_remote_asset(cache, config.data_dir, decoded) else {
-        fail http_error(404u16, "Remote asset not installed")
-    }
+    let .Some(tag) = ensure_cached_remote_asset(cache, config.data_dir, decoded) else { fail http_error(404u16, "Remote asset not installed") }
     let etag = "\"${tag}\""
     let cache_ctrl = match req.query_param("v") {
-        .Some(v) if v.trim() == tag => "public, max-age=31536000, immutable",
-        _ => "no-cache",
+        .Some(v) if v.trim() == tag => "public, max-age=31536000, immutable", _ => "no-cache",
     }
     if req.header("if-none-match") is .Some(inm) {
         let trimmed = inm.trim()
@@ -257,30 +213,19 @@ priv fn serve_embedded_asset(
 
 @derive(std.Json)
 priv struct PwaIcon { src: str, sizes: str, r#type: str, purpose: str }
-
 @derive(std.Json)
 priv struct PwaManifest {
-    name: str,
-    short_name: str,
-    start_url: str,
-    scope: str,
-    display: str,
-    background_color: str,
-    theme_color: str,
-    icons: Vec<PwaIcon>,
+    name: str, short_name: str, start_url: str, scope: str, display: str,
+    background_color: str, theme_color: str, icons: Vec<PwaIcon>,
 }
 
 priv fn serve_pwa(req: HttpRequest, raw_token: str) -> HttpResponse fails { HttpError } {
     if req.method != "GET" && req.method != "HEAD" { fail http_error(404u16, "Not found") }
     if req.route_id == 63u32 || req.route_id == 64u32 {
         let manifest = std.json.encode(PwaManifest {
-            name: "Lark Household",
-            short_name: "Lark",
-            start_url: "${REMOTE_PATH}?token=${percent_encode(raw_token)}",
-            scope: REMOTE_PATH,
-            display: "standalone",
-            background_color: "#0E0F12",
-            theme_color: "#FF5A1F",
+            name: "Lark Household", short_name: "Lark",
+            start_url: "${REMOTE_PATH}?token=${percent_encode(raw_token)}", scope: REMOTE_PATH,
+            display: "standalone", background_color: "#0E0F12", theme_color: "#FF5A1F",
             icons: [PwaIcon { src: "${REMOTE_PATH}/pwa/icon.svg", sizes: "any", r#type: "image/svg+xml", purpose: "any" }],
         })
         return HttpResponse.bytes(200u16, "application/manifest+json", std.bytes.of_str(manifest), [
@@ -304,25 +249,19 @@ priv struct RemotePairResp { qr: str, address: str, contacts: Vec<lark_core.DcCo
 
 priv fn handle_remote_history_get(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     let channel = match req.query_param("channel") ?? "all" {
-        "all" => lark_db.RemoteHistoryChannel.All,
-        "in_person" => lark_db.RemoteHistoryChannel.InPerson,
-        "deltachat" => lark_db.RemoteHistoryChannel.DeltaChat,
-        _ => fail http_error(400u16, "Unknown history filter"),
+        "all" => lark_db.RemoteHistoryChannel.All, "in_person" => lark_db.RemoteHistoryChannel.InPerson,
+        "deltachat" => lark_db.RemoteHistoryChannel.DeltaChat, _ => fail http_error(400u16, "Unknown history filter"),
     }
     let station_opt: Option<str> = match req.query_param("station") {
-        .Some(s) if !s.trim().is_empty() => .Some(std.text.ascii_lower_str(s.trim())),
-        _ => .None,
+        .Some(s) if !s.trim().is_empty() => .Some(std.text.ascii_lower_str(s.trim())), _ => .None,
     }
     let limit_i64 = parse_clamped_i64(req.query_param("limit"), 20i64, 1i64, 50i64)
     let q_raw = req.query_param("q") ?? ""
     let q = if q_raw.len() > 100u64 {
-        let s: view str = q_raw[0u64..q_raw.floor_char_boundary(100u64)]
-        s.to_owned()
+        let s: view str = q_raw[0u64..q_raw.floor_char_boundary(100u64)]; s.to_owned()
     } else { q_raw }
     let cursor_raw = req.query_param("cursor") ?? ""
-    let cursor_opt: Option<str> = if cursor_raw.is_empty() {
-        .None
-    } else {
+    let cursor_opt: Option<str> = if cursor_raw.is_empty() { .None } else {
         if lark_core.decode_history_cursor(cursor_raw).is_none() { fail http_error(400u16, "Invalid history cursor") }
         .Some(cursor_raw)
     }
@@ -330,8 +269,7 @@ priv fn handle_remote_history_get(router: lark_core.Router, scope: lark_core.Rem
 }
 
 priv fn handle_remote_api_get(
-    router: lark_core.Router,
-    req: HttpRequest,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
     if req.method != "GET" { fail http_error(404u16, "Not found") }
@@ -370,10 +308,7 @@ priv fn handle_remote_api_get(
 priv fn parse_opt_hhmm(raw: str, key: str) -> str fails { HttpError } {
     let t = bound_str(raw, 16u64, key)?.trim()
     if t.is_empty() { return "" }
-    match date.normalize_hhmm(t) {
-        .Some(v) => v,
-        .None => fail http_error(400u16, "Invalid ${key} (expected HH:MM)"),
-    }
+    match date.normalize_hhmm(t) { .Some(v) => v, .None => fail http_error(400u16, "Invalid ${key} (expected HH:MM)") }
 }
 
 priv fn parse_calendar_event_req(b: lark_api.CalendarEventRequest, default_source: str) -> lark_db.CalendarEvent fails { HttpError } {
@@ -382,27 +317,17 @@ priv fn parse_calendar_event_req(b: lark_api.CalendarEventRequest, default_sourc
     if date.parse_ymd(start_date).is_none() { fail http_error(400u16, "Invalid start_date (expected YYYY-MM-DD)") }
     let rec_raw = std.text.lower(bound_str(b.r#recur, 16u64, "recur")?.trim())
     let r#recur = match rec_raw {
-        "" | "none" => "",
-        "daily" | "weekly" | "weekdays" | "weekends" | "monthly" | "yearly" => rec_raw,
+        "" | "none" => "", "daily" | "weekly" | "weekdays" | "weekends" | "monthly" | "yearly" => rec_raw,
         _ => fail http_error(400u16, "Unsupported recurrence value"),
     }
     let until_raw = bound_str(b.until_date, 16u64, "until_date")?.trim()
-    if !until_raw.is_empty() && date.parse_ymd(until_raw).is_none() {
-        fail http_error(400u16, "Invalid until_date (expected YYYY-MM-DD)")
-    }
+    if !until_raw.is_empty() && date.parse_ymd(until_raw).is_none() { fail http_error(400u16, "Invalid until_date (expected YYYY-MM-DD)") }
     lark_db.CalendarEvent {
-        id: bound_str(b.id, 64u64, "id")?.trim(),
-        title,
-        start_date,
-        start_time: parse_opt_hhmm(b.start_time, "start_time")?,
-        end_time: parse_opt_hhmm(b.end_time, "end_time")?,
-        r#recur,
-        recur_days: bound_str(b.recur_days, 48u64, "recur_days")?.trim(),
-        until_date: until_raw,
-        who: bound_str(b.who, 64u64, "who")?.trim(),
-        location: bound_str(b.location, 80u64, "location")?.trim(),
-        notes: bound_str(b.notes, 240u64, "notes")?.trim(),
-        source: default_source.clone(),
+        id: bound_str(b.id, 64u64, "id")?.trim(), title, start_date,
+        start_time: parse_opt_hhmm(b.start_time, "start_time")?, end_time: parse_opt_hhmm(b.end_time, "end_time")?,
+        r#recur, recur_days: bound_str(b.recur_days, 48u64, "recur_days")?.trim(), until_date: until_raw,
+        who: bound_str(b.who, 64u64, "who")?.trim(), location: bound_str(b.location, 80u64, "location")?.trim(),
+        notes: bound_str(b.notes, 240u64, "notes")?.trim(), source: default_source.clone(),
     }
 }
 
@@ -416,8 +341,7 @@ priv fn handle_remote_calendar_mutation(router: lark_core.Router, req: HttpReque
         let b = decode_json_body<CalendarIcsReq>(req, true)?
         let raw_ics = req_str(b.ics, 262_144u64, "ICS calendar text is required")?
         let (count, imported) = match (try router.import_calendar_ics(raw_ics)) {
-            .Ok(res) => res,
-            .Err(e) => fail http_error(500u16, "ICS import failed: ${std.text.show(e)}"),
+            .Ok(res) => res, .Err(e) => fail http_error(500u16, "ICS import failed: ${std.text.show(e)}"),
         }
         return json_ok(CalIcsResp { imported: count, events: imported })
     }
@@ -442,9 +366,7 @@ priv fn handle_remote_calendar_mutation(router: lark_core.Router, req: HttpReque
 }
 
 priv fn handle_remote_vocat_mutation(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
+    router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
@@ -478,139 +400,158 @@ priv fn handle_remote_vocat_mutation(
             for c in voice_res.pcm_chunks
         ]
         return json_ok(lark_api.VocatVoiceReply {
-            ok: true,
-            transcript: voice_res.transcript,
-            reply: voice_res.reply,
-            audio_wav_b64: wav_b64,
-            audio_chunks_b64: move chunks,
-            ui_state_b64: encode_ui_b64(voice_res.ui_state),
+            ok: true, transcript: voice_res.transcript, reply: voice_res.reply,
+            audio_wav_b64: wav_b64, audio_chunks_b64: move chunks, ui_state_b64: encode_ui_b64(voice_res.ui_state),
         })
     }
     fail http_error(404u16, "Not found")
 }
 
+priv fn remote_mutation_media_flows(
+    router: lark_core.Router, req: HttpRequest,
+) -> Option<HttpResponse>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { HttpError } {
+    let id = req.route_id
+    if (id >= 128u32 && id <= 130u32) || (id >= 103u32 && id <= 105u32) { return .Some(handle_remote_media_mutation(router, req, "")?) }
+    if id >= 141u32 && id <= 146u32 { return .Some(handle_remote_listen_mutation(router, req, "")?) }
+    if id >= 172u32 && id <= 178u32 { return .Some(handle_remote_playback_mutation(router, req, "")?) }
+    .None
+}
+
+priv fn remote_mutation_calendar_vocat(
+    router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
+) -> Option<HttpResponse>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    fails { HttpError } {
+    let id = req.route_id
+    if id == 75u32 || id == 77u32 || id == 78u32 || id == 79u32 { return .Some(handle_remote_calendar_mutation(router, req)?) }
+    if id == 90u32 || id == 91u32 { return .Some(handle_remote_vocat_mutation(router, scope, req)?) }
+    .None
+}
+
+priv fn remote_mut_timer_cancel(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let timer_id = req.path_param(0, "Invalid timer ID")?
+    let _ = router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(timer_id), false) catch { e => fail map_timer_error(e) }
+    ok_state_response(router, "Timer cancelled.")
+}
+
+priv fn remote_mut_memory_delete(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?
+    ok_state_response(router, "Note deleted.")
+}
+
+priv fn remote_mut_say(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    let b = decode_json_body<RemoteSayReq>(req, true)?
+    let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
+    if !router.say_now(sid, req_str(b.text, 500u64, "Enter something to say")?) { fail http_error(409u16, "Station is offline") }
+    ok_state_response(router, "Spoken.")
+}
+
+priv fn remote_mut_broadcast(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    let b = decode_json_body<TextReq>(req, true)?
+    let res = router.broadcast(req_str(b.text, 500u64, "Enter something to broadcast")?)
+    if res.count == 0u64 { fail http_error(409u16, "No devices are online") }
+    ok_state_response(router, "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}.")
+}
+
+priv fn remote_mut_intercom(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+    let b = decode_json_body<lark_api.IntercomRequest>(req, true)?
+    let from_lbl = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
+    let (to, res) = run_intercom(router, req_str(b.text, 500u64, "Enter a message to send")?, b.to, from_lbl)?
+    let msg = if std.text.ascii_lower_str(to) == "all" {
+        "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}."
+    } else { "Sent to ${res.target_label}." }
+    ok_state_response(router, msg)
+}
+
+priv fn remote_mut_rename(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<lark_api.RenameStationRequest>(req, true)?
+    let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
+    let st_name = req_str(b.name, 80u64, "Room name is required")?
+    let saved = router.patch_station(sid, lark_db.StationPatch { name: .Some(st_name) }) catch { e => fail map_db_error(e) }
+    if saved.is_none() { fail http_error(404u16, "Station not found") }
+    ok_state_response(router, "Room renamed.")
+}
+
+priv fn remote_mut_weather(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<lark_api.HouseholdPatchRequest>(req, true)?
+    update_household_weather(
+        router, opt_str(b.weather_location, 120u64, "weather_location")?,
+        opt_str(b.weather_lat, 32u64, "weather_lat")?, opt_str(b.weather_lon, 32u64, "weather_lon")?,
+    )?
+    ok_state_response(router, "Weather updated.")
+}
+
+priv fn remote_mut_volume(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<lark_api.VolumeRequest>(req, true)?
+    let terminal = req_str(b.terminal, 128u64, "Terminal is required")?
+    let .Some(vol) = b.volume else { fail http_error(400u16, "volume must be an integer") }
+    router.set_volume(terminal, vol)
+    ok_state_response(router, "Volume updated.")
+}
+
+priv fn remote_mut_timer_set(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpError } {
+    let created = create_timer(router, decode_json_body<lark_api.TimerEditRequest>(req, true)?)?
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_bool("ok", true); w.field_str("message", "Timer set.")
+    w.key("timer"); write_timer_state_json(mut w, created)
+    lark_core.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json())
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv fn remote_mut_memory_post(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<lark_api.MemoryPostRequest>(req, true)?
+    let cn = scope.contact_name.trim()
+    execute_memory_post(router, b, move (if cn.is_empty() { scope.contact.clone() } else { cn }), true)?
+}
+
+priv fn remote_mut_revoke(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, lark_core.TunnelRunner } fails { HttpError } {
+    let _ = decode_json_body<EmptyReq>(req, true)?
+    let _ = router.remote_revoke(scope.contact) catch { e => fail map_remote_error(e) }
+    HttpResponse.json_with_headers(200u16, "{\"ok\":true,\"message\":\"Remote controls off.\"}", [
+        HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },
+        HttpHeader { name: "Clear-Site-Data", value: "\"cookies\", \"storage\", \"cache\"" },
+    ])
+}
+
 priv fn handle_remote_api_mutation(
-    router: lark_core.Router,
-    req: HttpRequest,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let scope = enforce_remote_mutation(router, req)?
+    if remote_mutation_media_flows(router, req)? is .Some(r) { return r }
+    if remote_mutation_calendar_vocat(router, scope, req)? is .Some(r) { return r }
     let id = req.route_id
-    if (id >= 128u32 && id <= 130u32) || (id >= 103u32 && id <= 105u32) {
-        return handle_remote_media_mutation(router, req, "")?
-    }
-    if id >= 141u32 && id <= 146u32 { return handle_remote_listen_mutation(router, req, "")? }
-    if id >= 172u32 && id <= 178u32 { return handle_remote_playback_mutation(router, req, "")? }
-    if id == 75u32 || id == 77u32 || id == 78u32 || id == 79u32 { return handle_remote_calendar_mutation(router, req)? }
-    if id == 90u32 || id == 91u32 { return handle_remote_vocat_mutation(router, scope, req)? }
-    if id == 87u32 {
-        let timer_id = req.path_param(0, "Invalid timer ID")?
-        let _ = router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(timer_id), false) catch { e => fail map_timer_error(e) }
-        return ok_state_response(router, "Timer cancelled.")
-    }
-    if id == 89u32 {
-        delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?
-        return ok_state_response(router, "Note deleted.")
-    }
-    if id == 80u32 {
-        let b = decode_json_body<RemoteSayReq>(req, true)?
-        let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
-        if !router.say_now(sid, req_str(b.text, 500u64, "Enter something to say")?) { fail http_error(409u16, "Station is offline") }
-        return ok_state_response(router, "Spoken.")
-    }
-    if id == 81u32 {
-        let b = decode_json_body<TextReq>(req, true)?
-        let res = router.broadcast(req_str(b.text, 500u64, "Enter something to broadcast")?)
-        if res.count == 0u64 { fail http_error(409u16, "No devices are online") }
-        return ok_state_response(router, "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}.")
-    }
-    if id == 82u32 {
-        let b = decode_json_body<lark_api.IntercomRequest>(req, true)?
-        let from_lbl = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
-        let (to, res) = run_intercom(router, req_str(b.text, 500u64, "Enter a message to send")?, b.to, from_lbl)?
-        let msg = if std.text.ascii_lower_str(to) == "all" {
-            "Announced to ${res.count} ${if res.count == 1u64 { "room" } else { "rooms" }}."
-        } else { "Sent to ${res.target_label}." }
-        return ok_state_response(router, msg)
-    }
-    if id == 83u32 {
-        let b = decode_json_body<lark_api.RenameStationRequest>(req, true)?
-        let sid = validate_station_id(req_str(b.station_id, 64u64, "station_id is required")?)?
-        let st_name = req_str(b.name, 80u64, "Room name is required")?
-        let saved = router.patch_station(sid, lark_db.StationPatch { name: .Some(st_name) }) catch { e => fail map_db_error(e) }
-        if saved.is_none() { fail http_error(404u16, "Station not found") }
-        return ok_state_response(router, "Room renamed.")
-    }
-    if id == 84u32 {
-        let b = decode_json_body<lark_api.HouseholdPatchRequest>(req, true)?
-        update_household_weather(
-            router,
-            opt_str(b.weather_location, 120u64, "weather_location")?,
-            opt_str(b.weather_lat, 32u64, "weather_lat")?,
-            opt_str(b.weather_lon, 32u64, "weather_lon")?,
-        )?
-        return ok_state_response(router, "Weather updated.")
-    }
-    if id == 85u32 {
-        let b = decode_json_body<lark_api.VolumeRequest>(req, true)?
-        let terminal = req_str(b.terminal, 128u64, "Terminal is required")?
-        let .Some(vol) = b.volume else { fail http_error(400u16, "volume must be an integer") }
-        router.set_volume(terminal, vol)
-        return ok_state_response(router, "Volume updated.")
-    }
-    if id == 86u32 {
-        let created = create_timer(router, decode_json_body<lark_api.TimerEditRequest>(req, true)?)?
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("message", "Timer set.")
-        w.key("timer")
-        write_timer_state_json(mut w, created)
-        lark_core.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json())
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-    if id == 88u32 {
-        let b = decode_json_body<lark_api.MemoryPostRequest>(req, true)?
-        let cn = scope.contact_name.trim()
-        return execute_memory_post(router, b, move (if cn.is_empty() { scope.contact.clone() } else { cn }), true)?
-    }
-    if id == 92u32 {
-        let _ = decode_json_body<EmptyReq>(req, true)?
-        let _ = router.remote_revoke(scope.contact) catch { e => fail map_remote_error(e) }
-        return HttpResponse.json_with_headers(200u16, "{\"ok\":true,\"message\":\"Remote controls off.\"}", [
-            HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },
-            HttpHeader { name: "Clear-Site-Data", value: "\"cookies\", \"storage\", \"cache\"" },
-        ])
-    }
+    if id == 87u32 { return remote_mut_timer_cancel(router, req)? }
+    if id == 89u32 { return remote_mut_memory_delete(router, req)? }
+    if id == 80u32 { return remote_mut_say(router, req)? }
+    if id == 81u32 { return remote_mut_broadcast(router, req)? }
+    if id == 82u32 { return remote_mut_intercom(router, scope, req)? }
+    if id == 83u32 { return remote_mut_rename(router, req)? }
+    if id == 84u32 { return remote_mut_weather(router, req)? }
+    if id == 85u32 { return remote_mut_volume(router, req)? }
+    if id == 86u32 { return remote_mut_timer_set(router, req)? }
+    if id == 88u32 { return remote_mut_memory_post(router, scope, req)? }
+    if id == 92u32 { return remote_mut_revoke(router, scope, req)? }
     fail http_error(404u16, "Not found")
 }
 
 // ---- Main /remote entry point -----------------------------------------------
 
-/// Dispatches `/remote` and `/remote/*` routes (SSR UI, SSE, PWA, static assets, and JSON API).
 pub fn handle_remote(
-    config: HttpConfig,
-    router: lark_core.Router,
-    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
-    req: HttpRequest,
+    config: HttpConfig, router: lark_core.Router, asset_cache: view Shared<Mutex<RemoteAssetCache>>, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let id = req.route_id
     if id >= 70u32 && id <= 178u32 {
-        let resp = if req.method == "GET" || req.method == "HEAD" {
-            handle_remote_api_get(router, req)?
-        } else {
-            handle_remote_api_mutation(router, req)?
-        }
+        let resp = if req.method == "GET" || req.method == "HEAD" { handle_remote_api_get(router, req)? } else { handle_remote_api_mutation(router, req)? }
         return with_referrer_policy(move resp)
     }
-    if id == 66u32 {
-        let rel = req.param(0) ?? ""
-        return with_referrer_policy(serve_embedded_asset(asset_cache, config, req, rel)?)
-    }
+    if id == 66u32 { return with_referrer_policy(serve_embedded_asset(asset_cache, config, req, req.param(0) ?? "")?) }
     if id == 63u32 || id == 64u32 || id == 65u32 {
         let (raw_token, _scope) = authorize_remote_read(router, req)?
         return with_referrer_policy(serve_pwa(req, raw_token)?)
@@ -627,7 +568,6 @@ pub fn handle_remote(
         if req.method != "GET" { fail http_error(404u16, "Not found") }
         return HttpResponse.sse(scope.scope_id, raw_token)
     }
-    // Direct/unmatched calls preserve the auth-before-404 contract for legacy dispatchers.
     let path = req.path
     if path.starts_with("${REMOTE_PATH}/api/") {
         if req.method == "GET" || req.method == "HEAD" { let _ = authorize_remote_read(router, req)? }
@@ -636,7 +576,6 @@ pub fn handle_remote(
     fail http_error(404u16, "Not found")
 }
 
-/// Returns the shared hardening headers for `/remote` HTML responses.
 pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
     let hdrs: Vec<HttpHeader> = [
         HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
@@ -650,13 +589,8 @@ pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
     hdrs
 }
 
-/// Normalizes a `/remote` tab query parameter into one of the five canonical tabs.
 pub fn normalize_remote_tab(tab_raw: str) -> str {
     match std.text.ascii_lower_str(tab_raw.trim()) {
-        "listen" => "listen",
-        "watch" => "watch",
-        "plan" => "plan",
-        "system" => "system",
-        _ => "home",
+        "listen" => "listen", "watch" => "watch", "plan" => "plan", "system" => "system", _ => "home",
     }
 }

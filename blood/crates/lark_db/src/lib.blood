@@ -46,198 +46,27 @@ pub enum DbError {
     InvalidJson { msg: str },
 }
 
-@derive(std.Eq, std.Show, std.Json)
-pub struct HouseholdSettings {
-    pub voice: str = DEFAULT_VOICE,
-    pub dc_account_id: i64 = 0,
-    pub weather_location: str = DEFAULT_WEATHER_LOCATION,
-    pub weather_lat: str = DEFAULT_WEATHER_LAT,
-    pub weather_lon: str = DEFAULT_WEATHER_LON,
-}
-
-@derive(std.Eq, std.Show)
-pub struct HouseholdPatch {
-    pub voice: Option<str> = .None,
-    pub dc_account_id: Option<i64> = .None,
-    pub weather_location: Option<str> = .None,
-    pub weather_lat: Option<str> = .None,
-    pub weather_lon: Option<str> = .None,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct Station {
-    pub id: str,
-    pub name: str,
-    pub voice: str = "",
-    pub owner_name: str = "",
-    pub auto_listen: bool = true,
-    pub updated_at: i64 = 0,
-}
-
-@derive(std.Eq, std.Show)
-pub struct StationUpsert {
-    pub id: str,
-    pub name: str,
-    pub voice: str = "",
-    pub owner_name: str = "",
-    pub auto_listen: bool = true,
-    pub updated_at: Option<i64> = .None,
-}
-
-@derive(std.Eq, std.Show)
-pub struct StationPatch {
-    pub name: Option<str> = .None,
-    pub voice: Option<str> = .None,
-    pub owner_name: Option<str> = .None,
-    pub auto_listen: Option<bool> = .None,
-    pub updated_at: Option<i64> = .None,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct Terminal {
-    pub id: str,
-    pub kind: str,
-    pub station_id: Option<str> = .None,
-    pub ip: str = "",
-    pub port: i64 = 0,
-    pub last_seen: i64 = 0,
-    pub created_at: str = "",
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct TerminalWithVolume {
-    pub id: str,
-    pub kind: str,
-    pub station_id: Option<str> = .None,
-    pub ip: str = "",
-    pub port: i64 = 0,
-    pub last_seen: i64 = 0,
-    pub created_at: str = "",
-    pub volume: i64 = DEFAULT_TERMINAL_VOLUME,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct SessionRow {
-    pub scope_id: str,
-    pub session_id: str,
-    pub updated_at: i64 = 0,
-    pub contract_hash: str = "",
-    pub context_after_ms: i64 = 0,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct Message {
-    pub id: str,
-    pub station_id: str,
-    pub role: str,
-    pub sender: str,
-    pub text: str,
-    pub source: str,
-    pub channel: str = "",
-    pub card_title: str = "",
-    pub ts_ms: i64 = 0,
-    pub peer: str = "",
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct MessageCursor {
-    pub before_ts: i64,
-    pub before_id: str,
-}
-
-@derive(std.Eq, std.Show)
-pub struct MessageQuery {
-    pub station_id: Option<str> = .None,
-    pub limit: i64 = 10,
-    pub cursor: Option<MessageCursor> = .None,
-    pub channel: Option<str> = .None,
-    pub sender: Option<str> = .None,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct MessagePage {
-    pub messages: Vec<Message>,
-    pub has_more: bool,
-    pub next_cursor: Option<MessageCursor> = .None,
-}
-
+@derive(std.Eq, std.Show, std.Json) pub struct HouseholdSettings { pub voice: str = DEFAULT_VOICE, pub dc_account_id: i64 = 0, pub weather_location: str = DEFAULT_WEATHER_LOCATION, pub weather_lat: str = DEFAULT_WEATHER_LAT, pub weather_lon: str = DEFAULT_WEATHER_LON }
+@derive(std.Eq, std.Show) pub struct HouseholdPatch { pub voice: Option<str> = .None, pub dc_account_id: Option<i64> = .None, pub weather_location: Option<str> = .None, pub weather_lat: Option<str> = .None, pub weather_lon: Option<str> = .None }
+@derive(std.Eq, std.Show, std.Json) pub struct Station { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: i64 = 0 }
+@derive(std.Eq, std.Show) pub struct StationUpsert { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: Option<i64> = .None }
+@derive(std.Eq, std.Show) pub struct StationPatch { pub name: Option<str> = .None, pub voice: Option<str> = .None, pub owner_name: Option<str> = .None, pub auto_listen: Option<bool> = .None, pub updated_at: Option<i64> = .None }
+@derive(std.Eq, std.Show, std.Json) pub struct Terminal { pub id: str, pub kind: str, pub station_id: Option<str> = .None, pub ip: str = "", pub port: i64 = 0, pub last_seen: i64 = 0, pub created_at: str = "" }
+@derive(std.Eq, std.Show, std.Json) pub struct TerminalWithVolume { pub id: str, pub kind: str, pub station_id: Option<str> = .None, pub ip: str = "", pub port: i64 = 0, pub last_seen: i64 = 0, pub created_at: str = "", pub volume: i64 = DEFAULT_TERMINAL_VOLUME }
+@derive(std.Eq, std.Show, std.Json) pub struct SessionRow { pub scope_id: str, pub session_id: str, pub updated_at: i64 = 0, pub contract_hash: str = "", pub context_after_ms: i64 = 0 }
+@derive(std.Eq, std.Show, std.Json) pub struct Message { pub id: str, pub station_id: str, pub role: str, pub sender: str, pub text: str, pub source: str, pub channel: str = "", pub card_title: str = "", pub ts_ms: i64 = 0, pub peer: str = "" }
+@derive(std.Eq, std.Show, std.Json) pub struct MessageCursor { pub before_ts: i64, pub before_id: str }
+@derive(std.Eq, std.Show) pub struct MessageQuery { pub station_id: Option<str> = .None, pub limit: i64 = 10, pub cursor: Option<MessageCursor> = .None, pub channel: Option<str> = .None, pub sender: Option<str> = .None }
+@derive(std.Eq, std.Show, std.Json) pub struct MessagePage { pub messages: Vec<Message>, pub has_more: bool, pub next_cursor: Option<MessageCursor> = .None }
 @derive(Copy, std.Eq, std.Show)
-pub enum RemoteHistoryChannel {
-    All,
-    InPerson,
-    DeltaChat,
-}
-
-@derive(std.Eq, std.Show)
-pub struct RemoteHistoryQuery {
-    pub station_id: Option<str> = .None,
-    pub channel: RemoteHistoryChannel = .All,
-    pub contact: str = "",
-    pub q: str = "",
-    pub limit: i64 = 20,
-    pub cursor: Option<MessageCursor> = .None,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct MemoryRow {
-    pub scope: str,
-    pub key: str,
-    pub value_json: str,
-    pub version: i64,
-    pub updated_at: i64,
-    pub updated_by: str = "",
-}
-
-@derive(std.Eq, std.Show)
-pub struct MemoryPut {
-    pub scope: str,
-    pub key: str,
-    pub value_json: str,
-    pub expected_version: Option<i64> = .None,
-    pub updated_at: Option<i64> = .None,
-    pub updated_by: str = "",
-}
-
-@derive(std.Eq, std.Show)
-pub struct MemoryAppend {
-    pub scope: str,
-    pub key: str,
-    pub value_json: str,
-    pub expected_version: Option<i64> = .None,
-    pub updated_at: Option<i64> = .None,
-    pub updated_by: str = "",
-    pub max_bytes: Option<u64> = .None,
-}
-
-@derive(std.Eq, std.Show)
-pub struct MemoryRemove {
-    pub scope: str,
-    pub key: str,
-    pub value_json: str,
-    pub expected_version: Option<i64> = .None,
-    pub updated_at: Option<i64> = .None,
-    pub updated_by: str = "",
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct RemoveMemoryResult {
-    pub row: Option<MemoryRow>,
-    pub removed: u64,
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub struct TimerRow {
-    pub id: str,
-    pub station_id: str,
-    pub label: str,
-    pub say: str,
-    pub chime: str,
-    pub wake_agent: bool = false,
-    pub created_at: str,
-    pub fire_at: str,
-    pub notes: Vec<str> = [],
-    pub r#recur: str = "",
-}
+pub enum RemoteHistoryChannel { All, InPerson, DeltaChat }
+@derive(std.Eq, std.Show) pub struct RemoteHistoryQuery { pub station_id: Option<str> = .None, pub channel: RemoteHistoryChannel = .All, pub contact: str = "", pub q: str = "", pub limit: i64 = 20, pub cursor: Option<MessageCursor> = .None }
+@derive(std.Eq, std.Show, std.Json) pub struct MemoryRow { pub scope: str, pub key: str, pub value_json: str, pub version: i64, pub updated_at: i64, pub updated_by: str = "" }
+@derive(std.Eq, std.Show) pub struct MemoryPut { pub scope: str, pub key: str, pub value_json: str, pub expected_version: Option<i64> = .None, pub updated_at: Option<i64> = .None, pub updated_by: str = "" }
+@derive(std.Eq, std.Show) pub struct MemoryAppend { pub scope: str, pub key: str, pub value_json: str, pub expected_version: Option<i64> = .None, pub updated_at: Option<i64> = .None, pub updated_by: str = "", pub max_bytes: Option<u64> = .None }
+@derive(std.Eq, std.Show) pub struct MemoryRemove { pub scope: str, pub key: str, pub value_json: str, pub expected_version: Option<i64> = .None, pub updated_at: Option<i64> = .None, pub updated_by: str = "" }
+@derive(std.Eq, std.Show, std.Json) pub struct RemoveMemoryResult { pub row: Option<MemoryRow>, pub removed: u64 }
+@derive(std.Eq, std.Show, std.Json) pub struct TimerRow { pub id: str, pub station_id: str, pub label: str, pub say: str, pub chime: str, pub wake_agent: bool = false, pub created_at: str, pub fire_at: str, pub notes: Vec<str> = [], pub r#recur: str = "" }
 
 /// Escapes SQL LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`.
 pub fn escape_like(value: str) -> str {
@@ -251,10 +80,7 @@ pub fn escape_like(value: str) -> str {
 }
 
 /// Typed pure-Blood handle to the Lark household database.
-pub linear struct LarkDb {
-    pub path: str,
-    priv db: bsqlite.Database,
-}
+pub linear struct LarkDb { pub path: str, priv db: bsqlite.Database }
 
 priv fn sql_err(e: bsqlite.Error, ctx: str) -> DbError { DbError.Sql { msg: "${ctx}: ${std.text.show(e)}" } }
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
@@ -301,24 +127,11 @@ priv fn append_in_clause(mut sql: str, mut params: Vec<bsqlite.OwnedVal>, items:
     sql.push(")")
 }
 
-priv fn prune_media_table(
-    mut ldb: LarkDb,
-    table: str,
-    priority_order: str,
-    max_rows: u64,
-) needs { std.sys.Fs } fails { DbError }
-    requires max_rows > 0u64 {
+priv fn prune_media_table(mut ldb: LarkDb, table: str, priority_order: str, max_rows: u64) needs { std.sys.Fs } fails { DbError } requires max_rows > 0u64 {
     let overflow = query_i64(mut ldb, "SELECT COUNT(*) FROM ${table}", [])? - max_rows.to_i64()
     if overflow <= 0i64 { return }
-    let keys = query_all(
-        mut ldb,
-        "SELECT media_key FROM ${table} ORDER BY ${priority_order}, updated_at_ms ASC, media_key ASC LIMIT ?",
-        [val_int(overflow)],
-        { r => col_str(r, 0u64) },
-    )?
-    for k in keys {
-        let _ = db_exec_params(mut ldb, "DELETE FROM ${table} WHERE media_key = ?", [val_text(k)])?
-    }
+    let keys = query_all(mut ldb, "SELECT media_key FROM ${table} ORDER BY ${priority_order}, updated_at_ms ASC, media_key ASC LIMIT ?", [val_int(overflow)], { r => col_str(r, 0u64) })?
+    for k in keys { let _ = db_exec_params(mut ldb, "DELETE FROM ${table} WHERE media_key = ?", [val_text(k)])? }
 }
 
 priv fn val_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Text(std.bytes.of_str(s)) }
@@ -373,15 +186,11 @@ priv fn open_initialized(path: str, move raw: bsqlite.Database, is_file: bool) -
     let ldb = LarkDb { path: path.clone(), db: move raw }
     match (try init_schema(mut ldb, is_file)) {
         .Ok(_) => ldb,
-        .Err(e) => {
-            LarkDb.close(move ldb)
-            fail e
-        }
+        .Err(e) => { LarkDb.close(move ldb); fail e },
     }
 }
 
-/// Opens (or creates) a file-backed Lark database with WAL mode, foreign keys,
-/// and station-first schema initialization.
+/// Opens (or creates) a file-backed Lark database with WAL mode, foreign keys, and station-first schema initialization.
 pub fn LarkDb.open(path: str) -> LarkDb needs { std.sys.Fs } fails { DbError } {
     let raw = try { bsqlite.Database.open_rw(path)? } catch { e => fail sql_err(e, "open_rw") }
     open_initialized(path, move raw, true)?
@@ -399,12 +208,8 @@ pub fn LarkDb.close(move ldb: LarkDb) needs { std.sys.Fs } {
     bsqlite.Database.close(move db)
 }
 
-/// Runs `body` inside an immediate SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT`),
-/// rolling back on error.
-pub fn LarkDb.transaction<T>(
-    mut ldb: LarkDb,
-    body: |mut LarkDb| -> T from { body } fails E,
-) -> T needs { std.sys.Fs } fails { DbError, E } {
+/// Runs `body` inside an immediate SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT`), rolling back on error.
+pub fn LarkDb.transaction<T>(mut ldb: LarkDb, body: |mut LarkDb| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { DbError, E } {
     db_exec(mut ldb, "BEGIN IMMEDIATE")?
     let committed = false
     defer { if !committed && ldb.db.is_in_transaction() { let _ = try ldb.db.exec("ROLLBACK") } }
@@ -419,11 +224,9 @@ pub fn LarkDb.query_raw(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std
     db_returning(mut ldb, sql)?
 }
 
-/// Runs a SQLite WAL checkpoint (`PASSIVE` for non-blocking background flushes,
-/// or `TRUNCATE` on clean shutdown to shrink the `-wal` file back to zero).
+/// Runs a SQLite WAL checkpoint (`PASSIVE` for non-blocking background flushes, or `TRUNCATE` on clean shutdown to shrink the `-wal` file back to zero).
 /// Returns `(busy, log_pages, checkpointed_pages)` (or `(0, 0, 0)` for `:memory:`).
-pub fn LarkDb.checkpoint(mut ldb: LarkDb, truncate: bool = false) -> (i64, i64, i64)
-    needs { std.sys.Fs } fails { DbError } {
+pub fn LarkDb.checkpoint(mut ldb: LarkDb, truncate: bool = false) -> (i64, i64, i64) needs { std.sys.Fs } fails { DbError } {
     if ldb.path.is_empty() || ldb.path == ":memory:" { return (0i64, 0i64, 0i64) }
     let pragma = if truncate { "PRAGMA wal_checkpoint(TRUNCATE)" } else { "PRAGMA wal_checkpoint(PASSIVE)" }
     let rs = db_returning(mut ldb, pragma)?

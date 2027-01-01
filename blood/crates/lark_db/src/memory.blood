@@ -4,12 +4,8 @@ priv const MEMORY_COLS: str = "scope, key, value_json, version, updated_at, upda
 
 priv fn memory_from_row(row: bsqlite.OutRow) -> MemoryRow {
     MemoryRow {
-        scope: col_str(row, 0u64),
-        key: col_str(row, 1u64),
-        value_json: col_str(row, 2u64),
-        version: col_i64(row, 3u64),
-        updated_at: col_i64(row, 4u64),
-        updated_by: col_str(row, 5u64),
+        scope: col_str(row, 0u64), key: col_str(row, 1u64), value_json: col_str(row, 2u64),
+        version: col_i64(row, 3u64), updated_at: col_i64(row, 4u64), updated_by: col_str(row, 5u64),
     }
 }
 
@@ -51,20 +47,8 @@ priv fn json_item_matches(item: std.json.Value, targets: [std.json.Value]) -> bo
     false
 }
 
-priv fn upsert_memory_tx(
-    mut tx: LarkDb,
-    scope: str,
-    key: str,
-    value_json: str,
-    version: i64,
-    updated_at: i64,
-    updated_by: str,
-) -> MemoryRow needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(
-        mut tx,
-        "INSERT INTO memory (${MEMORY_COLS}) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-        [val_text(scope), val_text(key), val_text(value_json), val_int(version), val_int(updated_at), val_text(updated_by)],
-    )?
+priv fn upsert_memory_tx(mut tx: LarkDb, scope: str, key: str, value_json: str, version: i64, updated_at: i64, updated_by: str) -> MemoryRow needs { std.sys.Fs } fails { DbError } {
+    let _ = db_exec_params(mut tx, "INSERT INTO memory (${MEMORY_COLS}) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by", [val_text(scope), val_text(key), val_text(value_json), val_int(version), val_int(updated_at), val_text(updated_by)])?
     MemoryRow { scope: scope.clone(), key: key.clone(), value_json: value_json.clone(), version, updated_at, updated_by: updated_by.clone() }
 }
 

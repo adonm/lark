@@ -3,39 +3,19 @@
 /// checking active playback status, and discovering LAN TVs.
 namespace lark_llm
 
-priv const MEDIA_TOOL_KEYS: [str; 13] = [
-    "action", "query", "imdb_id", "kind", "title", "season", "episode",
-    "url", "subtitle_url", "target", "protocol", "control", "value",
-]
+priv const MEDIA_TOOL_KEYS: [str; 13] = ["action", "query", "imdb_id", "kind", "title", "season", "episode", "url", "subtitle_url", "target", "protocol", "control", "value"]
 priv const MEDIA_ACTIONS: [str; 5] = ["search", "play", "control", "status", "discover"]
-priv const PLAYBACK_CONTROLS: [str; 10] = [
-    "pause", "resume", "toggle", "stop", "seek", "seek_delta",
-    "volume", "volume_delta", "mute", "unmute",
-]
+priv const PLAYBACK_CONTROLS: [str; 10] = ["pause", "resume", "toggle", "stop", "seek", "seek_delta", "volume", "volume_delta", "mute", "unmute"]
 
 /// Typed payload passed from `lark_media` to `ToolHost.media_play`.
 @derive(std.Eq, std.Show)
 pub struct MediaToolPlayRequest {
-    pub query: str = "",
-    pub imdb_id: str = "",
-    pub kind: str = "",
-    pub title: str = "",
-    pub season: u32 = 0u32,
-    pub episode: u32 = 0u32,
-    pub url: str = "",
-    pub subtitle_url: str = "",
-    pub target: str = "",
-    pub station_id: str = "",
-    pub protocol: str = "",
+    pub query: str = "", pub imdb_id: str = "", pub kind: str = "", pub title: str = "",
+    pub season: u32 = 0u32, pub episode: u32 = 0u32, pub url: str = "", pub subtitle_url: str = "",
+    pub target: str = "", pub station_id: str = "", pub protocol: str = "",
 }
 
-priv struct PlaybackCall {
-    obj: std.json.Value,
-    action: str,
-    tool: str,
-    target: str,
-    station_id: str,
-}
+priv struct PlaybackCall { obj: std.json.Value, action: str, tool: str, target: str, station_id: str }
 
 priv fn write_stripped_media_value(mut w: std.json.Writer, val: std.json.Value) {
     match val {
@@ -52,8 +32,7 @@ priv fn write_stripped_media_value(mut w: std.json.Writer, val: std.json.Value) 
             w.begin_object()
             for i in 0u64..std.buf.len(keys) {
                 let k = std.buf.get(keys, i)
-                if k == "thumbnail_url" || k == "poster" { continue }
-                w.key(k); write_stripped_media_value(mut w, std.buf.get(values, i))
+                if k != "thumbnail_url" && k != "poster" { w.key(k); write_stripped_media_value(mut w, std.buf.get(values, i)) }
             }
             w.end_object()
         }
@@ -69,14 +48,7 @@ pub fn strip_media_image_urls(raw_json: str) -> str {
     w.finish()
 }
 
-priv fn parse_playback_call(
-    args_json: str,
-    keys: [str],
-    actions: [str],
-    tool: str,
-    req_action_msg: str,
-    ctx: ToolContext,
-) -> PlaybackCall fails { LlmError } {
+priv fn parse_playback_call(args_json: str, keys: [str], actions: [str], tool: str, req_action_msg: str, ctx: ToolContext) -> PlaybackCall fails { LlmError } {
     let obj = parse_obj_keys(args_json, keys, tool)?
     let action = std.text.lower(req_str_field(obj, "action", tool, 1u64, 24u64, req_action_msg)?.trim())
     check_one_of(action, actions, "${tool}.action")?
@@ -93,20 +65,14 @@ priv fn run_playback_control_or_status(call: PlaybackCall) -> Option<str> needs 
         let val = opt_num_field(call.obj, "value", call.tool)? ?? 0.0
         return .Some(ToolHost.media_control(call.target, call.station_id, ctrl, val)?)
     }
-    if call.action == "status" {
-        return .Some(ToolHost.media_control(call.target, call.station_id, "status", 0.0)?)
-    }
+    if call.action == "status" { return .Some(ToolHost.media_control(call.target, call.station_id, "status", 0.0)?) }
     .None
 }
 
 priv fn run_media_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { ToolHost } fails { LlmError } {
-    let call = parse_playback_call(
-        args_json, MEDIA_TOOL_KEYS, MEDIA_ACTIONS, "media",
-        "media.action is required (search|play|control|status|discover)", ctx,
-    )?
-    let raw = if run_playback_control_or_status(call)? is .Some(res) {
-        res
-    } else if call.action == "search" {
+    let call = parse_playback_call(args_json, MEDIA_TOOL_KEYS, MEDIA_ACTIONS, "media", "media.action is required (search|play|control|status|discover)", ctx)?
+    let raw = if run_playback_control_or_status(call)? is .Some(res) { res }
+    else if call.action == "search" {
         let query = req_str_field(call.obj, "query", "media", 1u64, 240u64, "media.query is required for action=search")?
         ToolHost.media_search(query, 8u64)?
     } else if call.action == "play" {
@@ -119,16 +85,13 @@ priv fn run_media_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { T
             episode: (opt_int_field(call.obj, "episode", "media", .Some(0i64), .Some(9999i64))? ?? 0i64).to_u32(),
             url: opt_str_field(call.obj, "url", "media", 0u64, 2048u64)? ?? "",
             subtitle_url: opt_str_field(call.obj, "subtitle_url", "media", 0u64, 2048u64)? ?? "",
-            target: call.target,
-            station_id: call.station_id,
+            target: call.target, station_id: call.station_id,
             protocol: opt_str_field(call.obj, "protocol", "media", 0u64, 24u64)? ?? "",
         }
         if req.query.is_empty() && req.imdb_id.is_empty() && req.url.is_empty() {
             fail tool_err("media.play requires query, imdb_id, or url")
         }
         ToolHost.media_play(req)?
-    } else {
-        ToolHost.media_discover()?
-    }
+    } else { ToolHost.media_discover()? }
     ok_json(strip_media_image_urls(raw))
 }

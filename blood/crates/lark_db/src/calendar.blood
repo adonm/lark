@@ -1,51 +1,24 @@
-/// Local pure-Blood household calendar (`calendar_events`) stored in `lark.db` (`bsqlite`),
-/// plus civil-date recurrence expansion.
+/// Local pure-Blood household calendar (`calendar_events`) stored in `lark.db` (`bsqlite`), plus civil-date recurrence expansion.
 namespace lark_db
 
 /// Persisted household calendar event (single or recurring).
-@derive(std.Eq, std.Show, std.Json)
-pub struct CalendarEvent {
-    pub id: str = "",
-    pub title: str = "",
-    pub start_date: str = "",
-    pub start_time: str = "",
-    pub end_time: str = "",
-    pub r#recur: str = "",
-    pub recur_days: str = "",
-    pub until_date: str = "",
-    pub who: str = "",
-    pub location: str = "",
-    pub notes: str = "",
-    pub source: str = "manual",
-    pub updated_at: i64 = 0i64,
+@derive(std.Eq, std.Show, std.Json) pub struct CalendarEvent {
+    pub id: str = "", pub title: str = "", pub start_date: str = "", pub start_time: str = "", pub end_time: str = "", pub r#recur: str = "", pub recur_days: str = "",
+    pub until_date: str = "", pub who: str = "", pub location: str = "", pub notes: str = "", pub source: str = "manual", pub updated_at: i64 = 0i64,
 }
 
 /// Concrete expanded occurrence of a `CalendarEvent` on a specific `YYYY-MM-DD` date.
-@derive(std.Eq, std.Show, std.Json)
-pub struct CalendarOccurrence {
-    pub event_id: str = "",
-    pub title: str = "",
-    pub date: str = "",
-    pub weekday: str = "",
-    pub start_time: str = "",
-    pub end_time: str = "",
-    pub who: str = "",
-    pub location: str = "",
-    pub notes: str = "",
-    pub r#recur: str = "",
+@derive(std.Eq, std.Show, std.Json) pub struct CalendarOccurrence {
+    pub event_id: str = "", pub title: str = "", pub date: str = "", pub weekday: str = "", pub start_time: str = "",
+    pub end_time: str = "", pub who: str = "", pub location: str = "", pub notes: str = "", pub r#recur: str = "",
 }
 
 /// Checks whether `ev` occurs on civil date `(y, m, d)` (`day_num = date.ymd_to_days(y, m, d)`).
 pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) -> bool {
-    ics.rule_occurs_on_day(
-        ev.start_date,
-        ics.RecurrenceRule { freq: ev.r#recur.clone(), by_day: ev.recur_days.clone(), until_date: ev.until_date.clone() },
-        y, m, d, day_num,
-    )
+    ics.rule_occurs_on_day(ev.start_date, ics.RecurrenceRule { freq: ev.r#recur.clone(), by_day: ev.recur_days.clone(), until_date: ev.until_date.clone() }, y, m, d, day_num)
 }
 
-/// Expands all `events` into concrete chronologically sorted occurrences across
-/// `[from_ymd .. from_ymd + days_ahead)` (inclusive of `from_ymd`).
+/// Expands all `events` into concrete chronologically sorted occurrences across `[from_ymd .. from_ymd + days_ahead)` (inclusive of `from_ymd`).
 pub fn expand_calendar_occurrences(events: [CalendarEvent], from_ymd: str, days_ahead: i64) -> Vec<CalendarOccurrence> {
     let out: Vec<CalendarOccurrence> = []
     let .Some((fy, fm, fd)) = date.parse_ymd(from_ymd) else { return out }
@@ -82,18 +55,8 @@ priv const CALENDAR_COLS: str = "id, title, start_date, start_time, end_time, re
 
 priv fn calendar_event_from_row(row: bsqlite.OutRow) -> CalendarEvent {
     CalendarEvent {
-        id: col_str(row, 0u64),
-        title: col_str(row, 1u64),
-        start_date: col_str(row, 2u64),
-        start_time: col_str(row, 3u64),
-        end_time: col_str(row, 4u64),
-        r#recur: col_str(row, 5u64),
-        recur_days: col_str(row, 6u64),
-        until_date: col_str(row, 7u64),
-        who: col_str(row, 8u64),
-        location: col_str(row, 9u64),
-        notes: col_str(row, 10u64),
-        source: col_str(row, 11u64),
+        id: col_str(row, 0u64), title: col_str(row, 1u64), start_date: col_str(row, 2u64), start_time: col_str(row, 3u64), end_time: col_str(row, 4u64), r#recur: col_str(row, 5u64),
+        recur_days: col_str(row, 6u64), until_date: col_str(row, 7u64), who: col_str(row, 8u64), location: col_str(row, 9u64), notes: col_str(row, 10u64), source: col_str(row, 11u64),
         updated_at: col_i64(row, 12u64),
     }
 }
@@ -105,14 +68,8 @@ priv fn fnv1a_64(s: str) -> u64 {
     h
 }
 
-priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str {
-    let h = fnv1a_64(std.text.lower("${start_date}|${start_time}|${title}")) % 1_000_000_000u64
-    if h == 0u64 { "cal-0${now_ms}" } else { "cal-${h}" }
-}
-
-priv fn norm_hhmm(raw: str) -> str {
-    match date.normalize_hhmm(raw) { .Some(t) => t, .None => raw.trim() }
-}
+priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str { let h = fnv1a_64(std.text.lower("${start_date}|${start_time}|${title}")) % 1_000_000_000u64; if h == 0u64 { "cal-0${now_ms}" } else { "cal-${h}" } }
+priv fn norm_hhmm(raw: str) -> str { match date.normalize_hhmm(raw) { .Some(t) => t, .None => raw.trim() } }
 
 pub fn LarkDb.list_calendar_events(mut ldb: LarkDb) -> Vec<CalendarEvent> needs { std.sys.Fs } fails { DbError } {
     query_all(mut ldb, "SELECT ${CALENDAR_COLS} FROM calendar_events ORDER BY start_date ASC, start_time ASC, title ASC", [], calendar_event_from_row)?
@@ -129,30 +86,15 @@ pub fn LarkDb.upsert_calendar_event(mut ldb: LarkDb, ev: CalendarEvent, now_ms: 
     let start_date = ev.start_date.trim()
     let start_time = norm_hhmm(ev.start_time)
     let saved = CalendarEvent {
-        id: if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() },
-        title,
-        start_date,
-        start_time,
-        end_time: norm_hhmm(ev.end_time),
-        r#recur: std.text.lower(ev.r#recur.trim()),
-        recur_days: std.text.lower(ev.recur_days.trim()),
-        until_date: ev.until_date.trim(),
-        who: ev.who.trim(),
-        location: ev.location.trim(),
-        notes: ev.notes.trim(),
-        source: if ev.source.trim().is_empty() { "manual" } else { ev.source.trim() },
+        id: if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() }, title, start_date, start_time,
+        end_time: norm_hhmm(ev.end_time), r#recur: std.text.lower(ev.r#recur.trim()), recur_days: std.text.lower(ev.recur_days.trim()), until_date: ev.until_date.trim(),
+        who: ev.who.trim(), location: ev.location.trim(), notes: ev.notes.trim(), source: if ev.source.trim().is_empty() { "manual" } else { ev.source.trim() },
         updated_at: if ev.updated_at > 0i64 { ev.updated_at } else { now_ms },
     }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO calendar_events (${CALENDAR_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, start_date = excluded.start_date, start_time = excluded.start_time, end_time = excluded.end_time, recur = excluded.recur, recur_days = excluded.recur_days, until_date = excluded.until_date, who = excluded.who, location = excluded.location, notes = excluded.notes, source = excluded.source, updated_at = excluded.updated_at",
-        [
-            val_text(saved.id), val_text(saved.title), val_text(saved.start_date), val_text(saved.start_time),
-            val_text(saved.end_time), val_text(saved.r#recur), val_text(saved.recur_days), val_text(saved.until_date),
-            val_text(saved.who), val_text(saved.location), val_text(saved.notes), val_text(saved.source),
-            val_int(saved.updated_at),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO calendar_events (${CALENDAR_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, start_date = excluded.start_date, start_time = excluded.start_time, end_time = excluded.end_time, recur = excluded.recur, recur_days = excluded.recur_days, until_date = excluded.until_date, who = excluded.who, location = excluded.location, notes = excluded.notes, source = excluded.source, updated_at = excluded.updated_at", [
+        val_text(saved.id), val_text(saved.title), val_text(saved.start_date), val_text(saved.start_time), val_text(saved.end_time), val_text(saved.r#recur),
+        val_text(saved.recur_days), val_text(saved.until_date), val_text(saved.who), val_text(saved.location), val_text(saved.notes), val_text(saved.source), val_int(saved.updated_at),
+    ])?
     saved
 }
 

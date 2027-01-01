@@ -12,12 +12,8 @@ priv fn release_ready_sync(move rs: ReadySync) {
     let ReadySync { flag, .. } = move rs
     std.sync.WaitFlag.close(move flag)
 }
-
 priv fn mark_ready_sync(rs: view Shared<ReadySync>) {
-    Shared.with(rs) { s =>
-        s.ready.store(true, .Release)
-        s.flag.notify_all()
-    }
+    Shared.with(rs) { s => s.ready.store(true, .Release); s.flag.notify_all() }
 }
 
 /// Shareable, thread-safe control handle for a running `HttpServer` wrapping `http.ServerHandle`.
@@ -28,30 +24,19 @@ pub linear struct HttpHandle {
     priv asset_cache: Shared<Mutex<RemoteAssetCache>>,
 }
 
-/// Shares another handle referencing the same `HttpServer`.
 pub fn HttpHandle.share(h: HttpHandle) -> HttpHandle {
     HttpHandle { inner: h.inner.share(), ready: h.ready.share(), router: h.router.share(), asset_cache: h.asset_cache.share() }
 }
-/// Enables or disables event-driven `pkg/watch` invalidation on the `/remote` asset cache.
 pub fn HttpHandle.set_remote_asset_watch(h: HttpHandle, active: bool) {
-    Shared.with_mutex(h.asset_cache) { mut c =>
-        c.watch_active = active
-        c.watch_gen = c.watch_gen.wrapping_add(1u64)
-    }
+    Shared.with_mutex(h.asset_cache) { mut c => c.watch_active = active; c.watch_gen = c.watch_gen.wrapping_add(1u64) }
 }
-/// Bumps the `/remote` asset cache generation after a `pkg/watch` filesystem change or overflow.
 pub fn HttpHandle.invalidate_remote_assets(h: HttpHandle) {
     Shared.with_mutex(h.asset_cache) { mut c => c.watch_gen = c.watch_gen.wrapping_add(1u64) }
 }
-/// Returns the resolved TCP port the server is bound to.
 pub fn HttpHandle.bound_port(h: HttpHandle) -> u16 { h.inner.port() }
-/// Returns `true` once the reactor is running and ready to accept connections.
 pub fn HttpHandle.is_ready(h: HttpHandle) -> bool { h.inner.is_ready() }
-/// Returns `true` once `shutdown()` has been requested.
 pub fn HttpHandle.is_stopping(h: HttpHandle) -> bool { h.inner.is_stopping() }
-/// Returns `true` once `HttpServer.serve()` has exited and drained all connections.
 pub fn HttpHandle.is_done(h: HttpHandle) -> bool { h.inner.is_done() }
-/// Blocks up to `timeout_ns` until the reactor marks the server ready.
 pub fn HttpHandle.wait_ready(h: HttpHandle, timeout_ns: u64 = 5_000_000_000u64) -> bool {
     if h.inner.is_ready() { return true }
     Shared.with(h.ready) { s =>
@@ -60,16 +45,9 @@ pub fn HttpHandle.wait_ready(h: HttpHandle, timeout_ns: u64 = 5_000_000_000u64) 
         s.ready.load(.Acquire) || h.inner.is_ready()
     }
 }
-/// Requests a clean shutdown, waking both the `pkg/http` reactor and SSE notifier immediately.
-pub fn HttpHandle.shutdown(h: HttpHandle) {
-    h.inner.shutdown()
-    let _ = h.router.notify()
-}
-/// Blocks until `HttpServer.serve()` finishes draining all connections.
+pub fn HttpHandle.shutdown(h: HttpHandle) { h.inner.shutdown(); let _ = h.router.notify() }
 pub fn HttpHandle.wait(h: HttpHandle) { h.inner.wait() }
-/// Blocks up to `timeout_ns` until `HttpServer.serve()` finishes draining.
 pub fn HttpHandle.wait_timeout(h: HttpHandle, timeout_ns: u64) -> bool { h.inner.wait_timeout(timeout_ns) }
-/// Releases this `HttpHandle`, freeing control resources on the last reference.
 pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs, std.sys.Net } {
     let HttpHandle { inner, ready, router, asset_cache } = move h
     inner.release()
@@ -123,7 +101,6 @@ priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.
     }
 }
 
-/// Binds a TCP listener on `config.host:config.port` and wraps it in Blood's `http.BoundServer`.
 pub fn HttpServer.start(config: HttpConfig, move router: lark_core.Router) -> HttpServer needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     errdefer lark_core.Router.release(move router)
     let listener = std.sys.Net.listen(parse_bind_addr(config.host, config.port)?, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
@@ -148,47 +125,28 @@ pub fn HttpServer.start(config: HttpConfig, move router: lark_core.Router) -> Ht
     }
 }
 
-/// Returns the resolved TCP port bound by this `HttpServer`.
 pub fn HttpServer.bound_port(srv: HttpServer) -> u16 { srv.handle.port() }
-/// Returns a shareable `HttpHandle` for coordinating `wait_ready`, `shutdown`, and `wait`.
 pub fn HttpServer.handle(srv: HttpServer) -> HttpHandle {
     HttpHandle { inner: srv.handle.share(), ready: srv.ready.share(), router: srv.router.share(), asset_cache: srv.asset_cache.share() }
 }
-/// Signals this `HttpServer` to stop accepting new connections and close SSE streams.
-pub fn HttpServer.shutdown(srv: HttpServer) {
-    srv.handle.shutdown()
-    let _ = srv.router.notify()
-}
-/// Blocks until `HttpServer.serve()` finishes draining all connections.
+pub fn HttpServer.shutdown(srv: HttpServer) { srv.handle.shutdown(); let _ = srv.router.notify() }
 pub fn HttpServer.wait(srv: HttpServer) { srv.handle.wait() }
-/// Moves `srv` into a `Shareable` slot so a caller can run `serve_slot(slot.share())` inside a `fork`.
 pub fn HttpServer.into_slot(move srv: HttpServer) -> Shared<Mutex<Option<HttpServer>>> { Shared.new_mutex(.Some(move srv)) }
 
-/// Takes and serves an `HttpServer` out of a shared slot.
 pub fn serve_slot(move slot: Shared<Mutex<Option<HttpServer>>>)
     needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     let srv_opt = Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
     release_slot(move slot)
     if move srv_opt is .Some(srv) { srv.serve() }
 }
-
-/// Releases a shared `HttpServer` slot, cleanly closing any unserved server still inside.
 pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sys.Net, std.sys.Fs } {
     Shared.release_mutex_with(move slot) { move s => if move s is .Some(srv) { HttpServer.close(move srv) } }
 }
-
-/// Closes an unserved `HttpServer`, releasing its listener socket, rate limiters, and `Router`.
 pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } {
     let HttpServer { bound, handle, ready, router, limiters, asset_cache, .. } = move srv
-    handle.shutdown()
-    let _ = router.notify()
-    bound.close()
-    handle.release()
-    mark_ready_sync(ready)
+    handle.shutdown(); let _ = router.notify(); bound.close(); handle.release(); mark_ready_sync(ready)
     Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
-    Shared.release(move limiters)
-    Shared.release_mutex(move asset_cache)
-    lark_core.Router.release(move router)
+    Shared.release(move limiters); Shared.release_mutex(move asset_cache); lark_core.Router.release(move router)
 }
 
 // ---- `http.Exchange` adapter + live `/remote/events` SSE pull streams -------
@@ -197,7 +155,6 @@ priv struct SseStreamState {
     scope_id: str, raw_token: str, sent_init: bool, init_since: Option<u64>,
     last_version: u64, last_state: str, last_ui_states: str, last_activity_ms: u64,
 }
-
 priv struct SseRenderCache { version: u64, state_json: str, ui_states_json: str }
 
 priv fn get_cached_sse_payloads(cache: view Shared<Mutex<SseRenderCache>>, router: lark_core.Router, ver: u64) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
@@ -207,11 +164,7 @@ priv fn get_cached_sse_payloads(cache: view Shared<Mutex<SseRenderCache>>, route
     if hit is .Some(pair) { return pair }
     let state_json = build_remote_snapshot(router).to_json()
     let ui_states_json = build_vocat_ui_states_json(router)
-    Shared.with_mutex(cache) { mut c =>
-        c.version = ver
-        c.state_json = state_json.clone()
-        c.ui_states_json = ui_states_json.clone()
-    }
+    Shared.with_mutex(cache) { mut c => c.version = ver; c.state_json = state_json.clone(); c.ui_states_json = ui_states_json.clone() }
     (state_json, ui_states_json)
 }
 
@@ -270,10 +223,7 @@ priv fn to_pkg_response(move resp: HttpResponse, allow_gzip: bool = false) -> ht
     let did_gzip = false
     if allow_gzip && status == 200u16 && !already_enc && final_body.len() >= GZIP_MIN_BYTES && is_compressible_ct(content_type) {
         let gz = std.compress.gzip.compress_level(final_body.view_of(), 5u8)
-        if !gz.is_empty() && gz.len() < final_body.len() {
-            final_body = move gz
-            did_gzip = true
-        }
+        if !gz.is_empty() && gz.len() < final_body.len() { final_body = move gz; did_gzip = true }
     }
     let r = http.Response.bytes(status, move final_body)
     let r2 = if !content_type.is_empty() { r.with_content_type(content_type) } else { move r }
@@ -307,10 +257,7 @@ priv fn step_sse_stream(
             http.sse_event(mut out, "state", "", init_state)
             http.sse_event(mut out, "ui_state", "", init_ui)
         }
-        st.sent_init = true
-        st.last_version = cur_ver
-        st.last_state = init_state
-        st.last_ui_states = init_ui
+        st.sent_init = true; st.last_version = cur_ver; st.last_state = init_state; st.last_ui_states = init_ui
         st.last_activity_ms = now_ms
         return http.PullStep.More
     }
@@ -318,24 +265,12 @@ priv fn step_sse_stream(
         st.last_version = cur_ver
         let (next_state, next_ui) = get_cached_sse_payloads(sse_cache, r, cur_ver)
         let emitted = false
-        if next_state != st.last_state {
-            st.last_state = next_state
-            http.sse_event(mut out, "state", "", st.last_state)
-            emitted = true
-        }
-        if next_ui != st.last_ui_states {
-            st.last_ui_states = next_ui
-            http.sse_event(mut out, "ui_state", "", st.last_ui_states)
-            emitted = true
-        }
-        if emitted {
-            st.last_activity_ms = now_ms
-            return http.PullStep.More
-        }
+        if next_state != st.last_state { st.last_state = next_state; http.sse_event(mut out, "state", "", st.last_state); emitted = true }
+        if next_ui != st.last_ui_states { st.last_ui_states = next_ui; http.sse_event(mut out, "ui_state", "", st.last_ui_states); emitted = true }
+        if emitted { st.last_activity_ms = now_ms; return http.PullStep.More }
     }
     if now_ms >= st.last_activity_ms && (now_ms - st.last_activity_ms) >= SSE_KEEPALIVE_MS {
-        http.sse_keepalive(mut out)
-        st.last_activity_ms = now_ms
+        http.sse_keepalive(mut out); st.last_activity_ms = now_ms
         return http.PullStep.More
     }
     http.PullStep.Wait
@@ -411,8 +346,7 @@ priv fn run_sse_notifier_watcher(
     move ctrl: http.ServerHandle, move ready: Shared<ReadySync>, move router_box: Shared<Mutex<lark_core.Router>>,
 ) needs { std.sys.Fs, std.sys.Net } {
     defer {
-        mark_ready_sync(ready)
-        ctrl.release()
+        mark_ready_sync(ready); ctrl.release()
         Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     }
     let router = Shared.with_mutex(router_box) { mut rb => rb.share() }
@@ -421,28 +355,18 @@ priv fn run_sse_notifier_watcher(
     let signaled = false
     let ver = router.subscribe_version()
     while !ctrl.is_stopping() && !ctrl.is_done() {
-        if !signaled && ctrl.is_ready() {
-            signaled = true
-            mark_ready_sync(ready)
-        }
-        if router.wait_change(ver, if signaled { SSE_WATCH_SLICE_NS } else { 2_000_000u64 }) is .Some(next_ver) {
-            ver = next_ver
-            ctrl.wake()
-        }
+        if !signaled && ctrl.is_ready() { signaled = true; mark_ready_sync(ready) }
+        if router.wait_change(ver, if signaled { SSE_WATCH_SLICE_NS } else { 2_000_000u64 }) is .Some(next_ver) { ver = next_ver; ctrl.wake() }
     }
 }
 
-/// Runs the `pkg/http` `BoundServer` reactor and SSE change-notifier until `shutdown()`.
 pub fn HttpServer.serve(move srv: HttpServer)
     needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     let HttpServer { bound, handle, ready, config, router, limiters, asset_cache } = move srv
     defer {
-        mark_ready_sync(ready)
-        handle.release()
+        mark_ready_sync(ready); handle.release()
         Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
-        Shared.release(move limiters)
-        Shared.release_mutex(move asset_cache)
-        lark_core.Router.release(move router)
+        Shared.release(move limiters); Shared.release_mutex(move asset_cache); lark_core.Router.release(move router)
     }
     let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new())
     defer Shared.release_mutex(move streams)

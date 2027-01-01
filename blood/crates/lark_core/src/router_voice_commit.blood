@@ -5,28 +5,19 @@ namespace lark_core
 priv struct CommitPrep { station: lark_db.Station, ic_target: Option<str>, eff_follow_up: bool }
 
 priv fn edge_end_tts_stream(r: Router, terminal_id: str, stream_id: u32) {
-    if move share_edge(r) is .Some(e) {
-        if (try e.speak_end(terminal_id, stream_id)) is .Err(_) { () }
-        lark_edge.Edge.release(move e)
-    }
+    if move share_edge(r) is .Some(e) { if (try e.speak_end(terminal_id, stream_id)) is .Err(_) { () }; lark_edge.Edge.release(move e) }
 }
 
 priv fn commit_prepare(r: Router, terminal_id: str, follow_up: bool, _now_ms: i64) -> Option<CommitPrep> needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         if st.closed { return .None }
         let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
-        if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) {
-            st.terminals.insert(terminal_id.clone(), move t)
-            return .None
-        }
-        let (ic_target, mode_follow_up): (Option<str>, bool) = match t.mode {
-            .Recording { intercom_target, follow_up: mfu, .. } => (intercom_target.clone(), mfu),
-            _ => (.None, false),
-        }
+        if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) { st.terminals.insert(terminal_id.clone(), move t); return .None }
+        let (ic_target, mfu): (Option<str>, bool) = match t.mode { .Recording { intercom_target, follow_up: f, .. } => (intercom_target.clone(), f), _ => (.None, false) }
         let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
         st.terminals.insert(terminal_id.clone(), move t)
         let .Some(station) = st_opt else { return .None }
-        .Some(CommitPrep { station, ic_target, eff_follow_up: follow_up || mode_follow_up })
+        .Some(CommitPrep { station, ic_target, eff_follow_up: follow_up || mfu })
     }
 }
 
@@ -37,21 +28,15 @@ priv fn commit_settle_idle(r: Router, terminal_id: str, now_ms: i64, reason: str
         let sp = t.mode is .Speaking { .. }
         transition_mode(mut t, TerminalMode.Idle, reason, mut effects)
         if render_home { emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects) }
-        st.terminals.insert(terminal_id.clone(), move t)
-        effects.push(UiEffect.Notify)
-        sp
+        st.terminals.insert(terminal_id.clone(), move t); effects.push(UiEffect.Notify); sp
     }
     apply_ui_effects(r, effects)
     was_speaking
 }
 
 priv fn commit_publish_live_caption(
-    r: Router,
-    terminal_id: str,
-    full_reply: str,
-    full_cap_box: Shared<Mutex<Option<str>>>,
-    speaking_gen_atomic: Shared<std.sync.Atomic<u64>>,
-    speak_start_ns_atomic: Shared<std.sync.Atomic<u64>>,
+    r: Router, terminal_id: str, full_reply: str, full_cap_box: Shared<Mutex<Option<str>>>,
+    speaking_gen_atomic: Shared<std.sync.Atomic<u64>>, speak_start_ns_atomic: Shared<std.sync.Atomic<u64>>,
 ) {
     let live_cap = truncate_chars(audio_dsp.sanitize_caption(full_reply), 280u64)
     if live_cap.is_empty() { return }
@@ -59,14 +44,10 @@ priv fn commit_publish_live_caption(
     let sp_gen_live = Shared.with(speaking_gen_atomic) { a => a.load(.Acquire) }
     if sp_gen_live == 0u64 { return }
     let sp_t0 = Shared.with(speak_start_ns_atomic) { a => a.load(.Acquire) }
-    let live_elapsed_ms = if sp_t0 != 0u64 { (std.perf.now_ns().saturating_sub(sp_t0)) / 1_000_000u64 } else { 0u64 }
-    update_speaking_caption(r, terminal_id, sp_gen_live, live_cap, live_elapsed_ms)
+    update_speaking_caption(r, terminal_id, sp_gen_live, live_cap, if sp_t0 != 0u64 { (std.perf.now_ns().saturating_sub(sp_t0)) / 1_000_000u64 } else { 0u64 })
 }
 
-priv fn commit_handle_llm_error(
-    r: Router, terminal_id: str, station_id: str, turn_gen: u64,
-    tts_out: StreamTtsOutcome, err: lark_llm.LlmError, now_ms: i64,
-) -> Option<str> needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } {
+priv fn commit_handle_llm_error(r: Router, terminal_id: str, station_id: str, turn_gen: u64, tts_out: StreamTtsOutcome, err: lark_llm.LlmError, now_ms: i64) -> Option<str> needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } {
     std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station_id}): ${std.text.show(err)}")
     if tts_out.started {
         Shared.with_mutex(r.state) { mut st =>
@@ -78,8 +59,7 @@ priv fn commit_handle_llm_error(
                 st.terminals.insert(terminal_id.clone(), move t)
             }
         }
-        edge_end_tts_stream(r, terminal_id, tts_out.stream_id)
-        return .None
+        edge_end_tts_stream(r, terminal_id, tts_out.stream_id); return .None
     }
     let .Some(user_line) = llm_error_user_line(err) else { return .None }
     let _ = speak_phrase_inner(r, terminal_id, user_line, .Some(now_ms), false, .Some(turn_gen))
@@ -103,8 +83,7 @@ priv fn commit_handle_confirm_reply(
             st.terminals.insert(tid.clone(), move t)
         }
     }
-    apply_ui_effects(r, pending_effects)
-    .Some(conf_text)
+    apply_ui_effects(r, pending_effects); .Some(conf_text)
 }
 
 priv fn commit_finish_streamed_tts(
@@ -136,8 +115,7 @@ priv fn commit_enter_thinking(
 ) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
     let prompt = Shared.with_mutex(r.state) { mut st =>
         let reply_to: Option<str> = match st.terminals.get_view(terminal_id) {
-            .Some(t) => match t.reply { .Some(rep) if now_ms <= rep.armed_until => .Some(rep.contact.clone()), _ => .None },
-            .None => .None,
+            .Some(t) => match t.reply { .Some(rep) if now_ms <= rep.armed_until => .Some(rep.contact.clone()), _ => .None }, .None => .None,
         }
         format_turn_prompt(mut st.db, TurnPromptInput {
             text: transcript.clone(), station: .Some(prep.station.clone()), reply_to,
@@ -218,8 +196,7 @@ priv fn commit_run_llm_turn(
             let total_ms = (std.perf.now_ns().saturating_sub(turn_t0)) / 1_000_000u64
             std.Log.info("larkd: turn: ${terminal_id} model=${turn_out.model.provider_id}/${turn_out.model.id} llm_first_ms=${turn_out.llm_first_ms} llm_total_ms=${turn_out.llm_total_ms} steps=${turn_out.steps} tts_ms=${round_f64_i64(tts_out.tts_ms)} total_ms=${total_ms}")
             let _ = record_voice_turn(r.tracer, prep.station.id, terminal_id, VoiceTurnTrace {
-                start_unix_ns: (now_ms * 1_000_000i64).to_u64(), llm_ttft_ms: turn_out.llm_first_ms.to_f64(),
-                tts_ttfb_ms: tts_out.tts_ms, playback_ms: total_ms.to_f64(), ok: true,
+                start_unix_ns: (now_ms * 1_000_000i64).to_u64(), llm_ttft_ms: turn_out.llm_first_ms.to_f64(), tts_ttfb_ms: tts_out.tts_ms, playback_ms: total_ms.to_f64(), ok: true,
             })
             (turn_out.text, turn_out.final_step_text)
         }
@@ -258,16 +235,12 @@ priv fn commit_finalize_spoken_reply(
     }
     if final_spoken.is_empty() {
         if tts_out.started { edge_end_tts_stream(r, inp.terminal_id, tts_out.stream_id) }
-        settle_idle_if_gen(r, inp.terminal_id, inp.turn_gen, inp.now_ms, "turn_complete")
-        return .None
+        settle_idle_if_gen(r, inp.terminal_id, inp.turn_gen, inp.now_ms, "turn_complete"); return .None
     }
     let follow_up_eligible = final_spoken != NOT_CAUGHT_LINE && !inp.has_pending_custom && !is_closing_reply(inp.full, final_spoken)
     let display_cap = truncate_chars(audio_dsp.sanitize_caption(final_text), 280u64)
-    if tts_out.started {
-        commit_finish_streamed_tts(r, inp.terminal_id, inp.expected_gen, tts_out, display_cap, follow_up_eligible)
-    } else {
-        let _ = speak_phrase_inner(r, inp.terminal_id, final_spoken, .Some(inp.now_ms), follow_up_eligible, .Some(inp.turn_gen), .Some(display_cap))
-    }
+    if tts_out.started { commit_finish_streamed_tts(r, inp.terminal_id, inp.expected_gen, tts_out, display_cap, follow_up_eligible) }
+    else { let _ = speak_phrase_inner(r, inp.terminal_id, final_spoken, .Some(inp.now_ms), follow_up_eligible, .Some(inp.turn_gen), .Some(display_cap)) }
     r.metrics.turn_e2e_ms.observe((std.perf.now_ns().saturating_sub(inp.turn_t0)).to_f64() / 1_000_000.0)
     .Some(final_text)
 }

@@ -1,5 +1,4 @@
-/// Lark household model defaults, `lark.db` model override persistence,
-/// Lark `AuthStoreConfig` factory, and unified `LlmError` mapping.
+/// Lark household model defaults, `lark.db` override persistence, auth config, and `LlmError` mapping.
 namespace lark_llm
 
 /// Built-in default primary model spec (fast interactive household companion).
@@ -14,19 +13,9 @@ priv const MODEL_META_KEYS: [str; 3] = ["model:primary", "model:fallback", "mode
 /// Unified error type for `lark_llm` (wraps `blood-llm`, `llm_auth`, `web_lookup`, `calc`, and `lark_db`).
 @derive(std.Eq, std.Show)
 pub enum LlmError {
-    InvalidModelSpec { spec: str, msg: str },
-    InvalidAgentMarkdown { msg: str },
-    MissingCredential { provider: str, msg: str },
-    AuthRefreshFailed { provider: str, msg: str },
-    ToolInput { msg: str },
-    Http { status: u16, msg: str },
-    Stream { msg: str },
-    StallTimeout { ms: u64 },
-    Cancelled,
-    Web { msg: str },
-    Db { msg: str },
-    Io { msg: str },
-    Json { msg: str },
+    InvalidModelSpec { spec: str, msg: str }, InvalidAgentMarkdown { msg: str }, MissingCredential { provider: str, msg: str },
+    AuthRefreshFailed { provider: str, msg: str }, ToolInput { msg: str }, Http { status: u16, msg: str },
+    Stream { msg: str }, StallTimeout { ms: u64 }, Cancelled, Web { msg: str }, Db { msg: str }, Io { msg: str }, Json { msg: str },
 }
 
 /// Maps an `llm_auth.AuthError` into `LlmError`.
@@ -72,21 +61,14 @@ pub fn default_model_specs() -> llm_auth.ModelSpecs {
     llm_auth.ModelSpecs { primary: DEFAULT_PRIMARY, fallback: DEFAULT_FALLBACK, deep: DEFAULT_DEEP }
 }
 
-priv fn resolve_env_path(
-    env_key: str,
-    xdg_dir: Option<str>,
-    home: Option<str>,
-    xdg_rel: str,
-    home_rel: str,
-) -> Option<str> needs { std.sys.Env } {
+priv fn resolve_env_path(env_key: str, xdg_dir: Option<str>, home: Option<str>, xdg_rel: str, home_rel: str) -> Option<str> needs { std.sys.Env } {
     if llm_auth.non_empty_env(env_key) is .Some(p) { return .Some(p) }
     if xdg_dir is .Some(d) { return .Some(std.path.join(d, xdg_rel)) }
     if home is .Some(h) { return .Some(std.path.join(h, home_rel)) }
     .None
 }
 
-/// Builds Lark's `llm_auth.AuthStoreConfig` (`~/.config/lark/auth.json`, OpenCode DB fallback,
-/// `LARK_API_KEY`/`LARK_LLM_API_KEY`, `LARK_LLM_BASE_URL`, `Lark/0.41` headers).
+/// Builds Lark's `llm_auth.AuthStoreConfig` (`~/.config/lark/auth.json`, OpenCode DB, env keys, `Lark/0.41` headers).
 pub fn lark_auth_store_config() -> llm_auth.AuthStoreConfig needs { std.sys.Env } {
     let xdg_data = llm_auth.non_empty_env("XDG_DATA_HOME")
     let xdg_cfg = llm_auth.non_empty_env("XDG_CONFIG_HOME")
@@ -111,23 +93,17 @@ pub fn load_lark_auth_store() -> llm_auth.AuthStore needs { std.sys.Env, std.sys
 priv fn db_err_to_llm(e: lark_db.DbError) -> LlmError { LlmError.Db { msg: std.text.show(e) } }
 
 priv fn read_meta_trimmed(mut db: lark_db.LarkDb, key: str) -> Option<str> needs { std.sys.Fs } fails { LlmError } {
-    if (db.get_meta(key) catch { e => fail db_err_to_llm(e) }) is .Some(s) {
-        let trimmed = s.trim()
-        if !trimmed.is_empty() { return .Some(trimmed) }
-    }
-    .None
+    let .Some(s) = (db.get_meta(key) catch { e => fail db_err_to_llm(e) }) else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 priv fn parse_model_or_err(raw: str) -> llm_auth.ModelRef fails { LlmError } {
     llm_auth.parse_model_spec(raw) catch { e => fail map_auth_err(e) }
 }
 
-/// Loads effective model configuration by combining built-in defaults, `env_overrides`,
-/// and any persisted `model:*` overrides in `db`.
-pub fn load_model_config(
-    mut db: lark_db.LarkDb,
-    env_overrides: llm_auth.ModelPatch,
-) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+/// Loads effective model configuration from built-in defaults, `env_overrides`, and persisted `model:*` overrides.
+pub fn load_model_config(mut db: lark_db.LarkDb, env_overrides: llm_auth.ModelPatch) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
     let ov = llm_auth.ModelOverrides {
         primary: read_meta_trimmed(mut db, MODEL_META_KEYS[0u64])?,
         fallback: read_meta_trimmed(mut db, MODEL_META_KEYS[1u64])?,
@@ -136,28 +112,17 @@ pub fn load_model_config(
     llm_auth.resolve_model_config(default_model_specs(), env_overrides, ov) catch { e => fail map_auth_err(e) }
 }
 
-/// Validates and persists `patch` onto `db`'s `meta` table, returning the updated view
-/// relative to `env_overrides`.
-pub fn save_model_patch_with_defaults(
-    mut db: lark_db.LarkDb,
-    env_overrides: llm_auth.ModelPatch,
-    patch: llm_auth.ModelPatch,
-) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+/// Validates and persists `patch` onto `db`'s `meta` table, returning the updated view.
+pub fn save_model_patch_with_defaults(mut db: lark_db.LarkDb, env_overrides: llm_auth.ModelPatch, patch: llm_auth.ModelPatch) -> llm_auth.ModelConfigView needs { std.sys.Fs } fails { LlmError } {
     if patch.reset {
-        for k in MODEL_META_KEYS {
-            let _ = db.delete_meta(k) catch { e => fail db_err_to_llm(e) }
-        }
+        for k in MODEL_META_KEYS { let _ = db.delete_meta(k) catch { e => fail db_err_to_llm(e) } }
         return load_model_config(mut db, env_overrides)?
     }
     let vals: [Option<str>; 3] = [patch.primary.clone(), patch.fallback.clone(), patch.deep.clone()]
     let parsed: Vec<(str, str)> = []
     for i in 0u64..3u64 {
-        if vals[i] is .Some(v) {
-            parsed.push((MODEL_META_KEYS[i], llm_auth.format_model_spec(parse_model_or_err(v)?)))
-        }
+        if vals[i] is .Some(v) { parsed.push((MODEL_META_KEYS[i], llm_auth.format_model_spec(parse_model_or_err(v)?))) }
     }
-    for (k, v) in parsed {
-        db.set_meta(k, v) catch { e => fail db_err_to_llm(e) }
-    }
+    for (k, v) in parsed { db.set_meta(k, v) catch { e => fail db_err_to_llm(e) } }
     load_model_config(mut db, env_overrides)?
 }

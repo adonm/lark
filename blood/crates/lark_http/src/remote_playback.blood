@@ -4,59 +4,43 @@ namespace lark_http
 
 priv fn playback_outcome_resp<T: std.Json>(router: lark_core.Router, outcome: T) -> HttpResponse {
     let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field("outcome", outcome)
-    w.field("playbacks", router.media_playback_snapshot())
-    w.end_object()
+    w.begin_object(); w.field_bool("ok", true); w.field("outcome", outcome)
+    w.field("playbacks", router.media_playback_snapshot()); w.end_object()
     HttpResponse.json(200u16, w.finish())
 }
 
 priv fn to_playback_item(b: lark_api.PlaybackItemRequest) -> lark_api.PlaybackItem fails { HttpError } {
     lark_api.PlaybackItem {
-        id: bound_str(b.id, 128u64, "id")?,
-        kind: bound_str(b.kind, 24u64, "kind")?,
-        media_key: bound_str(b.media_key, 256u64, "media_key")?,
-        title: bound_str(b.title, 256u64, "title")?,
-        subtitle: bound_str(b.subtitle, 256u64, "subtitle")?,
-        source_url: bound_str(b.source_url, 2048u64, "source_url")?,
+        id: bound_str(b.id, 128u64, "id")?, kind: bound_str(b.kind, 24u64, "kind")?,
+        media_key: bound_str(b.media_key, 256u64, "media_key")?, title: bound_str(b.title, 256u64, "title")?,
+        subtitle: bound_str(b.subtitle, 256u64, "subtitle")?, source_url: bound_str(b.source_url, 2048u64, "source_url")?,
         imdb_id: bound_str(b.imdb_id, 32u64, "imdb_id")?,
         season: if b.season > 0i64 { b.season.to_u32() } else { 0u32 },
         episode: if b.episode > 0i64 { b.episode.to_u32() } else { 0u32 },
-        feed_url: bound_str(b.feed_url, 2048u64, "feed_url")?,
-        episode_guid: bound_str(b.episode_guid, 512u64, "episode_guid")?,
-        artwork_url: bound_str(b.artwork_url, 2048u64, "artwork_url")?,
-        duration_secs: b.duration_secs,
-        target_hint: bound_str(b.target_hint, 128u64, "target_hint")?,
-        added_by: bound_str(b.added_by, 64u64, "added_by")?,
+        feed_url: bound_str(b.feed_url, 2048u64, "feed_url")?, episode_guid: bound_str(b.episode_guid, 512u64, "episode_guid")?,
+        artwork_url: bound_str(b.artwork_url, 2048u64, "artwork_url")?, duration_secs: b.duration_secs,
+        target_hint: bound_str(b.target_hint, 128u64, "target_hint")?, added_by: bound_str(b.added_by, 64u64, "added_by")?,
     }
 }
 
 priv fn to_playback_target(hint: lark_api.PlaybackTargetHint) -> lark_core.PlaybackTarget fails { HttpError } {
     lark_core.parse_playback_target(lark_api.PlaybackTargetHint {
-        device: bound_str(hint.device, 24u64, "device")?,
-        target: bound_str(hint.target, 120u64, "target")?,
-        station_id: bound_str(hint.station_id, 64u64, "station_id")?,
-        protocol: bound_str(hint.protocol, 24u64, "protocol")?,
+        device: bound_str(hint.device, 24u64, "device")?, target: bound_str(hint.target, 120u64, "target")?,
+        station_id: bound_str(hint.station_id, 64u64, "station_id")?, protocol: bound_str(hint.protocol, 24u64, "protocol")?,
     })
 }
 
-/// Handles `GET /remote/api/playback/history`.
 pub fn handle_remote_playback_history_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     let lim = parse_clamped_i64(req.query_param("limit"), 40i64, 1i64, 200i64).to_u64()
     ok_history_response(router.playback_history(lim) catch { e => fail map_core_error(e) })
 }
 
-/// Handles `GET /remote/api/playback/queue`.
 pub fn handle_remote_playback_queue_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     json_ok(lark_api.PlaybackQueueReply { ok: true, queue: router.playback_queue_list() catch { e => fail map_core_error(e) } })
 }
 
-/// Handles `POST /remote/api/playback/*` (after CSRF token & JSON guard).
 pub fn handle_remote_playback_mutation(
-    router: lark_core.Router,
-    req: HttpRequest,
-    _subpath: str,
+    router: lark_core.Router, req: HttpRequest, _subpath: str,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
@@ -91,9 +75,7 @@ pub fn handle_remote_playback_mutation(
             let target = to_playback_target(lark_api.PlaybackTargetHint { device: b.device, target: b.target, station_id: b.station_id, protocol: b.protocol })?
             let outcome = router.playback_play_next(target) catch { e => fail map_core_error(e) }
             json_ok(lark_api.PlaybackQueueReply {
-                ok: true,
-                outcome: .Some(outcome),
-                queue: (try router.playback_queue_list()).ok() ?? [],
+                ok: true, outcome: .Some(outcome), queue: (try router.playback_queue_list()).ok() ?? [],
                 playbacks: .Some(router.media_playback_snapshot()),
             })
         }
@@ -107,19 +89,12 @@ pub fn handle_remote_playback_mutation(
         178u32 => {
             let b = decode_json_body<lark_api.PlaybackHandoffRequest>(req, true)?
             let hreq = lark_core.PlaybackHandoffReq {
-                media_key: bound_str(b.media_key, 256u64, "media_key")?,
-                from_target_id: bound_str(b.from_target_id, 128u64, "from_target_id")?,
-                device: bound_str(b.device, 24u64, "device")?,
-                target: bound_str(b.target, 120u64, "target")?,
-                station_id: bound_str(b.station_id, 64u64, "station_id")?,
-                protocol: bound_str(b.protocol, 24u64, "protocol")?,
+                media_key: bound_str(b.media_key, 256u64, "media_key")?, from_target_id: bound_str(b.from_target_id, 128u64, "from_target_id")?,
+                device: bound_str(b.device, 24u64, "device")?, target: bound_str(b.target, 120u64, "target")?,
+                station_id: bound_str(b.station_id, 64u64, "station_id")?, protocol: bound_str(b.protocol, 24u64, "protocol")?,
             }
             let outcome = router.playback_handoff(hreq) catch { e => fail map_core_error(e) }
-            json_ok(lark_api.PlaybackHandoffReply {
-                ok: true,
-                outcome: .Some(outcome),
-                playbacks: router.media_playback_snapshot(),
-            })
+            json_ok(lark_api.PlaybackHandoffReply { ok: true, outcome: .Some(outcome), playbacks: router.media_playback_snapshot() })
         }
         _ => fail http_error(404u16, "Not found"),
     }

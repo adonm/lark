@@ -3,34 +3,19 @@ namespace lark_parse
 
 /// Pure parser error returned when a podcast feed payload is empty or malformed XML.
 @derive(Eq, Show)
-pub enum ParseError {
-    EmptyFeed { feed_url: str }
-    InvalidXml { msg: str }
-}
+pub enum ParseError { EmptyFeed { feed_url: str }, InvalidXml { msg: str } }
 
 /// Normalized podcast episode parsed from an RSS/Atom feed item.
 @derive(Eq, Show, std.Json)
 pub struct PodcastEpisode {
-    pub guid: str = ""
-    pub title: str = ""
-    pub url: str = ""
-    pub mime: str = ""
-    pub size_bytes: u64 = 0u64
-    pub published_epoch: i64 = 0i64
-    pub duration_secs: f64 = 0.0
-    pub episode_type: str = ""
-    pub season: u32 = 0u32
-    pub episode: u32 = 0u32
+    pub guid: str = "", pub title: str = "", pub url: str = "", pub mime: str = "",
+    pub size_bytes: u64 = 0u64, pub published_epoch: i64 = 0i64, pub duration_secs: f64 = 0.0,
+    pub episode_type: str = "", pub season: u32 = 0u32, pub episode: u32 = 0u32,
 }
 
 /// Normalized podcast feed metadata and episodes parsed from an RSS/Atom document.
 @derive(Eq, Show)
-pub struct PodcastFeed {
-    pub title: str = ""
-    pub author: str = ""
-    pub artwork_url: str = ""
-    pub episodes: Vec<PodcastEpisode> = []
-}
+pub struct PodcastFeed { pub title: str = "", pub author: str = "", pub artwork_url: str = "", pub episodes: Vec<PodcastEpisode> = [] }
 
 priv fn mime_for_audio_url(url: str) -> str {
     let clean = url.trim()
@@ -46,18 +31,15 @@ priv fn mime_for_audio_url(url: str) -> str {
 }
 
 priv fn p_i64(s: str) -> i64 { (try std.num.parse_i64(s.trim())).ok() ?? 0i64 }
+priv fn p_f64(s: str) -> f64 { (try std.num.parse_f64(s.trim())).ok() ?? 0.0 }
 
 pub fn parse_duration_secs(raw: str) -> f64 {
     let s = raw.trim()
     if s.is_empty() { return 0.0 }
     let parts = s.split(":")
-    if parts.len() == 3u64 {
-        return p_i64(parts[0]).to_f64() * 3600.0 + p_i64(parts[1]).to_f64() * 60.0 + ((try std.num.parse_f64(parts[2].trim())).ok() ?? 0.0)
-    }
-    if parts.len() == 2u64 {
-        return p_i64(parts[0]).to_f64() * 60.0 + ((try std.num.parse_f64(parts[1].trim())).ok() ?? 0.0)
-    }
-    (try std.num.parse_f64(s)).ok() ?? 0.0
+    if parts.len() == 3u64 { return p_i64(parts[0]).to_f64() * 3600.0 + p_i64(parts[1]).to_f64() * 60.0 + p_f64(parts[2]) }
+    if parts.len() == 2u64 { return p_i64(parts[0]).to_f64() * 60.0 + p_f64(parts[1]) }
+    p_f64(s)
 }
 
 priv fn month_index(name: str) -> i64 {
@@ -70,19 +52,17 @@ priv fn month_index(name: str) -> i64 {
     }
 }
 
-priv fn parse_rss_date_epoch(raw: str) -> i64 {
-    let s = raw.trim()
-    if s.is_empty() { return 0i64 }
-    if (try std.time.parse_rfc3339(s)) is .Ok(ts) { return ts.ns / 1_000_000_000i64 }
-    if s.len() >= 10u64 && s.byte(4u64) == '-' && s.byte(7u64) == '-' {
-        let (y, mo, d) = (p_i64(s[0u64..4u64]), p_i64(s[5u64..7u64]), p_i64(s[8u64..10u64]))
-        if y >= 1900i64 && mo >= 1i64 && mo <= 12i64 && d >= 1i64 && d <= 31i64 {
-            let h = if s.len() >= 13u64 { p_i64(s[11u64..13u64]) } else { 0i64 }
-            let m = if s.len() >= 16u64 { p_i64(s[14u64..16u64]) } else { 0i64 }
-            let sc = if s.len() >= 19u64 { p_i64(s[17u64..19u64]) } else { 0i64 }
-            return date.ymd_to_days(y, mo, d) * 86400i64 + h * 3600i64 + m * 60i64 + sc
-        }
-    }
+priv fn parse_iso_date_epoch(s: str) -> Option<i64> {
+    if s.len() < 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
+    let (y, mo, d) = (p_i64(s[0u64..4u64]), p_i64(s[5u64..7u64]), p_i64(s[8u64..10u64]))
+    if !(y >= 1900i64 && mo >= 1i64 && mo <= 12i64 && d >= 1i64 && d <= 31i64) { return .None }
+    let h = if s.len() >= 13u64 { p_i64(s[11u64..13u64]) } else { 0i64 }
+    let m = if s.len() >= 16u64 { p_i64(s[14u64..16u64]) } else { 0i64 }
+    let sc = if s.len() >= 19u64 { p_i64(s[17u64..19u64]) } else { 0i64 }
+    .Some(date.ymd_to_days(y, mo, d) * 86400i64 + h * 3600i64 + m * 60i64 + sc)
+}
+
+priv fn parse_rfc822_epoch(s: str) -> i64 {
     let clean: Vec<str> = []
     for w in s.replace(",", " ").split(" ") {
         let t = w.trim()
@@ -93,11 +73,9 @@ priv fn parse_rss_date_epoch(raw: str) -> i64 {
     let (day, mon, year) = (p_i64(clean[start]), month_index(clean[start + 1u64]), p_i64(clean[start + 2u64]))
     if day < 1i64 || day > 31i64 || mon <= 0i64 || year < 1900i64 { return 0i64 }
     let tp = clean[start + 3u64].split(":")
-    let (h, m, sc) = (
-        if tp.len() >= 2u64 { p_i64(tp[0]) } else { 0i64 },
-        if tp.len() >= 2u64 { p_i64(tp[1]) } else { 0i64 },
-        if tp.len() >= 3u64 { p_i64(tp[2]) } else { 0i64 },
-    )
+    let h = if tp.len() >= 2u64 { p_i64(tp[0]) } else { 0i64 }
+    let m = if tp.len() >= 2u64 { p_i64(tp[1]) } else { 0i64 }
+    let sc = if tp.len() >= 3u64 { p_i64(tp[2]) } else { 0i64 }
     let tz = if clean.len() > start + 4u64 { clean[start + 4u64].trim() } else { "" }
     let offset: i64 = if (tz.starts_with("+") || tz.starts_with("-")) && tz.len() == 5u64 {
         let sign: i64 = if tz.starts_with("-") { -1i64 } else { 1i64 }
@@ -106,19 +84,19 @@ priv fn parse_rss_date_epoch(raw: str) -> i64 {
     date.ymd_to_days(year, mon, day) * 86400i64 + h * 3600i64 + m * 60i64 + sc - offset
 }
 
+priv fn parse_rss_date_epoch(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return 0i64 }
+    if (try std.time.parse_rfc3339(s)) is .Ok(ts) { return ts.ns / 1_000_000_000i64 }
+    if parse_iso_date_epoch(s) is .Some(ts) { return ts }
+    parse_rfc822_epoch(s)
+}
+
 priv struct RssScanState {
-    feed: PodcastFeed = PodcastFeed {},
-    cur: PodcastEpisode = PodcastEpisode {},
-    cur_id_fallback: str = "",
-    cur_pub_priority: u8 = 0u8,
-    seen_root: bool = false,
-    in_channel: bool = false,
-    channel_depth: u64 = 0u64,
-    depth: u64 = 0u64,
-    in_item: bool = false,
-    item_depth: u64 = 0u64,
-    field: str = "",
-    val: str = "",
+    feed: PodcastFeed = PodcastFeed {}, cur: PodcastEpisode = PodcastEpisode {},
+    cur_id_fallback: str = "", cur_pub_priority: u8 = 0u8, seen_root: bool = false,
+    in_channel: bool = false, channel_depth: u64 = 0u64, depth: u64 = 0u64,
+    in_item: bool = false, item_depth: u64 = 0u64, field: str = "", val: str = "",
 }
 
 priv fn rss_apply_enclosure(mut ep: PodcastEpisode, token: xml.Token, buf: [u8], url_attr: str) {
@@ -145,71 +123,82 @@ priv fn rss_apply_item_field(mut st: RssScanState, name: str, move v: str) {
     else if name == "episode" && st.cur.episode == 0u32 { st.cur.episode = p_i64(v).to_u32() }
 }
 
-priv fn rss_handle_start(mut st: RssScanState, token: xml.Token, buf: [u8], local: str, empty: bool, feed_url: str) fails { ParseError } {
-    if !st.seen_root {
-        st.seen_root = true
-        if local != "rss" && local != "feed" { fail ParseError.InvalidXml { msg: "expected RSS/Atom feed from '$feed_url', got <$local>" } }
-        if local == "feed" && !empty { st.in_channel = true; st.channel_depth = st.depth }
-        if !empty { st.depth += 1u64 }
-        return ()
+priv fn rss_start_root(mut st: RssScanState, local: str, empty: bool, feed_url: str) fails { ParseError } {
+    st.seen_root = true
+    if local != "rss" && local != "feed" { fail ParseError.InvalidXml { msg: "expected RSS/Atom feed from '$feed_url', got <$local>" } }
+    if local == "feed" && !empty { st.in_channel = true; st.channel_depth = st.depth }
+    if !empty { st.depth += 1u64 }
+}
+
+priv fn rss_start_item(mut st: RssScanState, token: xml.Token, buf: [u8], local: str, empty: bool) {
+    if local == "enclosure" { rss_apply_enclosure(mut st.cur, token, buf, "url") }
+    else if local == "link" && token.attr(buf, "rel") is .Some(a) && std.text.ascii_lower_str(a.value(buf).trim()) == "enclosure" {
+        rss_apply_enclosure(mut st.cur, token, buf, "href")
+    } else if !empty && st.item_depth == 0u64 { st.field = local.clone(); st.val = "" }
+    if !empty { st.item_depth += 1u64; st.depth += 1u64 }
+}
+
+priv fn rss_start_channel(mut st: RssScanState, token: xml.Token, buf: [u8], local: str, empty: bool) {
+    if local == "image" && st.feed.artwork_url.is_empty() && token.attr(buf, "href") is .Some(h) {
+        let href = h.value(buf).trim()
+        if !href.is_empty() { st.feed.artwork_url = href.clone() }
     }
+    if (st.depth == st.channel_depth + 1u64 || (st.depth == st.channel_depth + 2u64 && local == "url")) && !empty {
+        st.field = if local == "url" { "image" } else { local.clone() }; st.val = ""
+    }
+    if !empty { st.depth += 1u64 }
+}
+
+priv fn rss_handle_start(mut st: RssScanState, token: xml.Token, buf: [u8], local: str, empty: bool, feed_url: str) fails { ParseError } {
+    if !st.seen_root { rss_start_root(mut st, local, empty, feed_url)?; return }
     if !st.in_item && local == "channel" && !empty {
         st.in_channel = true; st.channel_depth = st.depth; st.depth += 1u64
     } else if st.in_channel && !st.in_item && (local == "item" || local == "entry") && !empty {
-        st.in_item = true; st.item_depth = 0u64; st.cur = PodcastEpisode {}; st.cur_id_fallback = ""; st.cur_pub_priority = 0u8
-        st.field = ""; st.val = ""; st.depth += 1u64
-    } else if st.in_item {
-        if local == "enclosure" { rss_apply_enclosure(mut st.cur, token, buf, "url") }
-        else if local == "link" && token.attr(buf, "rel") is .Some(a) && std.text.ascii_lower_str(a.value(buf).trim()) == "enclosure" {
-            rss_apply_enclosure(mut st.cur, token, buf, "href")
-        } else if !empty && st.item_depth == 0u64 { st.field = local.clone(); st.val = "" }
-        if !empty { st.item_depth += 1u64; st.depth += 1u64 }
-    } else if st.in_channel {
-        if local == "image" && st.feed.artwork_url.is_empty() && token.attr(buf, "href") is .Some(h) {
-            let href = h.value(buf).trim()
-            if !href.is_empty() { st.feed.artwork_url = href.clone() }
-        }
-        if (st.depth == st.channel_depth + 1u64 || (st.depth == st.channel_depth + 2u64 && local == "url")) && !empty {
-            st.field = if local == "url" { "image" } else { local.clone() }
-            st.val = ""
-        }
-        if !empty { st.depth += 1u64 }
-    } else if !empty { st.depth += 1u64 }
+        st.in_item = true; st.item_depth = 0u64; st.cur = PodcastEpisode {}
+        st.cur_id_fallback = ""; st.cur_pub_priority = 0u8; st.field = ""; st.val = ""; st.depth += 1u64
+    } else if st.in_item { rss_start_item(mut st, token, buf, local, empty) }
+    else if st.in_channel { rss_start_channel(mut st, token, buf, local, empty) }
+    else if !empty { st.depth += 1u64 }
+}
+
+priv fn rss_finish_item(mut st: RssScanState) {
+    if !st.cur.url.is_empty() {
+        let order = st.feed.episodes.len()
+        if st.cur.guid.is_empty() { st.cur.guid = if !st.cur_id_fallback.is_empty() { st.cur_id_fallback.clone() } else { st.cur.url.clone() } }
+        if st.cur.title.is_empty() { st.cur.title = "Episode ${order + 1u64}" }
+        if st.cur.mime.is_empty() { st.cur.mime = mime_for_audio_url(st.cur.url) }
+        st.feed.episodes.push(st.cur.clone())
+    }
+    st.in_item = false; st.field = ""; st.val = ""; st.depth = st.depth.saturating_sub(1u64)
+}
+
+priv fn rss_finish_channel_field(mut st: RssScanState, move v: str) {
+    if st.field == "title" && st.feed.title.is_empty() { st.feed.title = v }
+    else if st.field == "author" && st.feed.author.is_empty() { st.feed.author = v }
+    else if st.field == "image" && st.feed.artwork_url.is_empty() { st.feed.artwork_url = v }
+    st.field = ""; st.val = ""
 }
 
 priv fn rss_handle_end(mut st: RssScanState, local: str) {
     if st.in_item {
-        if (local == "item" || local == "entry") && st.item_depth == 0u64 {
-            if !st.cur.url.is_empty() {
-                let order = st.feed.episodes.len()
-                if st.cur.guid.is_empty() { st.cur.guid = if !st.cur_id_fallback.is_empty() { st.cur_id_fallback.clone() } else { st.cur.url.clone() } }
-                if st.cur.title.is_empty() { st.cur.title = "Episode ${order + 1u64}" }
-                if st.cur.mime.is_empty() { st.cur.mime = mime_for_audio_url(st.cur.url) }
-                st.feed.episodes.push(st.cur.clone())
-            }
-            st.in_item = false; st.field = ""; st.val = ""; st.depth = st.depth.saturating_sub(1u64)
-            return ()
-        }
+        if (local == "item" || local == "entry") && st.item_depth == 0u64 { rss_finish_item(mut st); return }
         st.item_depth = st.item_depth.saturating_sub(1u64); st.depth = st.depth.saturating_sub(1u64)
         if st.item_depth == 0u64 && !st.field.is_empty() {
             let v = st.val.trim().clone()
             if !v.is_empty() { rss_apply_item_field(mut st, st.field.clone(), move v) }
             st.field = ""; st.val = ""
         }
-        return ()
+        return
     }
     st.depth = st.depth.saturating_sub(1u64)
-    if !st.in_channel { return () }
+    if !st.in_channel { return }
     if (st.depth == st.channel_depth + 1u64 || st.depth == st.channel_depth + 2u64) && !st.field.is_empty() {
         let v = st.val.trim().clone()
-        if !v.is_empty() {
-            if st.field == "title" && st.feed.title.is_empty() { st.feed.title = v }
-            else if st.field == "author" && st.feed.author.is_empty() { st.feed.author = v }
-            else if st.field == "image" && st.feed.artwork_url.is_empty() { st.feed.artwork_url = v }
-        }
-        st.field = ""; st.val = ""
+        if !v.is_empty() { rss_finish_channel_field(mut st, move v) } else { st.field = ""; st.val = "" }
     }
-    if (local == "channel" || local == "feed") && st.depth == st.channel_depth { st.in_channel = false; st.field = ""; st.val = "" }
+    if (local == "channel" || local == "feed") && st.depth == st.channel_depth {
+        st.in_channel = false; st.field = ""; st.val = ""
+    }
 }
 
 /// Parses an RSS 2.0 or Atom podcast feed from raw XML bytes without touching Fs or Net.

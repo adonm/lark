@@ -5,10 +5,7 @@ pub const MAX_PLAYBACK_QUEUE: u64 = 200u64
 
 /// Where to insert a new item into the persistent Up Next queue.
 @derive(Copy, Eq, Show)
-pub enum QueueInsert {
-    Back,
-    Next,
-}
+pub enum QueueInsert { Back, Next }
 
 /// One persisted Up Next queue item.
 @derive(Eq, Show, std.Json)
@@ -39,25 +36,10 @@ priv const QUEUE_ORDER: str = "ORDER BY position ASC, added_at_ms ASC, id ASC"
 
 priv fn playback_queue_from_row(row: bsqlite.OutRow) -> PlaybackQueueRow {
     PlaybackQueueRow {
-        id: col_str(row, 0u64),
-        position: col_i64(row, 1u64),
-        kind: col_str(row, 2u64),
-        media_key: col_str(row, 3u64),
-        title: col_str(row, 4u64),
-        subtitle: col_str(row, 5u64),
-        source_url: col_str(row, 6u64),
-        imdb_id: col_str(row, 7u64),
-        season: col_i64(row, 8u64),
-        episode: col_i64(row, 9u64),
-        video_id: col_str(row, 10u64),
-        feed_url: col_str(row, 11u64),
-        episode_guid: col_str(row, 12u64),
-        book_id: col_str(row, 13u64),
-        artwork_url: col_str(row, 14u64),
-        duration_secs: col_f64(row, 15u64),
-        target_hint: col_str(row, 16u64),
-        added_by: col_str(row, 17u64),
-        added_at_ms: col_i64(row, 18u64),
+        id: col_str(row, 0u64), position: col_i64(row, 1u64), kind: col_str(row, 2u64), media_key: col_str(row, 3u64), title: col_str(row, 4u64), subtitle: col_str(row, 5u64),
+        source_url: col_str(row, 6u64), imdb_id: col_str(row, 7u64), season: col_i64(row, 8u64), episode: col_i64(row, 9u64), video_id: col_str(row, 10u64), feed_url: col_str(row, 11u64),
+        episode_guid: col_str(row, 12u64), book_id: col_str(row, 13u64), artwork_url: col_str(row, 14u64), duration_secs: col_f64(row, 15u64),
+        target_hint: col_str(row, 16u64), added_by: col_str(row, 17u64), added_at_ms: col_i64(row, 18u64),
     }
 }
 
@@ -73,13 +55,8 @@ pub fn LarkDb.list_playback_queue(mut ldb: LarkDb) -> Vec<PlaybackQueueRow> need
     query_all(mut ldb, "SELECT ${QUEUE_COLS} FROM playback_queue ${QUEUE_ORDER}", [], playback_queue_from_row)?
 }
 
-/// Adds an item to the persistent Up Next queue (either at the front for `.Next`,
-/// or appended at the end for `.Back`) and enforces [[MAX_PLAYBACK_QUEUE]].
-pub fn LarkDb.enqueue_playback_item(
-    mut ldb: LarkDb,
-    item: PlaybackQueueRow,
-    placement: QueueInsert = .Back,
-) -> PlaybackQueueRow needs { std.sys.Fs } fails { DbError } {
+/// Adds an item to the persistent Up Next queue (either at the front for `.Next`, or appended at the end for `.Back`) and enforces [[MAX_PLAYBACK_QUEUE]].
+pub fn LarkDb.enqueue_playback_item(mut ldb: LarkDb, item: PlaybackQueueRow, placement: QueueInsert = .Back) -> PlaybackQueueRow needs { std.sys.Fs } fails { DbError } {
     let id = item.id.trim()
     if id.is_empty() { fail DbError.Sql { msg: "playback queue item id cannot be empty" } }
     let pos: i64 = match placement {
@@ -89,18 +66,14 @@ pub fn LarkDb.enqueue_playback_item(
     let saved = item.clone()
     saved.id = id
     saved.position = pos
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO playback_queue (${QUEUE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET position = excluded.position, kind = excluded.kind, media_key = excluded.media_key, title = excluded.title, subtitle = excluded.subtitle, source_url = excluded.source_url, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, video_id = excluded.video_id, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, book_id = excluded.book_id, artwork_url = excluded.artwork_url, duration_secs = excluded.duration_secs, target_hint = excluded.target_hint, added_by = excluded.added_by, added_at_ms = excluded.added_at_ms",
-        [
-            val_text(saved.id), val_int(saved.position), val_text(saved.kind.trim()), val_text(saved.media_key.trim()),
-            val_text(saved.title.trim()), val_text(saved.subtitle.trim()), val_text(saved.source_url.trim()),
-            val_text(saved.imdb_id.trim()), val_int(saved.season), val_int(saved.episode),
-            val_text(saved.video_id.trim()), val_text(saved.feed_url.trim()), val_text(saved.episode_guid.trim()),
-            val_text(saved.book_id.trim()), val_text(saved.artwork_url.trim()), val_real(saved.duration_secs),
-            val_text(saved.target_hint.trim()), val_text(saved.added_by.trim()), val_int(saved.added_at_ms),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO playback_queue (${QUEUE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET position = excluded.position, kind = excluded.kind, media_key = excluded.media_key, title = excluded.title, subtitle = excluded.subtitle, source_url = excluded.source_url, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, video_id = excluded.video_id, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, book_id = excluded.book_id, artwork_url = excluded.artwork_url, duration_secs = excluded.duration_secs, target_hint = excluded.target_hint, added_by = excluded.added_by, added_at_ms = excluded.added_at_ms", [
+        val_text(saved.id), val_int(saved.position), val_text(saved.kind.trim()), val_text(saved.media_key.trim()),
+        val_text(saved.title.trim()), val_text(saved.subtitle.trim()), val_text(saved.source_url.trim()),
+        val_text(saved.imdb_id.trim()), val_int(saved.season), val_int(saved.episode),
+        val_text(saved.video_id.trim()), val_text(saved.feed_url.trim()), val_text(saved.episode_guid.trim()),
+        val_text(saved.book_id.trim()), val_text(saved.artwork_url.trim()), val_real(saved.duration_secs),
+        val_text(saved.target_hint.trim()), val_text(saved.added_by.trim()), val_int(saved.added_at_ms),
+    ])?
     renumber_playback_queue(mut ldb)?
     let after = ldb.list_playback_queue()?
     for i in MAX_PLAYBACK_QUEUE..after.len() {

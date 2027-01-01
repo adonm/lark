@@ -7,11 +7,7 @@ pub fn LarkDb.get_meta(mut ldb: LarkDb, key: str) -> Option<str> needs { std.sys
 }
 
 pub fn LarkDb.set_meta(mut ldb: LarkDb, key: str, value: str) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [val_text(key), val_text(value)],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [val_text(key), val_text(value)])?
 }
 
 pub fn LarkDb.delete_meta(mut ldb: LarkDb, key: str) needs { std.sys.Fs } fails { DbError } {
@@ -36,8 +32,7 @@ pub fn LarkDb.get_household_settings(mut ldb: LarkDb) -> HouseholdSettings needs
         .None => 0i64,
     }
     HouseholdSettings {
-        voice: get_meta_or(mut ldb, "household_voice", DEFAULT_VOICE)?,
-        dc_account_id,
+        voice: get_meta_or(mut ldb, "household_voice", DEFAULT_VOICE)?, dc_account_id,
         weather_location: get_meta_or(mut ldb, "weather_location", DEFAULT_WEATHER_LOCATION)?,
         weather_lat: get_meta_or(mut ldb, "weather_lat", DEFAULT_WEATHER_LAT)?,
         weather_lon: get_meta_or(mut ldb, "weather_lon", DEFAULT_WEATHER_LON)?,
@@ -58,14 +53,7 @@ pub fn LarkDb.patch_household_settings(mut ldb: LarkDb, patch: HouseholdPatch) -
 priv const STATION_COLS: str = "id, name, voice, owner_name, auto_listen, updated_at"
 
 priv fn station_from_row(row: bsqlite.OutRow) -> Station {
-    Station {
-        id: col_str(row, 0u64),
-        name: col_str(row, 1u64),
-        voice: col_str(row, 2u64),
-        owner_name: col_str(row, 3u64),
-        auto_listen: col_bool(row, 4u64),
-        updated_at: col_i64(row, 5u64),
-    }
+    Station { id: col_str(row, 0u64), name: col_str(row, 1u64), voice: col_str(row, 2u64), owner_name: col_str(row, 3u64), auto_listen: col_bool(row, 4u64), updated_at: col_i64(row, 5u64) }
 }
 
 pub fn LarkDb.get_station(mut ldb: LarkDb, id: str) -> Option<Station> needs { std.sys.Fs } fails { DbError } {
@@ -77,19 +65,8 @@ pub fn LarkDb.list_stations(mut ldb: LarkDb) -> Vec<Station> needs { std.sys.Fs 
 }
 
 pub fn LarkDb.upsert_station(mut ldb: LarkDb, input: StationUpsert) -> Station needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let saved = Station {
-        id: std.text.lower(input.id),
-        name: input.name.clone(),
-        voice: input.voice.clone(),
-        owner_name: input.owner_name.clone(),
-        auto_listen: input.auto_listen,
-        updated_at: resolve_ts(input.updated_at),
-    }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO stations (${STATION_COLS}) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, voice = excluded.voice, owner_name = excluded.owner_name, auto_listen = excluded.auto_listen, updated_at = excluded.updated_at",
-        [val_text(saved.id), val_text(saved.name), val_text(saved.voice), val_text(saved.owner_name), val_bool(saved.auto_listen), val_int(saved.updated_at)],
-    )?
+    let saved = Station { id: std.text.lower(input.id), name: input.name.clone(), voice: input.voice.clone(), owner_name: input.owner_name.clone(), auto_listen: input.auto_listen, updated_at: resolve_ts(input.updated_at) }
+    let _ = db_exec_params(mut ldb, "INSERT INTO stations (${STATION_COLS}) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, voice = excluded.voice, owner_name = excluded.owner_name, auto_listen = excluded.auto_listen, updated_at = excluded.updated_at", [val_text(saved.id), val_text(saved.name), val_text(saved.voice), val_text(saved.owner_name), val_bool(saved.auto_listen), val_int(saved.updated_at)])?
     saved
 }
 
@@ -120,15 +97,7 @@ pub fn LarkDb.delete_station(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fail
 priv const TERMINAL_COLS: str = "id, kind, station_id, ip, port, last_seen, created_at"
 
 priv fn terminal_from_row(row: bsqlite.OutRow) -> Terminal {
-    Terminal {
-        id: col_str(row, 0u64),
-        kind: col_str(row, 1u64),
-        station_id: col_opt_str(row, 2u64),
-        ip: col_str(row, 3u64),
-        port: col_i64(row, 4u64),
-        last_seen: col_i64(row, 5u64),
-        created_at: col_str(row, 6u64),
-    }
+    Terminal { id: col_str(row, 0u64), kind: col_str(row, 1u64), station_id: col_opt_str(row, 2u64), ip: col_str(row, 3u64), port: col_i64(row, 4u64), last_seen: col_i64(row, 5u64), created_at: col_str(row, 6u64) }
 }
 
 priv fn terminal_with_volume_from_row(row: bsqlite.OutRow) -> TerminalWithVolume {
@@ -146,20 +115,8 @@ pub fn LarkDb.list_terminals(mut ldb: LarkDb) -> Vec<Terminal> needs { std.sys.F
 
 pub fn LarkDb.upsert_terminal(mut ldb: LarkDb, input: Terminal) -> Terminal needs { std.sys.Fs } fails { DbError } {
     let sid: Option<str> = match input.station_id { .Some(v) => .Some(std.text.lower(v)), .None => .None }
-    let saved = Terminal {
-        id: input.id.clone(),
-        kind: input.kind.clone(),
-        station_id: sid,
-        ip: input.ip.clone(),
-        port: input.port,
-        last_seen: input.last_seen,
-        created_at: input.created_at.clone(),
-    }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO terminals (${TERMINAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, station_id = excluded.station_id, ip = excluded.ip, port = excluded.port, last_seen = excluded.last_seen, created_at = excluded.created_at",
-        [val_text(saved.id), val_text(saved.kind), val_opt_text(saved.station_id), val_text(saved.ip), val_int(saved.port), val_int(saved.last_seen), val_text(saved.created_at)],
-    )?
+    let saved = Terminal { id: input.id.clone(), kind: input.kind.clone(), station_id: sid, ip: input.ip.clone(), port: input.port, last_seen: input.last_seen, created_at: input.created_at.clone() }
+    let _ = db_exec_params(mut ldb, "INSERT INTO terminals (${TERMINAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, station_id = excluded.station_id, ip = excluded.ip, port = excluded.port, last_seen = excluded.last_seen, created_at = excluded.created_at", [val_text(saved.id), val_text(saved.kind), val_opt_text(saved.station_id), val_text(saved.ip), val_int(saved.port), val_int(saved.last_seen), val_text(saved.created_at)])?
     saved
 }
 
@@ -169,27 +126,15 @@ pub fn LarkDb.delete_terminal(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fai
 }
 
 pub fn LarkDb.get_terminal_volume(mut ldb: LarkDb, terminal_id: str) -> i64 needs { std.sys.Fs } fails { DbError } {
-    match query_one(mut ldb, "SELECT volume FROM terminal_prefs WHERE terminal_id = ?", [val_text(terminal_id)], { r => col_i64(r, 0u64) })? {
-        .Some(v) => v,
-        .None => default_terminal_volume_for(terminal_id),
-    }
+    match query_one(mut ldb, "SELECT volume FROM terminal_prefs WHERE terminal_id = ?", [val_text(terminal_id)], { r => col_i64(r, 0u64) })? { .Some(v) => v, .None => default_terminal_volume_for(terminal_id) }
 }
 
 pub fn LarkDb.set_terminal_volume(mut ldb: LarkDb, terminal_id: str, volume: i64) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO terminal_prefs (terminal_id, volume) VALUES (?, ?) ON CONFLICT(terminal_id) DO UPDATE SET volume = excluded.volume",
-        [val_text(terminal_id), val_int(clamp_i64(volume, 0i64, 100i64))],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO terminal_prefs (terminal_id, volume) VALUES (?, ?) ON CONFLICT(terminal_id) DO UPDATE SET volume = excluded.volume", [val_text(terminal_id), val_int(clamp_i64(volume, 0i64, 100i64))])?
 }
 
 pub fn LarkDb.list_terminals_with_volume(mut ldb: LarkDb, station_id: str) -> Vec<TerminalWithVolume> needs { std.sys.Fs } fails { DbError } {
-    query_all(
-        mut ldb,
-        "SELECT t.id, t.kind, t.station_id, t.ip, t.port, t.last_seen, t.created_at, COALESCE(p.volume, 55) AS volume FROM terminals t LEFT JOIN terminal_prefs p ON p.terminal_id = t.id WHERE t.station_id = ? ORDER BY t.id",
-        [val_text(std.text.lower(station_id))],
-        terminal_with_volume_from_row,
-    )?
+    query_all(mut ldb, "SELECT t.id, t.kind, t.station_id, t.ip, t.port, t.last_seen, t.created_at, COALESCE(p.volume, 55) AS volume FROM terminals t LEFT JOIN terminal_prefs p ON p.terminal_id = t.id WHERE t.station_id = ? ORDER BY t.id", [val_text(std.text.lower(station_id))], terminal_with_volume_from_row)?
 }
 
 pub fn LarkDb.get_terminal_volumes(mut ldb: LarkDb, terminal_ids: [str]) -> Map<str, i64> needs { std.sys.Fs } fails { DbError } {
@@ -208,13 +153,7 @@ pub fn LarkDb.get_terminal_volumes(mut ldb: LarkDb, terminal_ids: [str]) -> Map<
 priv const SESSION_COLS: str = "scope_id, session_id, updated_at, contract_hash, context_after_ms"
 
 priv fn session_from_row(row: bsqlite.OutRow) -> SessionRow {
-    SessionRow {
-        scope_id: col_str(row, 0u64),
-        session_id: col_str(row, 1u64),
-        updated_at: col_i64(row, 2u64),
-        contract_hash: col_str(row, 3u64),
-        context_after_ms: col_i64(row, 4u64),
-    }
+    SessionRow { scope_id: col_str(row, 0u64), session_id: col_str(row, 1u64), updated_at: col_i64(row, 2u64), contract_hash: col_str(row, 3u64), context_after_ms: col_i64(row, 4u64) }
 }
 
 pub fn LarkDb.get_session(mut ldb: LarkDb, scope_id: str) -> Option<SessionRow> needs { std.sys.Fs } fails { DbError } {
@@ -222,11 +161,7 @@ pub fn LarkDb.get_session(mut ldb: LarkDb, scope_id: str) -> Option<SessionRow> 
 }
 
 pub fn LarkDb.put_session(mut ldb: LarkDb, input: SessionRow) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO sessions (${SESSION_COLS}) VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at, contract_hash = excluded.contract_hash, context_after_ms = excluded.context_after_ms",
-        [val_text(std.text.lower(input.scope_id)), val_text(input.session_id), val_int(input.updated_at), val_text(input.contract_hash), val_int(input.context_after_ms)],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO sessions (${SESSION_COLS}) VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at, contract_hash = excluded.contract_hash, context_after_ms = excluded.context_after_ms", [val_text(std.text.lower(input.scope_id)), val_text(input.session_id), val_int(input.updated_at), val_text(input.contract_hash), val_int(input.context_after_ms)])?
 }
 
 pub fn LarkDb.delete_session(mut ldb: LarkDb, scope_id: str) needs { std.sys.Fs } fails { DbError } {
@@ -246,39 +181,14 @@ priv fn station_filter(station_id: Option<str>) -> Option<str> {
 }
 
 priv fn message_from_row(row: bsqlite.OutRow) -> Message {
-    Message {
-        id: col_str(row, 0u64),
-        station_id: col_str(row, 1u64),
-        role: col_str(row, 2u64),
-        sender: col_str(row, 3u64),
-        text: col_str(row, 4u64),
-        source: col_str(row, 5u64),
-        channel: col_str(row, 6u64),
-        card_title: col_str(row, 7u64),
-        ts_ms: col_i64(row, 8u64),
-        peer: col_str(row, 9u64),
-    }
+    Message { id: col_str(row, 0u64), station_id: col_str(row, 1u64), role: col_str(row, 2u64), sender: col_str(row, 3u64), text: col_str(row, 4u64), source: col_str(row, 5u64), channel: col_str(row, 6u64), card_title: col_str(row, 7u64), ts_ms: col_i64(row, 8u64), peer: col_str(row, 9u64) }
 }
 
 pub fn LarkDb.append_message(mut ldb: LarkDb, message: Message) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO messages (${MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role = excluded.role, sender = excluded.sender, text = excluded.text, source = excluded.source, channel = excluded.channel, card_title = excluded.card_title, ts_ms = excluded.ts_ms, peer = excluded.peer",
-        [
-            val_text(message.id), val_text(std.text.lower(message.station_id)), val_text(message.role),
-            val_text(message.sender), val_text(message.text), val_text(message.source),
-            val_text(message.channel), val_text(message.card_title), val_int(message.ts_ms), val_text(message.peer),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO messages (${MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role = excluded.role, sender = excluded.sender, text = excluded.text, source = excluded.source, channel = excluded.channel, card_title = excluded.card_title, ts_ms = excluded.ts_ms, peer = excluded.peer", [val_text(message.id), val_text(std.text.lower(message.station_id)), val_text(message.role), val_text(message.sender), val_text(message.text), val_text(message.source), val_text(message.channel), val_text(message.card_title), val_int(message.ts_ms), val_text(message.peer)])?
 }
 
-priv fn paginate_messages(
-    mut ldb: LarkDb,
-    base_sql: str,
-    mut params: Vec<bsqlite.OwnedVal>,
-    limit: i64,
-    cursor: Option<MessageCursor>,
-) -> MessagePage needs { std.sys.Fs } fails { DbError } {
+priv fn paginate_messages(mut ldb: LarkDb, base_sql: str, mut params: Vec<bsqlite.OwnedVal>, limit: i64, cursor: Option<MessageCursor>) -> MessagePage needs { std.sys.Fs } fails { DbError } {
     let sql = base_sql.clone()
     if cursor is .Some(c) {
         sql.push(" AND ts_ms <= ? AND (ts_ms < ? OR id < ?)")
@@ -295,11 +205,7 @@ priv fn paginate_messages(
     let page: Vec<Message> = Vec.with_capacity(keep)
     for i in 0..keep { page.push(message_from_row(rows.rows[i])) }
     page.reverse()
-    let next_cursor: Option<MessageCursor> = if has_more && !page.is_empty() {
-        .Some(MessageCursor { before_ts: page[0].ts_ms, before_id: page[0].id.clone() })
-    } else {
-        .None
-    }
+    let next_cursor: Option<MessageCursor> = if has_more && !page.is_empty() { .Some(MessageCursor { before_ts: page[0].ts_ms, before_id: page[0].id.clone() }) } else { .None }
     MessagePage { messages: move page, has_more, next_cursor }
 }
 
@@ -344,27 +250,12 @@ priv const TIMER_COLS: str = "id, station_id, label, say, chime, wake_agent, cre
 priv fn parse_timer_notes(notes_json: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Ok(parsed) = (try std.json.Value.parse(notes_json)) else { return out }
-    if parsed is .List { items } {
-        for i in 0..std.buf.len(items) {
-            if std.buf.get(items, i) is .Str { value } { out.push(value.clone()) }
-        }
-    }
+    if parsed is .List { items } { for i in 0..std.buf.len(items) { if std.buf.get(items, i) is .Str { value } { out.push(value.clone()) } } }
     out
 }
 
 priv fn timer_from_row(row: bsqlite.OutRow) -> TimerRow {
-    TimerRow {
-        id: col_str(row, 0u64),
-        station_id: col_str(row, 1u64),
-        label: col_str(row, 2u64),
-        say: col_str(row, 3u64),
-        chime: col_str(row, 4u64),
-        wake_agent: col_bool(row, 5u64),
-        created_at: col_str(row, 6u64),
-        fire_at: col_str(row, 7u64),
-        notes: parse_timer_notes(col_str(row, 8u64)),
-        r#recur: col_str(row, 9u64),
-    }
+    TimerRow { id: col_str(row, 0u64), station_id: col_str(row, 1u64), label: col_str(row, 2u64), say: col_str(row, 3u64), chime: col_str(row, 4u64), wake_agent: col_bool(row, 5u64), created_at: col_str(row, 6u64), fire_at: col_str(row, 7u64), notes: parse_timer_notes(col_str(row, 8u64)), r#recur: col_str(row, 9u64) }
 }
 
 pub fn LarkDb.list_timers(mut ldb: LarkDb, station_id: Option<str>) -> Vec<TimerRow> needs { std.sys.Fs } fails { DbError } {
@@ -387,27 +278,12 @@ pub fn LarkDb.get_timer(mut ldb: LarkDb, id: str) -> Option<TimerRow> needs { st
 
 pub fn LarkDb.insert_timer(mut ldb: LarkDb, timer: TimerRow) needs { std.sys.Fs } fails { DbError } {
     let notes_json = std.json.encode(timer.notes)
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO timers (${TIMER_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            val_text(timer.id), val_text(std.text.lower(timer.station_id)), val_text(timer.label),
-            val_text(timer.say), val_text(timer.chime), val_bool(timer.wake_agent),
-            val_text(timer.created_at), val_text(timer.fire_at), val_text(notes_json), val_text(timer.r#recur),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "INSERT INTO timers (${TIMER_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [val_text(timer.id), val_text(std.text.lower(timer.station_id)), val_text(timer.label), val_text(timer.say), val_text(timer.chime), val_bool(timer.wake_agent), val_text(timer.created_at), val_text(timer.fire_at), val_text(notes_json), val_text(timer.r#recur)])?
 }
 
 pub fn LarkDb.update_timer(mut ldb: LarkDb, timer: TimerRow) needs { std.sys.Fs } fails { DbError } {
     let notes_json = std.json.encode(timer.notes)
-    let _ = db_exec_params(
-        mut ldb,
-        "UPDATE timers SET label = ?, say = ?, chime = ?, wake_agent = ?, fire_at = ?, notes_json = ?, recur = ? WHERE id = ?",
-        [
-            val_text(timer.label), val_text(timer.say), val_text(timer.chime), val_bool(timer.wake_agent),
-            val_text(timer.fire_at), val_text(notes_json), val_text(timer.r#recur), val_text(timer.id),
-        ],
-    )?
+    let _ = db_exec_params(mut ldb, "UPDATE timers SET label = ?, say = ?, chime = ?, wake_agent = ?, fire_at = ?, notes_json = ?, recur = ? WHERE id = ?", [val_text(timer.label), val_text(timer.say), val_text(timer.chime), val_bool(timer.wake_agent), val_text(timer.fire_at), val_text(notes_json), val_text(timer.r#recur), val_text(timer.id)])?
 }
 
 pub fn LarkDb.claim_timer(mut ldb: LarkDb, id: str) -> Option<TimerRow> needs { std.sys.Fs } fails { DbError } {

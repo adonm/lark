@@ -1,6 +1,4 @@
-/// Unified pure-Blood Lark host runtime orchestrating `LarkDb`, `Library`, `Brain`, `Edge`
-/// (TCP v2 board server + event pump + speech warmup), `Router`, `TimerScheduler`, `DcService`,
-/// and `HttpServer` (HTTP/1.1 + live SSE) inside structured `std.tasks` concurrency.
+/// Unified pure-Blood Lark host runtime orchestrating DB, Brain, Edge, Router, timers, Delta Chat, and HTTP/SSE.
 namespace lark_daemon
 
 priv const EDGE_PUMP_TIMEOUT_MS: u64 = 100u64
@@ -23,10 +21,9 @@ pub enum DaemonError {
 /// Returns a concise human-readable message for a `DaemonError`.
 pub fn DaemonError.message(err: DaemonError) -> str {
     match err {
-        .Config { msg } => "config: ${msg}", .Db { msg } => "db: ${msg}",
-        .Edge { msg } => "edge: ${msg}", .Http { msg } => "http: ${msg}",
-        .Brain { msg } => "brain: ${msg}", .Signal { msg } => "signal: ${msg}",
-        .Io { msg } => "io: ${msg}",
+        .Config { msg } => "config: ${msg}", .Db { msg } => "db: ${msg}", .Edge { msg } => "edge: ${msg}",
+        .Http { msg } => "http: ${msg}", .Brain { msg } => "brain: ${msg}",
+        .Signal { msg } => "signal: ${msg}", .Io { msg } => "io: ${msg}",
     }
 }
 
@@ -37,11 +34,8 @@ priv fn log_daemon_err(msg: str) needs { std.Log } { std.Log.error("larkd: ${msg
 // ---- Shared lifecycle flags & DaemonHandle ----------------------------------
 
 priv struct DaemonFlags {
-    http_port: u16,
-    edge_port: u16,
-    stop: std.sync.WaitFlag,
-    ready: std.sync.WaitFlag,
-    done: std.sync.WaitFlag,
+    http_port: u16, edge_port: u16,
+    stop: std.sync.WaitFlag, ready: std.sync.WaitFlag, done: std.sync.WaitFlag,
 }
 
 priv fn release_daemon_flags_shared(move flags: Shared<DaemonFlags>) {
@@ -52,18 +46,9 @@ priv fn release_daemon_flags_shared(move flags: Shared<DaemonFlags>) {
         std.sync.WaitFlag.close(move done)
     }
 }
-
 priv fn flags_stopping(flags: view Shared<DaemonFlags>) -> bool { Shared.with(flags) { f => f.stop.is_set() } }
-priv fn wait_stop_slice(flags: view Shared<DaemonFlags>, timeout_ns: u64) -> bool {
-    Shared.with(flags) { f => f.stop.wait_timeout(timeout_ns) }
-}
-
-priv fn wait_scheduled_stop(
-    flags: view Shared<DaemonFlags>,
-    mut driver: schedule.Driver,
-    now_ns: u64,
-    fallback_ns: u64,
-) -> bool needs { std.sys.Clock } {
+priv fn wait_stop_slice(flags: view Shared<DaemonFlags>, timeout_ns: u64) -> bool { Shared.with(flags) { f => f.stop.wait_timeout(timeout_ns) } }
+priv fn wait_scheduled_stop(flags: view Shared<DaemonFlags>, mut driver: schedule.Driver, now_ns: u64, fallback_ns: u64) -> bool needs { std.sys.Clock } {
     let entropy = now_ns ^ std.time.wall_ns().to_u64()
     let wait_ns = match driver.step(now_ns, entropy, .None) {
         .Continue { delay_ns, .. } => delay_ns,
@@ -73,64 +58,36 @@ priv fn wait_scheduled_stop(
 }
 
 /// Thread-safe, shareable control handle for a running `Daemon`.
-/// Share with `DaemonHandle.share(h)` and release every handle with `DaemonHandle.release(move h)`.
 pub linear struct DaemonHandle {
-    priv flags: Shared<DaemonFlags>,
-    priv http_handle: lark_http.HttpHandle,
-    priv proxy_handle: lark_http.MediaProxyHandle,
-    priv router: lark_core.Router,
-    priv edge: lark_edge.Edge,
+    priv flags: Shared<DaemonFlags>, priv http_handle: lark_http.HttpHandle,
+    priv proxy_handle: lark_http.MediaProxyHandle, priv router: lark_core.Router, priv edge: lark_edge.Edge,
 }
 
-/// Shares another reference-counted `DaemonHandle` pointing at the same daemon instance.
 pub fn DaemonHandle.share(h: DaemonHandle) -> DaemonHandle {
-    DaemonHandle {
-        flags: h.flags.share(), http_handle: h.http_handle.share(),
-        proxy_handle: h.proxy_handle.share(), router: h.router.share(), edge: h.edge.share(),
-    }
+    DaemonHandle { flags: h.flags.share(), http_handle: h.http_handle.share(), proxy_handle: h.proxy_handle.share(), router: h.router.share(), edge: h.edge.share() }
 }
-
-/// Returns the resolved HTTP/SSE TCP port (useful when configured with `port: 0`).
 pub fn DaemonHandle.http_port(h: DaemonHandle) -> u16 { Shared.with(h.flags) { f => f.http_port } }
-/// Returns the resolved ESP32-S3 TCP v2 port (useful when configured with `edge_port: 0`).
 pub fn DaemonHandle.edge_port(h: DaemonHandle) -> u16 { Shared.with(h.flags) { f => f.edge_port } }
-/// Returns a shared handle to the daemon's live `lark_core.Router`.
 pub fn DaemonHandle.router(h: DaemonHandle) -> lark_core.Router { h.router.share() }
-/// Returns a shared handle to the daemon's live `lark_edge.Edge`.
 pub fn DaemonHandle.edge(h: DaemonHandle) -> lark_edge.Edge { h.edge.share() }
-/// Returns `true` once all core listeners (HTTP/SSE and Edge TCP v2) are ready to accept traffic.
 pub fn DaemonHandle.is_ready(h: DaemonHandle) -> bool { Shared.with(h.flags) { f => f.ready.is_set() } }
-/// Returns `true` once `shutdown()` has been requested.
 pub fn DaemonHandle.is_stopping(h: DaemonHandle) -> bool { flags_stopping(h.flags) }
-/// Returns `true` once `Daemon.run()` has joined all scoped tasks and exited.
 pub fn DaemonHandle.is_done(h: DaemonHandle) -> bool { Shared.with(h.flags) { f => f.done.is_set() } }
-/// Waits up to `timeout_ns` until the daemon marks itself ready.
-pub fn DaemonHandle.wait_ready(h: DaemonHandle, timeout_ns: u64 = 5_000_000_000u64) -> bool {
-    Shared.with(h.flags) { f => f.ready.wait_timeout(timeout_ns) }
-}
-/// Blocks up to `timeout_ns` until `Daemon.run()` finishes teardown.
-pub fn DaemonHandle.wait_timeout(h: DaemonHandle, timeout_ns: u64) -> bool {
-    Shared.with(h.flags) { f => f.done.wait_timeout(timeout_ns) }
-}
-/// Blocks until `Daemon.run()` completes full teardown.
+pub fn DaemonHandle.wait_ready(h: DaemonHandle, timeout_ns: u64 = 5_000_000_000u64) -> bool { Shared.with(h.flags) { f => f.ready.wait_timeout(timeout_ns) } }
+pub fn DaemonHandle.wait_timeout(h: DaemonHandle, timeout_ns: u64) -> bool { Shared.with(h.flags) { f => f.done.wait_timeout(timeout_ns) } }
 pub fn DaemonHandle.wait(h: DaemonHandle) { while !h.wait_timeout(1_000_000_000u64) {} }
 
 /// Triggers clean graceful shutdown across HTTP/SSE, LAN media proxy, Edge TCP v2, timers, speech, and Delta Chat.
 pub fn DaemonHandle.shutdown(h: DaemonHandle) {
     Shared.with(h.flags) { f => f.stop.notify_all() }
-    h.http_handle.shutdown()
-    h.proxy_handle.shutdown()
-    h.router.close()
-    h.edge.close()
+    h.http_handle.shutdown(); h.proxy_handle.shutdown(); h.router.close(); h.edge.close()
 }
 
 /// Releases this `DaemonHandle`, freeing resources on the final reference.
 pub fn DaemonHandle.release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Net } {
     let DaemonHandle { flags, http_handle, proxy_handle, router, edge } = move h
-    lark_http.HttpHandle.release(move http_handle)
-    lark_http.MediaProxyHandle.release(move proxy_handle)
-    lark_core.Router.release(move router)
-    lark_edge.Edge.release(move edge)
+    lark_http.HttpHandle.release(move http_handle); lark_http.MediaProxyHandle.release(move proxy_handle)
+    lark_core.Router.release(move router); lark_edge.Edge.release(move edge)
     release_daemon_flags_shared(move flags)
 }
 
@@ -138,13 +95,10 @@ priv fn mark_daemon_done_and_release(move h: DaemonHandle) needs { std.sys.Fs, s
     Shared.with(h.flags) { f => f.done.notify_all() }
     DaemonHandle.release(move h)
 }
-
 priv fn release_handle_box(move ctx: Shared<Mutex<Option<DaemonHandle>>>) needs { std.sys.Fs, std.sys.Net } {
     Shared.release_mutex_with(move ctx) { move opt => if move opt is .Some(h) { DaemonHandle.release(move h) } }
 }
-
-priv fn clone_handle_box(move ctx: Shared<Mutex<Option<DaemonHandle>>>) -> Option<DaemonHandle>
-    needs { std.sys.Fs, std.sys.Net } {
+priv fn clone_handle_box(move ctx: Shared<Mutex<Option<DaemonHandle>>>) -> Option<DaemonHandle> needs { std.sys.Fs, std.sys.Net } {
     let h: Option<DaemonHandle> = Shared.with_mutex(ctx) { opt => match opt { .Some(v) => .Some(v.share()), .None => .None } }
     release_handle_box(move ctx)
     move h
@@ -152,12 +106,9 @@ priv fn clone_handle_box(move ctx: Shared<Mutex<Option<DaemonHandle>>>) -> Optio
 
 // ---- Brain / AuthStore / Subsystem initialization ---------------------------
 
-priv fn build_auth_and_models(cfg: RuntimeConfig) -> (llm_auth.AuthStore, llm_auth.ModelPatch)
-    needs { std.sys.Env, std.sys.Fs } {
+priv fn build_auth_and_models(cfg: RuntimeConfig) -> (llm_auth.AuthStore, llm_auth.ModelPatch) needs { std.sys.Env, std.sys.Fs } {
     let auth = lark_llm.load_lark_auth_store()
-    let env_models = llm_auth.ModelPatch {
-        primary: cfg.model_primary.clone(), fallback: cfg.model_fallback.clone(), deep: cfg.model_deep.clone(),
-    }
+    let env_models = llm_auth.ModelPatch { primary: cfg.model_primary.clone(), fallback: cfg.model_fallback.clone(), deep: cfg.model_deep.clone() }
     if cfg.llm_base_url is .Some(base_url) && !base_url.trim().is_empty() {
         let clean_url = base_url.trim()
         if clean_url.starts_with("http://") { auth.allow_http_private = true }
@@ -170,8 +121,7 @@ priv fn build_auth_and_models(cfg: RuntimeConfig) -> (llm_auth.AuthStore, llm_au
     (auth, env_models)
 }
 
-priv fn open_brain(cfg: RuntimeConfig, tz_offset_secs: Option<i32>, tz_name: Option<str>) -> lark_llm.Brain
-    needs { std.Log, std.sys.Env, std.sys.Fs } {
+priv fn open_brain(cfg: RuntimeConfig, tz_offset_secs: Option<i32>, tz_name: Option<str>) -> lark_llm.Brain needs { std.Log, std.sys.Env, std.sys.Fs } {
     let (auth, env_models) = build_auth_and_models(cfg)
     let candidates: Vec<str> = []
     let primary_path = cfg.agent_file.trim()
@@ -187,10 +137,7 @@ priv fn open_brain(cfg: RuntimeConfig, tz_offset_secs: Option<i32>, tz_name: Opt
                 log_daemon("agent prompt loaded from ${path} (${brain.config.system_prompt.len()} bytes)")
                 return move brain
             }
-            .Ok(brain) => {
-                lark_llm.Brain.close(move brain)
-                log_daemon_warn("${path} parsed with an empty system prompt")
-            }
+            .Ok(brain) => { lark_llm.Brain.close(move brain); log_daemon_warn("${path} parsed with an empty system prompt") },
             .Err(e) => log_daemon_warn("failed to parse ${path} (${std.text.show(e)})"),
         }
     }
@@ -205,47 +152,32 @@ priv fn ensure_daemon_dir(dir: str, label: str) needs { std.sys.Fs } fails { Dae
     }
 }
 
-priv fn abort_edge_and_router(
-    move edge: lark_edge.Edge, move edge_runner: lark_edge.EdgeRunner, move router: lark_core.Router,
-) needs { std.sys.Fs, std.sys.Net } {
-    edge.close()
-    lark_edge.EdgeRunner.close(move edge_runner)
-    router.close()
-    lark_core.Router.release(move router)
-    lark_edge.Edge.release(move edge)
+priv fn abort_edge_and_router(move edge: lark_edge.Edge, move edge_runner: lark_edge.EdgeRunner, move router: lark_core.Router) needs { std.sys.Fs, std.sys.Net } {
+    edge.close(); lark_edge.EdgeRunner.close(move edge_runner); router.close()
+    lark_core.Router.release(move router); lark_edge.Edge.release(move edge)
 }
-
 // ---- Daemon struct & startup ------------------------------------------------
 
 /// Live started Lark host owning all bound listeners and subsystems.
 pub linear struct Daemon {
-    priv config: RuntimeConfig,
-    priv handle: DaemonHandle,
-    priv edge_runner: lark_edge.EdgeRunner,
-    priv http_srv: lark_http.HttpServer,
-    priv proxy_srv: lark_http.MediaProxyServer,
+    priv config: RuntimeConfig, priv handle: DaemonHandle, priv edge_runner: lark_edge.EdgeRunner,
+    priv http_srv: lark_http.HttpServer, priv proxy_srv: lark_http.MediaProxyServer,
 }
 
-/// Initializes all Lark subsystems (SQLite DB, Brain, Edge TCP v2 listener,
-/// Router, LAN media proxy, and HTTP/SSE listener) and returns a bound `Daemon` ready to run.
+/// Initializes all Lark subsystems and returns a bound `Daemon` ready to run.
 pub fn start_daemon(config: RuntimeConfig) -> Daemon
-    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random }
-    fails { DaemonError } {
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } fails { DaemonError } {
     let cfg = config.clone()
     if !cfg.data_dir.trim().is_empty() { ensure_daemon_dir(cfg.data_dir, "data dir")? }
     if !cfg.db_path.is_empty() && cfg.db_path != ":memory:" {
-        if (try std.path.parent(cfg.db_path)) is .Ok(parent) && !parent.is_empty() {
-            ensure_daemon_dir(parent, "parent dir")?
-        }
+        if (try std.path.parent(cfg.db_path)) is .Ok(parent) && !parent.is_empty() { ensure_daemon_dir(parent, "parent dir")? }
     }
-
     let db = match (try lark_db.LarkDb.open(cfg.db_path)) {
         .Ok(d) => move d,
         .Err(e) => fail DaemonError.Db { msg: std.text.show(e) },
     }
     let (tz_offset_secs, tz_name) = lark_llm.detect_local_timezone(std.time.wall_ns() / 1_000_000i64)
     let brain = open_brain(cfg, tz_offset_secs, tz_name)
-
     let edge = lark_edge.Edge.new(lark_edge.EdgeConfig {
         host: cfg.edge_host.clone(), port: cfg.edge_port, device_token: cfg.device_token.clone(),
         data_dir: cfg.data_dir.clone(), disable_models: cfg.skip_speech,
@@ -253,14 +185,11 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     let edge_runner = match (try edge.start()) {
         .Ok(r) => move r,
         .Err(e) => {
-            lark_edge.Edge.release(move edge)
-            lark_llm.Brain.close(move brain)
-            lark_db.LarkDb.close(move db)
+            lark_edge.Edge.release(move edge); lark_llm.Brain.close(move brain); lark_db.LarkDb.close(move db)
             fail DaemonError.Edge { msg: e.message() }
-        }
+        },
     }
     let edge_port = edge.bound_port()
-
     let router = lark_core.Router.new(
         lark_core.RouterConfig {
             data_dir: cfg.data_dir.clone(), http_port: cfg.port, opentunnel_bin: cfg.opentunnel_bin.clone(),
@@ -275,19 +204,17 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     }
     let init_state = if cfg.skip_speech { "disabled" } else { "loading" }
     for name in ["stt", "tts", "silero", "smart_turn"] { router.set_model_status(name, init_state) }
-
     let http_srv = match (try lark_http.HttpServer.start(
         lark_http.HttpConfig {
             host: cfg.host.clone(), port: cfg.port, admin_token: cfg.admin_token.clone(),
             data_dir: cfg.data_dir.clone(), opencode: true, deltachat: !cfg.skip_dc,
-        },
-        router.share(),
+        }, router.share(),
     )) {
         .Ok(s) => move s,
         .Err(std.sys.IoError { kind, .. }) => {
             abort_edge_and_router(move edge, move edge_runner, move router)
             fail DaemonError.Http { msg: "bind ${cfg.host}:${cfg.port}: ${kind.message()}" }
-        }
+        },
     }
     let http_port = http_srv.bound_port()
     let http_handle = http_srv.handle()
@@ -295,16 +222,13 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), .None)) {
         .Ok(p) => move p,
         .Err(std.sys.IoError { kind, .. }) => {
-            http_handle.shutdown()
-            lark_http.HttpServer.close(move http_srv)
-            lark_http.HttpHandle.release(move http_handle)
+            http_handle.shutdown(); lark_http.HttpServer.close(move http_srv); lark_http.HttpHandle.release(move http_handle)
             abort_edge_and_router(move edge, move edge_runner, move router)
             fail DaemonError.Http { msg: "bind media proxy ${cfg.host}:${req_proxy_port}: ${kind.message()}" }
-        }
+        },
     }
     let proxy_handle = proxy_srv.handle()
     log_daemon("LAN media proxy listening on ${cfg.host}:${proxy_srv.bound_port()}")
-
     Daemon {
         config: cfg.clone(),
         handle: DaemonHandle {
@@ -317,21 +241,15 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     }
 }
 
-/// Returns the resolved HTTP/SSE listen port.
 pub fn Daemon.http_port(d: Daemon) -> u16 { d.handle.http_port() }
-/// Returns the resolved ESP32-S3 TCP v2 listen port.
 pub fn Daemon.edge_port(d: Daemon) -> u16 { d.handle.edge_port() }
-/// Returns a shareable `DaemonHandle` for readiness waits, router inspection, and shutdown.
 pub fn Daemon.handle(d: Daemon) -> DaemonHandle { d.handle.share() }
-/// Wraps `d` in a `Shareable` slot for running inside a `fork` via `run_daemon_slot`.
 pub fn Daemon.into_slot(move d: Daemon) -> Shared<Mutex<Option<Daemon>>> { Shared.new_mutex(.Some(move d)) }
 
 /// Closes an unrun `Daemon`, releasing all sockets, DB, Brain, Edge, media proxy, and Router handles.
 pub fn Daemon.close(move d: Daemon) needs { std.sys.Net, std.sys.Fs } {
     let Daemon { handle, edge_runner, http_srv, proxy_srv, .. } = move d
-    handle.shutdown()
-    lark_http.HttpServer.close(move http_srv)
-    lark_http.MediaProxyServer.close(move proxy_srv)
+    handle.shutdown(); lark_http.HttpServer.close(move http_srv); lark_http.MediaProxyServer.close(move proxy_srv)
     lark_edge.EdgeRunner.close(move edge_runner)
     mark_daemon_done_and_release(move handle)
 }
@@ -346,9 +264,7 @@ pub fn release_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>) needs { std
 priv fn release_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRunner>>>) needs { std.sys.Net } {
     Shared.release_mutex_with(move slot) { move opt => if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) } }
 }
-
-priv fn run_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRunner>>>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer release_edge_runner_slot(move slot)
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     if move taken is .Some(runner) { runner.serve() }
@@ -383,14 +299,11 @@ priv fn execute_turn_job(job: TurnJob, router: lark_core.Router, flags: view Sha
     }
 }
 
-priv fn run_turn_worker(
-    move ch: Shared<std.sync.Channel<TurnJob>>,
-    move ctx: Shared<Mutex<Option<DaemonHandle>>>,
-) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+priv fn run_turn_worker(move ch: Shared<std.sync.Channel<TurnJob>>, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_with(move ch) { move c => std.sync.Channel.close(c); std.sync.Channel.release(move c) }
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
-
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !flags_stopping(h.flags) {
             match (Shared.with(ch) { c => c.recv_timeout(TURN_POLL_NS) }) {
@@ -401,15 +314,10 @@ priv fn run_turn_worker(
         }
     }
 }
-
-priv fn dispatch_edge_event(
-    ev: lark_edge.EdgeEvent, router: lark_core.Router, turn_sink: view std.sync.Sink<TurnJob>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+priv fn dispatch_edge_event(ev: lark_edge.EdgeEvent, router: lark_core.Router, turn_sink: view std.sync.Sink<TurnJob>) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     match ev {
         .Commit { terminal_id, transcript, speech_at_ms, follow_up, .. } => {
-            let _ = turn_sink.try_send(.Commit {
-                terminal_id: terminal_id.clone(), transcript: transcript.clone(), speech_at_ms, follow_up,
-            })
+            let _ = turn_sink.try_send(.Commit { terminal_id: terminal_id.clone(), transcript: transcript.clone(), speech_at_ms, follow_up })
             return
         }
         .NotCaught { terminal_id, had_speech, follow_up } => {
@@ -435,33 +343,24 @@ priv fn dispatch_edge_event(
         let _ = turn_sink.try_send(.ScheduleFollowUp { terminal_id: tid.clone(), expected_gen: gen })
     }
     if ev is .Tap { terminal_id, action, arg, .. } && action == "choice-pick" && !arg.trim().is_empty() {
-        let _ = turn_sink.try_send(.Commit {
-            terminal_id: terminal_id.clone(), transcript: arg.trim(), speech_at_ms: 0u64, follow_up: false,
-        })
+        let _ = turn_sink.try_send(.Commit { terminal_id: terminal_id.clone(), transcript: arg.trim(), speech_at_ms: 0u64, follow_up: false })
     }
 }
 
-priv fn run_edge_event_pump(
-    move ctx: Shared<Mutex<Option<DaemonHandle>>>,
-) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+priv fn run_edge_event_pump(move ctx: Shared<Mutex<Option<DaemonHandle>>>)
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
-
     let turn_chan: std.sync.Channel<TurnJob> = std.sync.Channel.new(TURN_JOB_CHAN_CAP)
     let turn_sink = turn_chan.sink()
     let shared_turn_chan: Shared<std.sync.Channel<TurnJob>> = Shared.new(move turn_chan)
     let worker_ctx: Shared<Mutex<Option<DaemonHandle>>> = Shared.new_mutex(.Some(h.share()))
     defer release_handle_box(move worker_ctx)
-
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0u64..TURN_WORKER_COUNT {
-            workers.push_linear(fork { run_turn_worker(shared_turn_chan.share(), worker_ctx.share()) })
-        }
+        for _ in 0u64..TURN_WORKER_COUNT { workers.push_linear(fork { run_turn_worker(shared_turn_chan.share(), worker_ctx.share()) }) }
         while !flags_stopping(h.flags) {
-            if h.edge.recv_event_timeout(EDGE_PUMP_TIMEOUT_MS) is .Some(ev) {
-                dispatch_edge_event(ev, h.router, turn_sink)
-            }
+            if h.edge.recv_event_timeout(EDGE_PUMP_TIMEOUT_MS) is .Some(ev) { dispatch_edge_event(ev, h.router, turn_sink) }
         }
         std.sync.Sink.close(turn_sink)
         workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -475,54 +374,39 @@ priv fn run_edge_event_pump(
 priv fn push_unique_word(mut seen: Set<str>, mut out: Vec<str>, word: str, min_len: u64) {
     if word.len() >= min_len && !seen.contains(word) { seen.insert(word.clone()); out.push(word.clone()) }
 }
-
 priv fn collect_household_hotwords(stations: [lark_db.Station]) -> Vec<str> {
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = []
+    let seen: Set<str> = Set.new(); let out: Vec<str> = []
     for st in stations {
         let name = st.name.trim()
         if !name.is_empty() && !name.starts_with("Station ") {
             push_unique_word(mut seen, mut out, name, 1u64)
-            // Extract owner/base name before possessive "'s" (e.g. "Lyra's room" -> "Lyra").
-            if (try std.text.split_once(name, "'s")) is .Ok(parts) {
-                push_unique_word(mut seen, mut out, parts.before.trim(), 3u64)
-            }
+            if (try std.text.split_once(name, "'s")) is .Ok(parts) { push_unique_word(mut seen, mut out, parts.before.trim(), 3u64) }
         }
         push_unique_word(mut seen, mut out, st.owner_name.trim(), 3u64)
     }
     out
 }
-
 priv fn report_model_load(router: lark_core.Router, key: str, status: str, msg: str, is_warn: bool) needs { std.Log } {
     router.set_model_status(key, status)
     if is_warn { log_daemon_warn(msg) } else { log_daemon(msg) }
 }
-
 priv fn warmup_speech_models_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
     needs { std.Log, std.sys.Fs, std.sys.Net, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
-
-    // Load Phonon TTS first (fast, ~120 MB) then blood-stt (~319 MB) sequentially so
-    // their temporary ONNX protobuf decode buffers never peak concurrently in RAM.
     if flags_stopping(h.flags) { return }
     match (try phonon.PhononEngine.open(cfg.stt_models_dir)) {
         .Ok(eng) => {
-            if (try eng.warm_voice(lark_api.DEFAULT_VOICE)) is .Err(we) {
-                log_daemon_warn("Phonon default voice prefill warning: ${std.text.show(we)}")
-            }
+            if (try eng.warm_voice(lark_api.DEFAULT_VOICE)) is .Err(we) { log_daemon_warn("Phonon default voice prefill warning: ${std.text.show(we)}") }
             h.edge.configure_tts(.Phonon { engine: move eng })
             report_model_load(h.router, "tts", "ready", "Gradium Phonon 31M EN TTS ready (${cfg.stt_models_dir})", false)
         }
         .Err(e) => report_model_load(h.router, "tts", "error", "Phonon TTS unavailable: ${std.text.show(e)}", true),
     }
-
     if flags_stopping(h.flags) { return }
     match (try lark_edge.SttEngine.open(cfg.stt_models_dir)) {
         .Ok(eng) => {
-            if (try h.router.list_stations()) is .Ok(stations) {
-                h.edge.set_stt_hotwords(collect_household_hotwords(stations.view_of()))
-            }
+            if (try h.router.list_stations()) is .Ok(stations) { h.edge.set_stt_hotwords(collect_household_hotwords(stations.view_of())) }
             let label = eng.model_name()
             h.edge.configure_stt(.Ears { engine: move eng })
             report_model_load(h.router, "stt", "ready", "blood-stt (${label}) ready (${cfg.stt_models_dir})", false)
@@ -530,9 +414,7 @@ priv fn warmup_speech_models_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Opt
         .Err(e) => report_model_load(h.router, "stt", "error", "STT unavailable: ${std.text.show(e)}", true),
     }
 }
-
-priv fn warmup_silero_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { std.Log, std.sys.Fs, std.sys.Net } {
+priv fn warmup_silero_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) needs { std.Log, std.sys.Fs, std.sys.Net } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
     if flags_stopping(h.flags) { return }
@@ -542,9 +424,7 @@ priv fn warmup_silero_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Dae
         .Err(e) => report_model_load(h.router, "silero", "disabled", "Silero VAD skipped: ${std.text.show(e)}", true),
     }
 }
-
-priv fn warmup_smart_turn_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { std.Log, std.sys.Fs, std.sys.Net } {
+priv fn warmup_smart_turn_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) needs { std.Log, std.sys.Fs, std.sys.Net } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
     if flags_stopping(h.flags) { return }
@@ -554,7 +434,6 @@ priv fn warmup_smart_turn_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option
         .Err(e) => report_model_load(h.router, "smart_turn", "disabled", "Smart Turn skipped: ${std.text.show(e)}", true),
     }
 }
-
 priv fn run_speech_warmup(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
     needs { std.Log, std.sys.Fs, std.sys.Net, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_handle_box(move ctx)
@@ -564,9 +443,7 @@ priv fn run_speech_warmup(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
         let t_speech = fork { warmup_speech_models_task(cfg.clone(), ctx.share()) }
         let t_silero = fork { warmup_silero_task(cfg.clone(), ctx.share()) }
         let t_smart = fork { warmup_smart_turn_task(cfg.clone(), ctx.share()) }
-        std.tasks.Task.join_ok(move t_speech)
-        std.tasks.Task.join_ok(move t_silero)
-        std.tasks.Task.join_ok(move t_smart)
+        std.tasks.Task.join_ok(move t_speech); std.tasks.Task.join_ok(move t_silero); std.tasks.Task.join_ok(move t_smart)
     }
 }
 
@@ -583,10 +460,7 @@ priv fn run_timer_tick_loop(move ctx: Shared<Mutex<Option<DaemonHandle>>>)
                 if t.wake_agent && !flags_stopping(h.flags) { let _ = h.router.wake_timer(t) }
             }
             let now_ns = std.sys.Clock.now()
-            if now_ns >= last_ckpt_ns + WAL_CHECKPOINT_INTERVAL_NS {
-                last_ckpt_ns = now_ns
-                let _ = h.router.checkpoint_db(false)
-            }
+            if now_ns >= last_ckpt_ns + WAL_CHECKPOINT_INTERVAL_NS { last_ckpt_ns = now_ns; let _ = h.router.checkpoint_db(false) }
         }
     }
 }
@@ -597,7 +471,6 @@ priv fn run_weather_loop(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daemo
     defer DaemonHandle.release(move h)
     // Skip outbound Open-Meteo calls during offline test runs (`skip_speech && skip_dc`).
     if cfg.skip_speech && cfg.skip_dc { return }
-
     if cfg.weather_location is .Some(loc_override) && !loc_override.trim().is_empty() {
         let cur = (try h.router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
         if std.text.lower(cur.weather_location) != std.text.lower(loc_override.trim()) {
@@ -609,11 +482,8 @@ priv fn run_weather_loop(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daemo
             }
         }
     }
-
     let refresh_ns = open_meteo.WEATHER_REFRESH_MS.to_u64() * 1_000_000u64
-    let wx_sched = (try schedule.spaced(refresh_ns).jittered(
-        schedule.Jitter.Range { min_bps: 9_000u16, max_bps: 11_000u16 },
-    )).ok() ?? schedule.spaced(refresh_ns)
+    let wx_sched = (try schedule.spaced(refresh_ns).jittered(schedule.Jitter.Range { min_bps: 9_000u16, max_bps: 11_000u16 })).ok() ?? schedule.spaced(refresh_ns)
     let wx_driver = wx_sched.start()
     while !flags_stopping(h.flags) {
         let hh = (try h.router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
@@ -625,24 +495,15 @@ priv fn run_weather_loop(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daemo
         if wait_scheduled_stop(h.flags, mut wx_driver, std.sys.Clock.now(), refresh_ns) { break }
     }
 }
-
 // ---- Delta Chat household bot supervisor ------------------------------------
 
 priv fn make_dc_contact(id: i64, address: str, name: str) -> lark_core.DcContact {
-    lark_core.DcContact {
-        id, address: address.clone(), display_name: name.clone(), name: name.clone(),
-        is_verified: true, is_bot: false, is_blocked: false,
-    }
+    lark_core.DcContact { id, address: address.clone(), display_name: name.clone(), name: name.clone(), is_verified: true, is_bot: false, is_blocked: false }
 }
-
 priv fn set_dc_meta(mut db: lark_db.LarkDb, key: str, val: str) needs { std.Log, std.sys.Fs } {
-    if (try db.set_meta(key, val)) is .Err(e) {
-        log_daemon_warn("Delta Chat meta ${key} write warning: ${std.text.show(e)}")
-    }
+    if (try db.set_meta(key, val)) is .Err(e) { log_daemon_warn("Delta Chat meta ${key} write warning: ${std.text.show(e)}") }
 }
-
-priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_err: bool)
-    -> std.Result<(), lark_core.DeltaChatError>
+priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_err: bool) -> std.Result<(), lark_core.DeltaChatError>
     needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls } {
     match (try client.send_text(cid, body)) {
         .Ok(_) => .Ok(()),
@@ -658,34 +519,27 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
     let client = match (try deltachat.Client.open(accounts_dir, cfg.relay, "Lark", true)) {
         .Ok(c) => move c,
-        .Err(e) => { log_daemon_err("Delta Chat native open failed: ${e.msg}"); return }
+        .Err(e) => { log_daemon_err("Delta Chat native open failed: ${e.msg}"); return },
     }
     defer deltachat.Client.close(move client)
     let db = match (try lark_db.LarkDb.open(cfg.db_path)) {
         .Ok(d) => move d,
-        .Err(e) => { log_daemon_err("Delta Chat DB open failed: ${std.text.show(e)}"); return }
+        .Err(e) => { log_daemon_err("Delta Chat DB open failed: ${std.text.show(e)}"); return },
     }
     defer lark_db.LarkDb.close(move db)
-
     let dc = lark_core.DcService.new(accounts_dir, cfg.relay)
     let addr = client.address()
     if !addr.is_empty() { set_dc_meta(mut db, "dc_address", addr.clone()) }
-    if (try client.pairing_qr()) is .Ok(full_qr) {
-        set_dc_meta(mut db, "dc_pairing_qr", lark_core.shorten_deltachat_invite(full_qr))
-    }
+    if (try client.pairing_qr()) is .Ok(full_qr) { set_dc_meta(mut db, "dc_pairing_qr", lark_core.shorten_deltachat_invite(full_qr)) }
     if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(1i64) })) is .Err(_) { () }
     let _ = h.router.notify()
     log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
-
     let poll_ms = DC_POLL_TIMEOUT_NS / 1_000_000u64
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !flags_stopping(h.flags) {
             let ev_opt = match (try client.poll_next_event(poll_ms)) {
                 .Ok(v) => v,
-                .Err(e) => {
-                    if !flags_stopping(h.flags) { log_daemon_err("Delta Chat event loop error: ${e.msg}") }
-                    break
-                }
+                .Err(e) => { if !flags_stopping(h.flags) { log_daemon_err("Delta Chat event loop error: ${e.msg}") }; break },
             }
             let .Some(ev) = ev_opt else { continue }
             match ev {
@@ -703,9 +557,7 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
                             .Ok(url) => { log_daemon("Delta Chat remote_issue ok for ${key}"); .Ok(url) }
                             .Err(err) => { log_daemon_warn("Delta Chat remote_issue failed for ${key}: ${err.msg}"); .Err(err.msg) }
                         } },
-                        { key => if (try h.router.remote_revoke(key)) is .Err(err) {
-                            log_daemon_warn("Delta Chat remote revoke failed: ${err.msg}")
-                        } },
+                        { key => if (try h.router.remote_revoke(key)) is .Err(err) { log_daemon_warn("Delta Chat remote revoke failed: ${err.msg}") } },
                         { turn => (try h.router.ask(turn.text, .None, .Some("${turn.sender} via Delta Chat"), .None, turn.is_private)).ok() },
                         { cid, reply_text => dc_send_text(mut client, cid, reply_text, true) },
                     )
@@ -728,9 +580,7 @@ priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
     if cfg.skip_dc { return }
-
-    let dc_capped = (try schedule.exponential(DC_RESTART_BACKOFF_NS).capped(schedule.secs(60u64))).ok()
-        ?? schedule.spaced(DC_RESTART_BACKOFF_NS)
+    let dc_capped = (try schedule.exponential(DC_RESTART_BACKOFF_NS).capped(schedule.secs(60u64))).ok() ?? schedule.spaced(DC_RESTART_BACKOFF_NS)
     let dc_sched = (try dc_capped.jittered(schedule.Jitter.Equal)).ok() ?? dc_capped
     let dc_driver = dc_sched.start()
     while !flags_stopping(h.flags) {
@@ -745,14 +595,11 @@ priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
 
 // ---- Daemon main structured scope -------------------------------------------
 
-/// Runs the full Lark daemon inside a single structured `scope { ... }` until
-/// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
-/// closing every linear resource before returning.
+/// Runs the full Lark daemon inside a single structured `scope` until `DaemonHandle.shutdown()`.
 pub fn Daemon.run(move d: Daemon)
     needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
     let Daemon { config, handle, edge_runner, http_srv, proxy_srv } = move d
     defer mark_daemon_done_and_release(move handle)
-
     let http_slot = lark_http.HttpServer.into_slot(move http_srv)
     defer lark_http.release_slot(move http_slot)
     let proxy_slot = lark_http.MediaProxyServer.into_slot(move proxy_srv)
@@ -761,11 +608,9 @@ pub fn Daemon.run(move d: Daemon)
     defer release_edge_runner_slot(move edge_runner_slot)
     let ctx: Shared<Mutex<Option<DaemonHandle>>> = Shared.new_mutex(.Some(handle.share()))
     defer release_handle_box(move ctx)
-
     let mdns_flags = handle.flags.share()
     defer release_daemon_flags_shared(move mdns_flags)
-    let edge_port = handle.edge_port()
-    let http_port = handle.http_port()
+    let edge_port = handle.edge_port(); let http_port = handle.http_port()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         tasks.push_linear(fork { lark_http.serve_slot(http_slot.share()) })
@@ -778,10 +623,8 @@ pub fn Daemon.run(move d: Daemon)
         tasks.push_linear(fork { FsWatchService.run_loop(config.clone(), ctx.share()) })
         tasks.push_linear(fork { run_dc_supervisor(config.clone(), ctx.share()) })
         tasks.push_linear(fork { run_speech_warmup(config.clone(), ctx.share()) })
-
         let _ = handle.http_handle.wait_ready(5_000_000_000u64)
         Shared.with(handle.flags) { f => f.ready.notify_all() }
-
         let ka_ticks: u64 = 0u64
         while !flags_stopping(handle.flags) && !handle.http_handle.is_done() {
             let _ = wait_stop_slice(handle.flags, STOP_POLL_NS)
@@ -793,8 +636,6 @@ pub fn Daemon.run(move d: Daemon)
         handle.shutdown()
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
-
-    // Flush OTLP batch and truncate SQLite WAL cleanly once all background workers have exited.
     if !config.otel_endpoint.trim().is_empty() {
         let exp = otel.http.Exporter.new(otel.http.Config { endpoint: .Base(config.otel_endpoint.trim()) })
         let batch = handle.router.otel_batch()
@@ -804,7 +645,7 @@ pub fn Daemon.run(move d: Daemon)
     let _ = handle.router.checkpoint_db(true)
 }
 
-/// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
+/// Takes and runs a `Daemon` out of a shared slot (`fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
     needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }

@@ -15,10 +15,7 @@ pub struct SlashCommand { pub name: str, pub arg: str }
 
 /// Normalized Delta Chat contact record exposed to `/remote`, admin APIs, and slash commands.
 @derive(std.Eq, std.Show, std.Json)
-pub struct DcContact {
-    pub id: i64, pub address: str, pub display_name: str = "", pub name: str = "",
-    pub is_verified: bool = false, pub is_bot: bool = false, pub is_blocked: bool = false,
-}
+pub struct DcContact { pub id: i64, pub address: str, pub display_name: str = "", pub name: str = "", pub is_verified: bool = false, pub is_bot: bool = false, pub is_blocked: bool = false }
 
 /// Outcome of processing an inbound slash command.
 @derive(std.Eq, std.Show)
@@ -97,9 +94,7 @@ pub fn shorten_deltachat_invite(raw: str) -> str {
     let parts = tail_v.to_owned().split("&")
     if parts.len() <= 1u64 { return raw.clone() }
     let kept: Vec<str> = [parts[0u64].clone()]
-    for i in 1u64..parts.len() {
-        if !parts[i].starts_with("n=") && !parts[i].starts_with("v=") { kept.push(parts[i].clone()) }
-    }
+    for i in 1u64..parts.len() { if !parts[i].starts_with("n=") && !parts[i].starts_with("v=") { kept.push(parts[i].clone()) } }
     "${head_v}${std.text.join(kept, "&")}"
 }
 
@@ -115,10 +110,7 @@ priv fn dc_reply(msg: str) -> DcCommandOutcome {
 }
 
 /// Evaluates a household slash command with injectable callbacks.
-pub fn dispatch_slash_command(
-    contact: DcContact, command: SlashCommand, flags: DcCommandFlags,
-    on_say: (str) -> bool, on_remote_issue: (str, str) -> Result<str, str>, on_remote_revoke: (str) -> (),
-) -> DcCommandOutcome {
+pub fn dispatch_slash_command(contact: DcContact, command: SlashCommand, flags: DcCommandFlags, on_say: (str) -> bool, on_remote_issue: (str, str) -> Result<str, str>, on_remote_revoke: (str) -> ()) -> DcCommandOutcome {
     match command.name {
         "" => DcCommandOutcome { handled: false, is_private: false, text: command.arg.clone(), reply_text: .None },
         "/say" => if command.arg.is_empty() { dc_reply("Usage: /say <words>") }
@@ -172,26 +164,19 @@ priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>,
     let buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
     let rate: u32 = 0u32
     if is_mp4 {
-        let dec = match lark_media.M4aDecoder.open(move raw_bytes, 0.0) {
-            .Ok(d) => d, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode M4A voice note: ${e.message()}" }),
-        }
+        let dec = match lark_media.M4aDecoder.open(move raw_bytes, 0.0) { .Ok(d) => d, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode M4A voice note: ${e.message()}" }) }
         rate = dec.rate
         let (ch, max_mono) = ((if dec.channels == 0u32 { 1u32 } else { dec.channels }).to_u64(), rate.to_u64() * 180u64)
         while mono.len() < max_mono {
-            buf.clear()
-            let n = dec.next_buffered(mut buf)
-            if n == 0u64 { break }
+            buf.clear(); let n = dec.next_buffered(mut buf); if n == 0u64 { break }
             downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
         }
     } else {
-        let track = match lark_media.AudioTrack.open_bytes(move raw_bytes) {
-            .Ok(t) => t, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode voice note: ${e.message()}" }),
-        }
+        let track = match lark_media.AudioTrack.open_bytes(move raw_bytes) { .Ok(t) => t, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode voice note: ${e.message()}" }) }
         rate = track.rate
         let (ch, max_mono) = ((if track.channels == 0u32 { 1u32 } else { track.channels }).to_u64(), rate.to_u64() * 180u64)
         while mono.len() < max_mono {
-            let n = track.next(mut buf)
-            if n == 0u64 { break }
+            let n = track.next(mut buf); if n == 0u64 { break }
             downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
         }
     }

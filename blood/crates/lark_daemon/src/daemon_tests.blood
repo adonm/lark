@@ -1,48 +1,26 @@
-/// Unit and full end-to-end integration tests for `lark_daemon` (`larkd`):
-/// CLI flag & config resolution, token persistence, real multi-task daemon startup,
-/// ESP32-S3 TCP v2 handshake + initial `MSG_UI_STATE`, `/health`, `/api/memories`,
-/// `/api/status`, live `/remote/events` SSE push, and deterministic clean shutdown.
+/// Unit and end-to-end tests for `lark_daemon`: CLI/config, token persistence, daemon startup,
+/// ESP32-S3 TCP v2 handshake, HTTP API, live SSE push, and clean shutdown.
 namespace lark_daemon
 
 // ---- Loopback HTTP, SSE, and ESP32-S3 TCP v2 test helpers -------------------
 
-priv fn expect_http(
-    method: http.Method, url: str, headers: [(str, str)],
-    body_opt: Option<str>, ok_statuses: [u16], must_contain: [str],
-) -> str needs { http.Client } fails { DaemonError } {
-    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
-        connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64,
-    })
-    for (k, v) in headers {
-        req = match (try req.with_header(k, v)) {
-            .Ok(r) => r,
-            .Err(e) => fail DaemonError.Http { msg: "header error: ${std.text.show(e)}" },
-        }
-    }
+priv fn expect_http(method: http.Method, url: str, headers: [(str, str)], body_opt: Option<str>,
+    ok_statuses: [u16], must_contain: [str]) -> str needs { http.Client } fails { DaemonError } {
+    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64 })
+    for (k, v) in headers { req = req.with_header(k, v) catch { e => fail DaemonError.Http { msg: "header error: ${std.text.show(e)}" } } }
     if body_opt is .Some(payload) { req = req.with_bytes_body(std.bytes.of_str(payload)) }
-    let resp = match (try http.Client.execute(req)) {
-        .Ok(r) => r,
-        .Err(e) => fail DaemonError.Http { msg: "client execute failed: ${std.text.show(e)}" },
-    }
+    let resp = http.Client.execute(req) catch { e => fail DaemonError.Http { msg: "client execute failed: ${std.text.show(e)}" } }
     let body = std.text.from_utf8_lossy(resp.bytes())
     let status_ok = false
     for s in ok_statuses { if s == resp.status { status_ok = true; break } }
     if !status_ok { fail DaemonError.Http { msg: "${url} returned ${resp.status}: ${body}" } }
-    for needle in must_contain {
-        if !body.contains(needle) { fail DaemonError.Http { msg: "${url} missing '${needle}': ${body}" } }
-    }
+    for needle in must_contain { if !body.contains(needle) { fail DaemonError.Http { msg: "${url} missing '${needle}': ${body}" } } }
     body
 }
 
 priv fn connect_nonblock(port: u16, label: str) -> std.os.Fd needs { std.sys.Net } fails { DaemonError } {
-    let fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
-        .Ok(f) => f,
-        .Err(e) => fail DaemonError.Edge { msg: "${label} connect failed: ${e.kind.message()}" },
-    }
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
-        std.sys.Net.close_quiet(move fd)
-        fail DaemonError.Edge { msg: "${label} set_nonblocking failed" }
-    }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail DaemonError.Edge { msg: "${label} connect failed: ${e.kind.message()}" } }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { std.sys.Net.close_quiet(move fd); fail DaemonError.Edge { msg: "${label} set_nonblocking failed" } }
     move fd
 }
 
@@ -55,42 +33,27 @@ priv fn pop_front_env(mut pending: Vec<lark_proto.WireEnvelope>) -> Option<lark_
 
 priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload: [u8])
     needs { std.sys.Net } fails { DaemonError } {
-    let wire = match move (try lark_proto.encode_envelope(msg_type, seq, payload)) {
-        .Ok(b) => move b,
-        .Err(e) => fail DaemonError.Edge { msg: "encode envelope: ${std.text.show(e)}" },
-    }
-    try { std.sys.Net.send(fd, wire.view_of())? } catch {
-        std.sys.IoError { kind, .. } => fail DaemonError.Edge { msg: "board send: ${kind.message()}" },
-    }
+    let wire = lark_proto.encode_envelope(msg_type, seq, payload) catch { e => fail DaemonError.Edge { msg: "encode envelope: ${std.text.show(e)}" } }
+    std.sys.Net.send(fd, wire.view_of()) catch { std.sys.IoError { kind, .. } => fail DaemonError.Edge { msg: "board send: ${kind.message()}" } }
 }
 
-priv fn recv_board_envelope_timeout(
-    fd: view std.os.Fd, mut decoder: lark_proto.EnvelopeDecoder,
-    mut pending: Vec<lark_proto.WireEnvelope>, timeout_ns: u64,
-) -> Option<lark_proto.WireEnvelope> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn recv_board_envelope_timeout(fd: view std.os.Fd, mut decoder: lark_proto.EnvelopeDecoder,
+    mut pending: Vec<lark_proto.WireEnvelope>, timeout_ns: u64) -> Option<lark_proto.WireEnvelope>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !pending.is_empty() { return pop_front_env(mut pending) }
     let .Ok(poller) = try std.sys.Poll.open() else { return .None }
     defer { let _ = try std.sys.Poll.close(mut poller) }
-    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
-        return .None
-    }
-    let rx = std.bytes.Bytes.with_capacity(16_384u64)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let deadline = std.sys.Clock.now() + timeout_ns
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) { return .None }
+    let rx = std.bytes.Bytes.with_capacity(16_384u64); let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64); let deadline = std.sys.Clock.now() + timeout_ns
     while std.sys.Clock.now() < deadline {
         rx.clear()
         match (try std.sys.Net.recv_upto(fd, mut rx, 16_384u64)) {
             .Ok(0u64) => return .None,
-            .Ok(_) => {
-                let .Ok(envs) = move (try decoder.push(rx.view_of())) else { return .None }
-                if !envs.is_empty() {
-                    for e in move envs { pending.push(move e) }
-                    return pop_front_env(mut pending)
-                }
-            }
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return .None }
-            }
+            .Ok(_) => match move (try decoder.push(rx.view_of())) {
+                .Err(_) => return .None,
+                .Ok(envs) => if !envs.is_empty() { for e in move envs { pending.push(move e) }; return pop_front_env(mut pending) },
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return .None },
             .Err(_) => return .None,
         }
     }
@@ -101,11 +64,8 @@ priv fn read_sse_until(fd: view std.os.Fd, mut buf: std.bytes.Bytes, needle: str
     -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Ok(poller) = try std.sys.Poll.open() else { return .None }
     defer { let _ = try std.sys.Poll.close(mut poller) }
-    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
-        return .None
-    }
-    let deadline = std.sys.Clock.now() + timeout_ns
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) { return .None }
+    let deadline = std.sys.Clock.now() + timeout_ns; let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     loop {
         let cur = std.text.from_utf8_lossy(buf.view_of())
         if cur.contains(needle) { return .Some(cur) }
@@ -113,39 +73,24 @@ priv fn read_sse_until(fd: view std.os.Fd, mut buf: std.bytes.Bytes, needle: str
         match (try std.sys.Net.recv_upto(fd, mut buf, 8_192u64)) {
             .Ok(0u64) => return .None,
             .Ok(_) => continue,
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return .None }
-            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() { return .None },
             .Err(_) => return .None,
         }
     }
 }
 
-priv fn handshake_board(
-    fd: view std.os.Fd, id: str, flags: u8, firmware: str, token: str, expected_reply: u8,
-) -> (lark_proto.EnvelopeDecoder, Vec<lark_proto.WireEnvelope>)
+priv fn handshake_board(fd: view std.os.Fd, id: str, flags: u8, firmware: str, token: str, expected_reply: u8)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
     let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
         proto_version: lark_proto.PROTO_VERSION, flags, width: 360u16, height: 360u16,
         shape: lark_proto.SHAPE_ROUND, id: id.clone(), board: "esp-vocat", firmware: firmware.clone(), token: token.clone(),
     })
     send_board_envelope(fd, lark_proto.MSG_HELLO, 1u16, hello.view_of())?
-    let dec = lark_proto.EnvelopeDecoder.new()
-    let pending: Vec<lark_proto.WireEnvelope> = []
-    let .Some(reply) = recv_board_envelope_timeout(fd, mut dec, mut pending, 5_000_000_000u64) else {
-        fail DaemonError.Edge { msg: "${id} timed out waiting for msg_type ${expected_reply}" }
-    }
-    if reply.msg_type != expected_reply {
-        fail DaemonError.Edge { msg: "${id} expected msg_type ${expected_reply}, got ${reply.msg_type}" }
-    }
-    (dec, pending)
-}
-
-priv fn wait_board_ui_state(
-    fd: view std.os.Fd, mut dec: lark_proto.EnvelopeDecoder, mut pending: Vec<lark_proto.WireEnvelope>, id: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
-    let saw_power = false
-    let saw_volume = false
+    let dec = lark_proto.EnvelopeDecoder.new(); let pending: Vec<lark_proto.WireEnvelope> = []
+    let .Some(reply) = recv_board_envelope_timeout(fd, mut dec, mut pending, 5_000_000_000u64) else { fail DaemonError.Edge { msg: "${id} timed out waiting for msg_type ${expected_reply}" } }
+    if reply.msg_type != expected_reply { fail DaemonError.Edge { msg: "${id} expected msg_type ${expected_reply}, got ${reply.msg_type}" } }
+    if expected_reply != lark_proto.MSG_WELCOME { return }
+    let saw_power = false; let saw_volume = false
     for _ in 0u64..32u64 {
         let .Some(env) = recv_board_envelope_timeout(fd, mut dec, mut pending, 3_000_000_000u64) else { break }
         if env.msg_type == lark_proto.MSG_UI_STATE { return }
@@ -155,163 +100,89 @@ priv fn wait_board_ui_state(
     fail DaemonError.Edge { msg: "${id} never received MSG_UI_STATE (saw_power=${saw_power}, saw_volume=${saw_volume})" }
 }
 
-priv fn make_test_env(home: str, cfg_home: str, data_dir: str, skip_extras: bool)
-    -> std.sys.EnvMap fails { std.Malformed } {
+priv fn make_test_env(home: str, cfg_home: str, data_dir: str, skip_extras: bool) -> std.sys.EnvMap fails { std.Malformed } {
     let pairs: Vec<(str, str)> = [("HOME", home.clone()), ("XDG_CONFIG_HOME", cfg_home.clone()), ("LARK_DATA_DIR", data_dir.clone())]
     if skip_extras { pairs.push(("LARK_SKIP_SPEECH", "1")); pairs.push(("LARK_SKIP_DC", "1")) }
     std.sys.EnvMap.from(pairs.view_of())?
 }
 
-priv fn setup_test_agent_md(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = std.path.join(root, "lark.md")
-    std.sys.write_text(path, "---\nname: lark\ndescription: Lark household companion\n---\nYou are a warm, concise voice companion living in a home.\n")?
-    path
-}
-
-// ---- 1. CLI flags & lark.env parsing unit tests -----------------------------
-
 test "config: parse_cli_flags supports long/short flags, equals syntax, and rejects invalid inputs" {
-    let f1 = parse_cli_flags(["--help"])?
-    assert f1.show_help && !f1.show_version
-    let f2 = parse_cli_flags(["-V"])?
-    assert f2.show_version && !f2.show_help
-
+    let f1 = parse_cli_flags(["--help"])?; assert f1.show_help && !f1.show_version
+    let f2 = parse_cli_flags(["-V"])?; assert f2.show_version && !f2.show_help
     let f3 = parse_cli_flags([
         "--host", "127.0.0.1", "--port=9876", "--edge-host=127.0.0.1", "--edge-port", "9877",
         "--data-dir", "/tmp/lark-d", "--db-path=/tmp/lark-d/custom.db", "--skip-speech", "--skip-dc",
     ])?
-    assert f3.host == .Some("127.0.0.1") && f3.port == .Some(9876u16)
-    assert f3.edge_host == .Some("127.0.0.1") && f3.edge_port == .Some(9877u16)
-    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db")
-    assert f3.skip_speech == .Some(true) && f3.skip_dc == .Some(true)
-
-    for bad in [["--port", "99999"], ["--port", "abc"], ["--bogus", "1"]] {
-        assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. })
-    }
-    for bad in [["--edge-port"], ["stray"]] {
-        assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. })
-    }
-
-    let updated = apply_cli_flags(
-        RuntimeConfig { data_dir: "/var/lib/lark", db_path: "/var/lib/lark/lark.db", stt_models_dir: "/var/lib/lark/stt-models" },
-        CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) },
-    )
-    assert updated.data_dir == "/srv/lark" && updated.db_path == "/srv/lark/lark.db"
-    assert updated.stt_models_dir == "/srv/lark/stt-models" && updated.port == 8080u16
+    assert f3.host == .Some("127.0.0.1") && f3.port == .Some(9876u16) && f3.edge_host == .Some("127.0.0.1") && f3.edge_port == .Some(9877u16)
+    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db") && f3.skip_speech == .Some(true) && f3.skip_dc == .Some(true)
+    for bad in [["--port", "99999"], ["--port", "abc"], ["--bogus", "1"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
+    for bad in [["--edge-port"], ["stray"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
+    let updated = apply_cli_flags(RuntimeConfig { data_dir: "/var/lib/lark", db_path: "/var/lib/lark/lark.db", stt_models_dir: "/var/lib/lark/stt-models" },
+        CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) })
+    assert updated.data_dir == "/srv/lark" && updated.db_path == "/srv/lark/lark.db" && updated.stt_models_dir == "/srv/lark/stt-models" && updated.port == 8080u16
 }
 
 test "config: parse_env_file_value and token resolution priority" {
     let env_doc = "# Lark household environment\nexport LARK_TOKEN=\"quoted-admin-tok\"\nLARK_DEVICE_TOKEN='single-device-tok'\nOTHER_KEY=bare-value\n"
-    assert parse_env_file_value(env_doc, "LARK_TOKEN") == .Some("quoted-admin-tok")
-    assert parse_env_file_value(env_doc, "LARK_DEVICE_TOKEN") == .Some("single-device-tok")
-    assert parse_env_file_value(env_doc, "OTHER_KEY") == .Some("bare-value")
-    assert parse_env_file_value(env_doc, "MISSING") is .None
-
+    assert parse_env_file_value(env_doc, "LARK_TOKEN") == .Some("quoted-admin-tok") && parse_env_file_value(env_doc, "LARK_DEVICE_TOKEN") == .Some("single-device-tok")
+    assert parse_env_file_value(env_doc, "OTHER_KEY") == .Some("bare-value") && parse_env_file_value(env_doc, "MISSING") is .None
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("lark-daemon-cfg")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let data_dir = std.path.join(tmp.path(), "data")
-        let cfg_home = std.path.join(tmp.path(), "cfg")
-        std.sys.Fs.make_dir_all(std.path.join(cfg_home, "lark"))?
-
+        let data_dir = std.path.join(tmp.path(), "data"); let cfg_home = std.path.join(tmp.path(), "cfg"); std.sys.Fs.make_dir_all(std.path.join(cfg_home, "lark"))?
         // 1. Generates 32-byte (64-char) hex token & persists it.
         let gen_tok = provide { std.sys.Env.Fixed(make_test_env(tmp.path(), cfg_home, data_dir, true)?) } {
             let cfg = load_runtime_config()?
             assert cfg.admin_token.len() == 64u64 && cfg.device_token == cfg.admin_token
-            assert cfg.host == "0.0.0.0" && cfg.port == 8765u16
-            assert cfg.edge_host == "0.0.0.0" && cfg.edge_port == 8766u16 && cfg.skip_speech && cfg.skip_dc
+            assert cfg.host == "0.0.0.0" && cfg.port == 8765u16 && cfg.edge_host == "0.0.0.0" && cfg.edge_port == 8766u16 && cfg.skip_speech && cfg.skip_dc
             cfg.admin_token
         }
-        // 2. Persisted <data_dir>/token reloads identically.
+        // 2-3. Persisted <data_dir>/token reloads identically; device-token overrides for devices.
         provide { std.sys.Env.Fixed(make_test_env(tmp.path(), cfg_home, data_dir, false)?) } {
             assert load_or_create_admin_token(data_dir)? == gen_tok
-        }
-        // 3. Dedicated device-token file overrides admin_token for devices.
-        std.sys.write_text(std.path.join(data_dir, "device-token"), "board-only-secret\n")?
-        provide { std.sys.Env.Fixed(make_test_env(tmp.path(), cfg_home, data_dir, false)?) } {
+            std.sys.write_text(std.path.join(data_dir, "device-token"), "board-only-secret\n")?
             assert load_device_token(data_dir, gen_tok) == "board-only-secret"
         }
         // 4. lark.env fallback works in a fresh dir.
         let fresh_data = std.path.join(tmp.path(), "fresh-data")
         std.sys.write_text(std.path.join(cfg_home, "lark/lark.env"), "export LARK_TOKEN='from-lark-env'\n")?
-        provide { std.sys.Env.Fixed(make_test_env(tmp.path(), cfg_home, fresh_data, false)?) } {
-            assert load_or_create_admin_token(fresh_data)? == "from-lark-env"
-        }
+        provide { std.sys.Env.Fixed(make_test_env(tmp.path(), cfg_home, fresh_data, false)?) } { assert load_or_create_admin_token(fresh_data)? == "from-lark-env" }
     }
 }
 
-// ---- 2. Full end-to-end pure-Blood daemon integration test ------------------
-
-priv fn verify_end_to_end_daemon(
-    http_port: u16, edge_port: u16, admin_token: str, device_token: str, router: lark_core.Router,
-) -> Option<str>
+priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: str, device_token: str, router: lark_core.Router) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client } {
-    let base = "http://127.0.0.1:${http_port}"
-    let hdr_auth = [("Authorization", "Bearer ${admin_token}")]
-    let hdr_json = [("Authorization", "Bearer ${admin_token}"), ("Content-Type", "application/json")]
-
+    let base = "http://127.0.0.1:${http_port}"; let hdr_auth = [("Authorization", "Bearer ${admin_token}")]; let hdr_json = [("Authorization", "Bearer ${admin_token}"), ("Content-Type", "application/json")]
     try {
-        // 1. Create a room station via Admin HTTP API.
-        let _ = expect_http(.Post, "${base}/api/stations", hdr_json,
-            .Some("{\"id\":\"kitchen\",\"name\":\"Kitchen\",\"owner_name\":\"Sam\",\"voice\":\"juniper\"}"),
-            [200u16, 201u16], [])?
-
-        // 2. Bad device token is rejected on TCP v2 Edge listener.
+        // 1. Create room station; 2. reject a bad device token on the Edge listener.
+        let _ = expect_http(.Post, "${base}/api/stations", hdr_json, .Some("{\"id\":\"kitchen\",\"name\":\"Kitchen\",\"owner_name\":\"Sam\",\"voice\":\"juniper\"}"), [200u16, 201u16], [])?
         {
-            let bad_fd = connect_nonblock(edge_port, "rogue-board")?
-            defer std.sys.Net.close_quiet(move bad_fd)
+            let bad_fd = connect_nonblock(edge_port, "rogue-board")?; defer std.sys.Net.close_quiet(move bad_fd)
             let _ = handshake_board(bad_fd, "rogue-board", lark_proto.HELLO_FLAG_AUDIO, "2.4.0", "wrong-device-token", lark_proto.MSG_REJECT)?
         }
-
-        // 3. Connect simulated ESP32-S3 VoCat board -> Welcome -> initial MSG_UI_STATE + telemetry.
-        let board_fd = connect_nonblock(edge_port, "vocat-kitchen-1")?
-        defer std.sys.Net.close_quiet(move board_fd)
+        // 3. Simulated ESP32-S3 VoCat board -> Welcome -> initial MSG_UI_STATE + telemetry.
+        let board_fd = connect_nonblock(edge_port, "vocat-kitchen-1")?; defer std.sys.Net.close_quiet(move board_fd)
         let board_flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_ENV_SENSOR
-        let (dec, pending) = handshake_board(board_fd, "vocat-kitchen-1", board_flags, "2.4.0", device_token, lark_proto.MSG_WELCOME)?
-        wait_board_ui_state(board_fd, mut dec, mut pending, "vocat-kitchen-1")?
-
-        let tel_bytes = lark_proto.encode_telemetry(lark_proto.TelemetryMsg {
-            wifi_rssi: -52i8, battery_pct: 87i8, flags: lark_proto.TELEMETRY_FLAG_CHARGING,
-            cpu_pct: 18u8, free_heap: 262_144u32, uptime_s: 120u32,
-        })
+        handshake_board(board_fd, "vocat-kitchen-1", board_flags, "2.4.0", device_token, lark_proto.MSG_WELCOME)?
+        let tel_bytes = lark_proto.encode_telemetry(lark_proto.TelemetryMsg { wifi_rssi: -52i8, battery_pct: 87i8, flags: lark_proto.TELEMETRY_FLAG_CHARGING, cpu_pct: 18u8, free_heap: 262_144u32, uptime_s: 120u32 })
         send_board_envelope(board_fd, lark_proto.MSG_TELEMETRY, 2u16, tel_bytes.view_of())?
-
         // 4. GET /health -> ok: true, terminals == 1, stations == 1.
         let health_body = expect_http(.Get, "${base}/health", [], .None, [200u16], [])?
-        let hj = match (try std.json.Value.parse_bytes(std.bytes.of_str(health_body).view_of())) {
-            .Ok(v) => v,
-            .Err(e) => fail DaemonError.Http { msg: "health JSON parse error: ${std.text.show(e)}" },
-        }
-        if !(hj.get_view("ok") is .Some(v) && v.as_bool() == .Some(true))
-            || !(hj.get_view("terminals") is .Some(v) && v.as_u64() == .Some(1u64))
-            || !(hj.get_view("stations") is .Some(v) && v.as_u64() == .Some(1u64)) {
+        let hj = std.json.Value.parse_bytes(std.bytes.of_str(health_body).view_of()) catch { e => fail DaemonError.Http { msg: "health JSON parse error: ${std.text.show(e)}" } }
+        if !(hj.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)) || !(hj.get_view("terminals") is .Some(v) && v.as_u64() == .Some(1u64)) || !(hj.get_view("stations") is .Some(v) && v.as_u64() == .Some(1u64)) {
             fail DaemonError.Http { msg: "unexpected /health payload: ${health_body}" }
         }
-
         // 5-6. POST /api/memories + GET /api/status + GET /api/memories?scope=shared.
         let _ = expect_http(.Post, "${base}/api/memories", hdr_json,
-            .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"oat milk\"}"),
-            [200u16], ["groceries", "oat milk"])?
-        let _ = expect_http(.Get, "${base}/api/status", hdr_auth, .None,
-            [200u16], ["\"id\":\"kitchen\"", "\"online\":true", "\"id\":\"vocat-kitchen-1\""])?
-        let _ = expect_http(.Get, "${base}/api/memories?scope=shared", hdr_auth, .None,
-            [200u16], ["groceries", "oat milk"])?
-
+            .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"oat milk\"}"), [200u16], ["groceries", "oat milk"])?
+        let _ = expect_http(.Get, "${base}/api/status", hdr_auth, .None, [200u16], ["\"id\":\"kitchen\"", "\"online\":true", "\"id\":\"vocat-kitchen-1\""])?
+        let _ = expect_http(.Get, "${base}/api/memories?scope=shared", hdr_auth, .None, [200u16], ["groceries", "oat milk"])?
         // 7. Live /remote/events SSE snapshot & live push on memory mutation.
-        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) {
-            .Ok(link) => link,
-            .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.msg}" },
-        }
-        let remote_tok = match (try std.text.split_once(remote_link, "token=")) {
-            .Ok(p) => p.after,
-            .Err(_) => fail DaemonError.Http { msg: "remote link missing token=: ${remote_link}" },
-        }
-        let sse_fd = connect_nonblock(http_port, "SSE")?
-        defer std.sys.Net.close_quiet(move sse_fd)
+        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) { .Ok(link) => link, .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.msg}" } }
+        let remote_tok = match (try std.text.split_once(remote_link, "token=")) { .Ok(p) => p.after, .Err(_) => fail DaemonError.Http { msg: "remote link missing token=: ${remote_link}" } }
+        let sse_fd = connect_nonblock(http_port, "SSE")?; defer std.sys.Net.close_quiet(move sse_fd)
         let sse_req = "GET /remote/events?token=${lark_http.percent_encode(remote_tok)} HTTP/1.1\r\nHost: 127.0.0.1:${http_port}\r\nAccept: text/event-stream\r\n\r\n"
-        if (try std.sys.Net.send(sse_fd, sse_req)) is .Err(e) {
-            fail DaemonError.Http { msg: "SSE write failed: ${e.kind.message()}" }
-        }
+        std.sys.Net.send(sse_fd, sse_req) catch { e => fail DaemonError.Http { msg: "SSE write failed: ${e.kind.message()}" } }
         let sse_rx = std.bytes.Bytes.with_capacity(8_192u64)
         let .Some(init_sse) = read_sse_until(sse_fd, mut sse_rx, "oat milk", 5_000_000_000u64) else {
             fail DaemonError.Http { msg: "initial /remote/events snapshot missing oat milk" }
@@ -320,76 +191,43 @@ priv fn verify_end_to_end_daemon(
             fail DaemonError.Http { msg: "initial SSE snapshot missing event: state or terminal: ${init_sse}" }
         }
         sse_rx.clear()
-        let _ = expect_http(.Post, "${base}/api/memories", hdr_json,
-            .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"matcha\"}"),
-            [200u16], [])?
+        let _ = expect_http(.Post, "${base}/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"matcha\"}"), [200u16], [])?
         let .Some(live_push) = read_sse_until(sse_fd, mut sse_rx, "matcha", 5_000_000_000u64) else {
             fail DaemonError.Http { msg: "live /remote/events stream did not push updated state with matcha" }
         }
-        if !live_push.contains("event: state\ndata:") || !live_push.contains("groceries") {
-            fail DaemonError.Http { msg: "live SSE update frame malformed: ${live_push}" }
-        }
-
+        if !live_push.contains("event: state\ndata:") || !live_push.contains("groceries") { fail DaemonError.Http { msg: "live SSE update frame malformed: ${live_push}" } }
         // 8. Fresh VoCat auto-registration -> rename -> Braun/TE /remote HTML.
-        let fresh_fd = connect_nonblock(edge_port, "vocat-99ab")?
-        defer std.sys.Net.close_quiet(move fresh_fd)
-        let (fresh_dec, fresh_pending) = handshake_board(
-            fresh_fd, "vocat-99ab", lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LED,
-            "0.29.0", device_token, lark_proto.MSG_WELCOME,
-        )?
-        wait_board_ui_state(fresh_fd, mut fresh_dec, mut fresh_pending, "vocat-99ab")?
-
-        let _ = expect_http(.Patch, "${base}/api/stations/station-99ab", hdr_json,
-            .Some("{\"name\":\"Living Room\"}"), [200u16], ["\"name\":\"Living Room\""])?
-        let _ = expect_http(.Get, "${base}/remote?token=${lark_http.percent_encode(remote_tok)}", [], .None,
-            [200u16], ["Living Room", "color-scheme", "Stations"])?
+        let fresh_fd = connect_nonblock(edge_port, "vocat-99ab")?; defer std.sys.Net.close_quiet(move fresh_fd)
+        handshake_board(fresh_fd, "vocat-99ab", lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LED, "0.29.0", device_token, lark_proto.MSG_WELCOME)?
+        let _ = expect_http(.Patch, "${base}/api/stations/station-99ab", hdr_json, .Some("{\"name\":\"Living Room\"}"), [200u16], ["\"name\":\"Living Room\""])?
+        let _ = expect_http(.Get, "${base}/remote?token=${lark_http.percent_encode(remote_tok)}", [], .None, [200u16], ["Living Room", "color-scheme", "Stations"])?
         .None
     } catch {
-        DaemonError.Config { msg } | DaemonError.Db { msg } | DaemonError.Edge { msg }
-        | DaemonError.Http { msg } | DaemonError.Brain { msg } | DaemonError.Signal { msg }
-        | DaemonError.Io { msg } => .Some(msg),
+        DaemonError.Config { msg } | DaemonError.Db { msg } | DaemonError.Edge { msg } | DaemonError.Http { msg } | DaemonError.Brain { msg } | DaemonError.Signal { msg } | DaemonError.Io { msg } => .Some(msg),
     }
 }
 
 @tag("slow")
 test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health, /api/memories, /api/status, live SSE, clean shutdown" {
     provide { std.sys.Host } {
-        provide {
-            tls.Unaudited, std.Log.Null, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks,
-            http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            FsWatchService.Disabled, lark_core.TunnelRunner.Disabled, lark_media.MediaFetcher.Live, onnx.NoGpuAccel,
-        } {
-            let tmp = std.test.TempDir.with_prefix("lark-daemon-e2e")?
-            defer std.test.TempDir.close_quiet(move tmp)
-            let data_dir = std.path.join(tmp.path(), "data")
-            let admin_tok = "daemon-e2e-admin-secret"
-            let device_tok = "daemon-e2e-device-secret"
+        provide { tls.Unaudited, std.Log.Null, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), FsWatchService.Disabled, lark_core.TunnelRunner.Disabled, lark_media.MediaFetcher.Live, onnx.NoGpuAccel } {
+            let tmp = std.test.TempDir.with_prefix("lark-daemon-e2e")?; defer std.test.TempDir.close_quiet(move tmp)
+            let data_dir = std.path.join(tmp.path(), "data"); let agent_md = std.path.join(tmp.path(), "lark.md")
+            std.sys.write_text(agent_md, "---\nname: lark\ndescription: Lark household companion\n---\nYou are a warm, concise voice companion living in a home.\n")?
+            let admin_tok = "daemon-e2e-admin-secret"; let device_tok = "daemon-e2e-device-secret"
             let daemon = start_daemon(RuntimeConfig {
-                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(),
-                db_path: std.path.join(data_dir, "lark.db"), agent_file: setup_test_agent_md(tmp.path())?,
-                stt_models_dir: std.path.join(data_dir, "stt-models"),
-                admin_token: admin_tok.clone(), device_token: device_tok.clone(),
-                host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16,
-                skip_speech: true, skip_dc: true,
-            })?
-            let http_port = daemon.http_port()
-            let edge_port = daemon.edge_port()
-            assert http_port > 0u16 && edge_port > 0u16
-
-            let handle = daemon.handle()
-            defer DaemonHandle.release(move handle)
-            let router = handle.router()
-            defer lark_core.Router.release(move router)
-            let slot = daemon.into_slot()
-            defer release_daemon_slot(move slot)
-
+                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path: std.path.join(data_dir, "lark.db"), agent_file: agent_md, stt_models_dir: std.path.join(data_dir, "stt-models"),
+                admin_token: admin_tok.clone(), device_token: device_tok.clone(), host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16, skip_speech: true, skip_dc: true })?
+            let http_port = daemon.http_port(); let edge_port = daemon.edge_port(); assert http_port > 0u16 && edge_port > 0u16
+            let handle = daemon.handle(); defer DaemonHandle.release(move handle)
+            let router = handle.router(); defer lark_core.Router.release(move router)
+            let slot = daemon.into_slot(); defer release_daemon_slot(move slot)
             let err_opt: Option<str> = scope {
                 let t_daemon = fork { run_daemon_slot(slot.share()) }
                 assert handle.wait_ready(5_000_000_000u64)
                 let check_err = verify_end_to_end_daemon(http_port, edge_port, admin_tok, device_tok, router)
-                handle.shutdown()
-                std.tasks.Task.join_ok(move t_daemon)
-                check_err
+                handle.shutdown(); std.tasks.Task.join_ok(move t_daemon); check_err
             }
             assert handle.is_done() && err_opt is .None
         }
@@ -397,48 +235,30 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health,
 }
 
 test "lark_mdns_config encodes _lark._tcp.local PTR/SRV/TXT/A and TTL=0 goodbye via mdns" {
-    let cfg = lark_mdns_config(std.sys.Ipv4Addr { addr: 0xc0a8_082au32 }, 8766u16, 8765u16, 120u32)
-    let pkt = mdns.build_announce_packet(cfg)
-    assert pkt.len() > 64u64 && pkt[0] == 0x00u8 && pkt[1] == 0x00u8 && pkt[2] == 0x84u8 && pkt[3] == 0x00u8
-    assert pkt[6] == 0x00u8 && pkt[7] == 0x04u8
+    let cfg = lark_mdns_config(std.sys.Ipv4Addr { addr: 0xc0a8_082au32 }, 8766u16, 8765u16, 120u32); let pkt = mdns.build_announce_packet(cfg)
     let as_str = std.text.from_utf8_lossy(pkt.view_of())
-    assert as_str.contains("_lark") && as_str.contains("proto=2") && as_str.contains("edge=8766") && as_str.contains("http=8765")
-    assert mdns.build_announce_packet(cfg, .Some(0u32)).len() == pkt.len()
-
+    assert pkt.len() > 64u64 && pkt[0] == 0x00u8 && pkt[1] == 0x00u8 && pkt[2] == 0x84u8 && pkt[3] == 0x00u8 && pkt[6] == 0x00u8 && pkt[7] == 0x04u8
+    assert as_str.contains("_lark") && as_str.contains("proto=2") && as_str.contains("edge=8766") && as_str.contains("http=8765") && mdns.build_announce_packet(cfg, .Some(0u32)).len() == pkt.len()
     let q: [u8; 34] = [
-        0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        5u8, '_', 'l', 'a', 'r', 'k', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
-        0u8, 12u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, '_', 'l', 'a', 'r', 'k', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8, 0u8, 12u8, 0u8, 1u8,
     ]
-    assert mdns.is_matching_query(q, ["_lark._tcp.local"], "lark.local")
-    assert !mdns.is_matching_query(pkt.view_of(), ["_lark._tcp.local"], "lark.local")
+    assert mdns.is_matching_query(q, ["_lark._tcp.local"], "lark.local") && !mdns.is_matching_query(pkt.view_of(), ["_lark._tcp.local"], "lark.local")
 }
 
 test "daemon: pkg/watch detects file writes and classifies Auth/Remote targets" {
     provide { std.sys.Host, std.os.Libc } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-watch-test-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let fw_dir = tmp.join("firmware")?
-        std.sys.Fs.make_dir_all(fw_dir)?
-        let w = watch.Watch.open(watch.Config { ignore: ["*.tmp"], coalesce_ms: 20u64, gitignore: false })?
-        defer watch.Watch.close(move w)
-
-        let root_id_opt = w.attach(fw_dir)
-        assert root_id_opt is .Some(_)
+        let tmp = std.r#test.TempDir.with_prefix("lark-watch-test-")?; defer std.r#test.TempDir.close_quiet(move tmp)
+        let fw_dir = tmp.join("firmware")?; std.sys.Fs.make_dir_all(fw_dir)?
+        let w = watch.Watch.open(watch.Config { ignore: ["*.tmp"], coalesce_ms: 20u64, gitignore: false })?; defer watch.Watch.close(move w)
+        let root_id_opt = w.attach(fw_dir); assert root_id_opt is .Some(_)
         let resolved_fw = resolve_abs_dir(fw_dir)
         let roots: Vec<WatchedRoot> = [WatchedRoot { root_id: root_id_opt ?? 0u32, dir: resolved_fw.clone(), cats: WATCH_CAT_AUTH }]
         std.sys.Fs.write(std.path.join(resolved_fw, "lark.bin"), std.bytes.of_str("fw-bytes"))?
-
-        let batch: Vec<watch.Event> = []
-        let seen = false
+        let batch: Vec<watch.Event> = []; let seen = false
         for _ in 0u64..8u64 {
-            if w.next_batch(mut batch, 150u64)? > 0u64 {
-                for ev in batch {
-                    if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_AUTH) != 0u8 { seen = true }
-                }
-                batch.clear()
-                if seen { break }
-            }
+            if w.next_batch(mut batch, 150u64)? == 0u64 { continue }
+            for ev in batch { if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_AUTH) != 0u8 { seen = true } }
+            batch.clear(); if seen { break }
         }
         assert seen
     }
@@ -447,25 +267,14 @@ test "daemon: pkg/watch detects file writes and classifies Auth/Remote targets" 
 test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch-mode zero-stat reload" {
     provide { std.sys.Host } {
         provide { std.sys.Clock.Test } {
-            let t0 = std.sys.Clock.now()
-            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 600_000_000_000u64.to_i64() })
+            let t0 = std.sys.Clock.now(); std.sys.Clock.TestControl.advance(std.time.Duration { ns: 600_000_000_000u64.to_i64() })
             assert std.sys.Clock.now() >= t0 + 600_000_000_000u64
-
-            let tmp = std.r#test.TempDir.with_prefix("lark-auth-watch-")?
-            defer std.r#test.TempDir.close_quiet(move tmp)
-            let cache = tmp.join("auth-cache.json")?
-            std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v1"}}"#))?
-
-            let store = llm_auth.AuthStore.new()
-            store.cache_path = .Some(cache.clone())
+            let tmp = std.r#test.TempDir.with_prefix("lark-auth-watch-")?; defer std.r#test.TempDir.close_quiet(move tmp)
+            let cache = tmp.join("auth-cache.json")?; std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v1"}}"#))?
+            let store = llm_auth.AuthStore.new(); store.cache_path = .Some(cache.clone())
             assert store.reload_from_disk(true) && store.watch_dirs().len() == 1u64
-
-            // With watch_active enabled, reload_from_disk(false) skips stat() until mark_disk_dirty().
-            store.set_watch_active(true)
-            std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v2-changed"}}"#))?
-            assert !store.reload_from_disk(false)
-            store.mark_disk_dirty()
-            assert store.reload_from_disk(false)
+            store.set_watch_active(true); std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v2-changed"}}"#))?
+            assert !store.reload_from_disk(false); store.mark_disk_dirty(); assert store.reload_from_disk(false)
         }
     }
 }

@@ -2,20 +2,14 @@
 namespace lark_cli
 
 @derive(Copy, Eq, Show)
-pub enum RepoCheckMode {
-    All,
-    ShimsOnly,
-}
+pub enum RepoCheckMode { All, ShimsOnly }
 
 priv fn is_word_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
-
 priv fn contains_word(hay: str, needle: str) -> bool {
     if needle.is_empty() || needle.len() > hay.len() { return false }
-    let n = hay.len()
-    let m = needle.len()
-    let pos: u64 = 0u64
+    let n = hay.len(); let m = needle.len(); let pos: u64 = 0u64
     loop {
         if pos + m > n { return false }
         match (try hay.find_from(needle, pos)) {
@@ -29,10 +23,8 @@ priv fn contains_word(hay: str, needle: str) -> bool {
         }
     }
 }
-
 priv fn contains_spaced_pair(hay_low: str, a: str, b: str) -> bool {
-    let pos: u64 = 0u64
-    let n = hay_low.len()
+    let pos: u64 = 0u64; let n = hay_low.len()
     loop {
         match (try hay_low.find_from(a, pos)) {
             .Ok(at) => {
@@ -51,22 +43,16 @@ priv fn contains_spaced_pair(hay_low: str, a: str, b: str) -> bool {
 /// Checks one source line for forbidden shim / deferral markers.
 pub fn line_matches_shim_marker(line: str) -> bool {
     let low = std.text.lower(line)
-    for m in [
-        "legacy", "compatib", "deprecat", "migrat", "retired",
-        "older server", "echoear", "@ts-ignore", "@ts-expect-error", "eslint-disable",
-    ] {
+    for m in ["legacy", "compatib", "deprecat", "migrat", "retired",
+        "older server", "echoear", "@ts-ignore", "@ts-expect-error", "eslint-disable"] {
         if low.contains(m) { return true }
     }
     for w in ["v1", "shim", "todo", "fixme", "hack", "xxx", "for now", "workaround"] {
         if contains_word(low, w) { return true }
     }
-    if contains_spaced_pair(low, "backward", "compat") || contains_spaced_pair(low, "backwards", "compat") {
-        return true
-    }
+    if contains_spaced_pair(low, "backward", "compat") || contains_spaced_pair(low, "backwards", "compat") { return true }
     for noun in ["fix", "hack", "shim", "workaround", "patch", "solution"] {
-        if contains_spaced_pair(low, "temporary", noun) || contains_spaced_pair(low, "temporarily", noun) {
-            return true
-        }
+        if contains_spaced_pair(low, "temporary", noun) || contains_spaced_pair(low, "temporarily", noun) { return true }
     }
     false
 }
@@ -77,13 +63,10 @@ priv fn has_checked_extension(rel: str) -> bool {
     }
     false
 }
-
 priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let dir = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
     for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
-        if e.name == "node_modules" || e.name == "managed_components" || e.name == "build" || e.name == "lark-upgrade" {
-            continue
-        }
+        if e.name == "node_modules" || e.name == "managed_components" || e.name == "build" || e.name == "lark-upgrade" { continue }
         let child = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
         if e.kind is .Dir { walk_files_rec(base_dir, child, mut out) }
         else if e.kind is .File { out.push(child) }
@@ -94,16 +77,12 @@ priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs 
 pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
     let files: Vec<str> = []
     for r in ["firmware/main", "agents", ".github"] {
-        if (try std.sys.Fs.exists(std.path.join(repo_dir, r))).ok() ?? false {
-            walk_files_rec(repo_dir, r, mut files)
-        }
+        if (try std.sys.Fs.exists(std.path.join(repo_dir, r))).ok() ?? false { walk_files_rec(repo_dir, r, mut files) }
     }
     files.sort()
     let hits: Vec<str> = []
     for rel in files {
-        if rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" || !has_checked_extension(rel) {
-            continue
-        }
+        if rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" || !has_checked_extension(rel) { continue }
         let .Some(text) = read_text_opt(std.path.join(repo_dir, rel)) else { continue }
         let line_no: u64 = 0u64
         for line in text.lines() {
@@ -111,23 +90,17 @@ pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliEr
             if line_matches_shim_marker(line) { hits.push("${rel}:${line_no}:${line}") }
         }
     }
-    if !hits.is_empty() {
-        fail CliError.Io { msg: "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}" }
-    }
+    if !hits.is_empty() { fail CliError.Io { msg: "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}" } }
     "PASS shim lint\n"
 }
 
 priv fn has_forbidden_binary_magic(bytes: [u8]) -> Option<str> {
     if bytes.len() < 4u64 { return .None }
     let hex = std.enc.hex_str(bytes[0u64..4u64])
-    if hex == "7f454c46" || hex == "feedface" || hex == "cefaedfe"
-        || hex == "feedfacf" || hex == "cffaedfe" || hex == "cafebabe"
-        || hex.starts_with("4d5a") {
-        return .Some(hex)
-    }
+    if hex == "7f454c46" || hex == "feedface" || hex == "cefaedfe" || hex == "feedfacf"
+        || hex == "cffaedfe" || hex == "cafebabe" || hex.starts_with("4d5a") { return .Some(hex) }
     .None
 }
-
 priv fn is_text_hygiene_excluded(rel: str) -> bool {
     for ext in [".svg", ".png", ".stl", ".ttf", ".woff", ".woff2", ".wav", ".bin", ".onnx", "/dependencies.lock"] {
         if rel.ends_with(ext) { return true }
@@ -135,8 +108,7 @@ priv fn is_text_hygiene_excluded(rel: str) -> bool {
     rel == "blood/package.lock" || rel == "firmware/main/proto.h" || rel == "docs/content/reference/protocol.md"
 }
 
-/// Checks one UTF-8 text file for private keys, merge conflicts, trailing whitespace, missing final newline,
-/// and Blood library capability confinement (`Stdio`/`Process`).
+/// Checks one UTF-8 text file for private keys, conflicts, whitespace, final newline, and capability confinement.
 pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
     let key_begin = "${"-----BEG"}IN "
     let key_end = "${"PRIVATE K"}EY-----"
@@ -144,14 +116,11 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
     let conflict_m = "${"====="}=="
     let conflict_r = "${">>>>>"}>> "
     let check_ws = !is_text_hygiene_excluded(rel)
-
     let line_no: u64 = 0u64
     for raw_line in text.lines() {
         line_no += 1u64
         let line = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)].clone() } else { raw_line.clone() }
-        if line.contains(key_begin) && line.contains(key_end) {
-            return .Some("private key header detected in ${rel}:${line_no}")
-        }
+        if line.contains(key_begin) && line.contains(key_end) { return .Some("private key header detected in ${rel}:${line_no}") }
         if line.starts_with(conflict_l) || line == conflict_m || line.starts_with(conflict_r) {
             return .Some("merge conflict marker in ${rel}:${line_no}")
         }
@@ -160,9 +129,7 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
             if last == ' ' || last == '\t' { return .Some("trailing whitespace in ${rel}:${line_no}") }
         }
     }
-    if check_ws && !text.is_empty() && text.byte(text.len() - 1u64) != '\n' {
-        return .Some("missing trailing newline in ${rel}")
-    }
+    if check_ws && !text.is_empty() && text.byte(text.len() - 1u64) != '\n' { return .Some("missing trailing newline in ${rel}") }
     if rel.starts_with("blood/crates/") && rel.ends_with(".blood")
         && !rel.starts_with("blood/crates/lark_daemon/") && !rel.starts_with("blood/crates/lark_cli/") {
         if text.contains("std.sys.Stdio") {
@@ -175,42 +142,44 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
     .None
 }
 
+priv fn check_tracked_rel(rel: str) fails { CliError } {
+    if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local" || rel.ends_with("/lark.env") || rel == "lark.env" {
+        fail CliError.Io { msg: "sdkconfig.local and lark.env must not be tracked ($rel)" }
+    }
+    if rel.starts_with("blood/.blood/") || rel.starts_with("blood/bin/") || rel.starts_with("blood/target/") {
+        fail CliError.Io { msg: "Blood build artifacts must not be tracked ($rel)" }
+    }
+}
+priv fn validate_tracked_bytes(rel: str, bytes: [u8], max_bytes: u64) fails { CliError } {
+    if bytes.len() > max_bytes { fail CliError.Io { msg: "tracked file $rel is ${bytes.len()} bytes; keep files over 2 MiB out of git" } }
+    if has_forbidden_binary_magic(bytes) is .Some(magic) { fail CliError.Io { msg: "tracked binary $rel (magic $magic) must not be committed" } }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) {
+        let forbidden_path = "${"/var/"}home/"
+        if text.contains(forbidden_path) { fail CliError.Io { msg: "tracked file $rel contains forbidden host path" } }
+        if check_text_file_hygiene(rel, text) is .Some(err_msg) { fail CliError.Io { msg: err_msg } }
+    }
+}
+
 /// Verifies tracked-file hygiene via `pkg/git` index inspection (zero `git` subprocesses).
 pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
     let .Some(repo) = (try git.open(repo_dir)).ok() else { fail CliError.Io { msg: "git.open($repo_dir) failed" } }
     let .Some(ix) = (try git.index.read_with(repo.git_dir, git.index.Options {})).ok() else {
         fail CliError.Io { msg: "git.index.read_with failed in ${repo.git_dir}" }
     }
-    let forbidden_path = "${"/var/"}home/"
     let max_bytes: u64 = 2u64 * 1024u64 * 1024u64
-
     for idx in 0u64..ix.len() {
         let .Some(entry) = ix.entry(idx) else { continue }
         let mode = git.diff.format_octal_mode(entry.mode)
         let .Ok(rel) = (try std.text.from_utf8_slice(entry.path(ix))) else { continue }
         if rel.is_empty() { continue }
-        if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local" || rel.ends_with("/lark.env") || rel == "lark.env" {
-            fail CliError.Io { msg: "sdkconfig.local and lark.env must not be tracked ($rel)" }
-        }
-        if rel.starts_with("blood/.blood/") || rel.starts_with("blood/bin/") || rel.starts_with("blood/target/") {
-            fail CliError.Io { msg: "Blood build artifacts must not be tracked ($rel)" }
-        }
+        check_tracked_rel(rel)?
         let full = std.path.join(repo_dir, rel)
         if mode == "120000" {
             if !((try std.sys.Fs.exists(full)).ok() ?? false) { fail CliError.Io { msg: "broken symlink tracked in git ($rel)" } }
             continue
         }
         let .Ok(bytes) = (try std.sys.Fs.read(full)) else { continue }
-        if bytes.len() > max_bytes {
-            fail CliError.Io { msg: "tracked file $rel is ${bytes.len()} bytes; keep files over 2 MiB out of git" }
-        }
-        if has_forbidden_binary_magic(bytes.view_of()) is .Some(magic) {
-            fail CliError.Io { msg: "tracked binary $rel (magic $magic) must not be committed" }
-        }
-        if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
-            if text.contains(forbidden_path) { fail CliError.Io { msg: "tracked file $rel contains forbidden host path" } }
-            if check_text_file_hygiene(rel, text) is .Some(err_msg) { fail CliError.Io { msg: err_msg } }
-        }
+        validate_tracked_bytes(rel, bytes.view_of(), max_bytes)?
     }
     let _ = check_repo_shims(repo_dir)?
     "PASS tracked-file hygiene\n"
@@ -224,35 +193,35 @@ pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sy
     }
 }
 
+priv fn validate_svg_attrs(path: str, token: xml.Token, buf: [u8]) fails { CliError } {
+    let attrs = token.attrs(buf)
+    loop {
+        let .Some(attr) = attrs.next(buf) else { break }
+        let name = std.text.lower(std.text.from_utf8_lossy(attr.local(buf)))
+        if name.starts_with("on") { fail CliError.Io { msg: "$path: forbidden event handler $name" } }
+        if name == "href" {
+            let val = attr.value(buf)
+            if !val.starts_with("#") && !val.starts_with("data:") { fail CliError.Io { msg: "$path: external href" } }
+        }
+    }
+}
+
 /// Validates one SVG document's XML structure, `<title>`/`<desc>`, and safety rules via `pkg/xml`.
 pub fn validate_svg_bytes(path: str, data: [u8]) fails { CliError } {
     let sc = xml.Scanner.new()
-    sc.push(data)
-    sc.finish()
-    let has_title = false
-    let has_desc = false
-    let saw_root = false
+    sc.push(data); sc.finish()
+    let has_title = false; let has_desc = false; let saw_root = false
     loop {
         let step = try { sc.next()? } catch { err => fail CliError.Io { msg: "$path: XML error: ${std.text.show(err)}" } }
         match step {
             .NeedMore | .Eof => break,
             .Token { token } if token.kind == .StartTag || token.kind == .EmptyTag => {
                 saw_root = true
-                let buf = sc.buffer()
-                let tag = std.text.from_utf8_lossy(token.local(buf))
+                let buf = sc.buffer(); let tag = std.text.from_utf8_lossy(token.local(buf))
                 if tag == "title" { has_title = true }
                 if tag == "desc" { has_desc = true }
                 if tag == "script" || tag == "foreignObject" { fail CliError.Io { msg: "$path: forbidden <$tag>" } }
-                let attrs = token.attrs(buf)
-                loop {
-                    let .Some(attr) = attrs.next(buf) else { break }
-                    let name = std.text.lower(std.text.from_utf8_lossy(attr.local(buf)))
-                    if name.starts_with("on") { fail CliError.Io { msg: "$path: forbidden event handler $name" } }
-                    if name == "href" {
-                        let val = attr.value(buf)
-                        if !val.starts_with("#") && !val.starts_with("data:") { fail CliError.Io { msg: "$path: external href" } }
-                    }
-                }
+                validate_svg_attrs(path, token, buf)?
             },
             .Token { .. } => (),
         }

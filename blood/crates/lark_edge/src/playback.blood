@@ -2,13 +2,9 @@
 namespace lark_edge
 
 /// Thread-safe, strictly monotonic positive 31-bit stream ID allocator (skips 0 on wrap).
-pub struct StreamIdAllocator {
-    priv seq: std.sync.Atomic<u32>
-}
+pub struct StreamIdAllocator { priv seq: std.sync.Atomic<u32> }
 
-pub fn StreamIdAllocator.new() -> StreamIdAllocator {
-    StreamIdAllocator { seq: std.sync.Atomic.new(0u32) }
-}
+pub fn StreamIdAllocator.new() -> StreamIdAllocator { StreamIdAllocator { seq: std.sync.Atomic.new(0u32) } }
 
 /// Allocates the next monotonic positive `StreamId` (`1..=0x7fff_ffff`, wrapping back to `1`).
 pub fn StreamIdAllocator.next(alloc: StreamIdAllocator) -> u32 {
@@ -29,29 +25,21 @@ pub fn pcm16_duration_ms(pcm_bytes: u64, sample_rate: u32) -> u64 {
 
 /// Caps outbound PCM16 lead ahead of speaker playback within `TTS_MAX_LEAD_MS` / `TTS_BUFFER_MS`.
 @derive(Copy, Eq, Show)
-pub struct TtsPacer {
-    priv max_lead_ms: u64
-    priv sample_rate: u32
-    priv play_until_ms: u64
-}
+pub struct TtsPacer { priv max_lead_ms: u64, priv sample_rate: u32, priv play_until_ms: u64 }
 
-pub fn TtsPacer.new(max_lead_ms: u64) -> TtsPacer {
-    TtsPacer.with_sample_rate(max_lead_ms, audio_dsp.SAMPLE_RATE)
-}
+pub fn TtsPacer.new(max_lead_ms: u64) -> TtsPacer { TtsPacer.with_sample_rate(max_lead_ms, audio_dsp.SAMPLE_RATE) }
 
 pub fn TtsPacer.with_sample_rate(max_lead_ms: u64, sample_rate: u32) -> TtsPacer {
     TtsPacer {
         max_lead_ms: if max_lead_ms > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_ms },
-        sample_rate: if sample_rate == 0 { audio_dsp.SAMPLE_RATE } else { sample_rate },
-        play_until_ms: 0,
+        sample_rate: if sample_rate == 0 { audio_dsp.SAMPLE_RATE } else { sample_rate }, play_until_ms: 0,
     }
 }
 
 /// Computes milliseconds to wait before sending the next frame at `now_ms` (idle resets burst credit).
 pub fn TtsPacer.plan_delay_ms(p: TtsPacer, now_ms: u64) -> u64 {
     if p.max_lead_ms == 0 { return 0 }
-    let lead = p.play_until_ms.saturating_sub(now_ms)
-    lead.saturating_sub(p.max_lead_ms)
+    p.play_until_ms.saturating_sub(now_ms).saturating_sub(p.max_lead_ms)
 }
 
 /// Records `pcm_bytes` as transmitted at `now_ms`, advancing `play_until_ms`.
@@ -63,16 +51,12 @@ pub fn TtsPacer.commit_bytes(mut p: TtsPacer, now_ms: u64, pcm_bytes: u64) {
 
 /// Waits for pacing lead budget using `cancel.wait_timeout` for instant barge-in wakeup, then commits.
 pub fn TtsPacer.wait_and_commit(
-    mut p: TtsPacer,
-    pcm_bytes: u64,
-    cancel: std.tasks.CancelToken,
+    mut p: TtsPacer, pcm_bytes: u64, cancel: std.tasks.CancelToken,
 ) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     if cancel.is_cancelled() { return false }
     if p.max_lead_ms == 0 || pcm_bytes == 0 { return true }
     let delay_ms = p.plan_delay_ms(std.sys.Clock.now() / 1_000_000)
-    if delay_ms > 0 {
-        if cancel.wait_timeout(delay_ms * 1_000_000) || cancel.is_cancelled() { return false }
-    }
+    if delay_ms > 0 && (cancel.wait_timeout(delay_ms * 1_000_000) || cancel.is_cancelled()) { return false }
     p.commit_bytes(std.sys.Clock.now() / 1_000_000, pcm_bytes)
     !cancel.is_cancelled()
 }
@@ -82,10 +66,7 @@ pub fn pcm16_audio_bars_into(pcm: [u8], mut out: [u8]) {
     let count = AUDIO_BAR_COUNT
     let n_out = if out.len() < count { out.len() } else { count }
     let samples = pcm.len() / 2u64
-    if samples < 12u64 {
-        for i in 0u64..n_out { out[i] = 0u8 }
-        return
-    }
+    if samples < 12u64 { for i in 0u64..n_out { out[i] = 0u8 }; return }
     let weights: [f64; 12] = [0.46, 0.58, 0.72, 0.85, 0.96, 1.00, 1.00, 0.96, 0.85, 0.72, 0.58, 0.46]
     let step = samples / count
     for b in 0u64..n_out {
