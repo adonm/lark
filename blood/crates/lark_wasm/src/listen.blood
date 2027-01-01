@@ -10,70 +10,49 @@ pub struct ListenState {
     pub status: str = "", pub results: Vec<lark_api.ListenSearchItem> = [],
     pub history: Vec<lark_api.ListenHistoryItem> = [], pub history_error: str = "",
     pub episodes_feed_url: str = "", pub episodes_title: str = "", pub episodes_artwork: str = "",
-    pub episodes: Vec<lark_api.ListenEpisode> = [],
-    pub queue: Option<lark_api.ListenPlayback> = .None,
-    pub now_title: str = "Nothing playing in browser",
-    pub playing: bool = false, pub rate: f64 = 1.0, pub sleep_mins: u32 = 0u32, pub sleep_remaining_secs: i64 = 0i64,
+    pub episodes: Vec<lark_api.ListenEpisode> = [], pub queue: Option<lark_api.ListenPlayback> = .None,
+    pub now_title: str = "Nothing playing in browser", pub playing: bool = false, pub rate: f64 = 1.0,
+    pub sleep_mins: u32 = 0u32, pub sleep_remaining_secs: i64 = 0i64,
     pub current_time_secs: f64 = 0.0, pub duration_secs: f64 = 0.0, pub last_checkpoint_secs: f64 = -100.0,
     pub orig_audio_url: str = "", pub used_proxy: bool = false, pub finished: bool = false,
     pub search_req: u32 = 0u32, pub play_req: u32 = 0u32, pub hist_req: u32 = 0u32,
     pub progress_req: u32 = 0u32, pub remove_req: u32 = 0u32, pub ep_req: u32 = 0u32,
 }
 
-priv fn listen_is_http_url(q: str) -> bool {
-    let low = std.text.ascii_lower_str(q); low.starts_with("http://") || low.starts_with("https://")
-}
-
+priv fn listen_is_http_url(q: str) -> bool { let low = std.text.ascii_lower_str(q); low.starts_with("http://") || low.starts_with("https://") }
 priv fn listen_err_msg(status: u32, error: str, message: str) -> str {
-    if !error.is_empty() { return error.clone() }
-    if !message.is_empty() { return message.clone() }
-    "Listening request failed (HTTP ${status})."
+    if !error.is_empty() { error.clone() } else if !message.is_empty() { message.clone() } else { "Listening request failed (HTTP ${status})." }
 }
-
 priv fn listen_parse_f64_or_zero(raw: str) -> f64 {
     let s = raw.trim(); if s.is_empty() { return 0.0 }
-    match (try std.num.parse_f64(s)) {
-        .Ok(v) if v >= 0.0 && v < 86_400_000.0 => v,
-        _ => 0.0,
-    }
+    match (try std.num.parse_f64(s)) { .Ok(v) if v >= 0.0 && v < 86_400_000.0 => v, _ => 0.0 }
 }
-
 priv fn listen_parse_time_pair(data: str) -> (f64, f64) {
     match (try std.text.split_once(data, "\t")) {
         .Ok(p) => (listen_parse_f64_or_zero(p.before), listen_parse_f64_or_zero(p.after)),
         .Err(_) => (listen_parse_f64_or_zero(data), 0.0),
     }
 }
-
 priv fn apply_listen_output_key(mut ls: ListenState, raw: str) {
-    let k = raw.trim(); if k == "tv" {
-        ls.output_key = "tv"; ls.device = "tv"; ls.target = ""
-    } else if k.starts_with("tv:") {
-        ls.output_key = k.clone(); ls.device = "tv"; ls.target = k[3u64..k.len()].trim()
-    } else {
-        ls.output_key = "browser"; ls.device = "browser"; ls.target = ""
-    }
+    let k = raw.trim()
+    if k == "tv" { ls.output_key = "tv"; ls.device = "tv"; ls.target = "" }
+    else if k.starts_with("tv:") { ls.output_key = k.clone(); ls.device = "tv"; ls.target = k[3u64..k.len()].trim() }
+    else { ls.output_key = "browser"; ls.device = "browser"; ls.target = "" }
 }
-
 priv fn listen_track_title(pb: lark_api.ListenPlayback) -> str {
     let base = if pb.title.is_empty() { "Podcast" } else { pb.title }
     let n = pb.files.len(); let idx = if pb.index < n { pb.index } else { 0u64 }
     let f_title = if idx < n { pb.files[idx].title } else { "" }
-    let sub = if !f_title.is_empty() && f_title != base { " — ${f_title}" } else { "" }
-    let suffix = if n > 1u64 { " (${idx + 1u64}/${n})" } else { "" }
-    "${base}${sub}${suffix}"
+    "${base}${if !f_title.is_empty() && f_title != base { " — ${f_title}" } else { "" }}${if n > 1u64 { " (${idx + 1u64}/${n})" } else { "" }}"
 }
-
 priv fn listen_cover_src(url: str) -> str {
-    if url.is_empty() || url.starts_with("/") { url.clone() }
-    else { "/remote/api/listen/cover?url=${web.percent_encode(url)}" }
+    if url.is_empty() || url.starts_with("/") { url.clone() } else { "/remote/api/listen/cover?url=${web.percent_encode(url)}" }
 }
-
 priv fn emit_listen_load(mut s: State, url: str, seek: f64, title: str, author: str, artwork: str, mut cmds: web.Cmds<Msg>) {
     s.listen.orig_audio_url = url.clone(); s.listen.used_proxy = false
-    cmds.port("remote-hook", "listen-load\n${url}\n${seek}\n${s.listen.rate}"); cmds.port("remote-hook", "listen-meta\n${title}\n${author}\n${listen_cover_src(artwork)}")
+    cmds.port("remote-hook", "listen-load\n${url}\n${seek}\n${s.listen.rate}")
+    cmds.port("remote-hook", "listen-meta\n${title}\n${author}\n${listen_cover_src(artwork)}")
 }
-
 priv fn listen_sleep_tick(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     if s.listen.sleep_mins == 0u32 || s.listen.sleep_mins >= 999u32 { return false }
     if s.listen.sleep_remaining_secs > 1i64 {
@@ -84,14 +63,10 @@ priv fn listen_sleep_tick(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         }
         cmds.timeout(REQ_SLEEP_TICK, 1000u32); return true
     }
-    s.listen.sleep_mins = 0u32
-    s.listen.sleep_remaining_secs = 0i64
-    s.listen.playing = false
+    s.listen.sleep_mins = 0u32; s.listen.sleep_remaining_secs = 0i64; s.listen.playing = false
     s.listen.status = "Sleep timer paused playback."
-    cmds.port("remote-hook", "listen-pause"); cmds.port("remote-hook", "listen-vol\n1"); send_listen_progress(mut s, mut cmds, .InProgress)
-    true
+    cmds.port("remote-hook", "listen-pause"); cmds.port("remote-hook", "listen-vol\n1"); send_listen_progress(mut s, mut cmds, .InProgress); true
 }
-
 priv fn listen_error_message(code_raw: str) -> str {
     match code_raw.trim() {
         "4" => "Browser could not decode or load this audio stream — try transferring to a TV.",
@@ -100,136 +75,95 @@ priv fn listen_error_message(code_raw: str) -> str {
         _ => "Audio playback error.",
     }
 }
-
-priv fn listen_device_status(device: str) -> str {
-    if device == "tv" { "Casting to TV…" } else { "Loading podcast…" }
-}
-
+priv fn listen_device_status(device: str) -> str { if device == "tv" { "Casting to TV…" } else { "Loading podcast…" } }
 priv fn listen_rate_label(rate: f64) -> str {
     if rate < 0.9 { "0.75×" } else if rate < 1.1 { "1×" } else if rate < 1.35 { "1.25×" }
     else if rate < 1.65 { "1.5×" } else if rate < 1.9 { "1.75×" } else { "2×" }
 }
-
 priv fn next_listen_rate(rate: f64) -> f64 {
     if rate < 0.9 { 1.0 } else if rate < 1.1 { 1.25 } else if rate < 1.35 { 1.5 }
     else if rate < 1.65 { 1.75 } else if rate < 1.9 { 2.0 } else { 0.75 }
 }
-
-priv fn next_listen_sleep(mins: u32) -> u32 {
-    match mins { 0u32 => 15u32, 15u32 => 30u32, 30u32 => 60u32, 60u32 => 999u32, _ => 0u32 }
-}
-
+priv fn next_listen_sleep(mins: u32) -> u32 { match mins { 0u32 => 15u32, 15u32 => 30u32, 30u32 => 60u32, 60u32 => 999u32, _ => 0u32 } }
 priv fn listen_sleep_label(mins: u32, rem: i64) -> str {
     if mins == 0u32 { return "Sleep: Off" }
     if mins >= 999u32 { return "Sleep: End of Episode" }
-    let left = if rem > 0i64 { rem } else { mins.to_i64() * 60i64 }
-    "Sleep: ${format_mmss(left.to_f64())}"
+    "Sleep: ${format_mmss((if rem > 0i64 { rem } else { mins.to_i64() * 60i64 }).to_f64())}"
 }
-
-priv fn refresh_listen_workspace(mut s: State, mut cmds: web.Cmds<Msg>) {
-    let _ = start_fetch(mut s, mut cmds, .ListenHistory, "GET", "/remote/api/listen/history", "")
-}
-
+priv fn refresh_listen_workspace(mut s: State, mut cmds: web.Cmds<Msg>) { get_json(mut s, mut cmds, .ListenHistory, "/remote/api/listen/history") }
 priv fn send_listen_progress(mut s: State, mut cmds: web.Cmds<Msg>, mode: ListenProgressMode) {
     let .Some(q) = s.listen.queue else { return }
     if q.media_key.is_empty() { return }
     let dur = if s.listen.duration_secs > 0.0 { s.listen.duration_secs } else { q.duration_secs }
     let pos = if s.listen.current_time_secs > 0.0 { s.listen.current_time_secs } else { 0.0 }
-    let payload = std.json.encode(lark_api.ListenProgressRequest {
-        media_key: q.media_key.clone(), file_index: q.index.to_i64(),
-        position_secs: pos, duration_secs: dur, finished: mode is .Finished,
-    }); let _ = start_fetch(mut s, mut cmds, .ListenProgress, "POST", "/remote/api/listen/progress", payload)
+    post_json(mut s, mut cmds, .ListenProgress, "/remote/api/listen/progress", lark_api.ListenProgressRequest {
+        media_key: q.media_key.clone(), file_index: q.index.to_i64(), position_secs: pos, duration_secs: dur, finished: mode is .Finished,
+    })
 }
-
 priv fn start_listen_play_podcast(mut s: State, mut cmds: web.Cmds<Msg>, query: str, mode: str) {
-    s.listen.status = listen_device_status(s.listen.device); if s.listen.device != "browser" { cmds.port("remote-hook", "listen-pause") }
-    let payload = std.json.encode(lark_api.ListenPlayPodcastRequest {
+    s.listen.status = listen_device_status(s.listen.device)
+    if s.listen.device != "browser" { cmds.port("remote-hook", "listen-pause") }
+    post_json(mut s, mut cmds, .ListenPlay, "/remote/api/listen/play_podcast", lark_api.ListenPlayPodcastRequest {
         query: query.clone(), mode: mode.clone(), device: s.listen.device.clone(), target: s.listen.target.clone(),
-    }); let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/play_podcast", payload)
+    })
 }
-
 priv fn start_listen_handoff(mut s: State, mut cmds: web.Cmds<Msg>, media_key: str) {
-    s.listen.status = listen_device_status(s.listen.device); if s.listen.device != "browser" {
-        cmds.port("remote-hook", "listen-pause"); s.listen.playing = false
-    }
-    let payload = std.json.encode(lark_api.ListenHandoffRequest {
+    s.listen.status = listen_device_status(s.listen.device)
+    if s.listen.device != "browser" { cmds.port("remote-hook", "listen-pause"); s.listen.playing = false }
+    post_json(mut s, mut cmds, .ListenPlay, "/remote/api/listen/handoff", lark_api.ListenHandoffRequest {
         media_key: media_key.clone(), device: s.listen.device.clone(), target: s.listen.target.clone(),
-    }); let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/handoff", payload)
+    })
 }
-
 priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
-    let q = s.listen.query.trim(); if q.is_empty() {
-        s.listen.status = "Enter a podcast name or RSS feed URL."
-        return true
-    }
-    if listen_is_http_url(q) {
-        start_listen_play_podcast(mut s, mut cmds, q, "latest"); return true
-    }
+    let q = s.listen.query.trim()
+    if q.is_empty() { s.listen.status = "Enter a podcast name or RSS feed URL."; return true }
+    if listen_is_http_url(q) { start_listen_play_podcast(mut s, mut cmds, q, "latest"); return true }
     s.listen.status = "Searching podcasts…"
-    let _ = start_fetch(mut s, mut cmds, .ListenSearch, "POST", "/remote/api/listen/search", std.json.encode(lark_api.ListenSearchRequest { query: q })); true
+    post_json(mut s, mut cmds, .ListenSearch, "/remote/api/listen/search", lark_api.ListenSearchRequest { query: q }); true
 }
-
 priv fn load_listen_browser_playback(mut s: State, move pb: lark_api.ListenPlayback, mut cmds: web.Cmds<Msg>) {
     if pb.files.is_empty() { s.listen.status = "No playable audio stream returned."; return }
-    let idx = if pb.index < pb.files.len() { pb.index } else { 0u64 }
-    let f = pb.files[idx]
+    let idx = if pb.index < pb.files.len() { pb.index } else { 0u64 }; let f = pb.files[idx]
     let seek = if pb.position_secs > 0.5 { pb.position_secs } else { 0.0 }
     let dur = if pb.duration_secs > 0.0 { pb.duration_secs } else if f.duration_secs > 0.0 { f.duration_secs } else { 0.0 }
     let label = if !pb.source_label.is_empty() { pb.source_label.clone() } else { "Podcast" }
-    s.listen.now_title = listen_track_title(pb); s.listen.current_time_secs = seek
-    s.listen.last_checkpoint_secs = seek
-    s.listen.duration_secs = dur
-    s.listen.finished = false
-    s.listen.playing = true
+    s.listen.now_title = listen_track_title(pb); s.listen.current_time_secs = seek; s.listen.last_checkpoint_secs = seek
+    s.listen.duration_secs = dur; s.listen.finished = false; s.listen.playing = true
     s.listen.status = if seek > 1.0 { "${label} · resuming at ${format_mmss(seek)}" } else { label }
-    emit_listen_load(mut s, f.url.clone(), seek, pb.title.clone(), pb.author.clone(), pb.artwork_url.clone(), mut cmds); s.listen.queue = .Some(move pb)
+    emit_listen_load(mut s, f.url.clone(), seek, pb.title.clone(), pb.author.clone(), pb.artwork_url.clone(), mut cmds)
+    s.listen.queue = .Some(move pb)
 }
-
 priv fn listen_jump_track(mut s: State, target_idx: u64, seek_secs: f64, mut cmds: web.Cmds<Msg>) -> bool {
     let .Some(q) = s.listen.queue else { return false }
     if target_idx >= q.files.len() { return false }
     let clamped = if seek_secs < 0.0 { 0.0 } else { seek_secs }
-    if target_idx == q.index {
-        s.listen.current_time_secs = clamped
-        cmds.port("remote-hook", "listen-seek\n${clamped}"); return true
-    }
-    let updated = q.clone(); updated.index = target_idx
-    updated.position_secs = clamped
+    if target_idx == q.index { s.listen.current_time_secs = clamped; cmds.port("remote-hook", "listen-seek\n${clamped}"); return true }
+    let updated = q.clone(); updated.index = target_idx; updated.position_secs = clamped
     let f = updated.files[target_idx]
-    let dur = if f.duration_secs > 0.0 { f.duration_secs } else { 0.0 }
     s.listen.now_title = listen_track_title(updated); s.listen.current_time_secs = clamped
-    s.listen.duration_secs = dur
-    s.listen.playing = true
-    emit_listen_load(mut s, f.url.clone(), clamped, updated.title.clone(), updated.author.clone(), updated.artwork_url.clone(), mut cmds); s.listen.queue = .Some(move updated); send_listen_progress(mut s, mut cmds, .InProgress)
-    true
+    s.listen.duration_secs = if f.duration_secs > 0.0 { f.duration_secs } else { 0.0 }; s.listen.playing = true
+    emit_listen_load(mut s, f.url.clone(), clamped, updated.title.clone(), updated.author.clone(), updated.artwork_url.clone(), mut cmds)
+    s.listen.queue = .Some(move updated); send_listen_progress(mut s, mut cmds, .InProgress); true
 }
-
 priv fn listen_step_queue(mut s: State, delta: i64, mut cmds: web.Cmds<Msg>) -> bool {
     let .Some(q) = s.listen.queue else { return false }
-    let n = q.files.len(); let next_i = q.index.to_i64() + delta
-    if n == 0u64 || next_i < 0i64 || next_i.to_u64() >= n { return false }
+    let next_i = q.index.to_i64() + delta
+    if q.files.is_empty() || next_i < 0i64 || next_i.to_u64() >= q.files.len() { return false }
     listen_jump_track(mut s, next_i.to_u64(), 0.0, mut cmds)
 }
-
 priv fn listen_on_ended(mut s: State, data: str, mut cmds: web.Cmds<Msg>) -> bool {
     let .Some(q) = s.listen.queue else { return false }
     if s.listen.sleep_mins == 999u32 {
-        s.listen.sleep_mins = 0u32
-        s.listen.sleep_remaining_secs = 0i64
-        s.listen.playing = false
-        s.listen.status = "Sleep timer paused at end of episode."
-        send_listen_progress(mut s, mut cmds, .InProgress); return true
+        s.listen.sleep_mins = 0u32; s.listen.sleep_remaining_secs = 0i64; s.listen.playing = false
+        s.listen.status = "Sleep timer paused at end of episode."; send_listen_progress(mut s, mut cmds, .InProgress); return true
     }
     if q.index + 1u64 < q.files.len() { return listen_step_queue(mut s, 1i64, mut cmds) }
-    let (pos, dur) = listen_parse_time_pair(data); if pos > 0.0 { s.listen.current_time_secs = pos }
-    if dur > 0.0 { s.listen.duration_secs = dur }
-    let title = if q.title.is_empty() { "Podcast" } else { q.title }
-    s.listen.finished = true
-    s.listen.playing = false
-    s.listen.status = "Finished '${title}'."
+    let (pos, dur) = listen_parse_time_pair(data)
+    if pos > 0.0 { s.listen.current_time_secs = pos }; if dur > 0.0 { s.listen.duration_secs = dur }
+    s.listen.finished = true; s.listen.playing = false
+    s.listen.status = "Finished '${if q.title.is_empty() { "Podcast" } else { q.title }}'."
     send_listen_progress(mut s, mut cmds, .Finished); cmds.port("remote-hook", "listen-clear"); true
 }
-
 priv fn listen_apply_time(mut s: State, data: str) -> bool {
     let (pos, dur) = listen_parse_time_pair(data); s.listen.current_time_secs = pos
     s.listen.duration_secs = if dur > 0.0 { dur }
@@ -237,22 +171,19 @@ priv fn listen_apply_time(mut s: State, data: str) -> bool {
         else { s.listen.duration_secs }
     true
 }
-
 priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
     match pe.event {
         "listen-time" => {
-            let changed = listen_apply_time(mut s, pe.data); if s.listen.playing && !s.listen.finished && std.f64.abs(s.listen.current_time_secs - s.listen.last_checkpoint_secs) >= 8.0 {
-                s.listen.last_checkpoint_secs = s.listen.current_time_secs
-                send_listen_progress(mut s, mut cmds, .InProgress)
+            let changed = listen_apply_time(mut s, pe.data)
+            if s.listen.playing && !s.listen.finished && std.f64.abs(s.listen.current_time_secs - s.listen.last_checkpoint_secs) >= 8.0 {
+                s.listen.last_checkpoint_secs = s.listen.current_time_secs; send_listen_progress(mut s, mut cmds, .InProgress)
             }
             changed
         }
         "listen-state" => {
-            let was = s.listen.playing
-            s.listen.playing = pe.data.trim() == "playing"
+            let was = s.listen.playing; s.listen.playing = pe.data.trim() == "playing"
             if was && !s.listen.playing && !s.listen.finished {
-                s.listen.last_checkpoint_secs = s.listen.current_time_secs
-                send_listen_progress(mut s, mut cmds, .InProgress)
+                s.listen.last_checkpoint_secs = s.listen.current_time_secs; send_listen_progress(mut s, mut cmds, .InProgress)
             }
             true
         }
@@ -265,111 +196,74 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
             if !s.listen.used_proxy && listen_is_http_url(s.listen.orig_audio_url) {
                 s.listen.used_proxy = true
                 let proxied = "/remote/api/listen/stream?url=${web.percent_encode(s.listen.orig_audio_url)}"
-                cmds.port("remote-hook", "listen-load\n${proxied}\n${s.listen.current_time_secs}\n${s.listen.rate}"); s.listen.status = "Retrying audio through Lark proxy…"
-            } else {
-                s.listen.playing = false
-                s.listen.status = listen_error_message(pe.data)
-            }
+                cmds.port("remote-hook", "listen-load\n${proxied}\n${s.listen.current_time_secs}\n${s.listen.rate}")
+                s.listen.status = "Retrying audio through Lark proxy…"
+            } else { s.listen.playing = false; s.listen.status = listen_error_message(pe.data) }
             true
         }
         _ => false,
     }
 }
-
-priv fn apply_listen_history(mut s: State, move lh: Vec<lark_api.ListenHistoryItem>) {
-    s.listen.history = move lh
-    s.listen.history_error = ""
-}
-
+priv fn apply_listen_history(mut s: State, move lh: Vec<lark_api.ListenHistoryItem>) { s.listen.history = move lh; s.listen.history_error = "" }
 priv fn listen_reply_ok(mut s: State, status: u32, ok: bool, error: str, message: str) -> bool {
-    if status >= 400u32 || !ok {
-        s.listen.status = listen_err_msg(status, error, message); return false
-    }
+    if status >= 400u32 || !ok { s.listen.status = listen_err_msg(status, error, message); return false }
     true
 }
-
 priv fn handle_listen_search_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenSearchReply>(reply) else {
-        s.listen.results = []
-        s.listen.status = "Listening request failed (HTTP ${reply.status})."
-        return true
+        s.listen.results = []; s.listen.status = "Listening request failed (HTTP ${reply.status})."; return true
     }
     if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { s.listen.results = []; return true }
     let n = rep.result.items.len(); s.listen.results = move rep.result.items
-    s.listen.status = if n == 0u64 { "No matching podcasts found." } else { "Found ${n} podcast(s)." }
-    true
+    s.listen.status = if n == 0u64 { "No matching podcasts found." } else { "Found ${n} podcast(s)." }; true
 }
-
 priv fn handle_listen_play_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenPlayReply>(reply) else {
-        s.listen.status = "Listening request failed (HTTP ${reply.status})."
-        return true
+        s.listen.status = "Listening request failed (HTTP ${reply.status})."; return true
     }
     if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
     let lark_api.ListenPlayReply { browser, playback, tv, playbacks, history, listen_history, .. } = rep
-    if browser && playback is .Some(pb) {
-        load_listen_browser_playback(mut s, pb.clone(), mut cmds)
-    } else if tv is .Some(tv_pb) {
-        let title = if !tv_pb.title.is_empty() { tv_pb.title } else { "Podcast" }
-        let target_name = if !tv_pb.target_name.is_empty() { tv_pb.target_name } else { "TV" }
-        s.listen.status = "Playing '${title}' on ${target_name}."
+    if browser && playback is .Some(pb) { load_listen_browser_playback(mut s, pb.clone(), mut cmds) }
+    else if tv is .Some(tv_pb) {
+        s.listen.status = "Playing '${if !tv_pb.title.is_empty() { tv_pb.title } else { "Podcast" }}' on ${if !tv_pb.target_name.is_empty() { tv_pb.target_name } else { "TV" }}."
     } else if playback is .Some(pb) {
-        let title = if !pb.title.is_empty() { pb.title } else { "Podcast" }
-        s.listen.status = "Transferred '${title}'."
-    } else {
-        s.listen.status = "Playback started."
-    }
+        s.listen.status = "Transferred '${if !pb.title.is_empty() { pb.title } else { "Podcast" }}'."
+    } else { s.listen.status = "Playback started." }
     if playbacks is .Some(pbs) { s.snapshot.media_playback = move pbs; s.snapshot_rev += 1u64 }
     if history is .Some(hist) { s.snapshot.media_history = move hist; s.snapshot_rev += 1u64 }
     if listen_history is .Some(lh) { apply_listen_history(mut s, move lh) }
     true
 }
-
 priv fn handle_listen_history_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenHistoryReply>(reply) else {
-        s.listen.history_error = "Listening request failed (HTTP ${reply.status})."
-        return true
+        s.listen.history_error = "Listening request failed (HTTP ${reply.status})."; return true
     }
-    if reply.status >= 400u32 || !rep.ok {
-        s.listen.history_error = listen_err_msg(reply.status, rep.error, rep.message); return true
-    }
+    if reply.status >= 400u32 || !rep.ok { s.listen.history_error = listen_err_msg(reply.status, rep.error, rep.message); return true }
     apply_listen_history(mut s, move rep.history); true
 }
-
 priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenEpisodesReply>(reply) else {
-        s.listen.status = "Failed to load episodes (HTTP ${reply.status})."
-        return true
+        s.listen.status = "Failed to load episodes (HTTP ${reply.status})."; return true
     }
     if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
-    s.listen.episodes_feed_url = rep.feed_url
-    s.listen.episodes_title = rep.title
-    s.listen.episodes_artwork = rep.artwork_url
+    s.listen.episodes_feed_url = rep.feed_url; s.listen.episodes_title = rep.title; s.listen.episodes_artwork = rep.artwork_url
     let n = rep.episodes.len(); s.listen.episodes = move rep.episodes
-    s.listen.status = "Loaded ${n} episode(s) for ${s.listen.episodes_title}."
-    true
+    s.listen.status = "Loaded ${n} episode(s) for ${s.listen.episodes_title}."; true
 }
-
 priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenProgressReply>(reply) else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
-    if rep.listen_history is .Some(lh) {
-        apply_listen_history(mut s, move lh); return s.active_tab == "listen"
-    }
+    if rep.listen_history is .Some(lh) { apply_listen_history(mut s, move lh); return s.active_tab == "listen" }
     false
 }
-
 priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenRemoveReply>(reply) else {
-        s.listen.status = "Listening request failed (HTTP ${reply.status})."
-        return true
+        s.listen.status = "Listening request failed (HTTP ${reply.status})."; return true
     }
     if !listen_reply_ok(mut s, reply.status, rep.ok, rep.error, rep.message) { return true }
     if rep.listen_history is .Some(lh) { apply_listen_history(mut s, move lh) }
-    s.listen.status = "Removed from listening history."
-    true
+    s.listen.status = "Removed from listening history."; true
 }
-
 priv fn handle_listen_fetch_err(mut s: State, id: u32, why: str) -> bool {
     if take_req(mut s.listen.search_req, id) { s.listen.status = "Search network error: ${why}"; return true }
     if take_req(mut s.listen.play_req, id) { s.listen.status = "Playback network error: ${why}"; return true }

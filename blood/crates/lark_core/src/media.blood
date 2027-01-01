@@ -362,14 +362,24 @@ priv fn imdb_episode_opt(req: MediaPlayRequest, kind: bs_core.TitleKind) -> Opti
     else if kind == .Series && req.episode > 0u32 { .Some(bs_core.Episode { season: 1u32, episode: req.episode }) } else { .None }
 }
 
-priv fn debrid_source_caps(sources: [bs_debrid.DebridSource]) -> (bool, bool) {
-    let (needs_torrents, has_stremio) = (false, false); for s in sources { if s.enabled { if s.provider == .StremioAddon { has_stremio = true } else { needs_torrents = true } } }; (needs_torrents, has_stremio)
+@derive(Copy)
+priv enum ReleaseSearchMode { Skip, BestEffort, Required }
+
+priv fn debrid_release_search_mode(sources: [bs_debrid.DebridSource]) -> ReleaseSearchMode {
+    let (needs_torrents, has_stremio) = (false, false)
+    for s in sources { if s.enabled { if s.provider == .StremioAddon { has_stremio = true } else { needs_torrents = true } } }
+    if !needs_torrents { .Skip } else if has_stremio { .BestEffort } else { .Required }
 }
 
-priv fn search_imdb_releases(details: bs_core.TitleDetails, ep_opt: Option<bs_core.Episode>, profile: bs_core.DeviceProfile, needs_torrents: bool, has_stremio: bool) -> Vec<bs_core.Release> needs { http.Client } fails { CoreError } {
-    if !needs_torrents { return [] }; if has_stremio { return (try bs_search.search_for_title(details, ep_opt, bs_search.IndexerConfig {}, profile)).ok() ?? [] }
-    let found = bs_search.search_for_title(details, ep_opt, bs_search.IndexerConfig {}, profile) catch { e => fail stream_error_to_core(e) }
-    if found.is_empty() { fail CoreError.NotFound { msg: "No matching releases found for '${details.card.name}'" } }; found
+priv fn search_imdb_releases(details: bs_core.TitleDetails, ep_opt: Option<bs_core.Episode>, profile: bs_core.DeviceProfile, mode: ReleaseSearchMode) -> Vec<bs_core.Release> needs { http.Client } fails { CoreError } {
+    match mode {
+        .Skip => [],
+        .BestEffort => (try bs_search.search_for_title(details, ep_opt, bs_search.IndexerConfig {}, profile)).ok() ?? [],
+        .Required => {
+            let found = bs_search.search_for_title(details, ep_opt, bs_search.IndexerConfig {}, profile) catch { e => fail stream_error_to_core(e) }
+            if found.is_empty() { fail CoreError.NotFound { msg: "No matching releases found for '${details.card.name}'" } }; found
+        }
+    }
 }
 
 priv fn release_prefers_stream(stream: bs_debrid.ResolvedStream, profile: bs_core.DeviceProfile) -> bool {
@@ -384,7 +394,7 @@ priv fn resolve_media_by_imdb(
     let fallback_card = bs_core.TitleCard { id: tid.clone(), kind, name: if req.title.trim().is_empty() { tid.id.clone() } else { req.title.trim() } }
     let details = (try bs_search.title_details(tid, kind)).ok() ?? bs_core.TitleDetails { card: fallback_card }
     let abs_ep: Option<u32> = match ep_opt { .Some(ep) => details.absolute_episode(ep), .None => .None }
-    let (needs_torrents, has_stremio) = debrid_source_caps(sources); let releases: Vec<bs_core.Release> = search_imdb_releases(details, ep_opt, profile, needs_torrents, has_stremio)?
+    let releases: Vec<bs_core.Release> = search_imdb_releases(details, ep_opt, profile, debrid_release_search_mode(sources))?
     let stream = bs_debrid.resolve_prioritized(sources, releases, details.card.id.id, details.card.kind, ep_opt, profile, queue_if_uncached, abs_ep) catch { e => fail stream_error_to_core(e) }
     let display_title = match ep_opt { .Some(ep) => "${details.card.name} ${ep.code()}", .None => details.card.name.clone() }
     let prefer_stream = release_prefers_stream(stream, profile); let (season, episode) = episode_pair(ep_opt)

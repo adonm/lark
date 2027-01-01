@@ -2,89 +2,105 @@
 /// history) and persistent cross-tab mini-player bar with mounted `<audio id="listen-audio">`.
 namespace lark_wasm
 
+@derive(Copy, Eq)
+priv enum TransportStyle { Compact, Touch }
+
 priv fn listen_format_dur(secs: f64) -> str {
     if secs <= 0.0 { return "" }
-    let total = secs.to_i64(); let h = total / 3600i64
-    let m = (total % 3600i64) / 60i64
+    let total = secs.to_i64(); let (h, m) = (total / 3600i64, (total % 3600i64) / 60i64)
     if h > 0i64 { "${h}h ${m}m" } else { "${m}m" }
 }
-
 priv fn listen_now_time_text(ls: ListenState) -> str { format_pos_dur(ls.current_time_secs, ls.duration_secs) }
 
-priv fn draw_listen_transport_btns(mut v: web.View<Msg>, playing: bool, touch: bool) {
+priv fn draw_listen_transport_btns(mut v: web.View<Msg>, playing: bool, style: TransportStyle) {
+    let touch = style == .Touch
     let g_cls = if touch { "btn-ghost listen-touch-btn" } else { "btn-ghost btn-sm" }
     let p_cls = if touch { "btn-primary listen-touch-btn" } else { "btn-primary btn-sm" }
     let play_lbl = if playing { "Pause" } else { "Play" }
-    btn(mut v, g_cls, "-15s", .ListenSkipBack, false, if touch { "Rewind 15 seconds" } else { "" }); btn(mut v, p_cls, play_lbl, .ListenPlayToggle, false, if touch { play_lbl } else { "" }); btn(mut v, g_cls, "+30s", .ListenSkipFwd, false, if touch { "Forward 30 seconds" } else { "" })
+    btn(mut v, g_cls, "-15s", .ListenSkipBack, false, if touch { "Rewind 15 seconds" } else { "" })
+    btn(mut v, p_cls, play_lbl, .ListenPlayToggle, false, if touch { play_lbl } else { "" })
+    btn(mut v, g_cls, "+30s", .ListenSkipFwd, false, if touch { "Forward 30 seconds" } else { "" })
 }
-
 priv fn draw_listen_output_select(s: State, select_id: str, mut v: web.View<Msg>) {
     let ls = s.listen
     v.select { v =>
-        v.id(select_id); v.class("listen-output-select"); v.aria_label("Playback output device"); v.prop_str("value", ls.output_key.clone()); v.on_change(.ListenDeviceChange); opt(mut v, "browser", ls.output_key == "browser", "This Browser")
+        v.id(select_id); v.class("listen-output-select"); v.aria_label("Playback output device"); v.prop_str("value", ls.output_key.clone()); v.on_change(.ListenDeviceChange)
+        opt(mut v, "browser", ls.output_key == "browser", "This Browser")
         for t in s.snapshot.media.cast_targets {
             if !t.enabled { continue }
-            let val = "tv:${t.id}"
-            opt(mut v, val.clone(), ls.output_key == val, "TV · ${t.name}")
+            let val = "tv:${t.id}"; opt(mut v, val.clone(), ls.output_key == val, "TV · ${t.name}")
         }
         opt(mut v, "tv", ls.output_key == "tv", "Auto TV")
     }
 }
-
 priv fn draw_listen_result_item(item: lark_api.ListenSearchItem, idx: u32, mut v: web.View<Msg>) {
     let author_bit = if item.author.is_empty() { "" } else { " — ${item.author}" }
     v.li { v =>
         v.class("listen-row"); v.div { v =>
-            v.class("listen-row-main"); if !item.cover_url.is_empty() {
-                v.el("img") { v =>
-                    v.class("listen-thumb"); v.attr("src", listen_cover_src(item.cover_url)); v.attr("alt", ""); v.attr("loading", "lazy")
-                }
+            v.class("listen-row-main")
+            if !item.cover_url.is_empty() {
+                v.el("img") { v => v.class("listen-thumb"); v.attr("src", listen_cover_src(item.cover_url)); v.attr("alt", ""); v.attr("loading", "lazy") }
             }
-            v.div { v =>
-                v.class("listen-row-text"); v.strong { v => v.text("${item.title}${author_bit}") }
-                v.span { v => v.class("meta-line"); v.text("PODCAST") }
-            }
+            v.div { v => v.class("listen-row-text"); v.strong { v => v.text("${item.title}${author_bit}") }; v.span { v => v.class("meta-line"); v.text("PODCAST") } }
         }
         v.div { v =>
-            v.class("listen-row-actions"); btn(mut v, "btn-primary btn-sm", "Play Latest", .ListenResultPodcastLatest(idx)); btn(mut v, "btn-ghost btn-sm", "Resume", .ListenResultPodcastResume(idx))
+            v.class("listen-row-actions")
+            btn(mut v, "btn-primary btn-sm", "Play Latest", .ListenResultPodcastLatest(idx))
+            btn(mut v, "btn-ghost btn-sm", "Resume", .ListenResultPodcastResume(idx))
             btn(mut v, "btn-ghost btn-sm", "Episodes", .ListenBrowseEpisodesResult(idx))
         }
     }
 }
-
 priv fn draw_listen_history_item(item: lark_api.ListenHistoryItem, idx: u32, mut v: web.View<Msg>) {
-    let pos_text = if item.finished { "Finished" }
-        else if item.duration_secs > 0.0 { format_pos_dur(item.position_secs, item.duration_secs) }
-        else { format_mmss(item.position_secs) }
+    let pos_text = if item.finished { "Finished" } else if item.duration_secs > 0.0 { format_pos_dur(item.position_secs, item.duration_secs) } else { format_mmss(item.position_secs) }
     let part_text = if item.file_count > 1i64 { " · Part ${item.file_index + 1i64}/${item.file_count}" } else { "" }
     let author_bit = if item.author.is_empty() { "" } else { " — ${item.author}" }
     v.li { v =>
-        v.class("listen-row"); v.div { v =>
-            v.class("listen-row-text"); v.strong { v => v.text("${item.title}${author_bit}") }
-            v.span { v => v.class("meta-line"); v.text("PODCAST · ${pos_text}${part_text}") }
-        }
+        v.class("listen-row")
+        v.div { v => v.class("listen-row-text"); v.strong { v => v.text("${item.title}${author_bit}") }; v.span { v => v.class("meta-line"); v.text("PODCAST · ${pos_text}${part_text}") } }
         v.div { v =>
-            v.class("listen-row-actions"); btn(mut v, "btn-primary btn-sm", "Resume", .ListenHistoryResume(idx)); btn(mut v, "btn-ghost btn-sm", "Latest", .ListenHistoryRestart(idx))
+            v.class("listen-row-actions")
+            btn(mut v, "btn-primary btn-sm", "Resume", .ListenHistoryResume(idx))
+            btn(mut v, "btn-ghost btn-sm", "Latest", .ListenHistoryRestart(idx))
             btn(mut v, "btn-danger btn-sm", "Remove", .ListenHistoryRemove(idx))
         }
     }
 }
-
 priv fn draw_listen_now_playing_card(s: State, mut v: web.View<Msg>) {
-    let ls = s.listen
-    let .Some(q) = ls.queue else { return }
+    let ls = s.listen; let .Some(q) = ls.queue else { return }
     let time_text = listen_now_time_text(ls); let dur_max = if ls.duration_secs > 0.0 { ls.duration_secs } else { 1.0 }
     v.section { v =>
-        v.id("listen-now-card"); v.class("card"); card_head(mut v, ls.now_title) { v =>
-            if !time_text.is_empty() { v.span { v => v.class("listen-now-time"); v.text(time_text) } }
-        }
+        v.id("listen-now-card"); v.class("card")
+        card_head(mut v, ls.now_title) { v => if !time_text.is_empty() { v.span { v => v.class("listen-now-time"); v.text(time_text) } } }
         v.input { v =>
-            v.type_attr("range"); v.class("listen-scrubber"); v.aria_label("Playback position"); v.attr("min", "0"); v.attr("max", "${dur_max.to_i64()}"); v.attr("step", "1"); v.value_prop("${ls.current_time_secs.to_i64()}"); v.on_change(.ListenSeekInput)
+            v.type_attr("range"); v.class("listen-scrubber"); v.aria_label("Playback position"); v.attr("min", "0"); v.attr("max", "${dur_max.to_i64()}"); v.attr("step", "1")
+            v.value_prop("${ls.current_time_secs.to_i64()}"); v.on_change(.ListenSeekInput)
         }
         v.div { v =>
-            v.class("listen-controls-row"); if q.files.len() > 1u64 && q.index > 0u64 { btn(mut v, "btn-ghost btn-sm", "Prev", .ListenQueuePrev) }
-            draw_listen_transport_btns(mut v, ls.playing, false); if q.files.len() > 1u64 && q.index + 1u64 < q.files.len() { btn(mut v, "btn-ghost btn-sm", "Next", .ListenQueueNext) }
-            btn(mut v, "btn-ghost btn-sm", listen_rate_label(ls.rate), .ListenSpeedCycle); btn(mut v, "btn-ghost btn-sm", listen_sleep_label(ls.sleep_mins, ls.sleep_remaining_secs), .ListenSleepCycle)
+            v.class("listen-controls-row")
+            if q.files.len() > 1u64 && q.index > 0u64 { btn(mut v, "btn-ghost btn-sm", "Prev", .ListenQueuePrev) }
+            draw_listen_transport_btns(mut v, ls.playing, .Compact)
+            if q.files.len() > 1u64 && q.index + 1u64 < q.files.len() { btn(mut v, "btn-ghost btn-sm", "Next", .ListenQueueNext) }
+            btn(mut v, "btn-ghost btn-sm", listen_rate_label(ls.rate), .ListenSpeedCycle)
+            btn(mut v, "btn-ghost btn-sm", listen_sleep_label(ls.sleep_mins, ls.sleep_remaining_secs), .ListenSleepCycle)
+        }
+    }
+}
+priv fn draw_listen_episodes_box(ls: ListenState, mut v: web.View<Msg>) {
+    if ls.episodes.is_empty() { return }
+    v.div { v =>
+        v.class("listen-episodes-box")
+        v.div { v => v.class("card-head"); v.h3 { v => v.class("card-title"); v.text("Episodes · ${ls.episodes_title}") }; btn(mut v, "btn-ghost btn-sm", "Close", .ListenCloseEpisodes) }
+        v.ul { v =>
+            v.class("listen-list")
+            for i in 0..ls.episodes.len() {
+                let ep = ls.episodes[i]; let dur = listen_format_dur(ep.duration_secs)
+                v.li { v =>
+                    v.class("listen-row")
+                    v.div { v => v.class("listen-row-text"); v.strong { v => v.text(ep.title) }; if !dur.is_empty() { v.span { v => v.class("meta-line"); v.text(dur) } } }
+                    v.div { v => v.class("listen-row-actions"); btn(mut v, "btn-primary btn-sm", "Play", .ListenPlayEpisode(i.to_u32())) }
+                }
+            }
         }
     }
 }
@@ -98,48 +114,24 @@ priv fn draw_panel_listen(s: State, mut v: web.View<Msg>) {
                 v.class("listen-overlay-row"); v.label { v => v.class("field-label"); v.attr("for", "listen-device"); v.text("Play On") }
                 draw_listen_output_select(s, "listen-device", mut v); btn(mut v, "btn-ghost btn-sm", "Transfer Here", .ListenHandoffNow)
             }
-            if !ls.status.is_empty() {
-                v.p { v => v.id("listen-status"); v.class("meta-line"); v.role("status"); v.text(ls.status) }
-            }
+            if !ls.status.is_empty() { v.p { v => v.id("listen-status"); v.class("meta-line"); v.role("status"); v.text(ls.status) } }
         }
-        draw_listen_now_playing_card(s, mut v); draw_playback_queue_card(s, mut v); titled_card(mut v, "Search Podcasts & RSS") { v =>
+        draw_listen_now_playing_card(s, mut v); draw_playback_queue_card(s, mut v)
+        titled_card(mut v, "Search Podcasts & RSS") { v =>
             v.form { v =>
-                v.id("listen-search-form"); v.class("listen-search-form"); v.on_submit(.ListenSearchSubmit); v.input { v =>
-                    v.type_attr("search"); v.id("listen-search-input"); v.placeholder("Search podcasts or paste an RSS feed URL…"); v.value_prop(ls.query.clone()); v.on_input(.ListenQueryInput)
-                }
+                v.id("listen-search-form"); v.class("listen-search-form"); v.on_submit(.ListenSearchSubmit)
+                v.input { v => v.type_attr("search"); v.id("listen-search-input"); v.placeholder("Search podcasts or paste an RSS feed URL…"); v.value_prop(ls.query.clone()); v.on_input(.ListenQueryInput) }
                 v.button { v => v.type_attr("submit"); v.class("btn-primary"); v.text("Search") }
             }
             if !ls.results.is_empty() {
-                v.ul { v =>
-                    v.id("listen-results"); v.class("listen-list"); for i in 0..ls.results.len() { draw_listen_result_item(ls.results[i], i.to_u32(), mut v) }
-                }
+                v.ul { v => v.id("listen-results"); v.class("listen-list"); for i in 0..ls.results.len() { draw_listen_result_item(ls.results[i], i.to_u32(), mut v) } }
             }
-            if !ls.episodes.is_empty() {
-                v.div { v =>
-                    v.class("listen-episodes-box"); v.div { v =>
-                        v.class("card-head"); v.h3 { v => v.class("card-title"); v.text("Episodes · ${ls.episodes_title}") }
-                        btn(mut v, "btn-ghost btn-sm", "Close", .ListenCloseEpisodes)
-                    }
-                    v.ul { v =>
-                        v.class("listen-list"); for i in 0..ls.episodes.len() {
-                            let ep = ls.episodes[i]
-                            let dur = listen_format_dur(ep.duration_secs); v.li { v =>
-                                v.class("listen-row"); v.div { v =>
-                                    v.class("listen-row-text"); v.strong { v => v.text(ep.title) }
-                                    if !dur.is_empty() { v.span { v => v.class("meta-line"); v.text(dur) } }
-                                }
-                                v.div { v =>
-                                    v.class("listen-row-actions"); btn(mut v, "btn-primary btn-sm", "Play", .ListenPlayEpisode(i.to_u32()))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            draw_listen_episodes_box(ls, mut v)
         }
         titled_card(mut v, "Continue Listening") { v =>
             v.ul { v =>
-                v.id("listen-history"); v.class("listen-list"); if ls.history.is_empty() {
+                v.id("listen-history"); v.class("listen-list")
+                if ls.history.is_empty() {
                     v.li { v => v.class("meta-line"); v.text(if !ls.history_error.is_empty() { ls.history_error } else { "No listening progress yet." }) }
                 } else {
                     for i in 0..ls.history.len() { draw_listen_history_item(ls.history[i], i.to_u32(), mut v) }
@@ -151,13 +143,15 @@ priv fn draw_panel_listen(s: State, mut v: web.View<Msg>) {
 
 /// Persistent sticky cross-tab mini-player bar and always-mounted `<audio id="listen-audio">`.
 priv fn draw_listen_mini_player(s: State, mut v: web.View<Msg>) {
-    let ls = s.listen
-    let time_text = listen_now_time_text(ls); v.audio { v => v.id("listen-audio"); v.class("visually-hidden"); v.attr("preload", "metadata") }
+    let ls = s.listen; let time_text = listen_now_time_text(ls)
+    v.audio { v => v.id("listen-audio"); v.class("visually-hidden"); v.attr("preload", "metadata") }
     v.div { v =>
-        v.id("listen-mini-player"); v.class("listen-mini-player"); v.hidden(ls.queue.is_none()); v.button { v =>
-            v.type_attr("button"); v.class("listen-mini-info"); v.on_click(.Tab(1u8)); v.strong { v => v.class("listen-mini-title"); v.text(ls.now_title) }
+        v.id("listen-mini-player"); v.class("listen-mini-player"); v.hidden(ls.queue.is_none())
+        v.button { v =>
+            v.type_attr("button"); v.class("listen-mini-info"); v.on_click(.Tab(1u8))
+            v.strong { v => v.class("listen-mini-title"); v.text(ls.now_title) }
             if !time_text.is_empty() { v.span { v => v.class("listen-now-time"); v.text(time_text) } }
         }
-        v.div { v => v.class("listen-mini-controls"); draw_listen_transport_btns(mut v, ls.playing, true) }
+        v.div { v => v.class("listen-mini-controls"); draw_listen_transport_btns(mut v, ls.playing, .Touch) }
     }
 }

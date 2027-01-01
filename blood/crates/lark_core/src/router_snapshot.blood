@@ -1,5 +1,4 @@
-/// Central Lark Router: JSON snapshot types & serializers, `[state: ...]` prompt footer,
-/// turn prompt builder, and intercom confirmation copy.
+/// Central Lark Router: JSON snapshot types & serializers, `[state: ...]` prompt footer, turn prompt builder, and intercom copy.
 namespace lark_core
 
 pub const REPLY_CONTEXT_MS: i64 = 60_000i64
@@ -10,145 +9,94 @@ priv const SENSOR_HUMIDITY_NOTIFY_DELTA: f64 = 1.0
 
 // ---- Exact JSON snapshot types for /remote and /api/* -----------------------
 
-/// Voice option entry exposed in `RemoteSnapshot.voices`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct VoiceOption { pub id: str, pub name: str }
 
-/// Shared household configuration and live weather summary inside `RemoteSnapshot`.
 @derive(std.Eq, std.Show)
 pub struct RemoteHousehold {
     pub voice: str, pub weather_location: str, pub weather_lat: str, pub weather_lon: str,
-    pub weather: Option<open_meteo.WeatherSnapshot> = .None,
-    pub dc_account_id: i64 = 0i64, pub dc_address: str = "",
+    pub weather: Option<open_meteo.WeatherSnapshot> = .None, pub dc_account_id: i64 = 0i64, pub dc_address: str = "",
 }
 
-/// Room station summary inside `RemoteSnapshot.stations`.
 @derive(std.Eq, std.Show)
 pub struct RemoteStation {
     pub id: str, pub name: str, pub owner_name: str, pub voice: str, pub effective_voice: str,
     pub auto_listen: bool = true, pub online: bool = false, pub live_state: str = "offline",
     pub terminal_id: Option<str> = .None, pub volume: Option<i64> = .None,
     pub battery_pct: Option<i8> = .None, pub charging: Option<bool> = .None,
-    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None,
-    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None, pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-/// Hardware terminal entry inside `RemoteSnapshot.terminals`.
 @derive(std.Eq, std.Show)
 pub struct RemoteTerminal {
     pub id: str, pub station_id: str, pub online: bool, pub volume: i64,
     pub battery_pct: Option<i8> = .None, pub charging: Option<bool> = .None,
-    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None,
-    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None, pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-/// Active timer entry inside `RemoteSnapshot.timers`.
 @derive(std.Eq, std.Show)
 pub struct RemoteTimerEntry {
     pub id: str, pub station_id: str, pub label: str, pub say: str, pub chime: str,
-    pub fire_at: str, pub fire_at_local: str, pub remaining_s: i64,
-    pub r#recur: Option<str> = .None,
+    pub fire_at: str, pub fire_at_local: str, pub remaining_s: i64, pub r#recur: Option<str> = .None,
 }
 
-/// Shared memory row entry inside `RemoteSnapshot.memories`.
 @derive(std.Eq, std.Show)
-pub struct RemoteMemoryEntry {
-    pub scope: str, pub key: str, pub value_json: str, pub version: i64, pub updated_at: i64,
-    pub updated_by: Option<str> = .None,
-}
+pub struct RemoteMemoryEntry { pub scope: str, pub key: str, pub value_json: str, pub version: i64, pub updated_at: i64, pub updated_by: Option<str> = .None }
 
-/// Active model roles block inside `RemoteSnapshot.models`.
 @derive(std.Eq, std.Show, std.Json)
-pub struct RemoteModelsSnapshot {
-    pub primary: str, pub fallback: str, pub deep: str, pub defaults: llm_auth.ModelSpecs,
-}
+pub struct RemoteModelsSnapshot { pub primary: str, pub fallback: str, pub deep: str, pub defaults: llm_auth.ModelSpecs }
 
-/// Full household `/remote` & SSE state snapshot.
 @derive(std.Eq, std.Show)
 pub struct RemoteSnapshot {
     pub household: RemoteHousehold, pub stations: Vec<RemoteStation>, pub terminals: Vec<RemoteTerminal>,
     pub timers: Vec<RemoteTimerEntry>, pub memories: Vec<RemoteMemoryEntry>, pub voices: Vec<VoiceOption>,
-    pub models: Option<RemoteModelsSnapshot> = .None,
-    pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {},
-    pub media_playback: Vec<lark_api.ActiveMediaPlayback> = [],
-    pub media_history: Vec<lark_api.MediaHistoryEntry> = [],
+    pub models: Option<RemoteModelsSnapshot> = .None, pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {},
+    pub media_playback: Vec<lark_api.ActiveMediaPlayback> = [], pub media_history: Vec<lark_api.MediaHistoryEntry> = [],
 }
 
-/// One conversation history message inside `HistoryPage`.
 @derive(std.Eq, std.Show, std.Json)
-pub struct HistoryItem {
-    pub id: str, pub role: str, pub speaker: str, pub station_id: str,
-    pub channel: str, pub text: str, pub ts_ms: i64,
-}
+pub struct HistoryItem { pub id: str, pub role: str, pub speaker: str, pub station_id: str, pub channel: str, pub text: str, pub ts_ms: i64 }
 
-/// Paginated conversation history matching `/remote/api/history`.
 @derive(std.Eq, std.Show)
-pub struct HistoryPage {
-    pub items: Vec<HistoryItem>, pub has_more: bool, pub next_cursor: Option<str> = .None,
-}
+pub struct HistoryPage { pub items: Vec<HistoryItem>, pub has_more: bool, pub next_cursor: Option<str> = .None }
 
-/// Per-terminal diagnostic record returned by `Router.diagnostics`.
 @derive(std.Eq, std.Show)
 pub struct TerminalDiagnostic {
-    pub id: str, pub station_id: str, pub board: str = "", pub firmware: str = "",
-    pub reconnects: u64, pub recording: bool, pub busy: bool, pub speaking: bool,
-    pub drawer: str, pub custom: bool, pub capabilities: lark_edge.TerminalCapabilities,
-    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    pub id: str, pub station_id: str, pub board: str = "", pub firmware: str = "", pub reconnects: u64,
+    pub recording: bool, pub busy: bool, pub speaking: bool, pub drawer: str, pub custom: bool,
+    pub capabilities: lark_edge.TerminalCapabilities, pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-/// Daemon diagnostics snapshot returned by `/api/diagnostics`.
 @derive(std.Eq, std.Show)
-pub struct DiagnosticsSnapshot {
-    pub stations: u64, pub terminals: Vec<TerminalDiagnostic>, pub models: Map<str, str>,
-    pub timers: u64, pub weather: Option<open_meteo.WeatherSnapshot> = .None,
-}
+pub struct DiagnosticsSnapshot { pub stations: u64, pub terminals: Vec<TerminalDiagnostic>, pub models: Map<str, str>, pub timers: u64, pub weather: Option<open_meteo.WeatherSnapshot> = .None }
 
-/// Request payload for zero-LLM intercom delivery.
 @derive(std.Eq, std.Show)
-pub struct IntercomRequest {
-    pub from_label: str, pub from_station_id: Option<str> = .None, pub target: str, pub message: str,
-}
+pub struct IntercomRequest { pub from_label: str, pub from_station_id: Option<str> = .None, pub target: str, pub message: str }
 
-/// Delivery outcome returned by `deliver_intercom`.
 @derive(std.Eq, std.Show, std.Json)
-pub struct IntercomResult {
-    pub count: u64, pub stations: Vec<str>, pub terminals: Vec<str>, pub target_label: str, pub matched: bool,
-}
+pub struct IntercomResult { pub count: u64, pub stations: Vec<str>, pub terminals: Vec<str>, pub target_label: str, pub matched: bool }
 
-/// Prompt assembly input for `format_turn_prompt`.
 @derive(std.Eq, std.Show)
 pub struct TurnPromptInput {
-    pub text: str, pub station: Option<lark_db.Station> = .None,
-    pub speaker: Option<str> = .None, pub event: Option<str> = .None,
-    pub reply_to: Option<str> = .None, pub follow_up: bool = false,
-    pub is_private: bool = false, pub active_playback: Vec<lark_api.ActiveMediaPlayback> = [],
+    pub text: str, pub station: Option<lark_db.Station> = .None, pub speaker: Option<str> = .None, pub event: Option<str> = .None,
+    pub reply_to: Option<str> = .None, pub follow_up: bool = false, pub is_private: bool = false, pub active_playback: Vec<lark_api.ActiveMediaPlayback> = [],
 }
 
-/// Hardware summary returned by `Router.hardware_info`.
 @derive(std.Eq, std.Show)
-pub struct TerminalHardwareInfo {
-    pub online: bool, pub capabilities: lark_edge.TerminalCapabilities,
-    pub sensors: Option<TerminalSensorsSnapshot> = .None,
-}
+pub struct TerminalHardwareInfo { pub online: bool, pub capabilities: lark_edge.TerminalCapabilities, pub sensors: Option<TerminalSensorsSnapshot> = .None }
 
 // ---- Exact JSON serializers -------------------------------------------------
 
 priv fn write_sensors_json(mut w: std.json.Writer, s: TerminalSensorsSnapshot) {
     w.begin_object()
-    if s.temp_c is .Some(v) { w.field_f64("temp_c", v) }
-    if s.humidity_pct is .Some(v) { w.field_f64("humidity_pct", v) }
+    if s.temp_c is .Some(v) { w.field_f64("temp_c", v) }; if s.humidity_pct is .Some(v) { w.field_f64("humidity_pct", v) }
     if s.battery_mv is .Some(v) { w.field_u64("battery_mv", v.to_u64()) }
-    w.field_bool("muted", s.muted); w.field_bool("env_valid", s.env_valid)
-    w.field_bool("imu_valid", s.imu_valid); w.field_str("updated_at", s.updated_at)
+    w.field_bool("muted", s.muted); w.field_bool("env_valid", s.env_valid); w.field_bool("imu_valid", s.imu_valid); w.field_str("updated_at", s.updated_at)
     w.end_object()
 }
 
-priv fn write_opt_hw_json(
-    mut w: std.json.Writer, battery_pct: Option<i8>, charging: Option<bool>,
-    capabilities: Option<lark_edge.TerminalCapabilities>, sensors: Option<TerminalSensorsSnapshot>, include_hw: bool,
-) {
-    if battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
-    if charging is .Some(c) { w.field_bool("charging", c) }
+priv fn write_opt_hw_json(mut w: std.json.Writer, battery_pct: Option<i8>, charging: Option<bool>, capabilities: Option<lark_edge.TerminalCapabilities>, sensors: Option<TerminalSensorsSnapshot>, include_hw: bool) {
+    if battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }; if charging is .Some(c) { w.field_bool("charging", c) }
     if include_hw {
         if capabilities is .Some(caps) { w.field("capabilities", caps) }
         if sensors is .Some(sens) { w.key("sensors"); write_sensors_json(mut w, sens) }
@@ -199,22 +147,18 @@ pub fn HistoryPage.to_json(page: HistoryPage) -> str {
 }
 
 /// Encodes a `lark_db.MessageCursor` into the base64url `next_cursor` token.
-pub fn encode_history_cursor(cursor: lark_db.MessageCursor) -> str {
-    std.enc.base64_str("${cursor.before_ts}:${cursor.before_id}", .UrlNoPad)
-}
+pub fn encode_history_cursor(cursor: lark_db.MessageCursor) -> str { std.enc.base64_str("${cursor.before_ts}:${cursor.before_id}", .UrlNoPad) }
 
 /// Decodes a base64url `next_cursor` token back into a `lark_db.MessageCursor`.
 pub fn decode_history_cursor(raw: str) -> Option<lark_db.MessageCursor> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
+    let trimmed = raw.trim(); if trimmed.is_empty() { return .None }
     let bytes = match (try std.enc.base64_decode_vec(trimmed, .UrlNoPad)) {
         .Ok(b) => b, .Err(_) => { let .Ok(b) = (try std.enc.base64_decode_vec(trimmed, .Url)) else { return .None }; b }
     }
     let .Ok(decoded) = (try std.text.from_utf8_slice(bytes.view_of())) else { return .None }
     let .Ok(pair) = (try std.text.split_once(decoded, ":")) else { return .None }
     let .Some(ts) = parse_i64_opt(pair.before) else { return .None }
-    if pair.after.is_empty() { return .None }
-    .Some(lark_db.MessageCursor { before_ts: ts, before_id: pair.after })
+    if pair.after.is_empty() { .None } else { .Some(lark_db.MessageCursor { before_ts: ts, before_id: pair.after }) }
 }
 
 /// Serializes `DiagnosticsSnapshot` matching `/api/diagnostics`.
@@ -246,18 +190,14 @@ priv fn memory_index_summary(rows: [lark_db.MemoryRow], limit: u64) -> Option<st
 priv fn timer_summary_str(mut db: lark_db.LarkDb, now_ms: i64) -> str needs { std.sys.Fs } {
     let timers: Vec<(str, str, i64)> = []
     for row in (try db.list_timers(.None)).ok() ?? [] {
-        if (try std.time.parse_rfc3339(row.fire_at)).ok() is .Some(ts) {
-            timers.push((row.id.clone(), row.label.clone(), ts.ns / 1_000_000i64))
-        }
+        if (try std.time.parse_rfc3339(row.fire_at)).ok() is .Some(ts) { timers.push((row.id.clone(), row.label.clone(), ts.ns / 1_000_000i64)) }
     }
     if timers.is_empty() { return "none" }
     timers.sort_by { a, b => a.2.cmp(b.2) }
-    let limit = if timers.len() < 3u64 { timers.len() } else { 3u64 }
-    let shown: Vec<str> = Vec.with_capacity(limit)
+    let limit = if timers.len() < 3u64 { timers.len() } else { 3u64 }; let shown: Vec<str> = Vec.with_capacity(limit)
     for i in 0u64..limit {
         let (tid, lbl, fire_ms) = timers[i]
-        let name = if lbl.is_empty() { "timer" } else { state_value(lbl) }
-        shown.push("#${state_value(tid)} \"${name}\" ${format_remaining(fire_ms - now_ms, 0i64)}")
+        shown.push("#${state_value(tid)} \"${if lbl.is_empty() { "timer" } else { state_value(lbl) }}\" ${format_remaining(fire_ms - now_ms, 0i64)}")
     }
     let more = if timers.len() > 3u64 { " +${timers.len() - 3u64} more" } else { "" }
     "${timers.len()} active: ${std.text.join(shown, ", ")}${more}"
@@ -266,8 +206,7 @@ priv fn timer_summary_str(mut db: lark_db.LarkDb, now_ms: i64) -> str needs { st
 priv fn playback_summary_str(playback: [lark_api.ActiveMediaPlayback]) -> Option<str> {
     let parts: Vec<str> = []
     for i in 0u64..playback.len() {
-        let pb = playback[i]
-        let st = std.text.lower(pb.state.trim())
+        let pb = playback[i]; let st = std.text.lower(pb.state.trim())
         if st.is_empty() || st == "idle" || st == "stopped" { continue }
         let target = if pb.target_name.trim().is_empty() { state_value(pb.target_id) } else { state_value(pb.target_name) }
         let title = state_value(pb.title)
@@ -282,9 +221,7 @@ pub fn terminal_summary_parts(mut db: lark_db.LarkDb, state_opt: Option<view Ter
     let .Some(state) = state_opt else { return ["terminal: offline"] }
     let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
     let parts: Vec<str> = ["volume: ${vol}%"]
-    if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
-        parts.push("battery: ${tel.battery_pct}%${if tel.charging { " charging" } else { "" }}")
-    }
+    if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 { parts.push("battery: ${tel.battery_pct}%${if tel.charging { " charging" } else { "" }}") }
     if state.sensors is .Some(sens) {
         if sens.env_valid {
             let env_parts: Vec<str> = []
@@ -294,8 +231,7 @@ pub fn terminal_summary_parts(mut db: lark_db.LarkDb, state_opt: Option<view Ter
         }
         if sens.muted { parts.push("MIC MUTED") }
     }
-    if state.capabilities.led { parts.push("led") }
-    parts
+    if state.capabilities.led { parts.push("led") }; parts
 }
 
 priv const EMPTY_PLAYBACK: [lark_api.ActiveMediaPlayback; 0] = []
@@ -319,14 +255,10 @@ pub fn format_state_footer(
 /// Builds the full turn prompt (`Station:` context line, `Speaker:`/`Event:` header, raw text, and compact `[state: ...]` footer).
 pub fn format_turn_prompt(
     mut db: lark_db.LarkDb, turn: TurnPromptInput, terminal: Option<view TerminalState>,
-    weather_opt: Option<open_meteo.WeatherSnapshot>, now_ms: i64,
-    tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None,
+    weather_opt: Option<open_meteo.WeatherSnapshot>, now_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
-    let loc_raw = match weather_opt {
-        .Some(wx) if !wx.location.trim().is_empty() => wx.location.trim(),
-        _ => hh.weather_location.trim(),
-    }
+    let loc_raw = match weather_opt { .Some(wx) if !wx.location.trim().is_empty() => wx.location.trim(), _ => hh.weather_location.trim() }
     let owner = match turn.station { .Some(st) => st.owner_name.trim(), .None => "" }
     let station_parts: Vec<str> = []
     if turn.station is .Some(st) {
@@ -334,16 +266,12 @@ pub fn format_turn_prompt(
         if !owner.is_empty() { station_parts.push("Owner: ${state_value(owner)}") }
     } else { station_parts.push("Station: Household") }
     if !loc_raw.is_empty() { station_parts.push("Location: ${state_value(loc_raw)}") }
-
     let header = match turn.event {
         .Some(ev) => "Event: ${ev}",
         .None => {
             let reply_s = match turn.reply_to { .Some(rt) => ", replying to ${rt} (Delta Chat)", .None => "" }
-            let def_sp = if !owner.is_empty() { "in person (${state_value(owner)})" } else { "in person" }
-            let speaker = turn.speaker ?? def_sp
-            let priv_s = if turn.is_private { " [private]" } else { "" }
-            let fu_s = if turn.follow_up { " [hands-free follow-up]" } else { "" }
-            "Speaker: ${speaker}${reply_s}${priv_s}${fu_s}"
+            let speaker = turn.speaker ?? (if !owner.is_empty() { "in person (${state_value(owner)})" } else { "in person" })
+            "Speaker: ${speaker}${reply_s}${if turn.is_private { " [private]" } else { "" }}${if turn.follow_up { " [hands-free follow-up]" } else { "" }}"
         }
     }
     let footer = format_state_footer(mut db, turn.station, terminal, weather_opt, now_ms, tz_offset_secs, tz_name, turn.active_playback.view_of())
@@ -352,30 +280,22 @@ pub fn format_turn_prompt(
 
 /// Spoken confirmation phrase returned to the intercom sender room.
 pub fn intercom_confirmation(target: str, target_label: str, count: u64) -> str {
-    let is_all = std.text.lower(target.trim()) == "all"
-    let label = if is_all { "all rooms" } else { target_label }
+    let is_all = std.text.lower(target.trim()) == "all"; let label = if is_all { "all rooms" } else { target_label }
     if count > 0u64 { "Sent to ${label}." } else if is_all { "No other rooms are online." } else { "${label} is offline." }
 }
 
 /// Writes the household section of a snapshot or admin payload as a JSON object.
 pub fn write_household_json(mut w: std.json.Writer, hh: RemoteHousehold) {
-    w.begin_object()
-    w.field_str("voice", hh.voice); w.field_str("weather_location", hh.weather_location)
-    w.field_str("weather_lat", hh.weather_lat); w.field_str("weather_lon", hh.weather_lon)
-    w.field_i64("dc_account_id", hh.dc_account_id)
-    if !hh.dc_address.is_empty() { w.field_str("dc_address", hh.dc_address) }
-    if hh.weather is .Some(wx) { w.field("weather", wx) }
-    w.end_object()
+    w.begin_object(); w.field_str("voice", hh.voice); w.field_str("weather_location", hh.weather_location)
+    w.field_str("weather_lat", hh.weather_lat); w.field_str("weather_lon", hh.weather_lon); w.field_i64("dc_account_id", hh.dc_account_id)
+    if !hh.dc_address.is_empty() { w.field_str("dc_address", hh.dc_address) }; if hh.weather is .Some(wx) { w.field("weather", wx) }; w.end_object()
 }
 
 /// Writes one station snapshot entry as a JSON object.
 pub fn write_station_json(mut w: std.json.Writer, s: RemoteStation, include_hw: bool) {
-    w.begin_object()
-    w.field_str("id", s.id); w.field_str("name", s.name); w.field_str("owner_name", s.owner_name)
-    w.field_str("voice", s.voice); w.field_str("effective_voice", s.effective_voice)
-    w.field_bool("auto_listen", s.auto_listen); w.field_bool("online", s.online); w.field_str("live_state", s.live_state)
-    if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }
-    if s.volume is .Some(v) { w.field_i64("volume", v) }
-    write_opt_hw_json(mut w, s.battery_pct, s.charging, s.capabilities, s.sensors, include_hw)
-    w.end_object()
+    w.begin_object(); w.field_str("id", s.id); w.field_str("name", s.name); w.field_str("owner_name", s.owner_name)
+    w.field_str("voice", s.voice); w.field_str("effective_voice", s.effective_voice); w.field_bool("auto_listen", s.auto_listen)
+    w.field_bool("online", s.online); w.field_str("live_state", s.live_state)
+    if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }; if s.volume is .Some(v) { w.field_i64("volume", v) }
+    write_opt_hw_json(mut w, s.battery_pct, s.charging, s.capabilities, s.sensors, include_hw); w.end_object()
 }

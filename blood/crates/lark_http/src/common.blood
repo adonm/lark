@@ -16,10 +16,8 @@ pub struct HttpConfig {
     pub admin_rate_per_sec: u64 = 30u64, pub admin_burst: u64 = 120u64,
     pub remote_rate_per_sec: u64 = 15u64, pub remote_burst: u64 = 60u64,
 }
-
 @derive(std.Eq, std.Show)
 pub struct HttpError { pub status: u16, pub message: str }
-
 pub fn http_error(status: u16, message: str) -> HttpError { HttpError { status, message: message.clone() } }
 
 @derive(std.Eq, std.Show)
@@ -31,16 +29,13 @@ pub struct HttpRequest {
     pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [],
     pub route_id: u32 = http.NO_ROUTE, pub params: Vec<str> = [],
 }
-
 pub fn HttpRequest.route_id(req: HttpRequest) -> u32 { req.route_id }
 pub fn HttpRequest.param(req: HttpRequest, idx: u64) -> Option<str> {
     if idx < req.params.len() { .Some(req.params[idx].clone()) } else { .None }
 }
 pub fn HttpRequest.path_param(req: HttpRequest, idx: u64, err_msg: str) -> str fails { HttpError } {
     let .Some(raw) = req.param(idx) else { fail http_error(400u16, err_msg) }
-    let id = percent_decode(raw)?
-    if id.is_empty() || id.contains("/") { fail http_error(400u16, err_msg) }
-    id
+    let id = percent_decode(raw)?; if id.is_empty() || id.contains("/") { fail http_error(400u16, err_msg) }; id
 }
 
 @derive(std.Eq, std.Show)
@@ -48,8 +43,6 @@ pub enum HttpResponse {
     Regular { status: u16, content_type: str, headers: Vec<HttpHeader> = [], body: Vec<u8> = [] },
     Sse { scope_id: str, raw_token: str },
 }
-
-// ---- Request & Response helpers ---------------------------------------------
 
 pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
     let want = std.text.ascii_lower_str(name)
@@ -59,12 +52,10 @@ pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
 pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> { lark_http.query_param(req.query_raw, name) }
 pub fn HttpRequest.cookie(req: HttpRequest, name: str) -> Option<str> { parse_cookie_value(req.header("cookie")?, name) }
 pub fn HttpRequest.bearer_token(req: HttpRequest) -> Option<str> {
-    let trimmed = req.header("authorization")?.trim()
-    if trimmed.len() <= 7u64 { return .None }
+    let trimmed = req.header("authorization")?.trim(); if trimmed.len() <= 7u64 { return .None }
     let prefix: view str = trimmed[0u64..7u64]
     if std.text.ascii_lower_str(prefix.to_owned()) != "bearer " { return .None }
-    let rest: view str = trimmed[7u64..trimmed.len()]
-    let tok = rest.trim()
+    let rest: view str = trimmed[7u64..trimmed.len()]; let tok = rest.trim()
     if tok.is_empty() { .None } else { .Some(tok) }
 }
 pub fn HttpRequest.is_secure(req: HttpRequest) -> bool {
@@ -72,7 +63,6 @@ pub fn HttpRequest.is_secure(req: HttpRequest) -> bool {
     let first = match (try std.text.split_once(proto, ",")) { .Ok(p) => p.before, .Err(_) => proto }
     std.text.ascii_lower_str(first.trim()) == "https"
 }
-
 pub fn HttpResponse.json(status: u16, json_body: str) -> HttpResponse {
     HttpResponse.Regular { status, content_type: "application/json; charset=utf-8", headers: [], body: std.bytes.of_str(json_body) }
 }
@@ -98,14 +88,10 @@ pub fn error_json(msg: str) -> str { std.json.encode(ErrorResp { error: msg.clon
 priv fn json_ok<T: std.Json>(val: T) -> HttpResponse { HttpResponse.json(200u16, std.json.encode(val)) }
 priv fn ok_msg(message: str) -> HttpResponse { json_ok(OkMsgResp { message: message.clone() }) }
 
-// ---- Auth & percent/query/cookie codecs -------------------------------------
-
 /// Constant-time token comparison over SHA-256 digests (`std.crypto.ct_eq`).
 pub fn token_matches(got: str, expected: str) -> bool {
-    if expected.is_empty() || got.is_empty() { return false }
-    std.crypto.ct_eq(std.crypto.sha256(got), std.crypto.sha256(expected))
+    !expected.is_empty() && !got.is_empty() && std.crypto.ct_eq(std.crypto.sha256(got), std.crypto.sha256(expected))
 }
-
 pub fn percent_encode(raw: str) -> str { let out: str = ""; std.url.encode_component(mut out, raw); out }
 pub fn percent_decode(raw: str) -> str fails { HttpError } {
     let out: str = ""
@@ -118,25 +104,15 @@ pub fn percent_decode_query(raw: str) -> str fails { HttpError } {
     out
 }
 pub fn parse_query_params(query: str) -> Vec<(str, str)> {
-    if query.starts_with("?") { let t: view str = query[1u64..query.len()]; http.Form.parse(t) }
-    else { http.Form.parse(query) }
+    if query.starts_with("?") { let t: view str = query[1u64..query.len()]; http.Form.parse(t) } else { http.Form.parse(query) }
 }
-pub fn query_param(query: str, name: str) -> Option<str> {
-    http.Form.get_cloned(parse_query_params(query), name)
-}
-pub fn parse_cookie_value(cookie_header: str, name: str) -> Option<str> {
-    let raw = http.Cookie.get(cookie_header, name)?
-    (try percent_decode(raw)).ok()
-}
-
-// ---- Strict Content-Type & JSON DTO decoding --------------------------------
+pub fn query_param(query: str, name: str) -> Option<str> { http.Form.get_cloned(parse_query_params(query), name) }
+pub fn parse_cookie_value(cookie_header: str, name: str) -> Option<str> { (try percent_decode(http.Cookie.get(cookie_header, name)?)).ok() }
 
 pub fn is_json_content_type(raw: str) -> bool {
     let base = match (try std.text.split_once(raw, ";")) { .Ok(p) => p.before, .Err(_) => raw.clone() }
-    let mime = std.text.ascii_lower_str(base.trim())
-    mime == "application/json" || mime.ends_with("+json")
+    let mime = std.text.ascii_lower_str(base.trim()); mime == "application/json" || mime.ends_with("+json")
 }
-
 priv fn decode_json_body<T: std.Json>(req: HttpRequest, require_ct_always: bool = false, max_bytes: u64 = JSON_BODY_LIMIT) -> T fails { HttpError } {
     match req.header("content-type") {
         .Some(ct) if !is_json_content_type(ct) => fail http_error(415u16, "Unsupported media type; expected application/json"),
@@ -147,53 +123,38 @@ priv fn decode_json_body<T: std.Json>(req: HttpRequest, require_ct_always: bool 
     if req.body.is_empty() { return std.json.decode<T>("{}") catch { _ => fail http_error(400u16, "Invalid JSON body") } }
     std.json.decode_bytes<T>(req.body.view_of()) catch { _ => fail http_error(400u16, "Invalid JSON body") }
 }
-
 priv fn req_str(raw: str, max_len: u64, empty_err: str) -> str fails { HttpError } {
     if raw.len() > max_len { fail http_error(400u16, "Field is too long") }
-    let t = raw.trim()
-    if t.is_empty() { fail http_error(400u16, empty_err) }
-    t
+    let t = raw.trim(); if t.is_empty() { fail http_error(400u16, empty_err) }; t
 }
 priv fn opt_str(raw: Option<str>, max_len: u64, key: str) -> Option<str> fails { HttpError } {
     let .Some(s) = raw else { return .None }
-    if s.len() > max_len { fail http_error(400u16, "${key} is too long") }
-    .Some(s.clone())
+    if s.len() > max_len { fail http_error(400u16, "${key} is too long") }; .Some(s.clone())
 }
 priv fn bound_str(raw: str, max_len: u64, key: str) -> str fails { HttpError } {
-    if raw.len() > max_len { fail http_error(400u16, "${key} is too long") }
-    raw.clone()
+    if raw.len() > max_len { fail http_error(400u16, "${key} is too long") }; raw.clone()
 }
 priv fn parse_clamped_i64(raw: Option<str>, def: i64, lo: i64, hi: i64) -> i64 {
     let .Some(s) = raw else { return def }
-    let v = (try std.num.parse_i64(s.trim())).ok() ?? def
-    if v < lo { lo } else if v > hi { hi } else { v }
+    std.num.clamp((try std.num.parse_i64(s.trim())).ok() ?? def, lo, hi)
 }
 priv fn encode_ui_b64(ui: lark_ui.UiState) -> str {
     std.enc.base64_str(lark_ui.encode_ui_state(ui).view_of(), std.enc.Base64.Standard)
 }
-
-// ---- Domain validators, error mappers & JSON helpers ------------------------
-
 priv fn is_ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
 
 pub fn validate_station_id(raw: str) -> str fails { HttpError } {
     let n = raw.len()
     if n == 0u64 || n > 64u64 || !is_ascii_alnum(raw.byte(0u64)) { fail http_error(400u16, "Invalid station ID") }
-    for i in 1u64..n {
-        let b = raw.byte(i)
-        if !is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") }
-    }
+    for i in 1u64..n { let b = raw.byte(i); if !is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") } }
     std.text.ascii_lower_str(raw)
 }
-
 pub fn slugify_station_name(name: str, now_ms: i64) -> str {
     let s = lark_core.slugify_ascii_kebab(name, 48u64)
     if s.is_empty() { "station-${if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }}" } else { s }
 }
-
 pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
-    let trimmed = raw.trim()
-    let low = std.text.ascii_lower_str(trimmed)
+    let trimmed = raw.trim(); let low = std.text.ascii_lower_str(trimmed)
     if low.is_empty() || low == "shared" || low == "family" || low == "household" { return "shared" }
     if low == "station" || low == "room" || low == "mine" {
         let sid = std.text.ascii_lower_str(station_id.trim())
@@ -201,14 +162,11 @@ pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
     }
     trimmed
 }
-
 pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
-    w.begin_object()
-    w.field_str("scope", row.scope); w.field_str("key", row.key)
+    w.begin_object(); w.field_str("scope", row.scope); w.field_str("key", row.key)
     lark_core.write_raw_json_field(mut w, "value", row.value_json)
     w.field_i64("version", row.version); w.field_i64("updated_at", row.updated_at)
-    w.field_str("updated_by", row.updated_by); w.field_str("updatedBy", row.updated_by)
-    w.end_object()
+    w.field_str("updated_by", row.updated_by); w.field_str("updatedBy", row.updated_by); w.end_object()
 }
 pub fn write_timer_state_json(mut w: std.json.Writer, st: lark_core.TimerState) { lark_core.write_timer_state_json_fields(mut w, st, true) }
 
@@ -216,8 +174,7 @@ pub fn map_db_error(err: lark_db.DbError) -> HttpError {
     match err {
         .VersionConflict { scope, key, expected, actual } => http_error(409u16, "Version conflict for ${scope}/${key}: expected ${expected}, actual ${actual}"),
         .SizeExceeded { max_bytes } => http_error(400u16, "Memory value exceeds maximum size of ${max_bytes} bytes"),
-        .InvalidJson { msg } => http_error(400u16, msg),
-        .Sql { msg } => http_error(500u16, msg),
+        .InvalidJson { msg } => http_error(400u16, msg), .Sql { msg } => http_error(500u16, msg),
     }
 }
 pub fn map_timer_error(err: lark_core.TimerError) -> HttpError { http_error(err.status, err.msg) }
@@ -250,7 +207,6 @@ priv fn model_config_resp(mv: llm_auth.ModelConfigView) -> ModelConfigResp {
         overrides: ModelOverridesView { primary: mv.overrides.primary.clone(), fallback: mv.overrides.fallback.clone(), deep: mv.overrides.deep.clone() },
     }
 }
-
 pub fn build_remote_snapshot(router: lark_core.Router) -> lark_core.RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
     let snap = router.snapshot()
     if snap.models.is_none() {
@@ -260,9 +216,6 @@ pub fn build_remote_snapshot(router: lark_core.Router) -> lark_core.RemoteSnapsh
     }
     snap
 }
-
-// ---- Path containment helpers -----------------------------------------------
-
 pub fn is_path_inside(real_root: str, real_file: str) -> bool {
     if real_root.is_empty() || real_file.is_empty() { return false }
     let root = if real_root.ends_with("/") && real_root.len() > 1u64 {
@@ -270,7 +223,6 @@ pub fn is_path_inside(real_root: str, real_file: str) -> bool {
     } else { real_root.clone() }
     real_file.starts_with(if root == "/" { "/" } else { "${root}/" })
 }
-
 pub fn resolve_contained_file(base_dir: str, rel_raw: str) -> str needs { std.sys.Fs } fails { HttpError } {
     if base_dir.is_empty() || rel_raw.is_empty() || rel_raw.starts_with("/") || rel_raw.contains("\\") || rel_raw.contains("\0") {
         fail http_error(404u16, "Not found")
@@ -283,15 +235,10 @@ pub fn resolve_contained_file(base_dir: str, rel_raw: str) -> str needs { std.sy
     if !(st.kind is .File) { fail http_error(404u16, "Not found") }
     real_file
 }
-
-// ---- Shared server & domain action helpers ----------------------------------
-
 priv fn ok_history_response<T: std.Json>(history: T) -> HttpResponse {
-    let w = std.json.Writer.new()
-    w.begin_object(); w.field_bool("ok", true); w.field("history", history); w.end_object()
+    let w = std.json.Writer.new(); w.begin_object(); w.field_bool("ok", true); w.field("history", history); w.end_object()
     HttpResponse.json(200u16, w.finish())
 }
-
 priv fn run_bound_server_or_shutdown(
     move bound: http.BoundServer, handle: http.ServerHandle,
 ) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -302,28 +249,24 @@ priv fn run_bound_server_or_shutdown(
         | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => handle.shutdown(),
     }
 }
-
 priv fn update_household_weather(
     router: lark_core.Router, loc: Option<str>, lat: Option<str>, lon: Option<str>,
 ) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
-    let eff_loc = loc.clone(); let eff_lat = lat.clone(); let eff_lon = lon.clone()
+    let (eff_loc, eff_lat, eff_lon) = (loc.clone(), lat.clone(), lon.clone())
     if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
         if open_meteo.geocode_location(q) is .Some((g_name, g_lat, g_lon)) {
-            eff_loc = .Some(if !g_name.is_empty() { g_name } else { q.trim() })
-            eff_lat = .Some(g_lat); eff_lon = .Some(g_lon)
+            eff_loc = .Some(if !g_name.is_empty() { g_name } else { q.trim() }); eff_lat = .Some(g_lat); eff_lon = .Some(g_lon)
         }
     }
     let updated = router.patch_household_settings(lark_db.HouseholdPatch {
         voice: .None, weather_location: eff_loc, weather_lat: eff_lat, weather_lon: eff_lon,
     }) catch { e => fail map_db_error(e) }
     if loc.is_some() || lat.is_some() || lon.is_some() {
-        let now_ms = std.time.wall_ns() / 1_000_000i64
-        if open_meteo.fetch_current(updated.weather_lat, updated.weather_lon, updated.weather_location, now_ms) is .Some(wx) {
+        if open_meteo.fetch_current(updated.weather_lat, updated.weather_lon, updated.weather_location, std.time.wall_ns() / 1_000_000i64) is .Some(wx) {
             router.set_weather(.Some(wx))
         }
     }
 }
-
 priv fn run_intercom(
     router: lark_core.Router, message: str, to_raw: Option<str>, from_label: str,
 ) -> (str, lark_core.IntercomResult) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
@@ -338,10 +281,8 @@ priv fn run_intercom(
     }
     (to, res)
 }
-
 priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_core.TimerEdit fails { HttpError } {
-    let notes: Option<Vec<str>> = .None
-    let notes_raw: Option<str> = .None
+    let (notes, notes_raw): (Option<Vec<str>>, Option<str>) = (.None, .None)
     if b.notes is .Some(nv) {
         if nv.is_str() { notes_raw = nv.as_str() }
         else if nv.is_array() {
@@ -361,58 +302,44 @@ priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_core.TimerEdit fa
         wake_agent: b.wake_agent, notes, notes_raw, r#recur: opt_str(b.r#recur, 16u64, "recur")?,
     }
 }
-
 priv fn create_timer(router: lark_core.Router, b: lark_api.TimerEditRequest) -> lark_core.TimerState
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpError } {
     let sid = match opt_str(b.station_id, 64u64, "station_id")? {
-        .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?,
-        _ => lark_db.HOUSEHOLD_SCOPE,
+        .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?, _ => lark_db.HOUSEHOLD_SCOPE,
     }
     let edit = parse_timer_edit(b)?
     router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_timer_error(e) }
 }
-
 priv fn execute_memory_post(
     router: lark_core.Router, b: lark_api.MemoryPostRequest, move updated_by: str, include_remote_state: bool,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let resolved_scope = normalize_memory_scope((opt_str(b.scope, 64u64, "scope")? ?? "shared").trim(), "")
-    let key = req_str(b.key, 128u64, "Key is required")?
-    let val_json = b.value.encode()
+    let key = req_str(b.key, 128u64, "Key is required")?; let val_json = b.value.encode()
     if val_json.len() > MEMORY_MAX_BYTES { fail http_error(400u16, "value is too large") }
     let op_raw = (opt_str(b.op, 16u64, "op")? ?? "set").trim()
     let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
     if op != "set" && op != "append" && op != "remove" { fail http_error(400u16, "Unknown memory op") }
-
-    let w = std.json.Writer.new()
-    w.begin_object(); w.field_bool("ok", true)
+    let w = std.json.Writer.new(); w.begin_object(); w.field_bool("ok", true)
     if op == "remove" {
         let res = router.remove_memory_item(lark_db.MemoryRemove {
             scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by,
         }) catch { e => fail map_db_error(e) }
-        w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
-        w.field_u64("removed", res.removed)
+        w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." }); w.field_u64("removed", res.removed)
         if res.row is .Some(row) { w.key("memory"); write_memory_row_json(mut w, row) }
     } else {
         let saved = if op == "append" {
-            router.append_memory(lark_db.MemoryAppend {
-                scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by, max_bytes: .Some(MEMORY_MAX_BYTES),
-            }) catch { e => fail map_db_error(e) }
+            router.append_memory(lark_db.MemoryAppend { scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by, max_bytes: .Some(MEMORY_MAX_BYTES) }) catch { e => fail map_db_error(e) }
         } else {
-            router.put_memory(lark_db.MemoryPut {
-                scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by,
-            }) catch { e => fail map_db_error(e) }
+            router.put_memory(lark_db.MemoryPut { scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by }) catch { e => fail map_db_error(e) }
         }
         w.field_str("message", "Note saved."); w.key("memory"); write_memory_row_json(mut w, saved)
     }
     if include_remote_state { lark_core.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json()) }
-    w.end_object()
-    HttpResponse.json(200u16, w.finish())
+    w.end_object(); HttpResponse.json(200u16, w.finish())
 }
-
 priv fn delete_memory_by_params(router: lark_core.Router, raw_scope: str, raw_key: str) needs { std.sys.Fs } fails { HttpError } {
     if raw_scope.is_empty() || raw_key.is_empty() { fail http_error(400u16, "Expected scope and key") }
-    let key = percent_decode(raw_key)?
-    if key.trim().is_empty() { fail http_error(400u16, "Key is required") }
-    let resolved_scope = normalize_memory_scope(percent_decode(raw_scope)?, "")
-    router.delete_memory(resolved_scope, key) catch { e => fail map_db_error(e) }
+    let key = percent_decode(raw_key)?; if key.trim().is_empty() { fail http_error(400u16, "Key is required") }
+    let scope = normalize_memory_scope(percent_decode(raw_scope)?, "")
+    router.delete_memory(scope, key) catch { e => fail map_db_error(e) }
 }

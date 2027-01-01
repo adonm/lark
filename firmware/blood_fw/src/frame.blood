@@ -1,9 +1,13 @@
-/// Pure-Blood zero-heap framebuffer geometry, LZ4 block decompression, offline screen,
-/// touch gesture recognizer, and display strip/sleep policy for ESP-VoCat (`xtensa-esp32s3`).
+/// Pure-Blood zero-heap framebuffer geometry, offline screen, touch gesture recognizer,
+/// and display strip/sleep/UI-planning policies for ESP-VoCat (`xtensa-esp32s3`).
 namespace lark_fw
 
 pub const FRAME_PIXELS: u64 = FRAME_WIDTH * FRAME_HEIGHT
 pub const DISPLAY_LEVEL_DIM: i32 = 12i32
+pub const DISPLAY_LEVEL_BRIGHT: i32 = 85i32
+pub const DISPLAY_UI_STEP_NONE: i64 = 0i64
+pub const DISPLAY_UI_STEP_FULL: i64 = 1i64
+pub const DISPLAY_UI_STEP_ANIM: i64 = 2i64
 pub const TOUCH_NONE: u8 = 0u8
 pub const TOUCH_PRESS: u8 = 1u8
 pub const TOUCH_TAP: u8 = 2u8
@@ -13,20 +17,12 @@ pub const TOUCH_TAP_MAX_MOVE: i32 = 10i32
 /// Expands word-aligned dirty bounds `bounds[0..4]` = `[x0, y0, x1, y1]` to include `(x, y, w, h)`.
 @export("lark_fw_frame_union")
 pub fn lark_fw_frame_union(mut bounds: [i32], x: u16, y: u16, w: u16, h: u16) {
-    if bounds.len() < 4u64 || w == 0u16 || h == 0u16 {
-        return
-    }
-    let xu = x.to_u64()
-    let yu = y.to_u64()
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    if xu + wu > FRAME_WIDTH || yu + hu > FRAME_HEIGHT {
-        return
-    }
+    if bounds.len() < 4u64 || w == 0u16 || h == 0u16 { return }
+    if x.to_u64() + w.to_u64() > FRAME_WIDTH || y.to_u64() + h.to_u64() > FRAME_HEIGHT { return }
     let x0 = (x & 0xfffeu16).to_i32()
     let x1 = ((x + w + 1u16) & 0xfffeu16).to_i32()
     let y0 = y.to_i32()
-    let y1 = y.to_i32() + h.to_i32()
+    let y1 = y0 + h.to_i32()
     let empty = bounds[0u64] == bounds[2u64]
     if empty || x0 < bounds[0u64] { bounds[0u64] = x0 }
     if empty || y0 < bounds[1u64] { bounds[1u64] = y0 }
@@ -37,68 +33,39 @@ pub fn lark_fw_frame_union(mut bounds: [i32], x: u16, y: u16, w: u16, h: u16) {
 /// Copies `rows` scanlines starting at `y` within dirty rect `[x0, y0, x1, y1]` from `fb` into DMA strip `dst`.
 @export("lark_fw_frame_copy_strip")
 pub fn lark_fw_frame_copy_strip(
-    mut dst: [u16],
-    fb: [u16],
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    y: i32,
-    rows: i32,
+    mut dst: [u16], fb: [u16], x0: i32, y0: i32, x1: i32, y1: i32, y: i32, rows: i32,
 ) -> bool {
     if rows <= 0i32 || x0 < 0i32 || x0 >= x1 || x1.to_u64() > FRAME_WIDTH
-        || y0 < 0i32 || y < y0 || y >= y1 || rows > y1 - y || y1.to_u64() > FRAME_HEIGHT {
-        return false
-    }
-    if fb.len() < FRAME_PIXELS {
-        return false
-    }
-    let width = (x1 - x0).to_u64()
-    let rows_u = rows.to_u64()
-    if dst.len() < rows_u * width {
-        return false
-    }
-    let x0_u = x0.to_u64()
-    let y_u = y.to_u64()
+        || y0 < 0i32 || y < y0 || y >= y1 || rows > y1 - y || y1.to_u64() > FRAME_HEIGHT
+        || fb.len() < FRAME_PIXELS { return false }
+    let (width, rows_u, x0_u, y_u) = ((x1 - x0).to_u64(), rows.to_u64(), x0.to_u64(), y.to_u64())
+    if dst.len() < rows_u * width { return false }
     if x0_u == 0u64 && width == FRAME_WIDTH {
         let base = y_u * FRAME_WIDTH
-        let count = rows_u * FRAME_WIDTH
-        for i in 0u64..count {
-            dst[i] = fb[base + i]
-        }
+        for i in 0u64..(rows_u * FRAME_WIDTH) { dst[i] = fb[base + i] }
         return true
     }
     for r in 0u64..rows_u {
-        let src_row = (y_u + r) * FRAME_WIDTH + x0_u
-        let dst_row = r * width
-        for c in 0u64..width {
-            dst[dst_row + c] = fb[src_row + c]
-        }
+        let (src_row, dst_row) = ((y_u + r) * FRAME_WIDTH + x0_u, r * width)
+        for c in 0u64..width { dst[dst_row + c] = fb[src_row + c] }
     }
     true
 }
 
 priv fn wire_color24(rgb: u32) -> u16 {
-    let v = (((rgb >> 8u32) & 0xf800u32) | ((rgb >> 5u32) & 0x07e0u32) | ((rgb >> 3u32) & 0x001fu32)).to_u16()
-    rgb565_to_fb(v)
+    rgb565_to_fb((((rgb >> 8u32) & 0xf800u32) | ((rgb >> 5u32) & 0x07e0u32) | ((rgb >> 3u32) & 0x001fu32)).to_u16())
 }
 
 priv fn fill_rect_clamped(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, color: u16) {
-    let r0 = if y < 0i32 { 0i32 } else { y }
-    let r1 = if y + h > FRAME_HEIGHT.to_i32() { FRAME_HEIGHT.to_i32() } else { y + h }
-    let c0 = if x < 0i32 { 0i32 } else { x }
-    let c1 = if x + w > FRAME_WIDTH.to_i32() { FRAME_WIDTH.to_i32() } else { x + w }
+    let r0 = clamp_i32(y, 0i32, FRAME_HEIGHT.to_i32())
+    let r1 = clamp_i32(y + h, 0i32, FRAME_HEIGHT.to_i32())
+    let c0 = clamp_i32(x, 0i32, FRAME_WIDTH.to_i32())
+    let c1 = clamp_i32(x + w, 0i32, FRAME_WIDTH.to_i32())
     if r0 >= r1 || c0 >= c1 { return }
-    for row in r0..r1 {
-        let base = row.to_u64() * FRAME_WIDTH
-        for col in c0..c1 {
-            fb[base + col.to_u64()] = color
-        }
-    }
+    fill_fb_rect(mut fb, c0.to_u32(), r0.to_u32(), c1.to_u32(), r1.to_u32(), color)
 }
 
 priv fn offline_glyph_row(idx: u64, row: u64) -> u8 {
-    // 5x7 bitmap glyphs for "offline": 0=o, 1=f, 2=l, 3=i, 4=n, 5=e
     let glyphs: [[u8; 7]; 6] = [
         [0x0eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0eu8],
         [0x06u8, 0x09u8, 0x08u8, 0x1eu8, 0x08u8, 0x08u8, 0x08u8],
@@ -114,61 +81,34 @@ priv fn offline_glyph_row(idx: u64, row: u64) -> u8 {
 @export("lark_fw_gfx_offline")
 pub fn lark_fw_gfx_offline(mut fb: [u16]) {
     if fb.len() < FRAME_PIXELS { return }
-    let bg = wire_color24(0x1e1a2bu32)
-    let ink = wire_color24(0xfaf0f6u32)
-    let accent = wire_color24(0x9ae5c3u32)
-    let outline = wire_color24(0x705f7cu32)
-
-    for i in 0u64..FRAME_PIXELS {
-        fb[i] = bg
-    }
-
+    let (bg, ink, accent, outline) = (
+        wire_color24(0x1e1a2bu32), wire_color24(0xfaf0f6u32), wire_color24(0x9ae5c3u32), wire_color24(0x705f7cu32),
+    )
+    for i in 0u64..FRAME_PIXELS { fb[i] = bg }
     let icon_rows: [str; 10] = [
-        "....kkkk....",
-        "..kkmmmmkk..",
-        ".kmmmmmmmmk.",
-        "kmmkmmmmkmmk",
-        "kmmmmmmmmmmk",
-        "kmmmmkkmmmmk",
-        ".kmmmmmmmmk.",
-        "..kkkkkkkk..",
-        "....k..k....",
-        "............",
+        "....kkkk....", "..kkmmmmkk..", ".kmmmmmmmmk.", "kmmkmmmmkmmk", "kmmmmmmmmmmk",
+        "kmmmmkkmmmmk", ".kmmmmmmmmk.", "..kkkkkkkk..", "....k..k....", "............",
     ]
-    let scale: i32 = 6i32
-    let icon_w: i32 = 12i32 * scale
-    let icon_h: i32 = 10i32 * scale
-    let text_scale: i32 = 4i32
-    let text_w: i32 = (7i32 * 6i32 - 1i32) * text_scale
-    let text_h: i32 = 7i32 * text_scale
-    let gap: i32 = 3i32 * scale
-    let total_h: i32 = icon_h + gap + text_h
-
-    let ix = (FRAME_WIDTH.to_i32() - icon_w) / 2i32
-    let iy = (FRAME_HEIGHT.to_i32() - total_h) / 2i32
+    let (scale, text_scale) = (6i32, 4i32)
+    let (icon_w, icon_h, text_w, text_h, gap) = (12i32 * scale, 10i32 * scale, 41i32 * text_scale, 7i32 * text_scale, 3i32 * scale)
+    let (ix, iy) = ((FRAME_WIDTH.to_i32() - icon_w) / 2i32, (FRAME_HEIGHT.to_i32() - (icon_h + gap + text_h)) / 2i32)
     for r in 0u64..10u64 {
         let row_s = icon_rows[r]
         for c in 0u64..12u64 {
             let ch = row_s.byte(c)
-            if ch == 'k' {
-                fill_rect_clamped(mut fb, ix + c.to_i32() * scale, iy + r.to_i32() * scale, scale, scale, outline)
-            } else if ch == 'm' {
-                fill_rect_clamped(mut fb, ix + c.to_i32() * scale, iy + r.to_i32() * scale, scale, scale, accent)
+            if ch == 'k' || ch == 'm' {
+                fill_rect_clamped(mut fb, ix + c.to_i32() * scale, iy + r.to_i32() * scale, scale, scale, if ch == 'k' { outline } else { accent })
             }
         }
     }
-
     let word: [u64; 7] = [0u64, 1u64, 1u64, 2u64, 3u64, 4u64, 5u64]
-    let tx = (FRAME_WIDTH.to_i32() - text_w) / 2i32
-    let ty = iy + icon_h + gap
+    let (tx, ty) = ((FRAME_WIDTH.to_i32() - text_w) / 2i32, iy + icon_h + gap)
     for i in 0u64..7u64 {
         let gx = tx + i.to_i32() * 6i32 * text_scale
-        let gidx = word[i]
         for r in 0u64..7u64 {
-            let bits = offline_glyph_row(gidx, r)
+            let bits = offline_glyph_row(word[i], r)
             for c in 0u64..5u64 {
-                let mask: u8 = 1u8 << (4u8 - c.to_u8())
-                if (bits & mask) != 0u8 {
+                if (bits & (1u8 << (4u8 - c.to_u8()))) != 0u8 {
                     fill_rect_clamped(mut fb, gx + c.to_i32() * text_scale, ty + r.to_i32() * text_scale, text_scale, text_scale, ink)
                 }
             }
@@ -176,216 +116,119 @@ pub fn lark_fw_gfx_offline(mut fb: [u16]) {
     }
 }
 
-pub fn touch_update_impl(
-    mut state: [u16],
-    pressed: bool,
-    x: u16,
-    y: u16,
-    mut out_ev: [u16],
-) {
-    if state.len() < 5u64 || out_ev.len() < 3u64 {
-        return
-    }
-    out_ev[0u64] = TOUCH_NONE.to_u16()
-    out_ev[1u64] = 0u16
-    out_ev[2u64] = 0u16
-
+priv fn touch_update_impl(mut state: [u16], pressed: bool, x: u16, y: u16, mut out_ev: [u16]) {
+    if state.len() < 5u64 || out_ev.len() < 3u64 { return }
+    out_ev[0u64] = TOUCH_NONE.to_u16(); out_ev[1u64] = 0u16; out_ev[2u64] = 0u16
     if !pressed {
-        if state[0u64] == 0u16 {
-            return
-        }
-        let next_rel = state[2u64] + 1u16
-        state[2u64] = next_rel
-        if next_rel < TOUCH_RELEASE_POLLS.to_u16() {
-            return
-        }
+        if state[0u64] == 0u16 { return }
+        state[2u64] += 1u16
+        if state[2u64] < TOUCH_RELEASE_POLLS.to_u16() { return }
         state[0u64] = 0u16
-        if state[1u64] != 0u16 {
-            return
+        if state[1u64] == 0u16 {
+            out_ev[0u64] = TOUCH_TAP.to_u16(); out_ev[1u64] = state[3u64]; out_ev[2u64] = state[4u64]
         }
-        out_ev[0u64] = TOUCH_TAP.to_u16()
-        out_ev[1u64] = state[3u64]
-        out_ev[2u64] = state[4u64]
         return
     }
-
     if state[0u64] == 0u16 {
-        state[0u64] = 1u16
-        state[1u64] = 0u16
-        state[2u64] = 0u16
-        state[3u64] = x
-        state[4u64] = y
-        out_ev[0u64] = TOUCH_PRESS.to_u16()
-        out_ev[1u64] = x
-        out_ev[2u64] = y
+        state[0u64] = 1u16; state[1u64] = 0u16; state[2u64] = 0u16; state[3u64] = x; state[4u64] = y
+        out_ev[0u64] = TOUCH_PRESS.to_u16(); out_ev[1u64] = x; out_ev[2u64] = y
         return
     }
-
     state[2u64] = 0u16
     let dx = x.to_i32() - state[3u64].to_i32()
     let dy = y.to_i32() - state[4u64].to_i32()
-    let ax = if dx < 0i32 { 0i32 - dx } else { dx }
-    let ay = if dy < 0i32 { 0i32 - dy } else { dy }
-    if ax + ay >= TOUCH_TAP_MAX_MOVE {
-        state[1u64] = 1u16
-    }
+    let dist = (if dx < 0i32 { 0i32 - dx } else { dx }) + (if dy < 0i32 { 0i32 - dy } else { dy })
+    if dist >= TOUCH_TAP_MAX_MOVE { state[1u64] = 1u16 }
 }
 
-/// Touch gesture recognizer state machine:
-/// `state[0..5]` = `[down(0/1), moved(0/1), released, start_x, start_y]`.
-/// Writes event into `out_ev[0..3]` = `[kind(0=none,1=press,2=tap), x, y]`.
+/// Touch gesture recognizer FSM (`state[0..5]`, writes `[kind, x, y]` into `out_ev[0..3]`).
 @export("lark_fw_touch_update")
-pub fn lark_fw_touch_update(
-    mut state: [u16],
-    pressed: bool,
-    x: u16,
-    y: u16,
-    mut out_ev: [u16],
-) {
+pub fn lark_fw_touch_update(mut state: [u16], pressed: bool, x: u16, y: u16, mut out_ev: [u16]) {
     touch_update_impl(mut state, pressed, x, y, mut out_ev)
 }
 
 /// Rows for the LCD DMA strip starting at `y`, clamped to `[y0, y1)`.
 @export("lark_fw_display_strip_rows")
 pub fn lark_fw_display_strip_rows(y0: i32, y1: i32, y: i32, strip_rows: i32) -> i32 {
-    if strip_rows <= 0i32 || y < y0 || y >= y1 {
-        return 0i32
-    }
+    if strip_rows <= 0i32 || y < y0 || y >= y1 { return 0i32 }
     let left = y1 - y
     if left < strip_rows { left } else { strip_rows }
 }
 
 /// Returns `true` when backlight `level` counts as panel sleep (`<= DISPLAY_LEVEL_DIM`).
 @export("lark_fw_display_level_is_sleeping")
-pub fn lark_fw_display_level_is_sleeping(level: i32) -> bool {
-    level <= DISPLAY_LEVEL_DIM
-}
+pub fn lark_fw_display_level_is_sleeping(level: i32) -> bool { level <= DISPLAY_LEVEL_DIM }
 
-/// Auto-offs only while running on battery (`on_battery == true`) after `idle_ms` without activity.
-/// Plugged-in boards stay awake unless explicitly turned off (`MSG_POWER { level: 0 }`).
+/// Auto-offs only while running on battery after `idle_ms` without activity.
 @export("lark_fw_display_idle_dimmed")
 pub fn lark_fw_display_idle_dimmed(
-    on_battery: bool,
-    linked: bool,
-    busy: bool,
-    now_ms: u32,
-    last_activity_ms: u32,
-    idle_ms: u32,
+    on_battery: bool, linked: bool, busy: bool, now_ms: u32, last_activity_ms: u32, idle_ms: u32,
 ) -> bool {
     let _ = linked
-    if !on_battery || busy {
-        return false
-    }
-    let elapsed = now_ms.wrapping_sub(last_activity_ms)
-    elapsed >= idle_ms
+    on_battery && !busy && now_ms.wrapping_sub(last_activity_ms) >= idle_ms
 }
 
-/// Display dirty-rev state transition on link connect/disconnect.
-/// `st[0..8]` = `[x0, y0, x1, y1, dirty_rev, dirty_has_rev, link_gen, linked]`.
+/// Display dirty-rev state transition on link connect/disconnect (`st[0..8]`).
 @export("lark_fw_display_state_set_link")
 pub fn lark_fw_display_state_set_link(mut st: [i32], connected: bool) {
     if st.len() < 8u64 { return }
-    st[6u64] = (st[6u64].to_u32().wrapping_add(1u32)).to_i32()
+    st[6u64] = st[6u64].to_u32().wrapping_add(1u32).to_i32()
     st[7u64] = if connected { 1i32 } else { 0i32 }
-    st[5u64] = 0i32
-    st[4u64] = 0i32
+    st[5u64] = 0i32; st[4u64] = 0i32
     if !connected {
-        st[0u64] = 0i32
-        st[1u64] = 0i32
-        st[2u64] = FRAME_WIDTH.to_i32()
-        st[3u64] = FRAME_HEIGHT.to_i32()
+        st[0u64] = 0i32; st[1u64] = 0i32; st[2u64] = FRAME_WIDTH.to_i32(); st[3u64] = FRAME_HEIGHT.to_i32()
     }
 }
 
 /// Records a committed frame revision if `pkt_gen` matches the active link generation.
 @export("lark_fw_display_state_note_frame")
 pub fn lark_fw_display_state_note_frame(mut st: [i32], pkt_gen: u32, rev_lo: u16) -> bool {
-    if st.len() < 8u64 || st[7u64] == 0i32 || pkt_gen != st[6u64].to_u32() {
-        return false
-    }
-    st[4u64] = rev_lo.to_i32()
-    st[5u64] = 1i32
+    if st.len() < 8u64 || st[7u64] == 0i32 || pkt_gen != st[6u64].to_u32() { return false }
+    st[4u64] = rev_lo.to_i32(); st[5u64] = 1i32
     true
 }
 
-/// Takes the current dirty area & rev into `plan[0..7]` = `[x0, y0, x1, y1, rev, has_rev, link_gen]`
-/// and resets `st`'s dirty bounds to empty.
+/// Takes the current dirty area & rev into `plan[0..7]` and resets `st`'s dirty bounds to empty.
 @export("lark_fw_display_state_take_blit")
 pub fn lark_fw_display_state_take_blit(mut st: [i32], mut plan: [i32]) {
     if st.len() < 8u64 || plan.len() < 7u64 { return }
-    plan[0u64] = st[0u64]
-    plan[1u64] = st[1u64]
-    plan[2u64] = st[2u64]
-    plan[3u64] = st[3u64]
-    plan[4u64] = st[4u64]
-    plan[5u64] = st[5u64]
-    plan[6u64] = st[6u64]
-    st[0u64] = 0i32
-    st[1u64] = 0i32
-    st[2u64] = 0i32
-    st[3u64] = 0i32
+    for i in 0u64..7u64 { plan[i] = st[i] }
+    for i in 0u64..4u64 { st[i] = 0i32 }
 }
 
 /// Finalizes a completed blit if link generation matches and no newer dirty rect arrived.
-/// Writes shown rev into `out_rev[0]` and returns `true` when publishable.
 @export("lark_fw_display_state_finish_blit")
 pub fn lark_fw_display_state_finish_blit(mut st: [i32], plan: [i32], mut out_rev: [u16]) -> bool {
     if st.len() < 8u64 || plan.len() < 7u64 { return false }
     if st[7u64] == 0i32 || st[5u64] == 0i32 || plan[5u64] == 0i32
-        || st[6u64] != plan[6u64] || st[0u64] != st[2u64] {
-        return false
-    }
+        || st[6u64] != plan[6u64] || st[0u64] != st[2u64] { return false }
     st[5u64] = 0i32
-    if !out_rev.is_empty() {
-        out_rev[0u64] = plan[4u64].to_u16()
-    }
+    if !out_rev.is_empty() { out_rev[0u64] = plan[4u64].to_u16() }
     true
 }
 
-pub const DISPLAY_LEVEL_BRIGHT: i32 = 85i32
-pub const DISPLAY_UI_STEP_NONE: i64 = 0i64
-pub const DISPLAY_UI_STEP_FULL: i64 = 1i64
-pub const DISPLAY_UI_STEP_ANIM: i64 = 2i64
-
-/// Computes the next backlight level, sleeping flag, and desired Wi-Fi low-latency mode.
-/// Writes `out[0..3]` = `[next_level, is_sleeping (0/1), want_wifi_low_latency (0/1)]`.
+/// Computes `[next_level, is_sleeping, want_wifi_low_latency]` into `out[0..3]`.
 @budget(max_heap_allocs: 0)
 @export("lark_fw_display_backlight_policy")
 pub fn lark_fw_display_backlight_policy(
-    has_battery: bool,
-    on_battery: bool,
-    linked: bool,
-    busy: bool,
-    cur_level: i32,
-    now_ms: u32,
-    last_activity_ms: u32,
-    idle_dim_ms: u32,
-    mut out: [i32],
+    has_battery: bool, on_battery: bool, linked: bool, busy: bool, cur_level: i32,
+    now_ms: u32, last_activity_ms: u32, idle_dim_ms: u32, mut out: [i32],
 ) {
     if out.len() < 3u64 { return }
     let next_level = if !lark_fw_display_level_is_sleeping(cur_level)
         && lark_fw_display_idle_dimmed(on_battery, linked, busy, now_ms, last_activity_ms, idle_dim_ms)
-    {
-        DISPLAY_LEVEL_DIM
-    } else {
-        cur_level
-    }
+    { DISPLAY_LEVEL_DIM } else { cur_level }
     let sleeping = has_battery && lark_fw_display_level_is_sleeping(next_level)
     out[0u64] = next_level
     out[1u64] = if sleeping { 1i32 } else { 0i32 }
     out[2u64] = if sleeping { 0i32 } else { 1i32 }
 }
 
-/// Computes the brightness transition on USB power source changes: plugging in wakes an
-/// auto-dimmed screen (`DIM`) to `BRIGHT` without overriding an explicit screen-off (`0`).
+/// Wakes an auto-dimmed screen (`DIM`) to `BRIGHT` on plug-in without overriding explicit off (`0`).
 @budget(max_heap_allocs: 0)
 @export("lark_fw_display_power_source_level")
 pub fn lark_fw_display_power_source_level(cur_level: i32, plugged_in: bool) -> i32 {
-    if plugged_in && cur_level == DISPLAY_LEVEL_DIM {
-        DISPLAY_LEVEL_BRIGHT
-    } else {
-        cur_level
-    }
+    if plugged_in && cur_level == DISPLAY_LEVEL_DIM { DISPLAY_LEVEL_BRIGHT } else { cur_level }
 }
 
 /// Validates that a caption byte slice `[off, off + len)` lies inside `json_len` without overflow.
@@ -395,81 +238,43 @@ pub fn lark_fw_display_caption_slice_valid(off: u64, len: u64, json_len: u64) ->
     len > 0u64 && off <= json_len && len <= json_len - off
 }
 
-/// Plans one frame step for the native Blood UI engine:
-/// `ui_st[0..8]` = `[active, dirty, anim_kind, vu_mode, rx_us, next_full_us, pressed_idx, pressed_until_us]`.
-/// Writes `out[0..4]` = `[mode (0=none, 1=full, 2=anim), elapsed_ms, want_vu (0/1), pressed_idx]`.
+/// Plans one frame step for the native Blood UI engine (`ui_st[0..8]` -> `out[0..4]`).
 @budget(max_heap_allocs: 0)
 @export("lark_fw_display_ui_plan_step")
-pub fn lark_fw_display_ui_plan_step(
-    mut ui_st: [i64],
-    now_us: i64,
-    linked: bool,
-    mut out: [i64],
-) {
+pub fn lark_fw_display_ui_plan_step(mut ui_st: [i64], now_us: i64, linked: bool, mut out: [i64]) {
     if ui_st.len() < 8u64 || out.len() < 4u64 { return }
-    out[0u64] = DISPLAY_UI_STEP_NONE
-    out[1u64] = 0i64
-    out[2u64] = 0i64
-    out[3u64] = ui_st[6u64]
+    out[0u64] = DISPLAY_UI_STEP_NONE; out[1u64] = 0i64; out[2u64] = 0i64; out[3u64] = ui_st[6u64]
     if ui_st[0u64] == 0i64 { return }
-    if ui_st[6u64] >= 0i64 && now_us >= ui_st[7u64] {
-        ui_st[6u64] = -1i64
-        ui_st[1u64] = 1i64
-    }
-    let clock_due = ui_st[5u64] > 0i64 && now_us >= ui_st[5u64]
-    let want_full = ui_st[1u64] != 0i64 || clock_due
+    if ui_st[6u64] >= 0i64 && now_us >= ui_st[7u64] { ui_st[6u64] = -1i64; ui_st[1u64] = 1i64 }
+    let want_full = ui_st[1u64] != 0i64 || (ui_st[5u64] > 0i64 && now_us >= ui_st[5u64])
     let want_anim = !want_full && linked && ui_st[2u64] != 0i64
     if !want_full && !want_anim { return }
     let dt_us = now_us - ui_st[4u64]
-    let elapsed_ms = if dt_us > 0i64 { dt_us / 1000i64 } else { 0i64 }
     out[0u64] = if want_full { DISPLAY_UI_STEP_FULL } else { DISPLAY_UI_STEP_ANIM }
-    out[1u64] = elapsed_ms
+    out[1u64] = if dt_us > 0i64 { dt_us / 1000i64 } else { 0i64 }
     out[2u64] = if linked && ui_st[3u64] != 0i64 { 1i64 } else { 0i64 }
     out[3u64] = ui_st[6u64]
 }
 
-/// Applies render metadata `meta[0..12]` returned by `lark_fw_ui_render` into `ui_st[0..8]`,
-/// `cap_st[0..5]` (`[caption_off, caption_len, ticker_speed_px_s, ticker_hold_ms, ticker_elapsed_ms]`),
-/// and `disp_st[0..8]` (dirty bounds union). Returns `true` when `meta[6]` should be published as `shown_rev`.
+/// Applies `lark_fw_ui_render` metadata `meta[0..12]` into `ui_st`, `cap_st`, and `disp_st`.
 @budget(max_heap_allocs: 0)
 @export("lark_fw_display_ui_apply_render_meta")
 pub fn lark_fw_display_ui_apply_render_meta(
-    mut ui_st: [i64],
-    mut cap_st: [u64],
-    meta: [u16],
-    json: [u8],
-    now_us: i64,
-    linked: bool,
-    mut disp_st: [i32],
+    mut ui_st: [i64], mut cap_st: [u64], meta: [u16], json: [u8], now_us: i64, linked: bool, mut disp_st: [i32],
 ) -> bool {
-    if ui_st.len() < 8u64 || cap_st.len() < 5u64 || meta.len() < 12u64 || disp_st.len() < 8u64 {
-        return false
-    }
+    if ui_st.len() < 8u64 || cap_st.len() < 5u64 || meta.len() < 12u64 || disp_st.len() < 8u64 { return false }
     ui_st[1u64] = 0i64
     ui_st[2u64] = meta[4u64].to_i64()
     ui_st[3u64] = meta[5u64].to_i64()
     ui_st[5u64] = if meta[7u64] != 0u16 { now_us + meta[7u64].to_i64() * 1000i64 } else { 0i64 }
-    cap_st[0u64] = meta[8u64].to_u64()
-    cap_st[1u64] = meta[9u64].to_u64()
-    cap_st[2u64] = meta[10u64].to_u64()
-    cap_st[3u64] = meta[11u64].to_u64()
-    let base_t: u64 = if json.len() >= 19u64 {
-        json[11u64].to_u64()
-            | (json[12u64].to_u64() << 8u64)
-            | (json[13u64].to_u64() << 16u64)
-            | (json[14u64].to_u64() << 24u64)
-            | (json[15u64].to_u64() << 32u64)
-            | (json[16u64].to_u64() << 40u64)
-            | (json[17u64].to_u64() << 48u64)
-            | (json[18u64].to_u64() << 56u64)
+    for i in 0u64..4u64 { cap_st[i] = meta[8u64 + i].to_u64() }
+    cap_st[4u64] = if json.len() >= 19u64 {
+        read_u32_le(json, 11u64).to_u64() | (read_u32_le(json, 15u64).to_u64() << 32u64)
     } else {
         0u64
     }
-    cap_st[4u64] = base_t
     if meta[0u64] < meta[2u64] && meta[1u64] < meta[3u64] {
-        let w = meta[2u64] - meta[0u64]
-        let h = meta[3u64] - meta[1u64]
-        lark_fw_frame_union(mut disp_st, meta[0u64], meta[1u64], w, h)
+        lark_fw_frame_union(mut disp_st, meta[0u64], meta[1u64], meta[2u64] - meta[0u64], meta[3u64] - meta[1u64])
     }
     linked
 }

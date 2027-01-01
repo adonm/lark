@@ -10,10 +10,7 @@ priv const OTA_POLL_INTERVAL_NS: i64 = 1_500_000_000i64
 priv fn parse_hex_u32(s: str) -> Option<u32> {
     if s.is_empty() || s.len() > 8u64 { return .None }
     let acc: u32 = 0u32; let bs: [u8] = s
-    for i in 0u64..bs.len() {
-        let d = std.enc.hex_nibble(bs[i])?
-        acc = (acc << 4u32) | d.to_u32()
-    }
+    for i in 0u64..bs.len() { acc = (acc << 4u32) | std.enc.hex_nibble(bs[i])?.to_u32() }
     .Some(acc)
 }
 
@@ -21,12 +18,10 @@ priv fn parse_hex_u32(s: str) -> Option<u32> {
 pub fn parse_proc_net_tcp_peers(proc_text: str, local_port: u16) -> Vec<str> {
     let ips: Vec<str> = []
     for raw_line in proc_text.lines() {
-        let line = raw_line.trim()
-        if line.is_empty() || line.starts_with("sl") { continue }
-        let cols: Vec<str> = []
-        for tok in line.split(" ") { let t = tok.trim(); if !t.is_empty() { cols.push(t) } }
+        let line = raw_line.trim(); if line.is_empty() || line.starts_with("sl") { continue }
+        let cols: Vec<str> = []; for tok in line.split(" ") { let t = tok.trim(); if !t.is_empty() { cols.push(t) } }
         if cols.len() < 4u64 || cols[3u64] != "01" { continue }
-        let local_parts = cols[1u64].split(":"); let rem_parts = cols[2u64].split(":")
+        let (local_parts, rem_parts) = (cols[1u64].split(":"), cols[2u64].split(":"))
         if local_parts.len() != 2u64 || rem_parts.len() != 2u64 { continue }
         let .Some(port) = parse_hex_u32(local_parts[1u64]) else { continue }
         if port != local_port.to_u32() { continue }
@@ -34,8 +29,7 @@ pub fn parse_proc_net_tcp_peers(proc_text: str, local_port: u16) -> Vec<str> {
         let ip = "${ip_le & 0xffu32}.${(ip_le >> 8u32) & 0xffu32}.${(ip_le >> 16u32) & 0xffu32}.${(ip_le >> 24u32) & 0xffu32}"
         if !ips.contains(ip) { ips.push(ip) }
     }
-    ips.sort()
-    ips
+    ips.sort(); ips
 }
 
 /// Discovers live ESP-VoCat peer IPv4 addresses connected to `larkd` on TCP `:8766`.
@@ -47,11 +41,10 @@ pub fn discover_connected_device_ips() -> Vec<str> needs { std.sys.Fs } {
 priv struct OtaTargetState { ip: str, board: str, before_fw: str, before_slot: str, confirmed: bool, after_slot: str }
 
 priv fn post_ota_image(host: str, token: str, img_bytes: [u8]) -> str needs { http.Client } fails { CliError } {
-    let body: Vec<u8> = img_bytes.to_vec()
-    let req0 = http.ClientRequest.post("http://${host}/ota/upload").with_bytes_body(move body)
+    let req0 = http.ClientRequest.post("http://${host}/ota/upload").with_bytes_body(img_bytes.to_vec())
         .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: OTA_UPLOAD_TIMEOUT_MS, total_ms: OTA_UPLOAD_TIMEOUT_MS, idle_ms: 30_000 })
     let req1 = add_header(move add_header(move req0, "Content-Type", "application/octet-stream")?, "X-Lark-Token", token)?
-    let resp = try { http.Client.execute(req1)? } catch { err => fail CliError.Transport { msg: "POST http://${host}/ota/upload failed: ${std.text.show(err)}" } }
+    let resp = http.Client.execute(req1) catch { err => fail CliError.Transport { msg: "POST http://${host}/ota/upload failed: ${std.text.show(err)}" } }
     let text = ((try resp.text()).ok() ?? "").trim()
     if !resp.is_ok() { fail CliError.Http { status: resp.status, msg: "OTA upload to ${host} failed (HTTP ${resp.status}): ${text}" } }
     text
@@ -61,7 +54,7 @@ priv fn post_ota_image(host: str, token: str, img_bytes: [u8]) -> str needs { ht
 pub fn run_ota_push(token: str, bin_path_in: str, targets_in: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { CliError } {
     if token.trim().is_empty() { fail CliError.Config { msg: "LARK_TOKEN not found (set LARK_TOKEN or configure ~/.config/lark/lark.env)" } }
     let bin_path = if bin_path_in.is_empty() { std.path.join(resolve_repo_dir()?, "firmware/build/lark.bin") } else { bin_path_in.clone() }
-    let img = try { std.sys.Fs.read(bin_path)? } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $bin_path" } }
+    let img = std.sys.Fs.read(bin_path) catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $bin_path" } }
     let version = esp_image_version(img.view_of())?
     let ips = if targets_in.is_empty() { discover_connected_device_ips() } else { targets_in.clone() }
     if ips.is_empty() { fail CliError.Usage { msg: "no target devices specified and no live VoCat boards found on TCP :8766" } }
@@ -80,16 +73,14 @@ pub fn run_ota_push(token: str, bin_path_in: str, targets_in: Vec<str>) -> str n
         for i in 0u64..states.len() {
             if states[i].confirmed { continue }
             match (try fetch_device_ota_status(states[i].ip, 4_000)) {
-                .Ok(st) if ota_confirmed(st, states[i].board, states[i].before_slot, version) => {
-                    states[i].confirmed = true; states[i].after_slot = st.running_partition.clone()
-                },
-                _ => { remaining += 1u64 },
+                .Ok(st) if ota_confirmed(st, states[i].board, states[i].before_slot, version) => { states[i].confirmed = true; states[i].after_slot = st.running_partition.clone() }
+                _ => { remaining += 1u64 }
             }
         }
         if remaining == 0u64 || std.sys.Clock.now() >= deadline_ns { break }
         std.sys.Clock.sleep(std.time.Duration { ns: OTA_POLL_INTERVAL_NS })
     }
-    let out = ""; let failed: u64 = 0u64
+    let (out, failed): (str, u64) = ("", 0u64)
     for s in states {
         if s.confirmed { out.push("OK   ${s.ip}\t${s.board}\t${s.before_fw} (${s.before_slot}) -> ${version} (${s.after_slot})\n") }
         else { failed += 1u64; out.push("FAIL ${s.ip}\t${s.board}\tdid not confirm v${version} on alternate slot\n") }
@@ -98,17 +89,12 @@ pub fn run_ota_push(token: str, bin_path_in: str, targets_in: Vec<str>) -> str n
     out
 }
 
-// ---- Native Xtensa Blood firmware build & ESP-IDF build -------------------
-
 priv fn resolve_cache_home() -> str needs { std.sys.Env } {
     env_nonempty("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache")
 }
 priv fn find_esp_clang_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if env_nonempty("ESP_CLANG_BIN") is .Some(v) {
-        if (try std.sys.Fs.exists(std.path.join(v, "clang"))).ok() ?? false { return .Some(v) }
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return .None }
+    if env_nonempty("ESP_CLANG_BIN") is .Some(v) && ((try std.sys.Fs.exists(std.path.join(v, "clang"))).ok() ?? false) { return .Some(v) }
+    let home = std.sys.Env.var("HOME") ?? ""; if home.is_empty() { return .None }
     let root = std.path.join(home, ".espressif/tools/esp-clang")
     for e1 in (try std.sys.Fs.list(root)).ok() ?? [] {
         if !(e1.kind is .Dir) { continue }
@@ -123,11 +109,8 @@ priv fn find_esp_clang_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 priv fn resolve_blood_esp_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if env_nonempty("BLOOD_ESP_BIN") is .Some(v) {
-        if (try std.sys.Fs.exists(v)).ok() ?? false { return .Some(v) }
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return .None }
+    if env_nonempty("BLOOD_ESP_BIN") is .Some(v) && ((try std.sys.Fs.exists(v)).ok() ?? false) { return .Some(v) }
+    let home = std.sys.Env.var("HOME") ?? ""; if home.is_empty() { return .None }
     let cand = std.path.join(home, "dev/blood/bin/blood-esp")
     if (try std.sys.Fs.exists(cand)).ok() ?? false { .Some(cand) } else { .None }
 }
@@ -135,18 +118,14 @@ priv fn sync_blood_src_dir(src_dir: str, dst_dir: str) needs { std.sys.Fs } fail
     try {
         std.sys.Fs.make_dir_all(dst_dir)?
         for e in std.sys.Fs.list(dst_dir)? { if e.name.ends_with(".blood") { std.sys.Fs.remove(std.path.join(dst_dir, e.name))? } }
-        for e in std.sys.Fs.list(src_dir)? {
-            if e.name.ends_with(".blood") { let _ = std.sys.Fs.copy_file(std.path.join(src_dir, e.name), std.path.join(dst_dir, e.name))? }
-        }
+        for e in std.sys.Fs.list(src_dir)? { if e.name.ends_with(".blood") { let _ = std.sys.Fs.copy_file(std.path.join(src_dir, e.name), std.path.join(dst_dir, e.name))? } }
     } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to sync Blood sources from $src_dir to $dst_dir: ${kind.message()}" } }
 }
 priv struct FwWorkspaceStage { stage_ws: str, ui_crate: str, fw_crate: str, err_prefix: str }
 priv fn stage_fw_blood_workspace(spec: FwWorkspaceStage) needs { std.sys.Fs } fails { CliError } {
     try {
-        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_ui"))?
-        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_fw"))?
-        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
-        std.sys.Fs.write_atomic(std.path.join(spec.stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
+        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_ui"))?; std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_fw"))?
+        std.sys.Fs.write_atomic(std.path.join(spec.stage_ws, "workspace.blood"), std.bytes.of_str("Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n").view_of())?
         let _ = std.sys.Fs.copy_file(std.path.join(spec.ui_crate, "package.blood"), std.path.join(spec.stage_ws, "lark_ui/package.blood"))?
         let _ = std.sys.Fs.copy_file(std.path.join(spec.fw_crate, "package.blood"), std.path.join(spec.stage_ws, "lark_fw/package.blood"))?
     } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "${spec.err_prefix}: ${kind.message()}" } }
@@ -160,14 +139,13 @@ pub fn run_fw_blood() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     let .Some(blood_esp) = resolve_blood_esp_bin() else { fail CliError.Config { msg: "blood-esp compiler not found (set BLOOD_ESP_BIN or build ~/dev/blood/bin/blood-esp)" } }
     let .Some(esp_bin) = find_esp_clang_bin() else { fail CliError.Config { msg: "esp-clang not found (set ESP_CLANG_BIN or run idf_tools.py install esp-clang)" } }
     let std_store = env_nonempty("BLOOD_ESP_STD_STORE") ?? std.path.join((try std.path.parent(blood_esp)).ok() ?? ".", "std-store")
-    let stage_ws = std.path.join(resolve_cache_home(), "lark-blood-fw-ws")
-    let out_dir = std.path.join(repo, "firmware/main/blood_gen")
-    let out_lib = std.path.join(out_dir, "liblark_fw.a"); let out_hdr = std.path.join(out_dir, "lark_fw_blood.h")
+    let (stage_ws, out_dir) = (std.path.join(resolve_cache_home(), "lark-blood-fw-ws"), std.path.join(repo, "firmware/main/blood_gen"))
+    let (out_lib, out_hdr) = (std.path.join(out_dir, "liblark_fw.a"), std.path.join(out_dir, "lark_fw_blood.h"))
     stage_fw_blood_workspace(FwWorkspaceStage {
         stage_ws: stage_ws.clone(), ui_crate: std.path.join(repo, "blood/crates/lark_ui"),
         fw_crate: std.path.join(repo, "firmware/blood_fw"), err_prefix: "unable to stage Blood firmware workspace",
     })?
-    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ${out_dir}: ${kind.message()}" } }
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ${out_dir}: ${kind.message()}" } }
     let drop_keys: Vec<str> = ["CC", "BLOOD_CC", "BLOOD_LLVM_BIN"]
     run_proc(blood_esp, ["test"], ProcSpec { cwd: stage_ws.clone(), env_set: [("BLOOD_STD_STORE", std_store.clone())], env_drop: drop_keys.clone() })?
     run_proc(blood_esp, ["build", "lark_fw", "--emit", "staticlib", "--target", "xtensa-esp32s3", "--emit-header", out_hdr, "-o", out_lib.clone()],
@@ -175,14 +153,11 @@ pub fn run_fw_blood() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     let size_kb: u64 = match (try std.sys.Fs.stat(out_lib)) { .Ok(st) => (st.len + 1023u64) / 1024u64, .Err(_) => 0u64 }
     "blood-fw: built ${out_lib} (${size_kb}K)\n"
 }
-
 priv fn dir_has_newer_file(dir: str, ref_ns: i64) -> bool needs { std.sys.Fs } {
     for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
         let p = std.path.join(dir, e.name)
         if e.kind is .Dir && dir_has_newer_file(p, ref_ns) { return true }
-        if e.kind is .File {
-            if (try std.sys.Fs.stat(p)) is .Ok(st) && st.modified.ns > ref_ns { return true }
-        }
+        if e.kind is .File && (try std.sys.Fs.stat(p)) is .Ok(st) && st.modified.ns > ref_ns { return true }
     }
     false
 }
@@ -193,7 +168,7 @@ priv fn is_firmware_hash_rel(rel: str) -> bool {
 priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
     let .Some(git_repo) = (try git.open(repo)).ok() else { fail CliError.Io { msg: "git.open($repo) failed" } }
     let .Some(ix) = (try git.index.read_with(git_repo.git_dir, git.index.Options {})).ok() else { fail CliError.Io { msg: "git.index.read_with failed" } }
-    let files: Vec<str> = []; let prefix = "firmware/"
+    let (files, prefix): (Vec<str>, str) = ([], "firmware/")
     for idx in 0u64..ix.len() {
         let .Some(entry) = ix.entry(idx) else { continue }
         let .Ok(full_rel) = (try std.text.from_utf8_slice(entry.path(ix))) else { continue }
@@ -209,20 +184,15 @@ priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs 
     for ex in ["sdkconfig.local", "main/blood_gen/liblark_fw.a"] {
         if ((try std.sys.Fs.exists(std.path.join(firmware_dir, ex))).ok() ?? false) && !files.contains(ex) { files.push(ex.clone()) }
     }
-    files.sort()
-    let manifest = std.bytes.Bytes.new()
+    files.sort(); let manifest = std.bytes.Bytes.new()
     for rel in files {
         let bytes = (try std.sys.Fs.read(std.path.join(firmware_dir, rel))).ok() ?? []
-        let dig: [u8; 32] = std.crypto.sha256(bytes.view_of())
-        manifest.push_str("${std.enc.hex_str(dig)}  ${rel}\n")
+        manifest.push_str("${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}  ${rel}\n")
     }
     if (try std.sys.Fs.read(std.path.join(repo, "blood/crates/lark_cli/src/fw_ops.blood"))) is .Ok(sb) {
-        let sdig: [u8; 32] = std.crypto.sha256(sb.view_of())
-        manifest.push_str("${std.enc.hex_str(sdig)}  blood/crates/lark_cli/src/fw_ops.blood\n")
+        manifest.push_str("${std.enc.hex_str(std.crypto.sha256(sb.view_of()))}  blood/crates/lark_cli/src/fw_ops.blood\n")
     }
-    manifest.push_str("board=vocat image=${IDF_IMAGE}\n")
-    let final_dig: [u8; 32] = std.crypto.sha256(manifest.view_of())
-    std.enc.hex_str(final_dig)
+    manifest.push_str("board=vocat image=${IDF_IMAGE}\n"); std.enc.hex_str(std.crypto.sha256(manifest.view_of()))
 }
 
 /// Builds the ESP-VoCat firmware (`liblark_fw.a` + ESP-IDF 5.5 container `lark.bin`).
@@ -232,23 +202,20 @@ pub fn run_fw_build(force: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys
         fail CliError.Config { msg: "Copy firmware/sdkconfig.local.example to firmware/sdkconfig.local and fill in your credentials." }
     }
     let started_ns = std.sys.Clock.now()
-    let skip_blood = (std.sys.Env.var("LARK_SKIP_BLOOD_FW") ?? "0") == "1"
-    if !skip_blood && resolve_blood_esp_bin() is .Some(_) && find_esp_clang_bin() is .Some(_) {
-        let lib_path = std.path.join(firmware, "main/blood_gen/liblark_fw.a")
-        let need_blood = force || match (try std.sys.Fs.stat(lib_path)) {
+    if (std.sys.Env.var("LARK_SKIP_BLOOD_FW") ?? "0") != "1" && resolve_blood_esp_bin() is .Some(_) && find_esp_clang_bin() is .Some(_) {
+        let need_blood = force || match (try std.sys.Fs.stat(std.path.join(firmware, "main/blood_gen/liblark_fw.a"))) {
             .Err(_) => true,
-            .Ok(st) => dir_has_newer_file(std.path.join(repo, "blood/crates/lark_ui"), st.modified.ns)
-                || dir_has_newer_file(std.path.join(firmware, "blood_fw"), st.modified.ns),
+            .Ok(st) => dir_has_newer_file(std.path.join(repo, "blood/crates/lark_ui"), st.modified.ns) || dir_has_newer_file(std.path.join(firmware, "blood_fw"), st.modified.ns),
         }
         if need_blood { write_stdout(run_fw_blood()?)? }
     }
-    let hash = compute_firmware_source_hash(repo, firmware)?
-    let build_dir = std.path.join(firmware, "build"); let stamp_path = std.path.join(build_dir, ".lark-source-hash")
-    if !force && ((try std.sys.Fs.exists(std.path.join(build_dir, "lark.bin"))).ok() ?? false) {
-        if (read_text_opt(stamp_path) ?? "").trim() == hash { return "vocat: up to date (lark.bin, source ${hash[0u64..12u64]})\n" }
+    let (hash, build_dir) = (compute_firmware_source_hash(repo, firmware)?, std.path.join(firmware, "build"))
+    let stamp_path = std.path.join(build_dir, ".lark-source-hash")
+    if !force && ((try std.sys.Fs.exists(std.path.join(build_dir, "lark.bin"))).ok() ?? false) && (read_text_opt(stamp_path) ?? "").trim() == hash {
+        return "vocat: up to date (lark.bin, source ${hash[0u64..12u64]})\n"
     }
     let ccache_dir = std.path.join(resolve_cache_home(), "lark-ccache")
-    try { std.sys.Fs.make_dir_all(ccache_dir)? } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ccache dir $ccache_dir: ${kind.message()}" } }
+    std.sys.Fs.make_dir_all(ccache_dir) catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ccache dir $ccache_dir: ${kind.message()}" } }
     let (prog, prefix_args, ccache_mount): (str, Vec<str>, str) = if resolve_host_binary("", "podman", []) is .Some(p) {
         (p, ["run", "--rm", "--user", "0"], "/root/.ccache")
     } else if resolve_host_binary("", "docker", []) is .Some(d) {
@@ -265,20 +232,17 @@ pub fn run_fw_build(force: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys
     let args: Vec<str> = prefix_args
     for a in [
         "--env", "IDF_CCACHE_ENABLE=1", "--env", "CCACHE_DIR=${ccache_mount}", "--env", "CCACHE_BASEDIR=/project",
-        "-v", "${firmware}:/project:z", "-v", "${ccache_dir}:${ccache_mount}:z", "-w", "/project",
-        IDF_IMAGE.clone(), "bash", "-ec", container_script,
+        "-v", "${firmware}:/project:z", "-v", "${ccache_dir}:${ccache_mount}:z", "-w", "/project", IDF_IMAGE.clone(), "bash", "-ec", container_script,
     ] { args.push(a.clone()) }
     run_proc(prog, args, ProcSpec { cwd: repo })?
-    try { std.sys.Fs.write_atomic(stamp_path, std.bytes.of_str(hash).view_of())? } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write firmware source hash $stamp_path" },
-    }
+    std.sys.Fs.write_atomic(stamp_path, std.bytes.of_str(hash).view_of()) catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write firmware source hash $stamp_path" } }
     "vocat: built in ${(std.sys.Clock.now() - started_ns) / 1_000_000_000u64}s (lark.bin)\n"
 }
 
 /// Auto-detects an unambiguous `/dev/ttyACM*` serial port for ESP-VoCat USB flashing.
 pub fn select_usb_serial_port(dev_names: [str], explicit_port: Option<str>) -> str fails { CliError } {
     if explicit_port is .Some(p) { let t = p.trim(); if !t.is_empty() { return t } }
-    let acm: Vec<str> = []; let all: Vec<str> = []
+    let (acm, all): (Vec<str>, Vec<str>) = ([], [])
     for name in dev_names {
         if name.starts_with("ttyACM") { acm.push("/dev/${name}"); all.push("/dev/${name}") }
         else if name.starts_with("ttyUSB") { all.push("/dev/${name}") }
@@ -289,8 +253,7 @@ pub fn select_usb_serial_port(dev_names: [str], explicit_port: Option<str>) -> s
     fail CliError.Usage { msg: "Specify the USB port for esp-vocat (detected: ${std.text.join(all, ", ")})" }
 }
 priv fn resolve_usb_serial_port(port_opt: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
-    let dev_names: Vec<str> = []
-    for e in (try std.sys.Fs.list("/dev")).ok() ?? [] { dev_names.push(e.name.clone()) }
+    let dev_names: Vec<str> = [e.name.clone() for e in (try std.sys.Fs.list("/dev")).ok() ?? []]
     select_usb_serial_port(dev_names.view_of(), port_opt)?
 }
 priv fn run_tool_or_uvx(bin: str, uvx_pkg: str, uvx_cmd: str, tool_args: Vec<str>, cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
@@ -299,21 +262,17 @@ priv fn run_tool_or_uvx(bin: str, uvx_pkg: str, uvx_cmd: str, tool_args: Vec<str
     let fb: [str; 2] = [if home.is_empty() { "" } else { "${home}/.local/bin/uvx" }, "/home/linuxbrew/.linuxbrew/bin/uvx"]
     let .Some(uvx) = resolve_host_binary("", "uvx", fb) else { fail CliError.Config { msg: "Neither ${bin} nor uvx found on PATH" } }
     let argv: Vec<str> = ["--from", uvx_pkg.clone(), uvx_cmd.clone()]
-    for a in tool_args { argv.push(a.clone()) }
-    run_proc(uvx, argv, ProcSpec { cwd: cwd.clone() })?
+    for a in tool_args { argv.push(a.clone()) }; run_proc(uvx, argv, ProcSpec { cwd: cwd.clone() })?
 }
 
 /// Flashes `firmware/build/lark.bin` over USB serial using `esptool` or `uvx`.
 pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
-    let port = resolve_usb_serial_port(port_opt)?
-    let build_dir = std.path.join(resolve_repo_dir()?, "firmware/build")
-    if !((try std.sys.Fs.exists(std.path.join(build_dir, "lark.bin"))).ok() ?? false)
-        || !((try std.sys.Fs.exists(std.path.join(build_dir, "flash_args"))).ok() ?? false) {
+    let (port, build_dir) = (resolve_usb_serial_port(port_opt)?, std.path.join(resolve_repo_dir()?, "firmware/build"))
+    if !((try std.sys.Fs.exists(std.path.join(build_dir, "lark.bin"))).ok() ?? false) || !((try std.sys.Fs.exists(std.path.join(build_dir, "flash_args"))).ok() ?? false) {
         fail CliError.Firmware { msg: "Build esp-vocat with `lark fw build` before flashing." }
     }
     write_stdout("Flashing esp-vocat on ${port}\n")?
-    run_tool_or_uvx("esptool.py", "esptool", "esptool",
-        ["--chip", "esp32s3", "--port", port.clone(), "--baud", "460800", "write-flash", "--no-progress", "@flash_args"], build_dir)?
+    run_tool_or_uvx("esptool.py", "esptool", "esptool", ["--chip", "esp32s3", "--port", port.clone(), "--baud", "460800", "write-flash", "--no-progress", "@flash_args"], build_dir)?
     "Flashed esp-vocat on ${port}\n"
 }
 
@@ -321,6 +280,5 @@ pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.F
 pub fn run_fw_monitor(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
     let port = resolve_usb_serial_port(port_opt)?
     write_stdout("Monitoring esp-vocat on ${port} (115200 baud)...\n")?
-    run_tool_or_uvx("pyserial-miniterm", "pyserial", "pyserial-miniterm", [port, "115200"], "")?
-    ""
+    run_tool_or_uvx("pyserial-miniterm", "pyserial", "pyserial-miniterm", [port, "115200"], "")?; ""
 }

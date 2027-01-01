@@ -421,3 +421,65 @@ test "llm: lark_listen tool schema, dispatch, and validation" {
     }
     assert tool_phase_label("lark_listen", "{}") == "LISTENING"
 }
+
+// ---- 5. Property / fuzz tests (arbitrary tool JSON, patch, and calc) --------
+priv fn fuzz_json_val(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "null", 1 => if t.bool() { "true" } else { "false" },
+        2 => "${t.draw<i64>()}", 3 => "${t.draw<i16>()}.${t.uint_span(0, 999)}",
+        4 => std.json.encode(t.utf8(32)), 5 => "[${std.json.encode(t.ascii(16))},${t.draw<i32>()}]",
+        6 => "{\"id\":${std.json.encode(t.ascii(12))},\"v\":${t.draw<i16>()}}", _ => "[]",
+    }
+}
+priv fn fuzz_json_obj(mut t: std.Tape, keys: [str]) -> str {
+    if t.pick(5) == 0 { return t.utf8(48) }
+    let out = "{"
+    for i in 0..t.uint_span(0, 4) {
+        if i > 0 { out.push(",") }
+        let k = if t.bool() && !keys.is_empty() { keys[t.pick(keys.len())] } else { t.ascii(10) }
+        out.push("${std.json.encode(k)}:${fuzz_json_val(mut t)}")
+    }
+    out.push("}"); out
+}
+test "property: arbitrary/mutated tool-call JSON args never trap and return valid JSON or error" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sys.Clock.Test, ToolHost.Unwired } {
+        let ctx = ToolContext { session_id: "s-fuzz", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }
+        let keys: [str; 12] = ["op", "action", "include", "station_id", "mode", "heading", "level", "query", "control", "expr", "duration_s", "messages_cursor"]
+        for _ in 0..10 {
+            let args = fuzz_json_obj(mut t, keys)
+            let res: Result<ToolResult, LlmError> = match t.pick(6) {
+                0 => try run_audio_tool(args, ctx), 1 => try run_display_tool(args, ctx),
+                2 => try run_led_tool(args, ctx), 3 => try run_calc_tool(args, ctx),
+                4 => try run_media_tool(args, ctx), _ => try run_listen_tool(args, ctx),
+            }
+            if res is .Ok(tr) { assert tr.ok && tr.json.len() <= 65_536u64 && (try std.json.Value.parse(tr.json)).is_ok() }
+            let _ = try resolve_memory_scope(if t.bool() { .Some(t.utf8(24)) } else { .None }, t.ascii(16))
+            assert !tool_phase_label(t.ascii(16), args).is_empty() && strip_media_image_urls(args).len() <= args.len() + 64u64
+        }
+    }
+}
+test "property: random tool_calc and tool_patch payloads never trap and return bounded valid JSON" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sys.Clock.Test } {
+        let ctx = ToolContext { session_id: "s-cp", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }
+        let patch_keys: [str; 12] = ["op", "id", "title", "start_date", "recur", "in_seconds", "at", "label", "say", "chime", "notes", "wake_agent"]
+        for _ in 0..8 {
+            let cargs = match t.pick(4) {
+                0 => "{\"op\":\"expr\",\"expr\":${std.json.encode("${t.draw<i16>()} + ${t.ascii(12)} * (${t.draw<i8>()})")}}",
+                1 => "{\"op\":\"convert\",\"value\":${t.draw<i16>()},\"from\":${std.json.encode(t.ascii(8))},\"to\":${std.json.encode(t.ascii(8))}}",
+                2 => "{\"op\":\"date\",\"from_date\":${std.json.encode(t.ascii(12))},\"days\":${t.draw<i16>()}}",
+                _ => "{\"op\":\"random\",\"kind\":${std.json.encode(t.ascii(6))},\"sides\":${t.draw<i16>()}}",
+            }
+            if (try run_calc_tool(cargs, ctx)) is .Ok(tr) { assert tr.ok && tr.json.len() <= 8192u64 && (try std.json.Value.parse(tr.json)).is_ok() }
+            let raw = fuzz_json_obj(mut t, patch_keys)
+            if (try expect_json_object(raw, "patch")) is .Ok(obj) {
+                let _ = try parse_timer_edit(obj)
+                let _ = try build_calendar_event(obj, "patch.calendar", lark_db.CalendarEvent {}, t.ascii(12), t.utf8(24), t.ascii(12))
+                let _ = try parse_state_include(obj, t.bool())
+                let _ = try parse_state_cursor(obj)
+            }
+            assert parse_host_timer_candidates(raw).len() <= 64u64
+        }
+    }
+}

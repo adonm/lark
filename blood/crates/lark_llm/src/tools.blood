@@ -155,15 +155,12 @@ pub fn resolve_station_target(mut db: lark_db.LarkDb, raw: str) -> Option<lark_d
 pub fn pad2_u64(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
 
 pub fn pad4_i32(y: i32) -> str {
-    let neg = y < 0i32
-    let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
+    let mag: u64 = if y < 0i32 { (-y.to_i64()).to_u64() } else { y.to_u64() }
     let pad = if mag < 10u64 { "000" } else if mag < 100u64 { "00" } else if mag < 1000u64 { "0" } else { "" }
-    "${if neg { "-" } else { "" }}${pad}${mag}"
+    "${if y < 0i32 { "-" } else { "" }}${pad}${mag}"
 }
 priv fn detect_host_tz(ts: std.time.Timestamp) -> (time.TimeZone, i32, str) needs { std.sys.Fs, std.sys.Clock } {
-    let local_tz: Option<time.TimeZone> = try {
-        .Some(time.TimeZone.parse(std.sys.Fs.read("/etc/localtime")?.view_of())?)
-    } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
+    let local_tz: Option<time.TimeZone> = try { .Some(time.TimeZone.parse(std.sys.Fs.read("/etc/localtime")?.view_of())?) } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
     if local_tz is .Some(tz) {
         let info = tz.offset_at_timestamp(ts)
         return (tz, info.offset_secs, if info.abbrev.is_empty() { "local" } else { info.abbrev })
@@ -331,47 +328,28 @@ priv fn write_timer_row_state_json(mut w: std.json.Writer, row: lark_db.TimerRow
 priv const WEB_KEYS: [str; 3] = ["action", "query", "url"]
 priv const WEB_ACTIONS: [str; 3] = ["search", "wiki", "fetch"]
 
-priv fn web_search_candidates(deep_model: llm_auth.ModelRef) -> Vec<llm_auth.ModelRef> {
+priv fn try_grounded_search(query: str, mut auth: llm_auth.AuthStore, deep_model: llm_auth.ModelRef, now_ms: i64) -> Option<str> needs { http.Client, std.sys.Fs } {
     let cands: Vec<llm_auth.ModelRef> = []
     let dp = std.text.lower(deep_model.provider_id)
     if dp == "google-ai-plan" || dp == "google" || deep_model.id.starts_with("gemini-") { cands.push(deep_model.clone()) }
-    for pid in ["google-ai-plan", "google"] {
-        if dp != pid { cands.push(llm_auth.ModelRef { provider_id: pid.clone(), id: "gemini-2.5-flash" }) }
-    }
-    cands
-}
-priv fn resolve_grounded_endpoint(cand: llm_auth.ModelRef, mut auth: llm_auth.AuthStore, now_ms: i64) -> Option<llm_auth.ResolvedEndpoint> needs { http.Client, std.sys.Fs } {
-    let ov = auth.find_override(cand.provider_id)
-    let cred = (try auth.resolve_fresh_credential(cand.provider_id, now_ms)).ok() ?? .None
-    if cred.is_none() && ov.is_none() { return .None }
-    let .Ok(ep) = (try llm_auth.resolve_endpoint(
-        cand, cred, ov, auth.env_base_url, auth.default_session_id, auth.client_name, auth.user_agent,
-    )) else { return .None }
-    if ep.protocol != llm_auth.ProviderProtocol.GeminiStream { return .None }
-    .Some(ep)
-}
-priv fn write_grounded_search_json(query: str, answer: str, sources: Vec<llm.SearchSource>) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true); w.field_str("source", "google_search"); w.field_str("query", query)
-    w.field_str("answer", web_lookup.clamp_text_chars(answer, 2_500u64))
-    if !sources.is_empty() {
-        w.key("sources"); w.begin_array()
-        for src in sources {
-            w.begin_object()
-            if !src.title.is_empty() { w.field_str("title", src.title) }
-            w.field_str("url", src.url); w.end_object()
-        }
-        w.end_array()
-    }
-    w.end_object()
-    w.finish()
-}
-priv fn try_grounded_search(query: str, mut auth: llm_auth.AuthStore, deep_model: llm_auth.ModelRef, now_ms: i64) -> Option<str> needs { http.Client, std.sys.Fs } {
-    for cand in web_search_candidates(deep_model) {
-        let .Some(ep) = resolve_grounded_endpoint(cand, mut auth, now_ms) else { continue }
+    for pid in ["google-ai-plan", "google"] { if dp != pid { cands.push(llm_auth.ModelRef { provider_id: pid.clone(), id: "gemini-2.5-flash" }) } }
+    for cand in cands {
+        let ov = auth.find_override(cand.provider_id)
+        let cred = (try auth.resolve_fresh_credential(cand.provider_id, now_ms)).ok() ?? .None
+        if cred.is_none() && ov.is_none() { continue }
+        let .Ok(ep) = (try llm_auth.resolve_endpoint(cand, cred, ov, auth.env_base_url, auth.default_session_id, auth.client_name, auth.user_agent)) else { continue }
+        if ep.protocol != llm_auth.ProviderProtocol.GeminiStream { continue }
         let .Some((answer, sources)) = (try llm.gemini_grounded_search(ep, cand, query)).ok() else { continue }
-        if !answer.is_empty() { return .Some(write_grounded_search_json(query, answer, sources)) }
+        if answer.is_empty() { continue }
+        let w = std.json.Writer.new(); w.begin_object()
+        w.field_bool("ok", true); w.field_str("source", "google_search"); w.field_str("query", query)
+        w.field_str("answer", web_lookup.clamp_text_chars(answer, 2_500u64))
+        if !sources.is_empty() {
+            w.key("sources"); w.begin_array()
+            for src in sources { w.begin_object(); if !src.title.is_empty() { w.field_str("title", src.title) }; w.field_str("url", src.url); w.end_object() }
+            w.end_array()
+        }
+        w.end_object(); return .Some(w.finish())
     }
     .None
 }
@@ -381,30 +359,17 @@ priv fn run_lark_web_search(query: str, mut auth: llm_auth.AuthStore, deep_model
     let now_ns = std.sys.Clock.now()
     let cache_key = "lark_search:${cfg.exa_mcp_url}:${std.text.lower(trimmed)}"
     if web_cache.get(cache_key, now_ns) is .Some(hit) { return hit }
-
-    if !cfg.exa_mcp_url.trim().is_empty() {
-        if (try web_lookup.search_exa(trimmed, web_cache, cfg)).ok() is .Some(out) && !out.is_empty() {
-            web_cache.put(cache_key, out, now_ns)
-            return out
-        }
-    }
-    if try_grounded_search(trimmed, mut auth, deep_model, now_ms) is .Some(found) {
-        web_cache.put(cache_key, found, now_ns)
-        return found
-    }
-    let wiki_out = web_lookup.wiki(trimmed, web_cache, cfg) catch { e => fail map_web_err(e) }
-    web_cache.put(cache_key, wiki_out, now_ns)
-    wiki_out
+    let out = if !cfg.exa_mcp_url.trim().is_empty() && (try web_lookup.search_exa(trimmed, web_cache, cfg)).ok() is .Some(exa) && !exa.is_empty() { exa }
+        else if try_grounded_search(trimmed, mut auth, deep_model, now_ms) is .Some(found) { found }
+        else { web_lookup.wiki(trimmed, web_cache, cfg) catch { e => fail map_web_err(e) } }
+    web_cache.put(cache_key, out, now_ns); out
 }
 priv fn run_web_tool(args_json: str, ctx: ToolContext, mut auth: llm_auth.AuthStore, deep_model: llm_auth.ModelRef, web_cache: web_lookup.WebCache, wiki_base: str, exa_url: str) -> ToolResult needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let obj = parse_obj_keys(args_json, WEB_KEYS, "web")?
     let action = req_enum_field(obj, "action", "web", 16u64, WEB_ACTIONS, "web.action is required")?
     let query = opt_str_field(obj, "query", "web", 0u64, 500u64)?
     let url = opt_str_field(obj, "url", "web", 0u64, 2000u64)?
-    let cfg = web_lookup.WebConfig {
-        user_agent: "Lark/0.41 (+https://github.com/adonm/lark)",
-        exa_mcp_url: exa_url.clone(), wikipedia_base_url: wiki_base.clone(), allow_private_urls: auth.allow_http_private,
-    }
+    let cfg = web_lookup.WebConfig { user_agent: "Lark/0.41 (+https://github.com/adonm/lark)", exa_mcp_url: exa_url.clone(), wikipedia_base_url: wiki_base.clone(), allow_private_urls: auth.allow_http_private }
     if action == "wiki" {
         let .Some(q) = query else { fail tool_err("web.query is required for wiki") }
         return ok_json(web_lookup.wiki(q, web_cache, cfg) catch { e => fail map_web_err(e) })

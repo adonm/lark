@@ -69,9 +69,8 @@ priv fn run_capture_job(
                 if prob_opt is .Some(prob) { let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms) }
                 let post = cap.poll_silence(0)
                 if post.decision.stops() {
-                    return .Some(finalize_capture_locked(
-                        mut r, mut st, move cap, terminal_id, post.audio_ms, post.decision.discards(), true,
-                    ))
+                    let mode = if post.decision.discards() { CaptureEndMode.StopAndDiscard } else { CaptureEndMode.StopAndTranscribe }
+                    return .Some(finalize_capture_locked(mut r, mut st, move cap, terminal_id, post.audio_ms, mode))
                 }
                 st.active_capture = .Some(move cap); .None
             }}

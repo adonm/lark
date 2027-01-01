@@ -1,8 +1,7 @@
-/// Pure-Blood zero-heap Wire Protocol v2 envelope framing, edge URL parser, and network
-/// reconnect/watchdog/offline-recovery policy for ESP-VoCat (`xtensa-esp32s3`).
+/// Pure-Blood zero-heap Wire Protocol v2 framing, edge URL parser, reconnect/watchdog policy, and mDNS codec.
 namespace lark_fw
 
-pub const PROTO_MAGIC: u8 = 0x4cu8 // 'L'
+pub const PROTO_MAGIC: u8 = 0x4cu8
 pub const PROTO_MAX_PAYLOAD: u32 = 327680u32
 pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
 
@@ -22,46 +21,28 @@ pub const NET_OFFLINE_REBOOT: u8 = 2u8
 /// Packs an 8-byte Wire Protocol v2 header (`'L'`, type, seq LE16, length LE32) into `dst[0..8]`.
 @export("lark_fw_proto_pack_hdr")
 pub fn lark_fw_proto_pack_hdr(mut dst: [u8], msg_type: u8, seq: u16, length: u32) -> bool {
-    if dst.len() < 8u64 {
-        return false
-    }
-    dst[0u64] = PROTO_MAGIC
-    dst[1u64] = msg_type
-    dst[2u64] = (seq & 0x00ffu16).to_u8()
-    dst[3u64] = (seq >> 8u16).to_u8()
-    dst[4u64] = (length & 0xffu32).to_u8()
-    dst[5u64] = ((length >> 8u32) & 0xffu32).to_u8()
-    dst[6u64] = ((length >> 16u32) & 0xffu32).to_u8()
-    dst[7u64] = ((length >> 24u32) & 0xffu32).to_u8()
+    if dst.len() < 8u64 { return false }
+    dst[0u64] = PROTO_MAGIC; dst[1u64] = msg_type
+    put_u16_le(mut dst, 2u64, seq)
+    put_u32_le(mut dst, 4u64, length)
     true
 }
 
-/// Validates and unpacks an 8-byte Wire Protocol v2 header from `src[0..8]` into
-/// `out_fields[0..3]` = `[type, seq, length]`.
+/// Validates and unpacks an 8-byte Wire Protocol v2 header into `out_fields[0..3]` = `[type, seq, length]`.
 @export("lark_fw_proto_unpack_hdr")
 pub fn lark_fw_proto_unpack_hdr(src: [u8], mut out_fields: [u32]) -> bool {
-    if src.len() < 8u64 || out_fields.len() < 3u64 || src[0u64] != PROTO_MAGIC {
-        return false
-    }
-    let length = src[4u64].to_u32()
-        | (src[5u64].to_u32() << 8u32)
-        | (src[6u64].to_u32() << 16u32)
-        | (src[7u64].to_u32() << 24u32)
-    if length > PROTO_MAX_PAYLOAD {
-        return false
-    }
-    let seq = src[2u64].to_u32() | (src[3u64].to_u32() << 8u32)
+    if src.len() < 8u64 || out_fields.len() < 3u64 || src[0u64] != PROTO_MAGIC { return false }
+    let length = read_u32_le(src, 4u64)
+    if length > PROTO_MAX_PAYLOAD { return false }
     out_fields[0u64] = src[1u64].to_u32()
-    out_fields[1u64] = seq
+    out_fields[1u64] = read_u16_le(src, 2u64).to_u32()
     out_fields[2u64] = length
     true
 }
 
 priv fn bytes_starts_with(buf: [u8], prefix: [u8]) -> bool {
     if buf.len() < prefix.len() { return false }
-    for i in 0u64..prefix.len() {
-        if buf[i] != prefix[i] { return false }
-    }
+    for i in 0u64..prefix.len() { if buf[i] != prefix[i] { return false } }
     true
 }
 
@@ -74,144 +55,93 @@ priv fn parse_port_slice(buf: [u8], start: u64, end: u64) -> Option<u16> {
         v = v * 10u32 + (b - '0').to_u32()
         if v > 65535u32 { return .None }
     }
-    if v == 0u32 { return .None }
-    .Some(v.to_u16())
+    if v == 0u32 { .None } else { .Some(v.to_u16()) }
 }
 
-/// Zero-heap parser for `lark://host[:port]`, `http://host[:port]` (forces 8766), bare `host[:port]`,
-/// and bracketed IPv6 `[::1]:8766`. Writes NUL-terminated host into `host_out` and port into `port_out[0]`.
-@export("lark_fw_proto_parse_edge_url")
-pub fn lark_fw_proto_parse_edge_url(
-    url: [u8],
-    mut host_out: [u8],
-    mut port_out: [u16],
-) -> bool {
-    if host_out.is_empty() || port_out.is_empty() {
-        return false
-    }
-    let n = url.len()
-    let p: u64 = 0u64
-    let custom_port = true
+priv fn strip_edge_scheme(url: [u8]) -> Option<(u64, bool)> {
     let http_pfx: [u8; 7] = ['h', 't', 't', 'p', ':', '/', '/']
     let lark_pfx: [u8; 7] = ['l', 'a', 'r', 'k', ':', '/', '/']
-    if bytes_starts_with(url, http_pfx) {
-        p = 7u64
-        custom_port = false
-    } else if bytes_starts_with(url, lark_pfx) {
-        p = 7u64
-    } else {
-        // Reject unknown schemes containing "://"
-        if n >= 3u64 {
-            for i in 0u64..(n - 2u64) {
-                if url[i] == ':' && url[i + 1u64] == '/' && url[i + 2u64] == '/' {
-                    return false
-                }
-            }
+    if bytes_starts_with(url, http_pfx) { return .Some((7u64, false)) }
+    if bytes_starts_with(url, lark_pfx) { return .Some((7u64, true)) }
+    if url.len() >= 3u64 {
+        for i in 0u64..(url.len() - 2u64) {
+            if url[i] == ':' && url[i + 1u64] == '/' && url[i + 2u64] == '/' { return .None }
         }
     }
+    .Some((0u64, true))
+}
 
-    // Authority ends at '/', '?', '#' or end of slice.
-    let auth_end = p
-    while auth_end < n && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#' {
-        if url[auth_end] == '@' {
-            return false
-        }
-        auth_end += 1u64
+priv fn find_authority_end(url: [u8], start: u64) -> Option<u64> {
+    let end = start
+    while end < url.len() && url[end] != '/' && url[end] != '?' && url[end] != '#' {
+        if url[end] == '@' { return .None }
+        end += 1u64
     }
-    if auth_end <= p {
-        return false
-    }
+    if end <= start { .None } else { .Some(end) }
+}
 
-    let host_start = p
-    let host_end = auth_end
-    let has_port = false
-    let port_start: u64 = 0u64
-    let port_end: u64 = 0u64
+priv fn find_byte(buf: [u8], start: u64, end: u64, ch: u8) -> Option<u64> {
+    for i in start..end { if buf[i] == ch { return .Some(i) } }
+    .None
+}
 
+/// Returns `(host_start, host_end, port_start, port_end)` where `port_start == port_end` means no port.
+priv fn split_host_port(url: [u8], p: u64, auth_end: u64) -> Option<(u64, u64, u64, u64)> {
     if url[p] == '[' {
-        let close_opt: Option<u64> = .None
-        for i in (p + 1u64)..auth_end {
-            if url[i] == ']' {
-                close_opt = .Some(i)
-                break
-            }
-        }
-        let .Some(close_idx) = close_opt else { return false }
-        if close_idx == p + 1u64 { return false }
-        host_start = p + 1u64
-        host_end = close_idx
-        if close_idx + 1u64 < auth_end {
-            if url[close_idx + 1u64] != ':' { return false }
-            has_port = true
-            port_start = close_idx + 2u64
-            port_end = auth_end
-        }
-    } else {
-        let colon_opt: Option<u64> = .None
-        for i in p..auth_end {
-            if url[i] == ':' {
-                colon_opt = .Some(i)
-                break
-            }
-        }
-        if colon_opt is .Some(ci) {
-            // Reject multiple colons without brackets (ambiguous IPv6)
-            for j in (ci + 1u64)..auth_end {
-                if url[j] == ':' { return false }
-            }
-            host_end = ci
-            has_port = true
-            port_start = ci + 1u64
-            port_end = auth_end
-        }
+        let .Some(close_idx) = find_byte(url, p + 1u64, auth_end, ']') else { return .None }
+        if close_idx == p + 1u64 { return .None }
+        if close_idx + 1u64 == auth_end { return .Some((p + 1u64, close_idx, 0u64, 0u64)) }
+        if url[close_idx + 1u64] != ':' { return .None }
+        return .Some((p + 1u64, close_idx, close_idx + 2u64, auth_end))
     }
+    if find_byte(url, p, auth_end, ':') is .Some(ci) {
+        if find_byte(url, ci + 1u64, auth_end, ':') is .Some(_) { return .None }
+        return .Some((p, ci, ci + 1u64, auth_end))
+    }
+    .Some((p, auth_end, 0u64, 0u64))
+}
 
+/// Zero-heap parser for `lark://host[:port]`, `http://host[:port]` (forces 8766), bare `host[:port]`, and `[::1]:port`.
+@export("lark_fw_proto_parse_edge_url")
+pub fn lark_fw_proto_parse_edge_url(url: [u8], mut host_out: [u8], mut port_out: [u16]) -> bool {
+    if host_out.is_empty() || port_out.is_empty() { return false }
+    let .Some((p, custom_port)) = strip_edge_scheme(url) else { return false }
+    let .Some(auth_end) = find_authority_end(url, p) else { return false }
+    let .Some((host_start, host_end, port_start, port_end)) = split_host_port(url, p, auth_end) else { return false }
     let port: u16 = DEFAULT_DEVICE_PORT
-    if has_port {
+    if port_start != 0u64 || port_end != 0u64 {
         let .Some(parsed) = parse_port_slice(url, port_start, port_end) else { return false }
-        if custom_port {
-            port = parsed
-        }
+        if custom_port { port = parsed }
     }
     let host_len = host_end - host_start
-    if host_len == 0u64 || host_len >= host_out.len() {
-        return false
-    }
-    for i in 0u64..host_len {
-        host_out[i] = url[host_start + i]
-    }
+    if host_len == 0u64 || host_len >= host_out.len() { return false }
+    copy_bytes(mut host_out, 0u64, url, host_start, host_len)
     host_out[host_len] = 0u8
     port_out[0u64] = port
     true
 }
 
-pub fn net_backoff_next_impl(current_ms: i32) -> i32 {
+priv fn net_backoff_next_impl(current_ms: i32) -> i32 {
     let cur = if current_ms < NET_BACKOFF_MIN_MS { NET_BACKOFF_MIN_MS } else { current_ms }
-    if cur >= NET_BACKOFF_MAX_MS || cur > NET_BACKOFF_STEP_AT_MS {
-        return NET_BACKOFF_MAX_MS
-    }
+    if cur >= NET_BACKOFF_MAX_MS || cur > NET_BACKOFF_STEP_AT_MS { return NET_BACKOFF_MAX_MS }
     let next = cur * 2i32
     if next > NET_BACKOFF_MAX_MS { NET_BACKOFF_MAX_MS } else { next }
 }
 
 /// Computes the next bounded exponential reconnect backoff delay in milliseconds.
 @export("lark_fw_net_backoff_next")
-pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 {
-    net_backoff_next_impl(current_ms)
-}
+pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 { net_backoff_next_impl(current_ms) }
 
-/// Returns the client-side RX liveness deadline in milliseconds.
-pub fn net_rx_timeout_ms_impl(welcomed: bool, sleeping: bool) -> i64 {
+priv fn net_rx_timeout_ms_impl(welcomed: bool, sleeping: bool) -> i64 {
     if !welcomed { return NET_HANDSHAKE_TIMEOUT_MS }
     if sleeping { NET_RX_TIMEOUT_SLEEPING_MS } else { NET_RX_TIMEOUT_AWAKE_MS }
 }
 
+/// Returns the client-side RX liveness deadline in milliseconds.
 @export("lark_fw_net_rx_timeout_ms")
-pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 {
-    net_rx_timeout_ms_impl(welcomed, sleeping)
-}
+pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 { net_rx_timeout_ms_impl(welcomed, sleeping) }
 
-pub fn net_rx_timed_out_impl(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
+priv fn net_rx_timed_out_impl(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
     (now_us - last_rx_us) > net_rx_timeout_ms_impl(welcomed, sleeping) * 1000i64
 }
 
@@ -221,84 +151,56 @@ pub fn lark_fw_net_rx_timed_out(now_us: i64, last_rx_us: i64, welcomed: bool, sl
     net_rx_timed_out_impl(now_us, last_rx_us, welcomed, sleeping)
 }
 
-/// Self-heal offline recovery policy: cycle Wi-Fi at 2 min, clean reboot at 5 min.
-pub fn net_offline_check_impl(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
-    if offline_since_us <= 0i64 || now_us <= offline_since_us {
-        return NET_OFFLINE_NONE
-    }
+priv fn net_offline_check_impl(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
+    if offline_since_us <= 0i64 || now_us <= offline_since_us { return NET_OFFLINE_NONE }
     let elapsed_ms = (now_us - offline_since_us) / 1000i64
-    if elapsed_ms >= NET_OFFLINE_REBOOT_MS {
-        return NET_OFFLINE_REBOOT
-    }
-    if !wifi_cycled && elapsed_ms >= NET_OFFLINE_WIFI_CYCLE_MS {
-        return NET_OFFLINE_CYCLE_WIFI
-    }
+    if elapsed_ms >= NET_OFFLINE_REBOOT_MS { return NET_OFFLINE_REBOOT }
+    if !wifi_cycled && elapsed_ms >= NET_OFFLINE_WIFI_CYCLE_MS { return NET_OFFLINE_CYCLE_WIFI }
     NET_OFFLINE_NONE
 }
 
+/// Self-heal offline recovery policy: cycle Wi-Fi at 2 min, clean reboot at 5 min.
 @export("lark_fw_net_offline_check")
 pub fn lark_fw_net_offline_check(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
     net_offline_check_impl(now_us, offline_since_us, wifi_cycled)
 }
 
-/// Pending TTS ack submission: newest stream replaces unsent ack, but an abort never overwrites
-/// a completed ack for the same `(session, audio_id)`.
-/// `ack[0..4]` = `[pending(0/1), aborted(0/1), session, audio_id]`.
+/// Pending TTS ack submission (`ack[0..4]` = `[pending, aborted, session, audio_id]`).
 @export("lark_fw_net_ack_submit")
 pub fn lark_fw_net_ack_submit(mut ack: [u32], session: u32, audio_id: u32, aborted: bool) {
     if ack.len() < 4u64 || session == 0u32 || audio_id == 0u32 { return }
-    if ack[0u64] != 0u32 && ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == 0u32 {
-        return
-    }
-    ack[0u64] = 1u32
-    ack[1u64] = if aborted { 1u32 } else { 0u32 }
-    ack[2u64] = session
-    ack[3u64] = audio_id
+    if ack[0u64] != 0u32 && ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == 0u32 { return }
+    ack[0u64] = 1u32; ack[1u64] = if aborted { 1u32 } else { 0u32 }
+    ack[2u64] = session; ack[3u64] = audio_id
 }
 
-/// Clears `ack` if it still matches the exact `(session, audio_id, aborted)` tuple that was sent.
+/// Clears `ack` if it still matches the `(session, audio_id, aborted)` tuple that was sent.
 @export("lark_fw_net_ack_sent")
 pub fn lark_fw_net_ack_sent(mut ack: [u32], session: u32, audio_id: u32, aborted: bool) {
     if ack.len() < 4u64 || ack[0u64] == 0u32 { return }
     let ab_u: u32 = if aborted { 1u32 } else { 0u32 }
-    if ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == ab_u {
-        ack[0u64] = 0u32
-    }
+    if ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == ab_u { ack[0u64] = 0u32 }
 }
-
-// ---- Pure-Blood RFC 6762 mDNS query builder & SRV/A response parser --------
 
 priv fn be16_at(buf: [u8], pos: u64) -> u16 {
     (buf[pos].to_u16() << 8u16) | buf[pos + 1u64].to_u16()
 }
 
 priv fn be32_at(buf: [u8], pos: u64) -> u32 {
-    (buf[pos].to_u32() << 24u32)
-        | (buf[pos + 1u64].to_u32() << 16u32)
-        | (buf[pos + 2u64].to_u32() << 8u32)
-        | buf[pos + 3u64].to_u32()
+    (buf[pos].to_u32() << 24u32) | (buf[pos + 1u64].to_u32() << 16u32)
+        | (buf[pos + 2u64].to_u32() << 8u32) | buf[pos + 3u64].to_u32()
 }
 
 priv fn dns_skip_name(pkt: [u8], start: u64) -> Option<u64> {
-    let pos = start
-    let n = pkt.len()
-    let hops: u64 = 0u64
+    let (pos, n, hops) = (start, pkt.len(), 0u64)
     while pos < n && hops < 64u64 {
         let len = pkt[pos]
-        if len == 0u8 {
-            return .Some(pos + 1u64)
-        }
-        if (len & 0xc0u8) == 0xc0u8 {
-            if pos + 2u64 > n { return .None }
-            return .Some(pos + 2u64)
-        }
-        if (len & 0xc0u8) != 0u8 {
-            return .None
-        }
+        if len == 0u8 { return .Some(pos + 1u64) }
+        if (len & 0xc0u8) == 0xc0u8 { return if pos + 2u64 <= n { .Some(pos + 2u64) } else { .None } }
+        if (len & 0xc0u8) != 0u8 { return .None }
         let step = 1u64 + len.to_u64()
         if pos + step > n { return .None }
-        pos += step
-        hops += 1u64
+        pos += step; hops += 1u64
     }
     .None
 }
@@ -307,16 +209,13 @@ priv fn dns_label_eq_ci(pkt: [u8], pos: u64, len: u64, expected: [u8]) -> bool {
     if len != expected.len() || pos + len > pkt.len() { return false }
     for i in 0u64..len {
         let b = pkt[pos + i]
-        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        if lb != expected[i] { return false }
+        if (if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) != expected[i] { return false }
     }
     true
 }
 
 priv fn dns_name_has_label(pkt: [u8], start: u64, needle: [u8]) -> bool {
-    let pos = start
-    let n = pkt.len()
-    let hops: u64 = 0u64
+    let (pos, n, hops) = (start, pkt.len(), 0u64)
     while pos < n && hops < 32u64 {
         let len = pkt[pos]
         if len == 0u8 { return false }
@@ -324,113 +223,87 @@ priv fn dns_name_has_label(pkt: [u8], start: u64, needle: [u8]) -> bool {
             if pos + 2u64 > n { return false }
             let ptr = ((len & 0x3fu8).to_u64() << 8u64) | pkt[pos + 1u64].to_u64()
             if ptr >= n { return false }
-            pos = ptr
-            hops += 1u64
-            continue
+            pos = ptr; hops += 1u64; continue
         }
         if (len & 0xc0u8) != 0u8 { return false }
         let l = len.to_u64()
         if pos + 1u64 + l > n { return false }
-        if dns_label_eq_ci(pkt, pos + 1u64, l, needle) {
-            return true
-        }
-        pos += 1u64 + l
-        hops += 1u64
+        if dns_label_eq_ci(pkt, pos + 1u64, l, needle) { return true }
+        pos += 1u64 + l; hops += 1u64
     }
     false
 }
 
 /// Encodes a 34-byte RFC 6762 mDNS PTR query for `_lark._tcp.local.` into `dst`.
-/// Returns the byte length (`34`) on success, or `0` if `dst` is too small.
 @export("lark_fw_mdns_build_query")
 pub fn lark_fw_mdns_build_query(mut dst: [u8]) -> u64 {
     let query: [u8; 34] = [
-        // DNS header: id=0, flags=0, qd=1, an=0, ns=0, ar=0
-        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
-        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
-        // QNAME: _lark._tcp.local.
-        5u8, '_', 'l', 'a', 'r', 'k',
-        4u8, '_', 't', 'c', 'p',
-        5u8, 'l', 'o', 'c', 'a', 'l',
-        0u8,
-        // QTYPE = PTR (12), QCLASS = IN (1)
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        5u8, '_', 'l', 'a', 'r', 'k', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
         0x00u8, 0x0cu8, 0x00u8, 0x01u8,
     ]
     if dst.len() < 34u64 { return 0u64 }
-    for i in 0u64..34u64 {
-        dst[i] = query[i]
-    }
+    copy_bytes(mut dst, 0u64, query, 0u64, 34u64)
     34u64
 }
 
-/// Parses an RFC 6762 mDNS response for `_lark._tcp.local.` (`SRV` + `A`), ignoring TTL=0
-/// goodbye packets and loopback/link-local addresses. Writes host-order `[ipv4_u32, port_u32]`
-/// into `out_ipv4_port[0..2]` and returns `true` when a live Lark host was found.
-@export("lark_fw_mdns_parse_response")
-pub fn lark_fw_mdns_parse_response(pkt: [u8], mut out_ipv4_port: [u32]) -> bool {
-    if pkt.len() < 12u64 || out_ipv4_port.len() < 2u64 { return false }
-    // Must be a DNS response (QR=1).
-    if (pkt[2u64] & 0x80u8) == 0u8 { return false }
-    let qdcount = be16_at(pkt, 4u64).to_u64()
-    let ancount = be16_at(pkt, 6u64).to_u64()
-    let nscount = be16_at(pkt, 8u64).to_u64()
-    let arcount = be16_at(pkt, 10u64).to_u64()
-    let total_rr = ancount + nscount + arcount
-    if total_rr == 0u64 { return false }
-
+priv fn mdns_skip_questions(pkt: [u8], qdcount: u64) -> Option<u64> {
     let pos = 12u64
     for _ in 0u64..qdcount {
-        let .Some(next) = dns_skip_name(pkt, pos) else { return false }
-        if next + 4u64 > pkt.len() { return false }
+        let .Some(next) = dns_skip_name(pkt, pos) else { return .None }
+        if next + 4u64 > pkt.len() { return .None }
         pos = next + 4u64
     }
+    .Some(pos)
+}
 
-    let lbl_lark_svc: [u8; 5] = ['_', 'l', 'a', 'r', 'k']
-    let lbl_lark_host: [u8; 4] = ['l', 'a', 'r', 'k']
-    let found_port: u16 = 0u16
-    let found_ip: u32 = 0u32
-    let matched_host_ip = false
+priv fn mdns_ip_usable(ip: u32) -> bool {
+    let a = (ip >> 24u32) & 0xffu32
+    let b = (ip >> 16u32) & 0xffu32
+    a != 0u32 && a != 127u32 && !(a == 169u32 && b == 254u32)
+}
 
-    for _ in 0u64..total_rr {
-        let name_start = pos
-        let .Some(after_name) = dns_skip_name(pkt, pos) else { return false }
-        if after_name + 10u64 > pkt.len() { return false }
-        let rtype = be16_at(pkt, after_name)
-        let ttl = be32_at(pkt, after_name + 4u64)
-        let rdlen = be16_at(pkt, after_name + 8u64).to_u64()
-        let rdata = after_name + 10u64
-        if rdata + rdlen > pkt.len() { return false }
-
-        if ttl > 0u32 {
-            // SRV (33): priority(2) weight(2) port(2) target(...)
-            if rtype == 33u16 && rdlen >= 6u64 && dns_name_has_label(pkt, name_start, lbl_lark_svc) {
-                let p = be16_at(pkt, rdata + 4u64)
-                if p != 0u16 {
-                    found_port = p
-                }
-            }
-            // A (1): 4-byte IPv4
-            if rtype == 1u16 && rdlen == 4u64 {
-                let ip = be32_at(pkt, rdata)
-                let a = (ip >> 24u32) & 0xffu32
-                let b = (ip >> 16u32) & 0xffu32
-                let usable = a != 0u32 && a != 127u32 && !(a == 169u32 && b == 254u32)
-                if usable {
-                    let is_lark_host = dns_name_has_label(pkt, name_start, lbl_lark_host)
-                    if is_lark_host || !matched_host_ip {
-                        found_ip = ip
-                        if is_lark_host { matched_host_ip = true }
-                    }
+/// Processes one mDNS resource record, updating `st = [found_ip, found_port, matched_host_ip]`.
+priv fn mdns_process_rr(pkt: [u8], pos: u64, mut st: [u32]) -> Option<u64> {
+    let .Some(after_name) = dns_skip_name(pkt, pos) else { return .None }
+    if after_name + 10u64 > pkt.len() { return .None }
+    let (rtype, ttl, rdlen) = (be16_at(pkt, after_name), be32_at(pkt, after_name + 4u64), be16_at(pkt, after_name + 8u64).to_u64())
+    let rdata = after_name + 10u64
+    if rdata + rdlen > pkt.len() { return .None }
+    if ttl > 0u32 {
+        let lbl_svc: [u8; 5] = ['_', 'l', 'a', 'r', 'k']
+        let lbl_host: [u8; 4] = ['l', 'a', 'r', 'k']
+        if rtype == 33u16 && rdlen >= 6u64 && dns_name_has_label(pkt, pos, lbl_svc) {
+            let p = be16_at(pkt, rdata + 4u64).to_u32()
+            if p != 0u32 { st[1u64] = p }
+        } else if rtype == 1u16 && rdlen == 4u64 {
+            let ip = be32_at(pkt, rdata)
+            if mdns_ip_usable(ip) {
+                let is_host = dns_name_has_label(pkt, pos, lbl_host)
+                if is_host || st[2u64] == 0u32 {
+                    st[0u64] = ip
+                    if is_host { st[2u64] = 1u32 }
                 }
             }
         }
-        pos = rdata + rdlen
     }
+    .Some(rdata + rdlen)
+}
 
-    if found_ip == 0u32 || found_port == 0u16 {
-        return false
+/// Parses an RFC 6762 mDNS response for `_lark._tcp.local.` (`SRV` + `A`) into `out_ipv4_port[0..2]`.
+@export("lark_fw_mdns_parse_response")
+pub fn lark_fw_mdns_parse_response(pkt: [u8], mut out_ipv4_port: [u32]) -> bool {
+    if pkt.len() < 12u64 || out_ipv4_port.len() < 2u64 || (pkt[2u64] & 0x80u8) == 0u8 { return false }
+    let qdcount = be16_at(pkt, 4u64).to_u64()
+    let total_rr = be16_at(pkt, 6u64).to_u64() + be16_at(pkt, 8u64).to_u64() + be16_at(pkt, 10u64).to_u64()
+    if total_rr == 0u64 { return false }
+    let .Some(pos) = mdns_skip_questions(pkt, qdcount) else { return false }
+    let st: [u32; 3] = [0u32, 0u32, 0u32]
+    for _ in 0u64..total_rr {
+        let .Some(next) = mdns_process_rr(pkt, pos, mut st) else { return false }
+        pos = next
     }
-    out_ipv4_port[0u64] = found_ip
-    out_ipv4_port[1u64] = found_port.to_u32()
+    if st[0u64] == 0u32 || st[1u64] == 0u32 { return false }
+    out_ipv4_port[0u64] = st[0u64]; out_ipv4_port[1u64] = st[1u64]
     true
 }

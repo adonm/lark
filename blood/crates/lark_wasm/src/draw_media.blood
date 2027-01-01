@@ -2,55 +2,43 @@
 /// controls, Up Next queue, Watch History, and catalog search/cast (SSR + WASM).
 namespace lark_wasm
 
+priv fn pad2_u64(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
 priv fn format_mmss(secs_f: f64) -> str {
     let total = if secs_f <= 0.0 { 0u64 } else { std.f64.floor(secs_f).to_u64() }
-    let hrs = total / 3600u64
-    let mins = (total % 3600u64) / 60u64
-    let secs = total % 60u64
-    let m_s = if mins < 10u64 { "0${mins}" } else { "${mins}" }
-    let s_s = if secs < 10u64 { "0${secs}" } else { "${secs}" }
-    if hrs > 0u64 { "${hrs}:${m_s}:${s_s}" } else { "${m_s}:${s_s}" }
+    let (hrs, mins, secs) = (total / 3600u64, (total % 3600u64) / 60u64, total % 60u64)
+    if hrs > 0u64 { "${hrs}:${pad2_u64(mins)}:${pad2_u64(secs)}" } else { "${pad2_u64(mins)}:${pad2_u64(secs)}" }
 }
-
 priv fn format_pos_dur(pos: f64, dur: f64) -> str {
-    if dur > 0.0 { "${format_mmss(pos)} / ${format_mmss(dur)}" }
-    else if pos > 0.0 { format_mmss(pos) }
-    else { "" }
+    if dur > 0.0 { "${format_mmss(pos)} / ${format_mmss(dur)}" } else if pos > 0.0 { format_mmss(pos) } else { "" }
 }
-
 priv fn playback_state_badge(state: str) -> (str, str) {
     match state {
         "playing" => ("online", "PLAYING"), "paused" => ("warn", "PAUSED"),
         "buffering" => ("warn", "BUFFERING"), "stopped" => ("muted", "STOPPED"), _ => ("muted", "IDLE"),
     }
 }
-
 priv fn media_toolbar(mut v: web.View<Msg>, aria: str, body: (mut web.View<Msg>) -> ()) {
-    v.div { v =>
-        v.class("media-toolbar"); v.role("toolbar"); v.attr("focusgroup", "toolbar wrap"); v.attr("aria-label", aria); body(mut v)
-    }
+    v.div { v => v.class("media-toolbar"); v.role("toolbar"); v.attr("focusgroup", "toolbar wrap"); v.attr("aria-label", aria); body(mut v) }
 }
-
 priv fn toolbar_group(mut v: web.View<Msg>, aria: str, body: (mut web.View<Msg>) -> ()) {
     v.div { v => v.class("media-toolbar-group"); v.role("group"); v.attr("aria-label", aria); body(mut v) }
 }
-
 priv fn draw_media_target_bar(s: State, mut v: web.View<Msg>) {
     if s.snapshot.media.cast_targets.is_empty() { return }
     v.div { v =>
-        v.id("media-target-bar"); v.class("card media-target-bar"); v.div { v =>
+        v.id("media-target-bar"); v.class("card media-target-bar")
+        v.div { v =>
             v.class("media-target-bar-inner"); v.label { v => v.class("field-label"); v.attr("for", "media-watch-target"); v.text("Active Target TV") }
             v.select { v =>
-                v.id("media-watch-target"); v.name_attr("target"); v.prop_str("value", s.watch_target.clone()); v.on_change(.MediaWatchTarget); opt(mut v, "", s.watch_target.is_empty(), "Auto (top priority TV)")
+                v.id("media-watch-target"); v.name_attr("target"); v.prop_str("value", s.watch_target.clone()); v.on_change(.MediaWatchTarget)
+                opt(mut v, "", s.watch_target.is_empty(), "Auto (top priority TV)")
                 for t in s.snapshot.media.cast_targets {
-                    if !t.enabled { continue }
-                    opt(mut v, t.id.clone(), s.watch_target == t.id, "${t.name} (${media_protocol_label(t.protocol)})")
+                    if t.enabled { opt(mut v, t.id.clone(), s.watch_target == t.id, "${t.name} (${media_protocol_label(t.protocol)})") }
                 }
             }
         }
     }
 }
-
 priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
     draw_tab_panel(mut v, "panel-watch", s.active_tab == "watch") { v =>
         v.p { v => v.id("media-live-status"); v.role("status"); v.class("visually-hidden"); v.text(s.media_notice) }
@@ -58,12 +46,14 @@ priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
         draw_media_history_card(s, mut v); draw_media_watch_card(s, mut v)
     }
 }
-
 priv fn draw_media_playback_row(s: State, pb: lark_api.ActiveMediaPlayback, idx: u32, mut v: web.View<Msg>) {
-    let (tone, lbl) = playback_state_badge(pb.state); v.li { v =>
-        v.key("pb-${pb.target_id}"); v.class("now-playing-row"); v.div { v =>
+    let (tone, lbl) = playback_state_badge(pb.state)
+    v.li { v =>
+        v.key("pb-${pb.target_id}"); v.class("now-playing-row")
+        v.div { v =>
             v.class("item-title-row"); v.strong { v => v.text(if pb.title.is_empty() { pb.target_name.clone() } else { pb.title.clone() }) }
-            badge(mut v, tone, lbl); badge(mut v, "muted", "${pb.target_name} · ${media_protocol_label(pb.protocol)}"); if !pb.quality_label.is_empty() { badge(mut v, "muted", pb.quality_label.clone()) }
+            badge(mut v, tone, lbl); badge(mut v, "muted", "${pb.target_name} · ${media_protocol_label(pb.protocol)}")
+            if !pb.quality_label.is_empty() { badge(mut v, "muted", pb.quality_label.clone()) }
         }
         let meta_parts: Vec<str> = []
         if !pb.source_label.is_empty() { meta_parts.push(pb.source_label.clone()) }
@@ -71,35 +61,30 @@ priv fn draw_media_playback_row(s: State, pb: lark_api.ActiveMediaPlayback, idx:
         if !meta_parts.is_empty() { meta_p(mut v, std.text.join(meta_parts, " · ")) }
         media_toolbar(mut v, "Playback controls for ${pb.target_name}") { v =>
             toolbar_group(mut v, "Transport") { v =>
-                btn(mut v, "btn-ghost btn-sm", "-30s", .MediaCtrlAction(idx, 3u8), s.ctrl_busy); btn(mut v, "btn-primary btn-sm", if pb.state == "paused" { "Resume" } else { "Pause" }, .MediaCtrlAction(idx, 1u8), s.ctrl_busy)
-                btn(mut v, "btn-ghost btn-sm", "+30s", .MediaCtrlAction(idx, 4u8), s.ctrl_busy); btn(mut v, "btn-danger btn-sm", "Stop", .MediaCtrlAction(idx, 2u8), s.ctrl_busy)
+                btn(mut v, "btn-ghost btn-sm", "-30s", .MediaCtrlAction(idx, 3u8), s.ctrl_busy)
+                btn(mut v, "btn-primary btn-sm", if pb.state == "paused" { "Resume" } else { "Pause" }, .MediaCtrlAction(idx, 1u8), s.ctrl_busy)
+                btn(mut v, "btn-ghost btn-sm", "+30s", .MediaCtrlAction(idx, 4u8), s.ctrl_busy)
+                btn(mut v, "btn-danger btn-sm", "Stop", .MediaCtrlAction(idx, 2u8), s.ctrl_busy)
             }
             v.span { v => v.class("toolbar-sep"); v.role("separator"); v.attr("aria-orientation", "vertical") }
             toolbar_group(mut v, "Audio and status") { v =>
                 if pb.protocol != "airplay" {
-                    v.button { v =>
-                        v.type_attr("button"); v.class("btn-ghost btn-sm"); v.attr("aria-pressed", if pb.muted { "true" } else { "false" }); v.disabled(s.ctrl_busy); v.on_click(.MediaCtrlAction(idx, 5u8)); v.text("Mute")
-                    }
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost btn-sm"); v.attr("aria-pressed", if pb.muted { "true" } else { "false" }); v.disabled(s.ctrl_busy); v.on_click(.MediaCtrlAction(idx, 5u8)); v.text("Mute") }
                 }
-                btn(mut v, "btn-ghost btn-sm", "Refresh", .MediaCtrlAction(idx, 0u8), s.ctrl_busy); if s.snapshot.media.cast_targets.len() > 1u64 {
-                    btn(mut v, "btn-ghost btn-sm", "Transfer TV", .MediaHandoffTv(idx), s.ctrl_busy)
-                }
+                btn(mut v, "btn-ghost btn-sm", "Refresh", .MediaCtrlAction(idx, 0u8), s.ctrl_busy)
+                if s.snapshot.media.cast_targets.len() > 1u64 { btn(mut v, "btn-ghost btn-sm", "Transfer TV", .MediaHandoffTv(idx), s.ctrl_busy) }
             }
         }
         if pb.protocol != "airplay" {
-            let vol_val = if pb.volume >= 0i32 { pb.volume } else { 35i32 }
-            let vol_id = "tv-vol-${idx}"
+            let vol_val = if pb.volume >= 0i32 { pb.volume } else { 35i32 }; let vol_id = "tv-vol-${idx}"
             v.div { v =>
                 v.class("range-row media-vol-row"); v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("TV Volume") }
-                v.input { v =>
-                    v.id(vol_id); v.class("media-vol-slider"); v.type_attr("range"); v.attr("min", "0"); v.attr("max", "100"); v.attr("aria-valuetext", "${vol_val}%"); v.prop_str("value", "${vol_val}"); v.on_input(.MediaCtrlVolInput(idx)); v.on_change(.MediaCtrlVol(idx))
-                }
+                v.input { v => v.id(vol_id); v.class("media-vol-slider"); v.type_attr("range"); v.attr("min", "0"); v.attr("max", "100"); v.attr("aria-valuetext", "${vol_val}%"); v.prop_str("value", "${vol_val}"); v.on_input(.MediaCtrlVolInput(idx)); v.on_change(.MediaCtrlVol(idx)) }
                 v.span { v => v.class("range-readout"); v.text("${vol_val}%") }
             }
         }
     }
 }
-
 priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
     if s.snapshot.media_playback.is_empty() && s.snapshot.media.cast_targets.is_empty() { return }
     card(mut v, "card now-playing-card") { v =>
@@ -109,22 +94,19 @@ priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
             }
         }
         if s.snapshot.media_playback.is_empty() {
-            meta_p(mut v, "Nothing casting yet. Search a film or show below, or ask Lark by voice."); media_toolbar(mut v, "TV playback controls") { v =>
+            meta_p(mut v, "Nothing casting yet. Search a film or show below, or ask Lark by voice.")
+            media_toolbar(mut v, "TV playback controls") { v =>
                 toolbar_group(mut v, "Transport") { v =>
-                    btn(mut v, "btn-ghost btn-sm", "Check TV Status", .MediaCtrlAction(0u32, 0u8), s.ctrl_busy); btn(mut v, "btn-ghost btn-sm", "Pause / Resume", .MediaCtrlAction(0u32, 1u8), s.ctrl_busy)
+                    btn(mut v, "btn-ghost btn-sm", "Check TV Status", .MediaCtrlAction(0u32, 0u8), s.ctrl_busy)
+                    btn(mut v, "btn-ghost btn-sm", "Pause / Resume", .MediaCtrlAction(0u32, 1u8), s.ctrl_busy)
                     btn(mut v, "btn-ghost btn-sm", "Stop", .MediaCtrlAction(0u32, 2u8), s.ctrl_busy)
                 }
             }
         } else {
-            v.ul { v =>
-                v.class("list-rows"); for i in 0u64..s.snapshot.media_playback.len() {
-                    draw_media_playback_row(s, s.snapshot.media_playback[i], i.to_u32(), mut v)
-                }
-            }
+            v.ul { v => v.class("list-rows"); for i in 0u64..s.snapshot.media_playback.len() { draw_media_playback_row(s, s.snapshot.media_playback[i], i.to_u32(), mut v) } }
         }
     }
 }
-
 priv fn media_history_kind_label(entry: lark_api.MediaHistoryEntry) -> str {
     if entry.kind == "series" {
         if entry.season > 0u32 && entry.episode > 0u32 { return "S${entry.season}E${entry.episode}" }
@@ -132,32 +114,30 @@ priv fn media_history_kind_label(entry: lark_api.MediaHistoryEntry) -> str {
     }
     match entry.kind { "movie" => "Movie", "url" => "Direct URL", "" => "Video", _ => entry.kind.clone() }
 }
-
 priv fn draw_media_history_card(s: State, mut v: web.View<Msg>) {
     if s.snapshot.media_history.is_empty() { return }
     let busy = s.watch_in_flight || s.media_busy
     card(mut v, "card media-history-card") { v =>
-        card_head_id(mut v, "media-history-heading", "Recent Playback") { v =>
-            badge(mut v, "muted", "${s.snapshot.media_history.len()} saved")
-        }
-        meta_p(mut v, "Resume where you left off, restart from the beginning, or remove an item from playback history."); v.ul { v =>
-            v.class("list-rows"); for i in 0u64..s.snapshot.media_history.len() {
-                let entry = s.snapshot.media_history[i]
-                let idx = i.to_u32(); let title = if entry.title.is_empty() { entry.media_key.clone() } else { entry.title.clone() }
-                let pos_lbl = if entry.position_secs > 1.0 && entry.duration_secs > 0.0 {
-                    format_pos_dur(entry.position_secs, entry.duration_secs)
-                } else if entry.duration_secs > 0.0 {
-                    "0:00 / ${format_mmss(entry.duration_secs)}"
-                } else { "" }
+        card_head_id(mut v, "media-history-heading", "Recent Playback") { v => badge(mut v, "muted", "${s.snapshot.media_history.len()} saved") }
+        meta_p(mut v, "Resume where you left off, restart from the beginning, or remove an item from playback history.")
+        v.ul { v =>
+            v.class("list-rows")
+            for i in 0u64..s.snapshot.media_history.len() {
+                let entry = s.snapshot.media_history[i]; let idx = i.to_u32()
+                let title = if entry.title.is_empty() { entry.media_key.clone() } else { entry.title.clone() }
+                let pos_lbl = if entry.position_secs > 1.0 && entry.duration_secs > 0.0 { format_pos_dur(entry.position_secs, entry.duration_secs) }
+                    else if entry.duration_secs > 0.0 { "0:00 / ${format_mmss(entry.duration_secs)}" } else { "" }
                 v.li { v =>
-                    v.key("media-hist-${entry.media_key}"); v.class("now-playing-row media-history-row"); v.div { v =>
+                    v.key("media-hist-${entry.media_key}"); v.class("now-playing-row media-history-row")
+                    v.div { v =>
                         v.class("item-title-row"); v.strong { v => v.text(title.clone()) }
                         badge(mut v, "muted", media_history_kind_label(entry)); if !pos_lbl.is_empty() { badge(mut v, "muted", pos_lbl) }
                     }
                     media_toolbar(mut v, "Playback history controls for ${title}") { v =>
                         toolbar_group(mut v, "History actions") { v =>
                             btn(mut v, "btn-primary btn-sm", if entry.position_secs > 1.0 { "Resume" } else { "Play" }, .MediaHistoryResume(idx), busy, "Resume ${title}")
-                            btn(mut v, "btn-ghost btn-sm", "Restart", .MediaHistoryRestart(idx), busy, "Restart ${title} from the beginning"); btn(mut v, "btn-ghost btn-sm", "+ Queue", .PlaybackQueueAddWatchHistory(idx), s.pb_queue_busy, "Add ${title} to Up Next queue")
+                            btn(mut v, "btn-ghost btn-sm", "Restart", .MediaHistoryRestart(idx), busy, "Restart ${title} from the beginning")
+                            btn(mut v, "btn-ghost btn-sm", "+ Queue", .PlaybackQueueAddWatchHistory(idx), s.pb_queue_busy, "Add ${title} to Up Next queue")
                             btn(mut v, "btn-danger btn-sm", "Remove", .MediaHistoryRemove(idx), busy, "Remove ${title} from playback history")
                         }
                     }
@@ -166,36 +146,36 @@ priv fn draw_media_history_card(s: State, mut v: web.View<Msg>) {
         }
     }
 }
-
 priv struct EpNumField { id: str, label: str, aria: str, max_v: str, val: str }
-
 priv fn draw_ep_num_input(mut v: web.View<Msg>, f: EpNumField, msg: Msg) {
     v.label { v => v.class("field-label"); v.attr("for", f.id.clone()); v.text(f.label) }
-    v.input { v =>
-        v.id(f.id); v.class("ep-num-input"); v.type_attr("number"); v.aria_label(f.aria); v.attr("min", "1"); v.attr("max", f.max_v); v.attr("inputmode", "numeric"); v.prop_str("value", f.val); v.on_input(msg)
-    }
+    v.input { v => v.id(f.id); v.class("ep-num-input"); v.type_attr("number"); v.aria_label(f.aria); v.attr("min", "1"); v.attr("max", f.max_v); v.attr("inputmode", "numeric"); v.prop_str("value", f.val); v.on_input(msg) }
 }
-
 priv fn draw_media_watch_card(s: State, mut v: web.View<Msg>) {
     card(mut v, "card") { v =>
         card_head_id(mut v, "media-watch-heading", "Watch & Cast to TV") { v =>
             if !s.watch_results.is_empty() { badge(mut v, "online", "${s.watch_results.len()} results") }
         }
-        meta_p(mut v, "Search movies or series (e.g. Breaking Bad s5ep3, Dune 2021) or paste a direct http(s) video URL."); v.el("search") { v =>
+        meta_p(mut v, "Search movies or series (e.g. Breaking Bad s5ep3, Dune 2021) or paste a direct http(s) video URL.")
+        v.el("search") { v =>
             v.form { v =>
-                v.class("stack-form"); v.attr("aria-labelledby", "media-watch-heading"); v.on_submit(.MediaSearchSubmit); v.div { v =>
-                    v.class("row-form media-watch-row"); v.div { v =>
+                v.class("stack-form"); v.attr("aria-labelledby", "media-watch-heading"); v.on_submit(.MediaSearchSubmit)
+                v.div { v =>
+                    v.class("row-form media-watch-row")
+                    v.div { v =>
                         v.class("field-group media-watch-query-group"); v.label { v => v.class("field-label"); v.attr("for", "media-watch-query"); v.text("Movie, show, or URL") }
                         v.input { v =>
-                            v.id("media-watch-query"); v.name_attr("q"); v.type_attr("search"); v.attr("enterkeyhint", "search"); v.attr("maxlength", "240"); v.placeholder("Breaking Bad s5ep3, Dune 2021, or https://...")
-                            v.prop_str("value", s.watch_query.clone()); v.on_input(.MediaWatchQuery)
+                            v.id("media-watch-query"); v.name_attr("q"); v.type_attr("search"); v.attr("enterkeyhint", "search"); v.attr("maxlength", "240")
+                            v.placeholder("Breaking Bad s5ep3, Dune 2021, or https://..."); v.prop_str("value", s.watch_query.clone()); v.on_input(.MediaWatchQuery)
                         }
                     }
                 }
                 v.div { v =>
-                    v.class("btn-row"); submit_btn(mut v, "btn-primary btn-sm", if s.watch_in_flight { "Working..." } else { "Search" }, s.watch_in_flight); btn(mut v, "btn-ghost btn-sm", "Quick Play", .MediaQuickPlay, s.watch_in_flight)
+                    v.class("btn-row"); submit_btn(mut v, "btn-primary btn-sm", if s.watch_in_flight { "Working..." } else { "Search" }, s.watch_in_flight)
+                    btn(mut v, "btn-ghost btn-sm", "Quick Play", .MediaQuickPlay, s.watch_in_flight)
                     v.div { v =>
-                        v.class("media-ep-inputs"); draw_ep_num_input(mut v, EpNumField { id: "media-watch-season", label: "Season", aria: "Season number", max_v: "99", val: s.watch_season.clone() }, .MediaWatchSeason)
+                        v.class("media-ep-inputs")
+                        draw_ep_num_input(mut v, EpNumField { id: "media-watch-season", label: "Season", aria: "Season number", max_v: "99", val: s.watch_season.clone() }, .MediaWatchSeason)
                         draw_ep_num_input(mut v, EpNumField { id: "media-watch-episode", label: "Episode", aria: "Episode number", max_v: "999", val: s.watch_episode.clone() }, .MediaWatchEpisode)
                     }
                 }
@@ -204,21 +184,21 @@ priv fn draw_media_watch_card(s: State, mut v: web.View<Msg>) {
         if !s.watch_status.is_empty() { meta_p(mut v, s.watch_status.clone()) }
         if !s.watch_results.is_empty() {
             v.ul { v =>
-                v.class("list-rows media-results"); for i in 0u64..s.watch_results.len() {
-                    let hit = s.watch_results[i]
-                    let is_series = hit.kind == "series"
+                v.class("list-rows media-results")
+                for i in 0u64..s.watch_results.len() {
+                    let hit = s.watch_results[i]; let is_series = hit.kind == "series"
                     v.li { v =>
-                        v.key("res-${hit.id}"); v.class("list-row media-result-row"); v.div { v =>
-                            v.class("list-body"); v.div { v =>
+                        v.key("res-${hit.id}"); v.class("list-row media-result-row")
+                        v.div { v =>
+                            v.class("list-body")
+                            v.div { v =>
                                 v.class("item-title-row"); v.strong { v => v.text(hit.name.clone()) }
                                 if hit.year > 0u16 { v.span { v => v.class("meta-line"); v.text("${hit.year}") } }
                                 badge(mut v, if is_series { "online" } else { "muted" }, if is_series { "SERIES" } else { "MOVIE" })
                             }
                             meta_p(mut v, if is_series { "${hit.id} · Casts S${s.watch_season}E${s.watch_episode}" } else { hit.id.clone() })
                         }
-                        v.div { v =>
-                            v.class("item-actions"); btn(mut v, "btn-primary btn-sm", if is_series { "Cast S${s.watch_season}E${s.watch_episode}" } else { "Cast to TV" }, .MediaCastTitle(i.to_u32()), s.watch_in_flight)
-                        }
+                        v.div { v => v.class("item-actions"); btn(mut v, "btn-primary btn-sm", if is_series { "Cast S${s.watch_season}E${s.watch_episode}" } else { "Cast to TV" }, .MediaCastTitle(i.to_u32()), s.watch_in_flight) }
                     }
                 }
             }
