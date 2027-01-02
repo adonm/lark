@@ -191,8 +191,6 @@ priv fn listen_playback_to_queue(p: lark_api.ListenPlayback) -> ListeningQueue {
     }
 }
 
-pub struct PodcastPlayReq { pub query: str, pub mode: str = "latest", pub target: str = "", pub station_id: str = "", pub protocol: str = "" }
-
 pub fn Router.listen_resolve_podcast(r: Router, query: str, mode: str = "latest") -> lark_api.ListenPlayback needs { std.sys.Fs, http.Client } fails { CoreError } {
     let q = query.trim(); if q.is_empty() { fail CoreError.BadRequest { msg: "Podcast name, URL, or search query is required" } }
     let mode_low = std.text.ascii_lower_str(mode.trim()); let want_resume = mode_low == "resume" || mode_low == "continue"
@@ -213,7 +211,7 @@ pub fn Router.listen_resolve_podcast(r: Router, query: str, mode: str = "latest"
     }
 }
 
-pub fn Router.listen_play_podcast(r: Router, req: PodcastPlayReq) -> lark_api.ActiveMediaPlayback
+pub fn Router.listen_play_podcast(r: Router, req: lark_api.ListenPlayPodcastRequest) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { CoreError } {
     dispatch_listen_queue(r, r.listen_resolve_podcast(req.query, req.mode)?, req.target, req.station_id, req.protocol)?
 }
@@ -266,9 +264,6 @@ priv fn decode_listen_files_json(files_json: str, fallback_url: str, fallback_ti
     if !fallback_url.trim().is_empty() { [lark_api.ListenAudioFile { title: fallback_title.clone(), url: fallback_url.clone(), duration_secs: fallback_dur }] } else { [] }
 }
 
-/// Typed request for handing off active or saved podcast playback between browser and TV.
-pub struct ListenHandoffReq { pub media_key: str = "", pub device: str = "tv", pub target: str = "", pub station_id: str = "", pub protocol: str = "" }
-
 priv fn listen_load_saved_playback(r: Router, key_raw: str) -> lark_api.ListenPlayback needs { std.sys.Fs } fails { CoreError } {
     let key = key_raw.trim()
     let saved_opt: Option<lark_db.ListeningProgress> = Shared.with_mutex(r.state) { mut st =>
@@ -302,7 +297,7 @@ priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.
 }
 
 /// Hands off an active or persisted podcast onto a target device (`tv` or `browser`).
-pub fn Router.listen_handoff(r: Router, req: ListenHandoffReq) -> lark_api.ListenPlayback
+pub fn Router.listen_handoff(r: Router, req: lark_api.ListenHandoffRequest) -> lark_api.ListenPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { CoreError } {
     stop_other_listening_devices(r, req.media_key.trim())
     let pb = listen_load_saved_playback(r, req.media_key)?

@@ -42,10 +42,10 @@ priv fn cancel_voice(mut s: State, mut cmds: web.Cmds<Msg>) {
     let _ = redraw_vocat(mut s, mut cmds, true)
 }
 priv fn send_tap(mut s: State, mut cmds: web.Cmds<Msg>, action: str, arg: str) {
-    post_json(mut s, mut cmds, .Tap, "/remote/api/vocat/tap", lark_api.VocatTapRequest { station: s.target.clone(), action: action.clone(), arg: arg.clone() })
+    post_json(mut s, mut cmds, .Tap, "${lark_api.REMOTE_API_VOCAT_TAP}", lark_api.VocatTapRequest { station: s.target.clone(), action: action.clone(), arg: arg.clone() })
 }
 priv fn send_voice(mut s: State, mut cmds: web.Cmds<Msg>, pcm_b64: str) {
-    post_json(mut s, mut cmds, .Voice, "/remote/api/vocat/voice", lark_api.VocatVoiceRequest { station: s.target.clone(), pcm16_b64: pcm_b64.clone() })
+    post_json(mut s, mut cmds, .Voice, "${lark_api.REMOTE_API_VOCAT_VOICE}", lark_api.VocatVoiceRequest { station: s.target.clone(), pcm16_b64: pcm_b64.clone() })
 }
 priv fn scale_coord(coord: f64, extent: f64) -> i32 {
     if extent <= 0.0 || coord <= 0.0 { return 0i32 }
@@ -110,33 +110,33 @@ priv fn home_volume_commit(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> b
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.stations.len() { return false }
     let st = s.snapshot.stations[i].clone(); let .Some(tid) = st.terminal_id else { return false }
     s.ui_busy = true; let vol = volume_draft(s, tid, st.volume ?? 50i64)
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/volume", lark_api.VolumeRequest { terminal: tid, volume: .Some(vol) }); true
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_VOLUME}", lark_api.VolumeRequest { terminal: tid, volume: .Some(vol) }); true
 }
 priv fn home_rename_submit(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.stations.len() { return false }
     let st = s.snapshot.stations[i].clone(); let next_name = draft_str(s.rename_drafts.view_of(), st.id, st.name).trim()
     if next_name.is_empty() { return set_flash(mut s, .Error, "Room name is required.") }
-    s.ui_busy = true; post_json(mut s, mut cmds, .UiAction, "/remote/api/station", lark_api.RenameStationRequest { station_id: st.id, name: next_name }); true
+    s.ui_busy = true; post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_STATION}", lark_api.RenameStationRequest { station_id: st.id, name: next_name }); true
 }
 priv fn home_intercom_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let text = s.intercom_text.trim()
     if text.is_empty() { return set_flash(mut s, .Error, "Enter a message to announce.") }
     s.ui_busy = true; let to = if s.intercom_to.trim().is_empty() { "all" } else { s.intercom_to.trim() }; s.intercom_text = ""
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/intercom", lark_api.IntercomRequest { to: .Some(to), text }); true
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_INTERCOM}", lark_api.IntercomRequest { to: .Some(to), text }); true
 }
 priv fn home_timer_add_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let mins = parse_u64_or(s.timer_mins, 10u64)
     if mins == 0u64 || mins > 1440u64 { return set_flash(mut s, .Error, "Enter a duration between 1 and 1440 minutes.") }
     s.ui_busy = true; let label = s.timer_label.trim(); s.timer_label = ""
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", lark_api.TimerEditRequest { label: .Some(label), in_seconds: .Some((mins * 60u64).to_f64()) }); true
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_TIMERS}", lark_api.TimerEditRequest { label: .Some(label), in_seconds: .Some((mins * 60u64).to_f64()) }); true
 }
 priv fn home_quick_timer(mut s: State, mins: u32, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let m = if mins == 0u32 { 5u32 } else { mins }; s.ui_busy = true
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/timers", lark_api.TimerEditRequest { label: .Some("${m}m timer"), in_seconds: .Some((m.to_u64() * 60u64).to_f64()) }); true
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_TIMERS}", lark_api.TimerEditRequest { label: .Some("${m}m timer"), in_seconds: .Some((m.to_u64() * 60u64).to_f64()) }); true
 }
 priv fn home_timer_cancel(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.timers.len() { return false }
-    s.ui_busy = true; del_json(mut s, mut cmds, .UiAction, "/remote/api/timers/${web.percent_encode(s.snapshot.timers[i].id)}"); true
+    s.ui_busy = true; del_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_TIMERS}/${web.percent_encode(s.snapshot.timers[i].id)}"); true
 }
 priv fn on_home_controls_msg(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     match msg {

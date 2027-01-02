@@ -1,0 +1,51 @@
+/// Zero-cap shared wire constants used across `lark_core`, `lark_http`, `lark_llm`, and `lark_cli`.
+namespace lark_api
+
+/// HTTP path prefix for the scoped mobile remote web UI.
+pub const REMOTE_PATH: str = "/remote"
+
+/// Maximum UTF-8 byte length of a serialized JSON memory value (16 KiB).
+pub const MEMORY_MAX_BYTES: u64 = 16_384u64
+
+/// Default Delta Chat/chatmail relay host.
+pub const CHATMAIL_RELAY: str = "nine.testrun.org"
+
+/// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
+pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    if (try w.field_raw(key, raw_json)).is_err() { w.field_str(key, raw_json) }
+}
+
+// ---- Shared /remote JSON API route paths -----------------------------------
+pub const REMOTE_API_CALENDAR: str = "/remote/api/calendar"
+pub const REMOTE_API_HISTORY: str = "/remote/api/history"
+pub const REMOTE_API_HOUSEHOLD: str = "/remote/api/household"
+pub const REMOTE_API_INTERCOM: str = "/remote/api/intercom"
+pub const REMOTE_API_LISTEN_COVER: str = "/remote/api/listen/cover"
+pub const REMOTE_API_LISTEN_EPISODES: str = "/remote/api/listen/episodes"
+pub const REMOTE_API_LISTEN_HANDOFF: str = "/remote/api/listen/handoff"
+pub const REMOTE_API_LISTEN_HISTORY_REMOVE: str = "/remote/api/listen/history/remove"
+pub const REMOTE_API_LISTEN_HISTORY: str = "/remote/api/listen/history"
+pub const REMOTE_API_LISTEN_PLAY_PODCAST: str = "/remote/api/listen/play_podcast"
+pub const REMOTE_API_LISTEN_PROGRESS: str = "/remote/api/listen/progress"
+pub const REMOTE_API_LISTEN_SEARCH: str = "/remote/api/listen/search"
+pub const REMOTE_API_LISTEN_STREAM: str = "/remote/api/listen/stream"
+pub const REMOTE_API_MEDIA_CONTROL: str = "/remote/api/media/control"
+pub const REMOTE_API_MEDIA_HISTORY_REMOVE: str = "/remote/api/media/history/remove"
+pub const REMOTE_API_MEDIA_HISTORY_RESTART: str = "/remote/api/media/history/restart"
+pub const REMOTE_API_MEDIA_HISTORY_RESUME: str = "/remote/api/media/history/resume"
+pub const REMOTE_API_MEDIA_PLAY: str = "/remote/api/media/play"
+pub const REMOTE_API_MEDIA_SEARCH: str = "/remote/api/media/search"
+pub const REMOTE_API_MEMORIES: str = "/remote/api/memories"
+pub const REMOTE_API_PLAYBACK_HANDOFF: str = "/remote/api/playback/handoff"
+pub const REMOTE_API_PLAYBACK_QUEUE_ADD: str = "/remote/api/playback/queue/add"
+pub const REMOTE_API_PLAYBACK_QUEUE_CLEAR: str = "/remote/api/playback/queue/clear"
+pub const REMOTE_API_PLAYBACK_QUEUE_MOVE: str = "/remote/api/playback/queue/move"
+pub const REMOTE_API_PLAYBACK_QUEUE_NEXT: str = "/remote/api/playback/queue/next"
+pub const REMOTE_API_PLAYBACK_QUEUE_REMOVE: str = "/remote/api/playback/queue/remove"
+pub const REMOTE_API_PLAYBACK_QUEUE: str = "/remote/api/playback/queue"
+pub const REMOTE_API_REVOKE: str = "/remote/api/revoke"
+pub const REMOTE_API_STATION: str = "/remote/api/station"
+pub const REMOTE_API_TIMERS: str = "/remote/api/timers"
+pub const REMOTE_API_VOCAT_TAP: str = "/remote/api/vocat/tap"
+pub const REMOTE_API_VOCAT_VOICE: str = "/remote/api/vocat/voice"
+pub const REMOTE_API_VOLUME: str = "/remote/api/volume"

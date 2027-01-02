@@ -271,9 +271,9 @@ priv fn svg_rect(mut v: web.View<Msg>, r: SvgRect) {
         if !r.stroke.is_empty() { v.attr("stroke", r.stroke); v.attr("stroke-width", "1.5") }
     }
 }
-priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
-    let .Some(b_raw) = st.battery_pct else { return }; if b_raw < 0i64 { return }
-    let pct = std.num.min(b_raw, 100i64); let is_chg = st.charging ?? false
+priv fn draw_battery(st: lark_api.StationInfo, mut v: web.View<Msg>) {
+    let .Some(b_raw) = st.battery_pct else { return }; let b_i = b_raw.to_i64(); if b_i < 0i64 { return }
+    let pct = std.num.min(b_i, 100i64); let is_chg = st.charging ?? false
     let fill_w = (pct * 12i64 + 50i64) / 100i64
     let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else { std.num.min(fill_w, 12i64) }
     let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
@@ -290,7 +290,7 @@ priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
         v.text("${pct}%")
     }
 }
-priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<Msg>) {
+priv fn draw_station_card(s: State, st: lark_api.StationInfo, idx: u32, mut v: web.View<Msg>) {
     let sid = st.id.clone()
     v.article { v =>
         v.key("st-${sid}"); v.class("card")

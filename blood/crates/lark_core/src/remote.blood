@@ -161,7 +161,7 @@ priv fn random_hex_bytes(n: u64) -> str needs { std.sys.Random } fails { CoreErr
 
 priv fn issue_remote_url(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope: RemoteTokenScope, base_url: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
     let raw = random_hex_bytes(32u64)?; store_token(mut mgr, mut db, scope, raw)?
-    "${llm_auth.trim_trailing_slash(base_url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
+    "${llm_auth.trim_trailing_slash(base_url)}${lark_api.REMOTE_PATH}?token=${url_encode_component(raw)}"
 }
 
 /// Generates a 32-byte random hex token scoped to `(scope_id, contact)`, persists its SHA-256 hash, and returns it.
@@ -174,7 +174,7 @@ pub fn RemoteManager.generate_token(mut mgr: RemoteManager, mut db: lark_db.Lark
 
 /// Issues a local-only `/remote?token=<raw>` link without provisioning a tunnel.
 pub fn RemoteManager.issue_local(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    "${REMOTE_PATH}?token=${url_encode_component(mgr.generate_token(mut db, scope_id, contact, contact_name)?)}"
+    "${lark_api.REMOTE_PATH}?token=${url_encode_component(mgr.generate_token(mut db, scope_id, contact, contact_name)?)}"
 }
 
 /// Two-phase OpenTunnel plan so `Router.remote_issue` runs the CLI outside any state mutex.

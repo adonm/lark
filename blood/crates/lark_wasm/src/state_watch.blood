@@ -17,7 +17,7 @@ priv fn dispatch_media_history_play(mut s: State, idx: u32, restart: bool, mut c
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.media_history.len() { return false }
     let entry = s.snapshot.media_history[i].clone(); s.watch_in_flight = true
     let _ = set_media_msg(mut s, "${if restart { "Restarting" } else { "Resuming" }} '${entry.title}'...", .WatchStatus, .None)
-    post_json(mut s, mut cmds, .MediaPlay, if restart { "/remote/api/media/history/restart" } else { "/remote/api/media/history/resume" },
+    post_json(mut s, mut cmds, .MediaPlay, if restart { "${lark_api.REMOTE_API_MEDIA_HISTORY_RESTART}" } else { "${lark_api.REMOTE_API_MEDIA_HISTORY_RESUME}" },
         lark_api.MediaHistoryRequest { media_key: entry.media_key, target: s.watch_target.clone() }); true
 }
 priv fn apply_media_ctrl_vol_draft(mut s: State, i: u64, raw: str) -> u64 {
@@ -44,10 +44,10 @@ priv fn watch_search_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     s.watch_in_flight = true
     if q.starts_with("http://") || q.starts_with("https://") {
         let _ = set_media_msg(mut s, "Casting direct URL to TV...", .WatchStatus, .None)
-        post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest { query: q, target: s.watch_target.clone() })
+        post_json(mut s, mut cmds, .MediaPlay, "${lark_api.REMOTE_API_MEDIA_PLAY}", lark_api.MediaPlayRequest { query: q, target: s.watch_target.clone() })
     } else {
         let _ = set_media_msg(mut s, "Searching catalog...", .WatchStatus, .None)
-        post_json(mut s, mut cmds, .MediaSearch, "/remote/api/media/search", lark_api.MediaSearchRequest { query: q, limit: 12i64 })
+        post_json(mut s, mut cmds, .MediaSearch, "${lark_api.REMOTE_API_MEDIA_SEARCH}", lark_api.MediaSearchRequest { query: q, limit: 12i64 })
     }
     true
 }
@@ -56,7 +56,7 @@ priv fn watch_quick_play(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     if q.is_empty() { s.watch_status = "Enter a movie, show, or media URL to cast."; return true }
     let is_direct = q.starts_with("http://") || q.starts_with("https://"); s.watch_in_flight = true
     let _ = set_media_msg(mut s, "Resolving stream and casting to TV...", .WatchStatus, .None)
-    post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest {
+    post_json(mut s, mut cmds, .MediaPlay, "${lark_api.REMOTE_API_MEDIA_PLAY}", lark_api.MediaPlayRequest {
         query: q, season: if is_direct { 0i64 } else { parse_u64_or(s.watch_season, 0u64).to_i64() },
         episode: if is_direct { 0i64 } else { parse_u64_or(s.watch_episode, 0u64).to_i64() }, target: s.watch_target.clone(),
     }); true
@@ -65,7 +65,7 @@ priv fn watch_cast_title(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> boo
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.watch_results.len() { return false }
     let item = s.watch_results[i].clone(); let is_series = item.kind == "series"; s.watch_in_flight = true
     let _ = set_media_msg(mut s, "Resolving '${item.name}' and casting to TV...", .WatchStatus, .None)
-    post_json(mut s, mut cmds, .MediaPlay, "/remote/api/media/play", lark_api.MediaPlayRequest {
+    post_json(mut s, mut cmds, .MediaPlay, "${lark_api.REMOTE_API_MEDIA_PLAY}", lark_api.MediaPlayRequest {
         imdb_id: item.id, kind: item.kind, title: item.name,
         season: if is_series { parse_u64_or(s.watch_season, 1u64).to_i64() } else { 0i64 },
         episode: if is_series { parse_u64_or(s.watch_episode, 1u64).to_i64() } else { 0i64 }, target: s.watch_target.clone(),
@@ -75,7 +75,7 @@ priv fn watch_history_remove(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) ->
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.media_history.len() { return false }
     let entry = s.snapshot.media_history[i].clone(); s.media_busy = true
     s.media_notice = "Removing '${entry.title}' from playback history..."
-    post_json(mut s, mut cmds, .MediaAction, "/remote/api/media/history/remove", lark_api.MediaHistoryRequest { media_key: entry.media_key, target: "" }); true
+    post_json(mut s, mut cmds, .MediaAction, "${lark_api.REMOTE_API_MEDIA_HISTORY_REMOVE}", lark_api.MediaHistoryRequest { media_key: entry.media_key, target: "" }); true
 }
 priv fn watch_handoff_tv(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.media_playback.len() { return false }
@@ -84,7 +84,7 @@ priv fn watch_handoff_tv(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> boo
         return set_media_msg(mut s, "Choose a different destination TV in the Play On bar first.", .WatchStatus, .None)
     }
     s.ctrl_busy = true; let _ = set_media_msg(mut s, "Transferring '${src_pb.title}' to selected TV…", .WatchStatus, .None)
-    post_json(mut s, mut cmds, .PlaybackHandoff, "/remote/api/playback/handoff", lark_api.PlaybackHandoffRequest {
+    post_json(mut s, mut cmds, .PlaybackHandoff, "${lark_api.REMOTE_API_PLAYBACK_HANDOFF}", lark_api.PlaybackHandoffRequest {
         from_target_id: src_pb.target_id.clone(), device: "tv", target: dest,
     }); true
 }
@@ -96,7 +96,7 @@ priv fn watch_ctrl_action(mut s: State, idx: u32, code: u8, mut cmds: web.Cmds<M
         _ => ("status", 0.0),
     }
     s.ctrl_busy = true; s.media_notice = "Sending ${action} to TV..."
-    post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", lark_api.MediaControlRequest { target: playback_target_id(s, i), action, value }); true
+    post_json(mut s, mut cmds, .MediaCtrl, "${lark_api.REMOTE_API_MEDIA_CONTROL}", lark_api.MediaControlRequest { target: playback_target_id(s, i), action, value }); true
 }
 priv fn on_watch_control_msg(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     match msg {
@@ -105,7 +105,7 @@ priv fn on_watch_control_msg(mut s: State, msg: Msg, ev: web.Event, mut cmds: we
         .MediaCtrlVolInput(idx) => { let _ = apply_media_ctrl_vol_draft(mut s, idx.to_u64(), ev.value); .Some(true) }
         .MediaCtrlVol(idx) => {
             let i = idx.to_u64(); let clamped = apply_media_ctrl_vol_draft(mut s, i, ev.value)
-            post_json(mut s, mut cmds, .MediaCtrl, "/remote/api/media/control", lark_api.MediaControlRequest {
+            post_json(mut s, mut cmds, .MediaCtrl, "${lark_api.REMOTE_API_MEDIA_CONTROL}", lark_api.MediaControlRequest {
                 target: playback_target_id(s, i), action: "volume", value: clamped.to_f64(),
             }); .Some(true)
         }

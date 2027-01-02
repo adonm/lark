@@ -1,0 +1,110 @@
+/// Shared admin HTTP response DTOs consumed by both `lark_http` and `lark_cli`.
+namespace lark_api
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WeatherBrief {
+    pub location: str = "",
+    pub temp_c: i32 = 0i32,
+    pub code: i32 = 0i32,
+    pub summary: str = "",
+    pub updated_ms: i64 = 0i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HouseholdInfo {
+    pub voice: str = HOUSEHOLD_VOICE_ID,
+    pub weather_location: str = "",
+    pub weather_lat: str = "",
+    pub weather_lon: str = "",
+    pub dc_account_id: i64 = 0i64,
+    @std.Json(omit_empty) pub dc_address: str = "",
+    @std.Json(omit_empty) pub weather: Option<WeatherBrief> = .None,
+}
+
+pub fn HouseholdInfo.weather_line(h: HouseholdInfo) -> str {
+    match h.weather { .Some(w) if !w.summary.is_empty() => "${w.temp_c}° ${w.summary}", _ => "" }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StationInfo {
+    pub id: str = "",
+    pub name: str = "",
+    pub owner_name: str = "",
+    pub voice: str = "",
+    pub effective_voice: str = "",
+    pub auto_listen: bool = true,
+    pub online: bool = false,
+    pub live_state: str = "offline",
+    @std.Json(omit_empty) pub terminal_id: Option<str> = .None,
+    @std.Json(omit_empty) pub volume: Option<i64> = .None,
+    @std.Json(omit_empty) pub battery_pct: Option<i8> = .None,
+    @std.Json(omit_empty) pub charging: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TerminalInfo {
+    pub id: str = "",
+    pub station_id: str = "",
+    pub kind: str = "",
+    pub online: bool = false,
+    pub ip: str = "",
+    pub firmware: str = "",
+    pub board: str = "",
+    pub volume: i64 = 0i64,
+    @std.Json(omit_empty) pub battery_pct: Option<i8> = .None,
+    @std.Json(omit_empty) pub charging: Option<bool> = .None,
+    @std.Json(omit_empty) pub temp_c: Option<f64> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelState { pub state: str = "unknown" }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelOverrides {
+    @std.Json(omit_empty) pub primary: Option<str> = .None,
+    @std.Json(omit_empty) pub fallback: Option<str> = .None,
+    @std.Json(omit_empty) pub deep: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelsInfo {
+    pub primary: str = "",
+    pub fallback: str = "",
+    pub deep: str = "",
+    @std.Json(omit_empty) pub defaults: Option<std.json.Value> = .None,
+    pub overrides: ModelOverrides = ModelOverrides {},
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthProviderInfo {
+    pub provider: str = "",
+    pub state: str = "missing",
+    pub kind: str = "none",
+    pub ttl_minutes: Option<i64> = .None,
+    pub can_refresh: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthInfo { pub ok: bool = false, pub providers: Vec<AuthProviderInfo> = [] }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HealthInfo {
+    pub ok: bool = false,
+    pub opencode: bool = false,
+    pub stt: bool = false,
+    pub tts: bool = false,
+    pub deltachat: bool = false,
+    pub smart_turn: bool = false,
+    pub models_ready: bool = false,
+    pub models: Map<str, ModelState> = Map.new(),
+    @std.Json(omit_empty) pub auth: Option<AuthInfo> = .None,
+    pub stations: u64 = 0u64,
+    pub terminals: u64 = 0u64,
+    @std.Json(omit_empty) pub weather: Option<WeatherBrief> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PairInfo { pub ok: bool = false, pub qr: str = "", pub account_id: i64 = 0i64, pub address: str = "" }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionAck { pub ok: bool = true, pub message: str = "" }

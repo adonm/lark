@@ -5,11 +5,8 @@ namespace lark_core
 @derive(std.Eq, std.Show, std.Json)
 pub struct MediaSearchResult { pub query: str = "", pub parsed_title: str = "", pub season: u32 = 0u32, pub episode: u32 = 0u32, pub titles: Vec<lark_api.MediaSearchTitle> = [] }
 
-/// Request payload for `Router.media_play` (natural query, explicit IMDb title/episode, or direct URL).
-@derive(std.Eq, std.Show, std.Json)
-pub struct MediaPlayRequest {
-    pub query: str = "", pub imdb_id: str = "", pub kind: str = "", pub title: str = "", pub season: u32 = 0u32, pub episode: u32 = 0u32,
-    pub url: str = "", pub subtitle_url: str = "", pub target: str = "", pub station_id: str = "", pub protocol: str = "", pub restart: bool = false,
+priv fn media_dim_u32(n: i64) -> u32 {
+    if n <= 0i64 || n > 4_294_967_295i64 { 0u32 } else { n.to_u32() }
 }
 
 priv linear struct LiveCastSession { target_id: str, epoch: u64, handle: bloodstream.CastHandle }
@@ -271,10 +268,10 @@ pub fn Router.media_history_play(
     let .Some(cp) = r.playback_checkpoint(key) else { fail CoreError.NotFound { msg: "That video is no longer in playback history" } }
     if cp.kind == "url" {
         if cp.source_url.trim().is_empty() { fail CoreError.BadRequest { msg: "History item has no stored source URL" } }
-        return r.media_play(MediaPlayRequest { url: cp.source_url.clone(), title: cp.title.clone(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone(), restart })?
+        return r.media_play(lark_api.MediaPlayRequest { url: cp.source_url.clone(), title: cp.title.clone(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone(), restart: .Some(restart) })?
     }
     if cp.imdb_id.trim().is_empty() { fail CoreError.BadRequest { msg: "History item has no catalog identifier" } }
-    r.media_play(MediaPlayRequest { imdb_id: cp.imdb_id.clone(), kind: cp.kind.clone(), title: cp.title.clone(), season: cp.season, episode: cp.episode, target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone(), restart })?
+    r.media_play(lark_api.MediaPlayRequest { imdb_id: cp.imdb_id.clone(), kind: cp.kind.clone(), title: cp.title.clone(), season: cp.season.to_i64(), episode: cp.episode.to_i64(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone(), restart: .Some(restart) })?
 }
 
 /// Removes one video from playback history and stops tracking it if currently active.
@@ -424,13 +421,13 @@ priv struct ResolvedMediaBundle { item: bs_core.MediaItem, title: str, kind: str
 
 priv fn episode_pair(ep_opt: Option<bs_core.Episode>) -> (u32, u32) { match ep_opt { .Some(ep) => (ep.season, ep.episode), .None => (0u32, 0u32) } }
 
-priv fn imdb_title_kind(req: MediaPlayRequest) -> bs_core.TitleKind {
-    let low = std.text.ascii_lower_str(req.kind.trim()); if low == "series" || low == "tv" || low == "show" || req.season > 0u32 || req.episode > 0u32 { .Series } else { .Film }
+priv fn imdb_title_kind(req: lark_api.MediaPlayRequest) -> bs_core.TitleKind {
+    let low = std.text.ascii_lower_str(req.kind.trim()); if low == "series" || low == "tv" || low == "show" || media_dim_u32(req.season) > 0u32 || media_dim_u32(req.episode) > 0u32 { .Series } else { .Film }
 }
 
-priv fn imdb_episode_opt(req: MediaPlayRequest, kind: bs_core.TitleKind) -> Option<bs_core.Episode> {
-    if req.season > 0u32 && req.episode > 0u32 { .Some(bs_core.Episode { season: req.season, episode: req.episode }) }
-    else if kind == .Series && req.episode > 0u32 { .Some(bs_core.Episode { season: 1u32, episode: req.episode }) } else { .None }
+priv fn imdb_episode_opt(req: lark_api.MediaPlayRequest, kind: bs_core.TitleKind) -> Option<bs_core.Episode> {
+    if media_dim_u32(req.season) > 0u32 && media_dim_u32(req.episode) > 0u32 { .Some(bs_core.Episode { season: media_dim_u32(req.season), episode: media_dim_u32(req.episode) }) }
+    else if kind == .Series && media_dim_u32(req.episode) > 0u32 { .Some(bs_core.Episode { season: 1u32, episode: media_dim_u32(req.episode) }) } else { .None }
 }
 
 @derive(Copy)
@@ -458,7 +455,7 @@ priv fn release_prefers_stream(stream: bs_debrid.ResolvedStream, profile: bs_cor
 }
 
 priv fn resolve_media_by_imdb(
-    req: MediaPlayRequest, sources: [bs_debrid.DebridSource], profile: bs_core.DeviceProfile, queue_if_uncached: bool,
+    req: lark_api.MediaPlayRequest, sources: [bs_debrid.DebridSource], profile: bs_core.DeviceProfile, queue_if_uncached: bool,
 ) -> ResolvedMediaBundle needs { http.Client } fails { CoreError } {
     let tid = bs_core.TitleId.parse(req.imdb_id.trim()) catch { e => fail stream_error_to_core(e) }
     let kind: bs_core.TitleKind = imdb_title_kind(req); let ep_opt: Option<bs_core.Episode> = imdb_episode_opt(req, kind)
@@ -475,7 +472,7 @@ priv fn resolve_media_by_imdb(
     }
 }
 
-priv fn resolve_media_for_request(req: MediaPlayRequest, cfg: lark_db.MediaConfigRecord, device: bs_core.CastDevice) -> ResolvedMediaBundle needs { http.Client } fails { CoreError } {
+priv fn resolve_media_for_request(req: lark_api.MediaPlayRequest, cfg: lark_db.MediaConfigRecord, device: bs_core.CastDevice) -> ResolvedMediaBundle needs { http.Client } fails { CoreError } {
     let direct_url = if !req.url.trim().is_empty() { req.url.trim() } else if is_http_media_url(req.query.trim()) { req.query.trim() } else { "" }
     if !direct_url.is_empty() {
         let su = req.subtitle_url.trim()
@@ -488,7 +485,7 @@ priv fn resolve_media_for_request(req: MediaPlayRequest, cfg: lark_db.MediaConfi
     if !req.imdb_id.trim().is_empty() { return resolve_media_by_imdb(req, sources.view_of(), profile, queue_if_uncached)? }
     let q_raw = req.query.trim(); if q_raw.is_empty() { fail CoreError.BadRequest { msg: "Specify a title, query, or media URL to play" } }
     let q_lo = std.text.ascii_lower_str(q_raw)
-    let q = if req.season > 0u32 && req.episode > 0u32 && !q_lo.contains("s${req.season}e") && !q_lo.contains("s0${req.season}e") { "${q_raw} S${lark_llm.pad2_u64(req.season.to_u64())}E${lark_llm.pad2_u64(req.episode.to_u64())}" } else { q_raw }
+    let q = if media_dim_u32(req.season) > 0u32 && media_dim_u32(req.episode) > 0u32 && !q_lo.contains("s${media_dim_u32(req.season)}e") && !q_lo.contains("s0${media_dim_u32(req.season)}e") { "${q_raw} S${lark_llm.pad2_u64(media_dim_u32(req.season).to_u64())}E${lark_llm.pad2_u64(media_dim_u32(req.episode).to_u64())}" } else { q_raw }
     let pb = bloodstream.search_and_resolve(q, sources.view_of(), bs_search.IndexerConfig {}, profile, queue_if_uncached) catch { e => fail stream_error_to_core(e) }
     let (season, episode) = episode_pair(pb.episode)
     ResolvedMediaBundle { item: pb.item.clone(), title: pb.item.title.clone(), kind: if pb.card.kind == .Series { "series" } else { "movie" }, imdb_id: pb.card.id.id.clone(), season, episode, source_label: pb.stream.provider.label(), quality_label: bs_core.format_quality(pb.stream.release.quality) }

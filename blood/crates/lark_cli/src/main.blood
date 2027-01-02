@@ -241,15 +241,15 @@ pub fn help_text() -> str {
     "$body\n"
 }
 
-priv fn format_station_line(s: StationInfo) -> str {
+priv fn format_station_line(s: lark_api.StationInfo) -> str {
     let out = "${s.id}\t${s.name}"
     if !s.owner_name.is_empty() { out.push("\towner=${s.owner_name}") }
     let eff = if !s.effective_voice.is_empty() { s.effective_voice } else { s.voice }
     if !eff.is_empty() { out.push("\tvoice=$eff") }
     out.push("\tonline=${s.online}\tstate=${s.live_state}")
-    if !s.terminal_id.is_empty() { out.push("\tterm=${s.terminal_id}") }; out
+    if s.terminal_id is .Some(tid) && !tid.is_empty() { out.push("\tterm=${tid}") }; out
 }
-priv fn format_terminal_line(t: TerminalInfo) -> str {
+priv fn format_terminal_line(t: lark_api.TerminalInfo) -> str {
     let out = "${t.id}\tstation=${t.station_id}\tonline=${t.online}"
     if !t.ip.is_empty() { out.push("\tip=${t.ip}") }; if !t.firmware.is_empty() { out.push("\tfw=${t.firmware}") }; out
 }
@@ -268,13 +268,13 @@ pub fn format_status(summary: StatusSummary) -> str {
     out.push("Stations (${summary.stations.len()}):\n"); for s in summary.stations { out.push("${format_station_line(s)}\n") }
     out.push("Terminals (${summary.terminals.len()}):\n"); for t in summary.terminals { out.push("${format_terminal_line(t)}\n") }; out
 }
-priv fn format_models(m: ModelsInfo, show_overrides: bool) -> str {
+priv fn format_models(m: lark_api.ModelsInfo, show_overrides: bool) -> str {
     let pm = if show_overrides && m.overrides.primary is .Some(_) { " (override)" } else { "" }
     let fm = if show_overrides && m.overrides.fallback is .Some(_) { " (override)" } else { "" }
     let dm = if show_overrides && m.overrides.deep is .Some(_) { " (override)" } else { "" }
     "primary\t${m.primary}$pm\nfallback\t${m.fallback}$fm\ndeep\t${m.deep}$dm\n"
 }
-pub fn format_auth(info: AuthInfo) -> str {
+pub fn format_auth(info: lark_api.AuthInfo) -> str {
     let out = "Auth: ok=${info.ok}\n"
     for p in info.providers {
         out.push("  ${p.provider}\t${p.state}\t${p.kind}")
@@ -285,7 +285,7 @@ pub fn format_auth(info: AuthInfo) -> str {
     }
     if !info.ok { out.push("Run `lark auth login` to refresh credentials (larkd hot-reloads automatically).\n") }; out
 }
-pub fn format_pair_output(p: PairInfo) -> str {
+pub fn format_pair_output(p: lark_api.PairInfo) -> str {
     let out = if !p.address.is_empty() { "Address: ${p.address}\n" } else { "" }; out.push("QR: ${p.qr}\n")
     if !p.qr.trim().is_empty() && qr.encode_str(p.qr.trim()) is .Some(m) {
         out.push("\n${m.to_terminal()}"); if !out.ends_with("\n") { out.push("\n") }

@@ -51,7 +51,7 @@ priv fn make_limiter(rate_per_sec: u64, burst: u64) -> ratelimit.AtomicLimiter {
     ratelimit.AtomicLimiter.new(if burst == 0u64 { ratelimit.Config.unlimited() } else { ratelimit.Config.per_second(rate_per_sec, burst) })
 }
 priv fn check_api_rate_limit(limiters: view Shared<ApiLimiters>, path: str, now_ns: u64) -> Option<u64> {
-    let (is_admin, is_remote) = (path.starts_with("/api/"), path.starts_with("${REMOTE_PATH}/api/") || path == "${REMOTE_PATH}/action")
+    let (is_admin, is_remote) = (path.starts_with("/api/"), path.starts_with("${lark_api.REMOTE_PATH}/api/") || path == "${lark_api.REMOTE_PATH}/action")
     if !is_admin && !is_remote { return .None }
     match (Shared.with(limiters) { lims => if is_admin { lims.admin.check(now_ns) } else { lims.remote.check(now_ns) } }) {
         .Allowed => .None,

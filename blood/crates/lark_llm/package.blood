@@ -2,6 +2,7 @@ Package {
     name: "lark_llm"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "lark_api", source: .Path { path: "../lark_api" }, caps: [] }
         Dep { name: "date", source: .Git { url: "https://github.com/adonm/blood-cal.git", tag: "v0.1.1", path: "pkg/date" }, caps: [] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "calc", source: .Git { url: "https://github.com/adonm/blood-llm.git", tag: "v0.1.1", path: "pkg/calc" }, caps: [] }

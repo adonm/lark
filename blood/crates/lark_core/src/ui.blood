@@ -32,9 +32,11 @@ pub const MAX_FOLLOW_UP_TURNS: u32 = 3u32
 pub const FOLLOW_UP_SETTLE_MS: u64 = 280u64
 pub const TAP_CHIME_SETTLE_MS: u64 = 135u64
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct TerminalSensorsSnapshot {
-    pub temp_c: Option<f64> = .None, pub humidity_pct: Option<f64> = .None, pub battery_mv: Option<u16> = .None,
+    @std.Json(omit_empty) pub temp_c: Option<f64> = .None,
+    @std.Json(omit_empty) pub humidity_pct: Option<f64> = .None,
+    @std.Json(omit_empty) pub battery_mv: Option<u16> = .None,
     pub muted: bool = false, pub env_valid: bool = false, pub imu_valid: bool = false, pub updated_at: str = "",
 }
 

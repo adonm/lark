@@ -45,6 +45,13 @@ pub struct TimerEditRequest {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+pub struct TimerEdit {
+    pub in_seconds: Option<f64> = .None, pub at: Option<str> = .None, pub label: Option<str> = .None, pub say: Option<str> = .None,
+    pub chime: Option<str> = .None, pub wake_agent: Option<bool> = .None, pub notes: Option<Vec<str>> = .None,
+    pub notes_raw: Option<str> = .None, pub r#recur: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct CalendarEventRequest {
     pub title: str = "", pub start_date: str = "", pub start_time: str = "", pub r#recur: str = "",
     pub who: str = "", pub location: str = "",

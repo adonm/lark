@@ -73,24 +73,24 @@ test "parse_cli_args parses every remaining operator subcommand and rejects inva
     for argv in bad_cases { assert (try parse_cli_args(argv.view_of())) is .Err(_) }
 }
 test "format_status, format_pair_output, and format_auth render operator sections" {
-    let models: Map<str, ModelState> = Map.new()
-    models.insert("stt", ModelState { state: "ready" }); models.insert("tts", ModelState { state: "ready" })
-    let provider = AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }
+    let models: Map<str, lark_api.ModelState> = Map.new()
+    models.insert("stt", lark_api.ModelState { state: "ready" }); models.insert("tts", lark_api.ModelState { state: "ready" })
+    let provider = lark_api.AuthProviderInfo { provider: "opencode-go", state: "ready", kind: "oauth", ttl_minutes: .Some(40_000), can_refresh: true }
     let text = format_status(StatusSummary {
-        health: HealthInfo { ok: true, opencode: true, stt: true, tts: true, deltachat: true, models },
-        household: HouseholdInfo { voice: "juniper", weather_location: "Perth", weather_lat: "-31.9505", weather_lon: "115.8605",
-            weather: .Some(WeatherBrief { temp_c: 23, summary: "CLEAR" }), dc_address: "lark@nine.testrun.org" },
-        stations: [StationInfo { id: "kitchen", name: "Kitchen", owner_name: "Alice", effective_voice: "juniper", online: true, live_state: "idle", terminal_id: "vocat-33d8" }],
-        terminals: [TerminalInfo { id: "vocat-33d8", station_id: "kitchen", online: true, ip: "192.168.8.120", firmware: "0.29.0", volume: 70 }],
-        auth: AuthInfo { ok: true, providers: [provider.clone()] },
+        health: lark_api.HealthInfo { ok: true, opencode: true, stt: true, tts: true, deltachat: true, models },
+        household: lark_api.HouseholdInfo { voice: "juniper", weather_location: "Perth", weather_lat: "-31.9505", weather_lon: "115.8605",
+            weather: .Some(lark_api.WeatherBrief { temp_c: 23, summary: "CLEAR" }), dc_address: "lark@nine.testrun.org" },
+        stations: [lark_api.StationInfo { id: "kitchen", name: "Kitchen", owner_name: "Alice", effective_voice: "juniper", online: true, live_state: "idle", terminal_id: .Some("vocat-33d8") }],
+        terminals: [lark_api.TerminalInfo { id: "vocat-33d8", station_id: "kitchen", online: true, ip: "192.168.8.120", firmware: "0.29.0", volume: 70 }],
+        auth: lark_api.AuthInfo { ok: true, providers: [provider.clone()] },
     })
     for part in ["Server: ok=true opencode=true stt=true tts=true deltachat=true", "Household: voice=juniper weather=Perth (23° CLEAR) dc=lark@nine.testrun.org",
         "Models: stt=ready tts=ready", "Auth: opencode-go=ready", "kitchen\tKitchen\towner=Alice\tvoice=juniper\tonline=true\tstate=idle\tterm=vocat-33d8",
         "vocat-33d8\tstation=kitchen\tonline=true\tip=192.168.8.120\tfw=0.29.0"] { assert text.contains(part) }
-    let pair_out = format_pair_output(PairInfo { ok: true, qr: "https://i.delta.chat/#test-pairing-code", address: "lark@nine.testrun.org" })
+    let pair_out = format_pair_output(lark_api.PairInfo { ok: true, qr: "https://i.delta.chat/#test-pairing-code", address: "lark@nine.testrun.org" })
     for part in ["Address: lark@nine.testrun.org", "QR: https://i.delta.chat/#test-pairing-code"] { assert pair_out.contains(part) }
     assert pair_out.contains("█") || pair_out.contains("▀") || pair_out.contains("▄")
-    let auth_out = format_auth(AuthInfo { ok: true, providers: [provider] })
+    let auth_out = format_auth(lark_api.AuthInfo { ok: true, providers: [provider] })
     assert auth_out.contains("opencode-go\tready\toauth\tttl=27d\tauto-refresh")
 }
 test "fw_ops: /proc/net/tcp peer decoding and USB serial port selection" {

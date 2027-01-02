@@ -88,9 +88,9 @@ priv fn load_media_config_or_err(r: Router) -> lark_db.MediaConfigRecord needs {
 
 /// Resolves a title, query, or direct URL across prioritized household debrid/Stremio sources
 /// and starts playback on the selected (or room-bound / top-priority) TV.
-pub fn Router.media_play(r: Router, req: MediaPlayRequest) -> lark_api.ActiveMediaPlayback
+pub fn Router.media_play(r: Router, req: lark_api.MediaPlayRequest) -> lark_api.ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { CoreError } {
-    let restart = req.restart
+    let restart = req.restart ?? false
     let cfg = load_media_config_or_err(r)?
     let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol)?
     let bundle = resolve_media_for_request(req, cfg, target.device)?

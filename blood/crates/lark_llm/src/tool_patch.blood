@@ -16,7 +16,52 @@ priv const PATCH_CHIMES: [str; 4] = ["tap", "think", "intercom", "celebrate"]
 priv const PATCH_RECURS: [str; 4] = ["", "daily", "weekdays", "weekends"]
 priv const PATCH_TERM_KEYS: [str; 2] = ["terminal_id", "volume"]
 
-priv struct MemOpContext { scope: str, key: str, expected_version: Option<i64>, now_ms: i64, updated_by: str }
+priv struct StationPlan { name: Option<str>, owner_name: Option<str>, auto_listen: Option<bool> }
+priv struct HouseholdPlan { weather_location: Option<str> }
+priv struct TerminalPlan { terminal_id: str, volume: i64 }
+
+priv enum MemoryPlan {
+    Delete { scope: str, key: str },
+    Put { scope: str, key: str, op: str, value_json: str, expected_version: Option<i64>, now_ms: i64, updated_by: str },
+}
+
+priv enum MemoryApplyResult {
+    Row(lark_db.MemoryRow),
+    Remove { scope: str, key: str, res: lark_db.RemoveMemoryResult },
+    Delete { scope: str, key: str },
+}
+
+priv enum TimerPlan {
+    Set { station_id: str, edit: lark_api.TimerEdit },
+    Update { id: str, station_id: str, edit: lark_api.TimerEdit },
+    CancelByLabel { station_id: str, ids: Vec<str> },
+    CancelDirect { station_id: str, id_opt: Option<str>, is_all: bool },
+}
+
+priv enum TimerApplyResult {
+    Timer(str),
+    Cancelled(Vec<str>),
+}
+
+priv enum CalendarPlan {
+    Delete { id: str },
+    Upsert { ev: lark_db.CalendarEvent, now_ms: i64 },
+    BulkAdd { events: Vec<lark_db.CalendarEvent>, now_ms: i64 },
+}
+
+priv enum CalendarApplyResult {
+    Delete { id: str, deleted: bool },
+    Upsert { saved: lark_db.CalendarEvent },
+    BulkAdd { saved: Vec<lark_db.CalendarEvent> },
+}
+
+priv struct PatchApplyResults {
+    station: Option<lark_db.Station>,
+    household: Option<lark_db.HouseholdSettings>,
+    memory: Option<MemoryApplyResult>,
+    terminal: Option<TerminalPlan>,
+    calendar: Option<CalendarApplyResult>,
+}
 
 priv fn parse_str_or_list(v: view std.json.Value, name: str) -> Vec<str> fails { LlmError } {
     if v.as_str() is .Some(s) { return [s] }
@@ -80,7 +125,7 @@ priv fn build_calendar_event(obj: std.json.Value, parent: str, base: lark_db.Cal
     }
 }
 
-priv fn patch_station_section(mut w: std.json.Writer, ctx: ToolContext, station_id: str, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+priv fn plan_station_section(ctx: ToolContext, station_id: str, raw: str, mut db: lark_db.LarkDb) -> Option<StationPlan> needs { std.sys.Fs } fails { LlmError } {
     let st_obj = parse_obj_keys(raw, PATCH_STATION_KEYS, "patch.station")?
     if (db.get_station(station_id) catch { e => fail db_err_to_llm(e) }).is_none() { fail tool_err("station ${station_id} not found") }
     let final_name: Option<str> = match opt_str_field(st_obj, "name", "patch.station", 0u64, 80u64)? {
@@ -88,16 +133,12 @@ priv fn patch_station_section(mut w: std.json.Writer, ctx: ToolContext, station_
         .None => .None,
     }
     let owner_opt: Option<str> = match opt_str_field(st_obj, "owner_name", "patch.station", 0u64, 80u64)? { .Some(s) => .Some(s.trim()), .None => .None }
-    let db_patch = lark_db.StationPatch { name: final_name, owner_name: owner_opt, auto_listen: opt_bool_field(st_obj, "auto_listen", "patch.station")? }
-    let .Some(saved) = (db.patch_station(station_id, db_patch) catch { e => fail db_err_to_llm(e) }) else { fail tool_err("station ${station_id} not found") }
-    w.field("station", saved); ToolHost.on_station_updated(ctx.session_id, saved); ToolHost.refresh_station(station_id)
+    .Some(StationPlan { name: final_name, owner_name: owner_opt, auto_listen: opt_bool_field(st_obj, "auto_listen", "patch.station")? })
 }
 
-priv fn patch_household_section(mut w: std.json.Writer, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
+priv fn plan_household_section(raw: str) -> Option<HouseholdPlan> fails { LlmError } {
     let hh_obj = parse_obj_keys(raw, PATCH_HOUSEHOLD_KEYS, "patch.household")?
-    let wx = opt_str_field(hh_obj, "weather_location", "patch.household", 0u64, 80u64)?
-    let saved = db.patch_household_settings(lark_db.HouseholdPatch { weather_location: wx }) catch { e => fail db_err_to_llm(e) }
-    w.field("household", saved); ToolHost.on_household_updated(saved)
+    .Some(HouseholdPlan { weather_location: opt_str_field(hh_obj, "weather_location", "patch.household", 0u64, 80u64)? })
 }
 
 priv fn memory_updated_by(ctx: ToolContext, station_id: str, mut db: lark_db.LarkDb) -> str needs { std.sys.Fs } {
@@ -105,55 +146,22 @@ priv fn memory_updated_by(ctx: ToolContext, station_id: str, mut db: lark_db.Lar
     match (try db.get_station(caller_id)).ok() ?? .None { .Some(s) if !s.name.trim().is_empty() => s.name.trim(), _ => caller_id }
 }
 
-priv fn patch_memory_value(mut w: std.json.Writer, mem_obj: std.json.Value, op: str, m: MemOpContext, mut db: lark_db.LarkDb) needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let .Some(val_v) = mem_obj.get_view("value") else { fail tool_err("memory.value is required for ${op}") }
-    let val_json = val_v.encode()
-    w.key("memory")
-    if op == "append" {
-        let saved = db.append_memory(lark_db.MemoryAppend {
-            scope: m.scope.clone(), key: m.key.clone(), value_json: val_json,
-            expected_version: m.expected_version, updated_at: .Some(m.now_ms), updated_by: m.updated_by.clone(), max_bytes: .Some(MAX_MEMORY_BYTES),
-        }) catch {
-            lark_db.DbError.SizeExceeded { max_bytes } => fail tool_err("memory.value exceeds ${max_bytes} bytes"),
-            e => fail db_err_to_llm(e),
-        }
-        write_memory_row_json(mut w, saved)
-    } else if op == "remove" {
-        let res = db.remove_memory_item(lark_db.MemoryRemove {
-            scope: m.scope.clone(), key: m.key.clone(), value_json: val_json,
-            expected_version: m.expected_version, updated_at: .Some(m.now_ms), updated_by: m.updated_by.clone(),
-        }) catch { e => fail db_err_to_llm(e) }
-        w.begin_object(); w.field_str("scope", m.scope); w.field_str("key", m.key); w.field_u64("removed", res.removed)
-        match res.row { .Some(row) => { w.key("entry"); write_memory_row_json(mut w, row) }, .None => w.field_bool("deleted", true) }
-        w.end_object()
-    } else {
-        if val_json.len() > MAX_MEMORY_BYTES { fail tool_err("memory.value exceeds ${MAX_MEMORY_BYTES} bytes") }
-        let saved = db.put_memory(lark_db.MemoryPut {
-            scope: m.scope.clone(), key: m.key.clone(), value_json: val_json,
-            expected_version: m.expected_version, updated_at: .Some(m.now_ms), updated_by: m.updated_by.clone(),
-        }) catch { e => fail db_err_to_llm(e) }
-        write_memory_row_json(mut w, saved)
-    }
-}
-
-priv fn patch_memory_section(mut w: std.json.Writer, ctx: ToolContext, station_id: str, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+priv fn plan_memory_section(ctx: ToolContext, station_id: str, raw: str, mut db: lark_db.LarkDb) -> Option<MemoryPlan> needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let mem_obj = parse_obj_keys(raw, PATCH_MEM_KEYS, "patch.memory")?
     let op = opt_enum_field(mem_obj, "op", "patch.memory", 16u64, PATCH_MEM_OPS, "set")?
     let scope = resolve_memory_scope(opt_str_field(mem_obj, "scope", "patch.memory", 0u64, 64u64)?, station_id)?
     let key = req_str_field(mem_obj, "key", "patch.memory", 1u64, 128u64, "memory.key is required")?.trim()
     if key.is_empty() { fail tool_err("memory.key cannot be empty") }
-    if op == "delete" {
-        let _ = db.delete_memory(scope, key) catch { e => fail db_err_to_llm(e) }
-        w.key("memory"); w.begin_object(); w.field_str("scope", scope); w.field_str("key", key); w.field_bool("deleted", true); w.end_object()
-    } else {
-        let m = MemOpContext {
-            scope, key, expected_version: opt_int_field(mem_obj, "expected_version", "patch.memory", .Some(0i64))?,
-            now_ms: current_now_ms(ctx), updated_by: memory_updated_by(ctx, station_id, mut db),
-        }
-        patch_memory_value(mut w, mem_obj, op, m, mut db)?
-    }
-    ToolHost.on_memory_change()
+    if op == "delete" { return .Some(MemoryPlan.Delete { scope, key }) }
+    let .Some(val_v) = mem_obj.get_view("value") else { fail tool_err("memory.value is required for ${op}") }
+    let val_json = val_v.encode()
+    if op != "remove" && val_json.len() > lark_api.MEMORY_MAX_BYTES { fail tool_err("memory.value exceeds ${lark_api.MEMORY_MAX_BYTES} bytes") }
+    let expected_version = opt_int_field(mem_obj, "expected_version", "patch.memory", .Some(0i64))?
+    let m = MemOpContext { scope, key, expected_version, now_ms: current_now_ms(ctx), updated_by: memory_updated_by(ctx, station_id, mut db) }
+    .Some(MemoryPlan.Put { scope: m.scope, key: m.key, op, value_json: val_json, expected_version: m.expected_version, now_ms: m.now_ms, updated_by: m.updated_by })
 }
+
+priv struct MemOpContext { scope: str, key: str, expected_version: Option<i64>, now_ms: i64, updated_by: str }
 
 priv fn resolve_terminal_id(term_obj: std.json.Value, station_id: str, mut db: lark_db.LarkDb) -> Option<str> needs { ToolHost, std.sys.Fs } fails { LlmError } {
     if opt_str_field(term_obj, "terminal_id", "patch.terminal", 0u64, 128u64)? is .Some(t) { return .Some(t) }
@@ -164,21 +172,20 @@ priv fn resolve_terminal_id(term_obj: std.json.Value, station_id: str, mut db: l
     .None
 }
 
-priv fn patch_terminal_section(mut w: std.json.Writer, station_id: str, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
+priv fn plan_terminal_section(station_id: str, raw: str, mut db: lark_db.LarkDb) -> Option<TerminalPlan> needs { ToolHost, std.sys.Fs } fails { LlmError } {
     let term_obj = parse_obj_keys(raw, PATCH_TERM_KEYS, "patch.terminal")?
     let .Some(vol) = opt_int_field(term_obj, "volume", "patch.terminal", .Some(0i64), .Some(100i64))? else { fail tool_err("terminal.volume is required") }
     let .Some(terminal_id) = resolve_terminal_id(term_obj, station_id, mut db)? else { fail tool_err("no terminal attached to this station") }
-    if !ToolHost.set_volume(terminal_id, vol) { db.set_terminal_volume(terminal_id, vol) catch { e => fail db_err_to_llm(e) } }
-    w.key("terminal"); w.begin_object(); w.field_str("terminal_id", terminal_id); w.field_i64("volume", vol); w.end_object()
+    .Some(TerminalPlan { terminal_id, volume: vol })
 }
 
-priv fn parse_timer_edit(timer_obj: std.json.Value) -> TimerEdit fails { LlmError } {
+priv fn parse_timer_edit(timer_obj: std.json.Value) -> lark_api.TimerEdit fails { LlmError } {
     let chime_opt = opt_str_field(timer_obj, "chime", "patch.timer", 0u64, 32u64)?
     if chime_opt is .Some(ch) { check_one_of(ch, PATCH_CHIMES, "patch.timer.chime")? }
     let recur_opt = opt_str_field(timer_obj, "recur", "patch.timer", 0u64, 32u64)?
     if recur_opt is .Some(rc) { check_one_of(rc, PATCH_RECURS, "patch.timer.recur")? }
     let notes_opt: Option<Vec<str>> = match timer_obj.get_view("notes") { .Some(nv) => .Some(parse_str_or_list(nv, "patch.timer.notes")?), .None => .None }
-    TimerEdit {
+    lark_api.TimerEdit {
         in_seconds: opt_num_field(timer_obj, "in_seconds", "patch.timer", .Some(1.0), .Some(86400.0))?,
         at: opt_str_field(timer_obj, "at", "patch.timer", 0u64, 64u64)?,
         label: opt_str_field(timer_obj, "label", "patch.timer", 0u64, 60u64)?,
@@ -187,7 +194,7 @@ priv fn parse_timer_edit(timer_obj: std.json.Value) -> TimerEdit fails { LlmErro
     }
 }
 
-priv fn resolve_timer_update_id(id_opt: Option<str>, edit: TimerEdit, station_id: str, mut db: lark_db.LarkDb) -> str needs { ToolHost, std.sys.Fs } fails { LlmError } {
+priv fn resolve_timer_update_id(id_opt: Option<str>, edit: lark_api.TimerEdit, station_id: str, mut db: lark_db.LarkDb) -> str needs { ToolHost, std.sys.Fs } fails { LlmError } {
     if id_opt is .Some(id) && !id.trim().is_empty() { return id.trim() }
     let .Some(lbl) = edit.label else { fail tool_err("timer.id or timer.label is required") }
     if lbl.trim().is_empty() { fail tool_err("timer.id or timer.label is required") }
@@ -197,50 +204,48 @@ priv fn resolve_timer_update_id(id_opt: Option<str>, edit: TimerEdit, station_id
     matched[0u64].clone()
 }
 
-priv fn patch_timer_cancel(mut w: std.json.Writer, station_id: str, id_opt: Option<str>, all_opt: Option<bool>, edit: TimerEdit, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
-    let is_all = all_opt ?? false
-    let has_id = id_opt is .Some(id) && !id.trim().is_empty()
-    let cancelled: Vec<str> = if !is_all && !has_id && edit.label is .Some(lbl) && !lbl.trim().is_empty() {
-        let matched = resolve_timer_ids_by_label(station_id, lbl, mut db)?
-        if matched.is_empty() { fail tool_err("no active timer matching label \"${lbl.trim()}\"") }
-        let out: Vec<str> = []
-        for mid in matched { for cid in ToolHost.timer_cancel(station_id, .Some(mid.clone()), false)? { out.push(cid.clone()) } }
-        out
-    } else { ToolHost.timer_cancel(station_id, id_opt, is_all)? }
-    w.field("cancelled", cancelled)
-}
-
-priv fn patch_timer_section(mut w: std.json.Writer, station_id: str, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
+priv fn plan_timer_section(station_id: str, raw: str, mut db: lark_db.LarkDb) -> Option<TimerPlan> needs { ToolHost, std.sys.Fs } fails { LlmError } {
     let timer_obj = parse_obj_keys(raw, PATCH_TIMER_KEYS, "patch.timer")?
     let op = opt_enum_field(timer_obj, "op", "patch.timer", 16u64, PATCH_TIMER_OPS, "set")?
     let id_opt = opt_str_field(timer_obj, "id", "patch.timer", 0u64, 64u64)?
     let all_opt = opt_bool_field(timer_obj, "all", "patch.timer")?
     let edit = parse_timer_edit(timer_obj)?
-    if op == "set" { write_raw_field(mut w, "timer", ToolHost.timer_set(station_id, edit)?) }
-    else if op == "update" { write_raw_field(mut w, "timer", ToolHost.timer_update(resolve_timer_update_id(id_opt, edit, station_id, mut db)?, station_id, edit)?) }
-    else { patch_timer_cancel(mut w, station_id, id_opt, all_opt, edit, mut db)? }
-}
-
-priv fn patch_calendar_bulk_add(mut w: std.json.Writer, cal_obj: std.json.Value, now_ms: i64, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
-    let .Some(ev_arr) = cal_obj.get_view("events") else { fail tool_err("calendar.events array is required for op=\"bulk_add\"") }
-    if !ev_arr.is_array() || ev_arr.len() == 0u64 || ev_arr.len() > 64u64 { fail tool_err("calendar.events must contain 1..64 items") }
-    let saved_list: Vec<lark_db.CalendarEvent> = []
-    for i in 0u64..ev_arr.len() {
-        if ev_arr.at_view(i) is .Some(ev_v) {
-            let eobj = expect_json_object(ev_v.encode(), "patch.calendar.events[${i}]")?
-            let title = req_str_field(eobj, "title", "calendar.event", 1u64, 120u64, "calendar.events[${i}].title is required")?
-            let start_date = req_str_field(eobj, "start_date", "calendar.event", 10u64, 10u64, "calendar.events[${i}].start_date (YYYY-MM-DD) is required")?
-            if date.parse_ymd(start_date).is_none() { fail tool_err("invalid start_date \"${start_date}\"") }
-            let eid = opt_str_field(eobj, "id", "calendar.event", 0u64, 64u64)? ?? ""
-            let ev = build_calendar_event(eobj, "calendar.event", lark_db.CalendarEvent {}, eid, title, start_date)?
-            saved_list.push(db.upsert_calendar_event(ev, now_ms) catch { e => fail db_err_to_llm(e) })
-        }
+    if op == "set" { return .Some(TimerPlan.Set { station_id: station_id.clone(), edit }) }
+    if op == "update" { let id = resolve_timer_update_id(id_opt, edit, station_id, mut db)?; return .Some(TimerPlan.Update { id, station_id: station_id.clone(), edit }) }
+    let is_all = all_opt ?? false
+    let has_id = id_opt is .Some(id) && !id.trim().is_empty()
+    if !is_all && !has_id && edit.label is .Some(lbl) && !lbl.trim().is_empty() {
+        let matched = resolve_timer_ids_by_label(station_id, lbl, mut db)?
+        if matched.is_empty() { fail tool_err("no active timer matching label \"${lbl.trim()}\"") }
+        return .Some(TimerPlan.CancelByLabel { station_id: station_id.clone(), ids: matched })
     }
-    ToolHost.on_memory_change()
-    w.key("calendar"); w.begin_object(); w.field_str("op", "bulk_add"); w.field_u64("saved", saved_list.len()); w.field("events", saved_list); w.end_object()
+    .Some(TimerPlan.CancelDirect { station_id: station_id.clone(), id_opt, is_all })
 }
 
-priv fn patch_calendar_upsert(mut w: std.json.Writer, cal_obj: std.json.Value, op: str, now_ms: i64, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
+priv fn plan_calendar_section(ctx: ToolContext, raw: str, mut db: lark_db.LarkDb) -> Option<CalendarPlan> needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let cal_obj = parse_obj_keys(raw, PATCH_CAL_KEYS, "patch.calendar")?
+    let op = opt_enum_field(cal_obj, "op", "patch.calendar", 16u64, PATCH_CAL_OPS, "add")?
+    let now_ms = current_now_ms(ctx)
+    if op == "delete" {
+        let cid = req_str_field(cal_obj, "id", "patch.calendar", 1u64, 64u64, "calendar.id is required for op=\"delete\"")?
+        return .Some(CalendarPlan.Delete { id: cid })
+    }
+    if op == "bulk_add" {
+        let .Some(ev_arr) = cal_obj.get_view("events") else { fail tool_err("calendar.events array is required for op=\"bulk_add\"") }
+        if !ev_arr.is_array() || ev_arr.len() == 0u64 || ev_arr.len() > 64u64 { fail tool_err("calendar.events must contain 1..64 items") }
+        let events: Vec<lark_db.CalendarEvent> = []
+        for i in 0u64..ev_arr.len() {
+            if ev_arr.at_view(i) is .Some(ev_v) {
+                let eobj = expect_json_object(ev_v.encode(), "patch.calendar.events[${i}]")?
+                let title = req_str_field(eobj, "title", "calendar.event", 1u64, 120u64, "calendar.events[${i}].title is required")?
+                let start_date = req_str_field(eobj, "start_date", "calendar.event", 10u64, 10u64, "calendar.events[${i}].start_date (YYYY-MM-DD) is required")?
+                if date.parse_ymd(start_date).is_none() { fail tool_err("invalid start_date \"${start_date}\"") }
+                let eid = opt_str_field(eobj, "id", "calendar.event", 0u64, 64u64)? ?? ""
+                events.push(build_calendar_event(eobj, "calendar.event", lark_db.CalendarEvent {}, eid, title, start_date)?)
+            }
+        }
+        return .Some(CalendarPlan.BulkAdd { events, now_ms })
+    }
     let id_opt = opt_str_field(cal_obj, "id", "patch.calendar", 0u64, 64u64)?
     let existing: Option<lark_db.CalendarEvent> = match id_opt {
         .Some(cid) if !cid.is_empty() => db.get_calendar_event(cid) catch { e => fail db_err_to_llm(e) },
@@ -253,20 +258,154 @@ priv fn patch_calendar_upsert(mut w: std.json.Writer, cal_obj: std.json.Value, o
     let start_date = opt_str_field(cal_obj, "start_date", "patch.calendar", 10u64, 10u64)? ?? base.start_date
     if date.parse_ymd(start_date).is_none() { fail tool_err("calendar.start_date (YYYY-MM-DD) is required") }
     let ev = build_calendar_event(cal_obj, "patch.calendar", base, id_opt ?? base.id, title, start_date)?
-    let saved = db.upsert_calendar_event(ev, now_ms) catch { e => fail db_err_to_llm(e) }
-    ToolHost.on_memory_change(); w.field("calendar", saved)
+    .Some(CalendarPlan.Upsert { ev, now_ms })
 }
 
-priv fn patch_calendar_section(mut w: std.json.Writer, ctx: ToolContext, raw: str, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let cal_obj = parse_obj_keys(raw, PATCH_CAL_KEYS, "patch.calendar")?
-    let op = opt_enum_field(cal_obj, "op", "patch.calendar", 16u64, PATCH_CAL_OPS, "add")?
-    if op == "delete" {
-        let cid = req_str_field(cal_obj, "id", "patch.calendar", 1u64, 64u64, "calendar.id is required for op=\"delete\"")?
-        let deleted = db.delete_calendar_event(cid) catch { e => fail db_err_to_llm(e) }
-        ToolHost.on_memory_change()
-        w.key("calendar"); w.begin_object(); w.field_str("op", "delete"); w.field_str("id", cid); w.field_bool("deleted", deleted); w.end_object()
-    } else if op == "bulk_add" { patch_calendar_bulk_add(mut w, cal_obj, current_now_ms(ctx), mut db)? }
-    else { patch_calendar_upsert(mut w, cal_obj, op, current_now_ms(ctx), mut db)? }
+priv fn db_patch_error(e: lark_db.DbError) -> LlmError {
+    match e {
+        .SizeExceeded { max_bytes } => tool_err("memory.value exceeds ${max_bytes} bytes"),
+        other => db_err_to_llm(other),
+    }
+}
+
+priv fn apply_memory_plan(mut tx: lark_db.LarkDb, move plan: MemoryPlan) -> MemoryApplyResult needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    match plan {
+        .Delete { scope, key } => { let _ = tx.delete_memory(scope, key)?; MemoryApplyResult.Delete { scope, key } },
+        .Put { scope, key, op, value_json, expected_version, now_ms, updated_by } => {
+            if op == "append" {
+                let saved = tx.append_memory(lark_db.MemoryAppend {
+                    scope: scope.clone(), key: key.clone(), value_json: value_json.clone(),
+                    expected_version, updated_at: .Some(now_ms), updated_by: updated_by.clone(), max_bytes: .Some(lark_api.MEMORY_MAX_BYTES),
+                })?
+                MemoryApplyResult.Row(saved)
+            } else if op == "remove" {
+                let res = tx.remove_memory_item(lark_db.MemoryRemove {
+                    scope: scope.clone(), key: key.clone(), value_json: value_json.clone(),
+                    expected_version, updated_at: .Some(now_ms), updated_by: updated_by.clone(),
+                })?
+                MemoryApplyResult.Remove { scope, key, res }
+            } else {
+                let saved = tx.put_memory(lark_db.MemoryPut {
+                    scope: scope.clone(), key: key.clone(), value_json: value_json.clone(),
+                    expected_version, updated_at: .Some(now_ms), updated_by: updated_by.clone(),
+                })?
+                MemoryApplyResult.Row(saved)
+            }
+        },
+    }
+}
+
+priv fn run_timer_plan(move plan: TimerPlan) -> TimerApplyResult needs { ToolHost } fails { LlmError } {
+    match plan {
+        .Set { station_id, edit } => TimerApplyResult.Timer(ToolHost.timer_set(station_id, move edit)?),
+        .Update { id, station_id, edit } => TimerApplyResult.Timer(ToolHost.timer_update(id, station_id, move edit)?),
+        .CancelByLabel { station_id, ids } => {
+            let out: Vec<str> = []
+            for mid in ids { for cid in ToolHost.timer_cancel(station_id, .Some(mid.clone()), false)? { out.push(cid.clone()) } }
+            TimerApplyResult.Cancelled(out)
+        },
+        .CancelDirect { station_id, id_opt, is_all } => TimerApplyResult.Cancelled(ToolHost.timer_cancel(station_id, id_opt, is_all)?),
+    }
+}
+
+priv struct PatchPlans {
+    station: Option<StationPlan>, household: Option<HouseholdPlan>, memory: Option<MemoryPlan>,
+    terminal: Option<TerminalPlan>, timer: Option<TimerPlan>, calendar: Option<CalendarPlan>,
+}
+
+priv fn build_patch_plans(obj: std.json.Value, ctx: ToolContext, station_id: str, mut db: lark_db.LarkDb) -> PatchPlans needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let station_plan: Option<StationPlan> = match obj.get_view("station") { .Some(sv) => plan_station_section(ctx, station_id, sv.encode(), mut db)?, .None => .None }
+    let household_plan: Option<HouseholdPlan> = match obj.get_view("household") { .Some(hv) => plan_household_section(hv.encode())?, .None => .None }
+    let memory_plan: Option<MemoryPlan> = match obj.get_view("memory") { .Some(mv) => plan_memory_section(ctx, station_id, mv.encode(), mut db)?, .None => .None }
+    let terminal_plan: Option<TerminalPlan> = match obj.get_view("terminal") { .Some(tv) => plan_terminal_section(station_id, tv.encode(), mut db)?, .None => .None }
+    let timer_plan: Option<TimerPlan> = match obj.get_view("timer") { .Some(tmv) => plan_timer_section(station_id, tmv.encode(), mut db)?, .None => .None }
+    let calendar_plan: Option<CalendarPlan> = match obj.get_view("calendar") { .Some(cv) => plan_calendar_section(ctx, cv.encode(), mut db)?, .None => .None }
+    PatchPlans { station: station_plan, household: household_plan, memory: memory_plan, terminal: terminal_plan, timer: timer_plan, calendar: calendar_plan }
+}
+
+priv fn apply_calendar_plan(mut tx: lark_db.LarkDb, cp: CalendarPlan) -> CalendarApplyResult needs { std.sys.Fs } fails { lark_db.DbError } {
+    match cp {
+        .Delete { id } => CalendarApplyResult.Delete { id: id.clone(), deleted: tx.delete_calendar_event(id)? },
+        .Upsert { ev, now_ms } => CalendarApplyResult.Upsert { saved: tx.upsert_calendar_event(ev, now_ms)? },
+        .BulkAdd { events, now_ms } => {
+            let saved: Vec<lark_db.CalendarEvent> = Vec.with_capacity(events.len())
+            for ev_item in events { saved.push(tx.upsert_calendar_event(ev_item, now_ms)?) }
+            CalendarApplyResult.BulkAdd { saved }
+        },
+    }
+}
+
+priv fn apply_patch_plans(mut db: lark_db.LarkDb, station_id: str, plans: PatchPlans) -> PatchApplyResults needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let tx_station = plans.station.clone()
+    let tx_household = plans.household.clone()
+    let tx_memory = plans.memory.clone()
+    let tx_terminal = plans.terminal.clone()
+    let tx_calendar = plans.calendar.clone()
+    let sid_for_tx = station_id.clone()
+    let applied_res = try db.transaction { mut tx =>
+        let station_saved: Option<lark_db.Station> = match tx_station {
+            .Some(sp) => tx.patch_station(sid_for_tx.clone(), lark_db.StationPatch { name: sp.name.clone(), owner_name: sp.owner_name.clone(), auto_listen: sp.auto_listen })?,
+            .None => .None,
+        }
+        let household_saved: Option<lark_db.HouseholdSettings> = match tx_household {
+            .Some(hp) => .Some(tx.patch_household_settings(lark_db.HouseholdPatch { weather_location: hp.weather_location.clone() })?),
+            .None => .None,
+        }
+        let memory_saved: Option<MemoryApplyResult> = match tx_memory { .Some(mp) => .Some(apply_memory_plan(mut tx, mp.clone())?), .None => .None }
+        let terminal_saved: Option<TerminalPlan> = match tx_terminal.clone() {
+            .Some(tp) => { tx.set_terminal_volume(tp.terminal_id, tp.volume)?; .Some(tp) },
+            .None => .None,
+        }
+        let calendar_saved: Option<CalendarApplyResult> = match tx_calendar { .Some(cp) => .Some(apply_calendar_plan(mut tx, cp.clone())?), .None => .None }
+        PatchApplyResults { station: station_saved, household: household_saved, memory: memory_saved, terminal: terminal_saved, calendar: calendar_saved }
+    }
+    match applied_res {
+        .Ok(v) => v,
+        .Err(e) => fail db_patch_error(e),
+    }
+}
+
+priv fn write_memory_result(mut w: std.json.Writer, mem_res: MemoryApplyResult) {
+    match mem_res {
+        .Row(row) => { w.key("memory"); w.value(row.json_view()) },
+        .Remove { scope, key, res } => {
+            w.key("memory"); w.begin_object(); w.field_str("scope", scope); w.field_str("key", key); w.field_u64("removed", res.removed)
+            match res.row { .Some(row) => w.field("entry", row.json_view()), .None => w.field_bool("deleted", true) }
+            w.end_object()
+        },
+        .Delete { scope, key } => { w.key("memory"); w.begin_object(); w.field_str("scope", scope); w.field_str("key", key); w.field_bool("deleted", true); w.end_object() },
+    }
+}
+
+priv fn write_calendar_result(mut w: std.json.Writer, cal_res: CalendarApplyResult) {
+    match cal_res {
+        .Delete { id, deleted } => { w.key("calendar"); w.begin_object(); w.field_str("op", "delete"); w.field_str("id", id); w.field_bool("deleted", deleted); w.end_object() },
+        .Upsert { saved } => w.field("calendar", saved),
+        .BulkAdd { saved } => { w.key("calendar"); w.begin_object(); w.field_str("op", "bulk_add"); w.field_u64("saved", saved.len()); w.field("events", saved); w.end_object() },
+    }
+}
+
+priv fn write_patch_result(station_id: str, applied: PatchApplyResults, timer_result: Option<TimerApplyResult>) -> str {
+    let w = std.json.Writer.new(); w.begin_object(); w.field_str("station_id", station_id)
+    if applied.station is .Some(saved) { w.field("station", saved) }
+    if applied.household is .Some(saved) { w.field("household", saved) }
+    if applied.memory is .Some(mem_res) { write_memory_result(mut w, mem_res) }
+    if applied.terminal is .Some(term_res) { w.key("terminal"); w.begin_object(); w.field_str("terminal_id", term_res.terminal_id); w.field_i64("volume", term_res.volume); w.end_object() }
+    if timer_result is .Some(tr) {
+        match tr {
+            .Timer(raw) => lark_api.write_raw_json_field(mut w, "timer", raw),
+            .Cancelled(ids) => w.field("cancelled", ids),
+        }
+    }
+    if applied.calendar is .Some(cal_res) { write_calendar_result(mut w, cal_res) }
+    w.end_object(); w.finish()
+}
+
+priv fn emit_committed_patch_effects(ctx: ToolContext, station_id: str, plans: PatchPlans, applied: PatchApplyResults) needs { ToolHost } {
+    if applied.station is .Some(s) { ToolHost.on_station_updated(ctx.session_id, s); ToolHost.refresh_station(station_id) }
+    if applied.household is .Some(hh) { ToolHost.on_household_updated(hh) }
+    if plans.memory is .Some(_) { ToolHost.on_memory_change() }
+    if applied.terminal is .Some(tp_req) { let _ = ToolHost.set_volume(tp_req.terminal_id, tp_req.volume) }
 }
 
 priv fn run_patch_tool(args_json: str, ctx: ToolContext, mut db: lark_db.LarkDb) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
@@ -274,12 +413,10 @@ priv fn run_patch_tool(args_json: str, ctx: ToolContext, mut db: lark_db.LarkDb)
     let station_id = resolve_tool_station_id(obj, ctx, "patch")?
     let has_any = for k in PATCH_SECTIONS { if obj.get_view(k).is_some() { break true } } else { false }
     if !has_any { fail tool_err("patch needs one of station, household, memory, timer, terminal, or calendar") }
-    let w = std.json.Writer.new(); w.begin_object(); w.field_str("station_id", station_id)
-    if obj.get_view("station") is .Some(sv) { patch_station_section(mut w, ctx, station_id, sv.encode(), mut db)? }
-    if obj.get_view("household") is .Some(hv) { patch_household_section(mut w, hv.encode(), mut db)? }
-    if obj.get_view("memory") is .Some(mv) { patch_memory_section(mut w, ctx, station_id, mv.encode(), mut db)? }
-    if obj.get_view("terminal") is .Some(tv) { patch_terminal_section(mut w, station_id, tv.encode(), mut db)? }
-    if obj.get_view("timer") is .Some(tmv) { patch_timer_section(mut w, station_id, tmv.encode(), mut db)? }
-    if obj.get_view("calendar") is .Some(cv) { patch_calendar_section(mut w, ctx, cv.encode(), mut db)? }
-    w.end_object(); ok_json(w.finish())
+    let plans = build_patch_plans(obj, ctx, station_id, mut db)?
+    let applied = apply_patch_plans(mut db, station_id, plans)?
+    emit_committed_patch_effects(ctx, station_id, plans, applied)
+    let timer_result: Option<TimerApplyResult> = match plans.timer { .Some(tp) => .Some(run_timer_plan(move tp)?), .None => .None }
+    if plans.calendar is .Some(_) { ToolHost.on_memory_change() }
+    ok_json(write_patch_result(station_id, applied, timer_result))
 }

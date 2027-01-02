@@ -2,7 +2,7 @@
 namespace lark_wasm
 
 priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if !s.reqs.is_active(.CalRefresh) { get_json(mut s, mut cmds, .CalRefresh, "/remote/api/calendar") }
+    if !s.reqs.is_active(.CalRefresh) { get_json(mut s, mut cmds, .CalRefresh, "${lark_api.REMOTE_API_CALENDAR}") }
 }
 
 priv fn note_scope(m: MemoryView) -> str { if m.scope.is_empty() { "shared" } else { m.scope.clone() } }
@@ -37,7 +37,7 @@ priv fn plan_cal_add_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         r#recur: s.cal_recur.trim(), who: s.cal_who.trim(), location: s.cal_loc.trim(),
     }
     s.cal_title = ""; s.cal_time = ""; s.cal_who = ""; s.cal_loc = ""
-    post_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar", payload); true
+    post_json(mut s, mut cmds, .CalMutate, "${lark_api.REMOTE_API_CALENDAR}", payload); true
 }
 
 priv fn plan_cal_delete_click(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
@@ -49,7 +49,7 @@ priv fn plan_cal_delete_click(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -
     }
     s.confirm_del_cal_id = ""
     s.ui_busy = true
-    del_json(mut s, mut cmds, .CalMutate, "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}"); true
+    del_json(mut s, mut cmds, .CalMutate, "${lark_api.REMOTE_API_CALENDAR}/${web.percent_encode(ev_item.event_id)}"); true
 }
 
 priv fn on_plan_cal_actions(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> Option<bool> {
@@ -82,7 +82,7 @@ priv fn plan_note_save_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let key = s.note_key.trim(); if key.is_empty() { return set_flash(mut s, .Error, "Enter a name for the note or list.") }
     s.ui_busy = true
     let payload = encode_note_set(key, s.note_val.trim()); s.note_key = ""; s.note_val = ""
-    let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload); true
+    let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "${lark_api.REMOTE_API_MEMORIES}", payload); true
 }
 
 priv fn plan_note_edit(mut s: State, idx: u32) -> bool {
@@ -95,14 +95,14 @@ priv fn plan_note_delete(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> boo
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.memories.len() { return false }
     let m = s.snapshot.memories[i]
     s.ui_busy = true
-    del_json(mut s, mut cmds, .UiAction, "/remote/api/memories/${web.percent_encode(note_scope(m))}/${web.percent_encode(m.key)}"); true
+    del_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEMORIES}/${web.percent_encode(note_scope(m))}/${web.percent_encode(m.key)}"); true
 }
 
 priv fn plan_note_append_submit(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.memories.len() { return false }
     let m = s.snapshot.memories[i].clone(); let item = draft_str(s.note_append_drafts.view_of(), m.key, "").trim(); if item.is_empty() { return false }
     set_draft_str(mut s.note_append_drafts, m.key, ""); s.ui_busy = true
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEMORIES}", lark_api.MemoryPostRequest {
         op: .Some("append"), scope: .Some(note_scope(m)), key: m.key,
         value: std.json.Value.Str { value: item },
     }); true
@@ -113,7 +113,7 @@ priv fn plan_note_remove_item(mut s: State, m_idx: u32, item_idx: u32, mut cmds:
     let m = s.snapshot.memories[mi].clone(); if !m.value.is_array() { return false }
     let .Some(elem) = m.value.at_view(item_idx.to_u64()) else { return false }
     s.ui_busy = true
-    post_json(mut s, mut cmds, .UiAction, "/remote/api/memories", lark_api.MemoryPostRequest {
+    post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEMORIES}", lark_api.MemoryPostRequest {
         op: .Some("remove"), scope: .Some(note_scope(m)), key: m.key,
         value: std.json.Value.Str { value: elem.as_str() ?? elem.encode() },
     }); true

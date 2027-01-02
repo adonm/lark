@@ -318,7 +318,8 @@ test "http: RouterBuilder canonical route table & OpenAPI 3.1 generation stay in
     assert (match parsed.get_view("openapi") { .Some(v) => v.as_str() ?? "", .None => "" }) == "3.1.0" && parsed.get_view("paths").is_some()
     provide { std.sys.Host } {
         let disk_opt: Option<str> = try std.sys.Fs.read_text("../docs/public/openapi.json")
-        if disk_opt is .Some(disk_doc) { for spec in lark_http_route_specs() { if spec.documented { assert disk_doc.contains("\"${spec.path}\"") } } }
+        assert disk_opt.is_some()
+        if disk_opt is .Some(disk_doc) { assert generate_openapi_json() == disk_doc.trim() }
     }
 }
 priv layer HttpCaptureLog(items: Shared<Mutex<Vec<str>>>): std.Log {
@@ -487,5 +488,48 @@ test "http: live TCP /remote/events SSE re-verifies token and honors per-client 
                 ensure(live_wait_closed(fd, 5_000_000_000u64), "revoked SSE stream closes")?
             }
         }
+    }
+}
+
+priv fn batch5_seed_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let db = lark_db.LarkDb.open_memory()?; errdefer lark_db.LarkDb.close(move db)
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "zoey", auto_listen: true, updated_at: .Some(1_795_651_200_000i64) })?
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "", auto_listen: true, updated_at: .Some(1_795_651_200_000i64) })?
+    let _ = db.upsert_terminal(lark_db.Terminal { id: "term-kitchen", kind: "esp-vocat", station_id: .Some("kitchen"), ip: "192.168.1.42", port: 0i64, last_seen: 1_795_651_200_000i64, created_at: "2026-11-26T00:00:00Z" })?
+    let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: "dinner", value_json: "\"Tacos at 6\"", updated_by: "Dad", updated_at: .Some(1_795_651_202_000i64) })?
+    let _ = db.insert_timer(lark_db.TimerRow { id: "t-pasta", station_id: "kitchen", label: "Pasta", say: "Steep done", chime: "celebrate", wake_agent: false, created_at: "2026-11-26T00:00:00Z", fire_at: "2026-11-26T00:10:00Z", notes: ["C5:150"], r#recur: "daily" })?
+    db
+}
+priv fn do_get(cfg: HttpConfig, router: lark_core.Router, cache: view Shared<Mutex<RemoteAssetCache>>, path: str, rid: u32, headers: Vec<HttpHeader>, expected: str) -> bool
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    let req = HttpRequest { method: "GET", raw_target: path.clone(), path: path.clone(), query_raw: "", headers: headers.clone(), route_id: rid }
+    let resp = dispatch_request(cfg, router, cache, req)
+    match resp { .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()) == expected, .Sse { .. } => false }
+}
+test "golden: admin and /remote HTTP JSON endpoints preserve exact wire bytes" {
+    let health_golden = r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":false,"smart_turn":false,"models_ready":false,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"},"smart_turn":{"state":"loading"}},"stations":2,"terminals":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}"#
+    let household_golden = r#"{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}"#
+    let stations_golden = r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}]}"#
+    let terminals_golden = r#"{"terminals":[{"id":"term-kitchen","station_id":"kitchen","kind":"esp-vocat","online":false,"ip":"192.168.1.42","firmware":"","board":"esp-vocat","volume":55}]}"#
+    let memories_golden = r#"{"memories":[{"scope":"shared","key":"dinner","value":"Tacos at 6","version":1,"updated_at":1795651202000,"updated_by":"Dad","updatedBy":"Dad"}]}"#
+    let diagnostics_golden = r#"{"stations":2,"terminals":[],"models":{"stt":"ready","tts":"ready","smart_turn":"loading"},"timers":1,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000},"deltachat":{"ready":false}}"#
+    let status_golden = r#"{"ok":true,"health":{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":false,"smart_turn":false,"models_ready":false,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"},"smart_turn":{"state":"loading"}},"stations":2,"terminals":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}],"terminals":[{"id":"term-kitchen","station_id":"kitchen","kind":"esp-vocat","online":false,"ip":"192.168.1.42","firmware":"","board":"esp-vocat","volume":55}],"models":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"},"overrides":{}},"diagnostics":{"stations":2,"terminals":[],"models":{"stt":"ready","tts":"ready","smart_turn":"loading"},"timers":1,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}}"#
+    let auth_golden = r#"{"ok":true,"providers":[]}"#
+    let models_golden = r#"{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"},"overrides":{}}"#
+    let timers_golden = r#"{"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","notes":["C5:150"],"recur":"daily","wake_agent":false,"created_at":"2026-11-26T00:00:00Z","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"remaining_seconds":1795651800}]}"#
+    let remote_state_golden = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}],"terminals":[{"id":"term-kitchen","station_id":"kitchen","online":false,"volume":55}],"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"recur":"daily"}],"memories":[{"scope":"shared","key":"dinner","value":"Tacos at 6","version":1,"updated_at":1795651202000,"updated_by":"Dad"}],"voices":[{"id":"edwin","name":"Edwin"},{"id":"maeve","name":"Maeve"},{"id":"bryony","name":"Bryony"},{"id":"tilly","name":"Tilly"},{"id":"imogen","name":"Imogen"},{"id":"pippa","name":"Pippa"},{"id":"toby","name":"Toby"},{"id":"hugh","name":"Hugh"},{"id":"reuben","name":"Reuben"},{"id":"juniper","name":"Juniper"},{"id":"sterling","name":"Sterling"},{"id":"zoey","name":"Zoey"},{"id":"marlowe","name":"Marlowe"},{"id":"hadley","name":"Hadley"},{"id":"miles","name":"Miles"},{"id":"everly","name":"Everly"}],"models":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"}},"media":{"sources":[],"cast_targets":[],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p"},"media_playback":[],"media_history":[]}"#
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
+        let router = lark_core.Router.new(lark_core.RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, batch5_seed_db()?); defer lark_core.Router.release(move router)
+        router.set_weather(.Some(open_meteo.WeatherSnapshot { location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64 }), .Some(1_795_651_200_000i64))
+        router.set_model_status("stt", "ready"); router.set_model_status("tts", "ready"); router.set_model_status("smart_turn", "loading")
+        let link = router.remote_issue_local("sam@example.org", "Sam")?
+        let tok = match (try std.text.split_once(link, "token=")) { .Ok(p) => p.after, .Err(_) => "" }
+        let cfg = HttpConfig { admin_token: "admin-secret", data_dir: "/tmp" }
+        let cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new()); defer Shared.release_mutex(move cache)
+        let hdr_admin: Vec<HttpHeader> = [HttpHeader { name: "Authorization", value: "Bearer admin-secret" }]
+        let hdr_remote: Vec<HttpHeader> = [HttpHeader { name: "X-Lark-Remote-Token", value: tok.clone() }]
+        let hdr_none: Vec<HttpHeader> = []
+        let ok = do_get(cfg, router, cache, "/health", 1u32, hdr_none, health_golden) && do_get(cfg, router, cache, "/api/household", 20u32, hdr_admin, household_golden) && do_get(cfg, router, cache, "/api/stations", 30u32, hdr_admin, stations_golden) && do_get(cfg, router, cache, "/api/terminals", 38u32, hdr_admin, terminals_golden) && do_get(cfg, router, cache, "/api/timers", 51u32, hdr_admin, timers_golden) && do_get(cfg, router, cache, "/api/memories", 48u32, hdr_admin, memories_golden) && do_get(cfg, router, cache, "/api/diagnostics", 6u32, hdr_admin, diagnostics_golden) && do_get(cfg, router, cache, "/api/status", 5u32, hdr_admin, status_golden) && do_get(cfg, router, cache, "/api/auth", 3u32, hdr_admin, auth_golden) && do_get(cfg, router, cache, "/api/models", 9u32, hdr_admin, models_golden) && do_get(cfg, router, cache, "/remote/api/state", 70u32, hdr_remote, remote_state_golden)
+        assert ok
     }
 }

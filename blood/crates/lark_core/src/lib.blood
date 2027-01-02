@@ -7,9 +7,6 @@ pub const NOT_CAUGHT_LINE: str = "I didn't catch that."
 /// Default panel backlight brightness percentage when a terminal connects.
 priv const DEFAULT_BRIGHTNESS: u8 = 85u8
 
-/// HTTP path prefix for the scoped mobile remote web UI.
-pub const REMOTE_PATH: str = "/remote"
-
 /// Unified error type surfaced by `lark_core` subsystems with HTTP status mapping.
 @derive(std.Eq, std.Show)
 pub enum CoreError {

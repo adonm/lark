@@ -2,7 +2,7 @@
 namespace lark_wasm
 
 priv fn fetch_history(mut s: State, mut cmds: web.Cmds<Msg>, cursor_opt: Option<str>) {
-    let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
+    let url = "${lark_api.REMOTE_API_HISTORY}?channel=${s.history_channel}&limit=30"
     if !s.history_q.trim().is_empty() { url.push("&q=${web.percent_encode(s.history_q.trim())}") }
     if cursor_opt is .Some(cur) && !cur.is_empty() {
         url.push("&cursor=${web.percent_encode(cur)}"); get_json(mut s, mut cmds, .HistMore, url)
@@ -40,12 +40,12 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         .WeatherSubmit => {
             cmds.prevent_default(); let loc = s.weather_draft.trim(); if loc.is_empty() { return set_flash(mut s, .Error, "Enter a city or coordinates.") }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
+            post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_HOUSEHOLD}", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
         }
         .RevokeClick => {
             cmds.prevent_default(); if !s.confirm_revoke { s.confirm_revoke = true; return true }
             s.ui_busy = true
-            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}"); true
+            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "${lark_api.REMOTE_API_REVOKE}", "{}"); true
         }
         _ => false,
     }

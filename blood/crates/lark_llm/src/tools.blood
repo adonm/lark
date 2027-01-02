@@ -1,9 +1,6 @@
 /// Native Lark tool types, validators, web/emit/audio/display/led tools, and dispatch.
 namespace lark_llm
 
-/// Maximum UTF-8 byte length of a serialized JSON memory value (16 KiB).
-pub const MAX_MEMORY_BYTES: u64 = 16_384u64
-
 /// Output returned by every native Lark tool execution.
 @derive(std.Eq, std.Show, std.Json) pub struct ToolResult { pub ok: bool, pub json: str }
 
@@ -19,12 +16,6 @@ pub const MAX_MEMORY_BYTES: u64 = 16_384u64
 /// Status LED command payload for `led`.
 @derive(std.Eq, std.Show, std.Json) pub struct LedCommand {
     pub mode: str, pub r: Option<i64> = .None, pub g: Option<i64> = .None, pub b: Option<i64> = .None, pub period_ms: Option<i64> = .None,
-}
-
-/// Timer create/update payload for `patch.timer`.
-@derive(std.Eq, std.Show) pub struct TimerEdit {
-    pub in_seconds: Option<f64> = .None, pub at: Option<str> = .None, pub label: Option<str> = .None, pub say: Option<str> = .None,
-    pub chime: Option<str> = .None, pub notes: Option<Vec<str>> = .None, pub wake_agent: Option<bool> = .None, pub r#recur: Option<str> = .None,
 }
 
 /// Live terminal hardware capability and sensor snapshot returned by `ToolHost.hardware_info`.
@@ -47,8 +38,8 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn display_clear(station_id: str) -> str fails { LlmError };
     fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
     fn timer_list(station_id: str) -> Option<str> fails { LlmError };
-    fn timer_set(station_id: str, edit: TimerEdit) -> str fails { LlmError };
-    fn timer_update(id: str, station_id: str, edit: TimerEdit) -> str fails { LlmError };
+    fn timer_set(station_id: str, move edit: lark_api.TimerEdit) -> str fails { LlmError };
+    fn timer_update(id: str, station_id: str, move edit: lark_api.TimerEdit) -> str fails { LlmError };
     fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError };
     fn terminal_for_station(station_id: str) -> Option<str>;
     fn hardware_info(terminal_id: str) -> Option<HardwareInfo>;
@@ -58,12 +49,12 @@ pub shareable service ToolHost default ToolHost.Unwired {
     fn on_station_updated(session_id: str, station: lark_db.Station);
     fn on_household_updated(household: lark_db.HouseholdSettings);
     fn media_search(query: str, limit: u64) -> str fails { LlmError };
-    fn media_play(req: MediaToolPlayRequest) -> str fails { LlmError };
+    fn media_play(req: lark_api.MediaPlayRequest) -> str fails { LlmError };
     fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { LlmError };
     fn media_discover() -> str fails { LlmError };
     fn media_playback_snapshot() -> str;
     fn listen_search(query: str, limit: u64) -> str fails { LlmError };
-    fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError };
+    fn listen_play_podcast(req: lark_api.ListenPlayPodcastRequest) -> str fails { LlmError };
     fn listen_history() -> str fails { LlmError };
     fn playback_handoff(target: str, station_id: str) -> str fails { LlmError };
     fn playback_play_next(station_id: str) -> str fails { LlmError };
@@ -82,8 +73,8 @@ pub layer ToolHost.Unwired: ToolHost {
     fn display_clear(_station_id: str) -> str fails { LlmError } { fail tool_err("display is unavailable") }
     fn led_set(_station_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } { fail tool_err("led is unavailable") }
     fn timer_list(_station_id: str) -> Option<str> fails { LlmError } { .None }
-    fn timer_set(_station_id: str, _edit: TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
-    fn timer_update(_id: str, _station_id: str, _edit: TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
+    fn timer_set(_station_id: str, move _edit: lark_api.TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
+    fn timer_update(_id: str, _station_id: str, move _edit: lark_api.TimerEdit) -> str fails { LlmError } { fail tool_err("timers are unavailable") }
     fn timer_cancel(_station_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } { fail tool_err("timers are unavailable") }
     fn terminal_for_station(_station_id: str) -> Option<str> { .None }
     fn hardware_info(_terminal_id: str) -> Option<HardwareInfo> { .None }
@@ -93,12 +84,12 @@ pub layer ToolHost.Unwired: ToolHost {
     fn on_station_updated(_session_id: str, _station: lark_db.Station) {}
     fn on_household_updated(_household: lark_db.HouseholdSettings) {}
     fn media_search(_query: str, _limit: u64) -> str fails { LlmError } { fail tool_err("media search is unavailable") }
-    fn media_play(_req: MediaToolPlayRequest) -> str fails { LlmError } { fail tool_err("media playback is unavailable") }
+    fn media_play(_req: lark_api.MediaPlayRequest) -> str fails { LlmError } { fail tool_err("media playback is unavailable") }
     fn media_control(_target: str, _station_id: str, _action: str, _value: f64) -> str fails { LlmError } { fail tool_err("media control is unavailable") }
     fn media_discover() -> str fails { LlmError } { fail tool_err("media discovery is unavailable") }
     fn media_playback_snapshot() -> str { "[]" }
     fn listen_search(_query: str, _limit: u64) -> str fails { LlmError } { fail tool_err("listening search is unavailable") }
-    fn listen_play_podcast(_req: ListenPodcastPlayRequest) -> str fails { LlmError } { fail tool_err("podcast playback is unavailable") }
+    fn listen_play_podcast(_req: lark_api.ListenPlayPodcastRequest) -> str fails { LlmError } { fail tool_err("podcast playback is unavailable") }
     fn listen_history() -> str fails { LlmError } { fail tool_err("listening history is unavailable") }
     fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } { fail tool_err("playback handoff is unavailable") }
     fn playback_play_next(_station_id: str) -> str fails { LlmError } { fail tool_err("playback queue is unavailable") }
@@ -190,10 +181,6 @@ priv fn current_now_ms(ctx: ToolContext) -> i64 needs { std.sys.Clock } { ctx.no
 
 // ---- Strict JSON input validation & row writers -----------------------------
 
-priv fn write_raw_field(mut w: std.json.Writer, key: str, raw_json: str) {
-    let res = try w.field_raw(key, raw_json)
-    if res.is_err() { w.field_str(key, raw_json) }
-}
 priv fn expect_json_object(raw_json: str, name: str) -> std.json.Value fails { LlmError } {
     let trimmed = raw_json.trim()
     let val = std.json.Value.parse(if trimmed.is_empty() { "{}" } else { trimmed }) catch { std.json.Bad { .. } => fail tool_err("${name} must be a valid JSON object") }
@@ -280,25 +267,10 @@ priv fn req_station_id(ctx: ToolContext) -> str fails { LlmError } {
     let .Some(sid) = ctx.station_id else { fail tool_err("station_id is required") }
     std.text.lower(sid)
 }
-priv fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
-    w.begin_object()
-    w.field_str("scope", row.scope); w.field_str("key", row.key)
-    write_raw_field(mut w, "value", row.value_json)
-    w.field_i64("version", row.version); w.field_i64("updated_at", row.updated_at); w.field_str("updated_by", row.updated_by)
-    w.end_object()
-}
-priv fn write_timer_row_state_json(mut w: std.json.Writer, row: lark_db.TimerRow, now_ms: i64, tz_offset_secs: Option<i32>, tz_name: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn timer_row_json_view(row: lark_db.TimerRow, now_ms: i64, tz_offset_secs: Option<i32>, tz_name: Option<str>) -> lark_db.TimerJson needs { std.sys.Fs, std.sys.Clock } {
     let fire_ms = match (try std.time.parse_rfc3339(row.fire_at)) { .Ok(ts) => ts.ns / 1_000_000i64, .Err(_) => now_ms }
     let remaining_s = (if fire_ms > now_ms { fire_ms - now_ms } else { 0i64 } + 999i64) / 1000i64
-    w.begin_object()
-    w.field_str("id", row.id); w.field_str("station_id", row.station_id)
-    w.field_str("label", row.label); w.field_str("say", row.say); w.field("notes", row.notes)
-    if !row.r#recur.is_empty() { w.field_str("recur", row.r#recur) }
-    w.field_bool("wake_agent", row.wake_agent); w.field_str("created_at", row.created_at)
-    w.field_str("chime", row.chime); w.field_str("fire_at", row.fire_at)
-    w.field_str("fire_at_local", format_clock_parts(fire_ms, tz_offset_secs, tz_name).local)
-    w.field_i64("remaining_s", remaining_s)
-    w.end_object()
+    row.json_view(format_clock_parts(fire_ms, tz_offset_secs, tz_name).local, remaining_s)
 }
 
 // ---- Tool 3: web (read-only) ------------------------------------------------

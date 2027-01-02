@@ -2,7 +2,7 @@
 namespace lark_wasm
 
 priv fn refresh_playback_queue(mut s: State, mut cmds: web.Cmds<Msg>) {
-    get_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue")
+    get_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE}")
 }
 
 priv fn playback_err_msg(err: str, msg: str, fallback: str) -> str {

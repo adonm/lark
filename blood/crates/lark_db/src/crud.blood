@@ -50,6 +50,16 @@ pub fn LarkDb.get_household_settings(mut ldb: LarkDb) -> HouseholdSettings needs
     }
 }
 
+/// Atomically updates the household default voice and clears all legacy per-station overrides.
+pub fn LarkDb.set_household_voice(mut ldb: LarkDb, voice_id: str) -> HouseholdSettings needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let now = resolve_ts(.None)
+    ldb.transaction { mut tx =>
+        set_meta_opt(mut tx, "household_voice", .Some(voice_id.clone()))?
+        let _ = db_exec_params(mut tx, "UPDATE stations SET voice = '', updated_at = ? WHERE voice != ''", [val_int(now)])?
+    }?
+    ldb.get_household_settings()?
+}
+
 pub fn LarkDb.patch_household_settings(mut ldb: LarkDb, patch: HouseholdPatch) -> HouseholdSettings needs { std.sys.Fs } fails { DbError } {
     ldb.transaction { mut tx =>
         set_meta_opt(mut tx, "household_voice", patch.voice)?

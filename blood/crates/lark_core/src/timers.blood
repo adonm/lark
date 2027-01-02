@@ -52,35 +52,23 @@ pub struct TimerState {
     pub chime: TimerChime, pub fire_at: str, pub fire_at_local: str, pub remaining_s: i64,
 }
 
+/// Projects `TimerState` into the canonical wire JSON view (`recur` omitted when empty).
+pub fn TimerState.to_timer_json(st: TimerState, include_remaining_seconds: bool = false) -> lark_db.TimerJson {
+    lark_db.TimerJson {
+        id: st.id.clone(), station_id: st.station_id.clone(), label: st.label.clone(), say: st.say.clone(),
+        notes: st.notes.clone(), r#recur: match st.r#recur { .Some(rc) => rc.as_wire().clone(), .None => "" },
+        wake_agent: st.wake_agent, created_at: st.created_at.clone(), chime: st.chime.as_wire(),
+        fire_at: st.fire_at.clone(), fire_at_local: st.fire_at_local.clone(), remaining_s: st.remaining_s,
+        remaining_seconds: if include_remaining_seconds { .Some(st.remaining_s) } else { .None },
+    }
+}
+
 /// Encodes `TimerState` with exact JSON field names (`recur` omitted when empty).
-pub fn TimerState.to_json(st: TimerState) -> str {
-    let w = std.json.Writer.new(); write_timer_state_json(mut w, st); w.finish()
-}
-
-pub fn write_timer_state_json_fields(mut w: std.json.Writer, st: TimerState, include_remaining_seconds: bool) {
-    w.begin_object()
-    w.field_str("id", st.id); w.field_str("station_id", st.station_id); w.field_str("label", st.label); w.field_str("say", st.say)
-    w.field("notes", st.notes)
-    if st.r#recur is .Some(rc) && !rc.as_wire().is_empty() { w.field_str("recur", rc.as_wire()) }
-    w.field_bool("wake_agent", st.wake_agent); w.field_str("created_at", st.created_at); w.field_str("chime", st.chime.as_wire())
-    w.field_str("fire_at", st.fire_at); w.field_str("fire_at_local", st.fire_at_local); w.field_i64("remaining_s", st.remaining_s)
-    if include_remaining_seconds { w.field_i64("remaining_seconds", st.remaining_s) }
-    w.end_object()
-}
-
-priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) { write_timer_state_json_fields(mut w, st, false) }
-
-/// Editable fields for creating or patching a timer.
-@derive(std.Eq, std.Show)
-pub struct TimerEdit {
-    pub in_seconds: Option<f64> = .None, pub at: Option<str> = .None, pub label: Option<str> = .None, pub say: Option<str> = .None,
-    pub chime: Option<str> = .None, pub wake_agent: Option<bool> = .None, pub notes: Option<Vec<str>> = .None,
-    pub notes_raw: Option<str> = .None, pub r#recur: Option<str> = .None,
-}
+pub fn TimerState.to_json(st: TimerState) -> str { std.json.encode(st.to_timer_json()) }
 
 /// Input to `TimerScheduler.set`.
 @derive(std.Eq, std.Show)
-pub struct SetTimerInput { pub station_id: str, pub edit: TimerEdit = TimerEdit {} }
+pub struct SetTimerInput { pub station_id: str, pub edit: lark_api.TimerEdit = lark_api.TimerEdit {} }
 
 /// Configuration knobs for `TimerScheduler`.
 @derive(std.Eq, std.Show)
@@ -279,7 +267,7 @@ priv fn random_timer_id() -> str needs { std.sys.Random } fails { CoreError } {
     std.enc.hex_str(bytes.view_of())
 }
 
-priv fn compute_deadline(sched: TimerScheduler, edit: TimerEdit, now_ms: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+priv fn compute_deadline(sched: TimerScheduler, edit: lark_api.TimerEdit, now_ms: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     if edit.in_seconds.is_some() == edit.at.is_some() { fail CoreError.BadRequest { msg: "Provide exactly one of in_seconds or at" } }
     if edit.in_seconds is .Some(secs) {
         if secs.is_nan() || secs.is_infinite() || secs < sched.config.min_seconds || secs > TIMER_MAX_SECONDS {
@@ -297,7 +285,7 @@ priv fn validate_wake(wake_agent: bool, fire_at_ms: i64, now_ms: i64) fails { Co
     if wake_agent && fire_at_ms - now_ms < TIMER_WAKE_MIN_SECONDS * 1000i64 { fail CoreError.BadRequest { msg: "wake_agent requires in_seconds of at least 30" } }
 }
 
-priv fn resolve_edit_notes(edit: TimerEdit) -> Option<Vec<str>> fails { CoreError } {
+priv fn resolve_edit_notes(edit: lark_api.TimerEdit) -> Option<Vec<str>> fails { CoreError } {
     if edit.notes is .Some(list) { return .Some(parse_timer_notes(list.view_of())?) }
     if edit.notes_raw is .Some(raw) { return .Some(parse_timer_notes_str(raw)?) }
     .None
@@ -408,7 +396,7 @@ pub fn TimerScheduler.set(sched: TimerScheduler, mut db: lark_db.LarkDb, input: 
 }
 
 /// Updates an existing household timer by ID.
-pub fn TimerScheduler.update(mut sched: TimerScheduler, mut db: lark_db.LarkDb, id: str, _station_id: str, edit: TimerEdit, now_ms: i64) -> TimerState needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+pub fn TimerScheduler.update(mut sched: TimerScheduler, mut db: lark_db.LarkDb, id: str, _station_id: str, edit: lark_api.TimerEdit, now_ms: i64) -> TimerState needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     ensure_open(sched)?
     let .Some(existing) = sched.get(mut db, id)? else { fail missing_timer_err(mut sched, id, now_ms) }
     let fire_at_ms = if edit.in_seconds.is_some() || edit.at.is_some() { compute_deadline(sched, edit, now_ms)? } else { existing.fire_at_ms }

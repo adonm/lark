@@ -1,7 +1,6 @@
 /// Delta Chat types, slash commands, contact helpers, and voice-note WAV decoding.
 namespace lark_core
 
-pub const CHATMAIL_RELAY: str = "nine.testrun.org"
 pub const DC_WELCOME_VERSION: str = "4"
 pub const DC_WELCOME_PREFIX: str = "dc_welcome:"
 
