@@ -123,7 +123,7 @@ State lives in `~/.local/share/lark/lark.db` (`pkg/bsqlite` WAL v2, `0700` dir, 
 
 - **Pure-Blood `/remote` UI:** Served from `larkd` HTTP `:8765` as a `blood-web` SSR + WASM island (`lark_wasm` → `vocat.wasm`, hydrated via `blood-dom.js` + `blood-canvas2d.js`) over JSON API + SSE with **5 primary tabs**: **Home** (stations, virtual VoCat dial, intercom, volume, timers), **Listen** (podcasts, audiobooks, local library upload, chapters, bookmarks, Up Next queue, mini-player + native `<dialog>` audio player), **Watch** (movies/TV/YouTube, debrid, TV cast/AirPlay PIN, Up Next queue, 1-tap TV transfer, history), **Plan** (Calendar with `.ics` bulk paste & Notes), and **System** (Daemon & Voice settings, pairing QR, auth, latency waterfall, and Activity Log).
 - **Single household Delta Chat bot:** Pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`); voice notes decode 100% locally in pure Blood (`lark_media` / `korotkoff` + M4A), transcribe locally via `blood-stt`, and reply text-only.
-- **Scoped `/remote` links:** `/remote` rotates a SHA-256-hashed per-contact token behind OpenTunnel HTTPS; `/remote off` or **Revoke** stops the tunnel and invalidates every token.
+- **Encrypted P2P `/remote` PWA:** `larkd` runs `anomalyco/blood-p2p` (`p2p_endpoint` + `p2p_pair`) over AWS-LC DTLS/Ed25519 so browsers pair once via `lark remote pair` or `/remote`, persist identity in IndexedDB on GitHub Pages, and reconnect automatically; per-device revocation disconnects immediately.
 
 ## Embedded ESP32-S3 firmware (`blood-esp` + ESP-IDF 5.5)
 

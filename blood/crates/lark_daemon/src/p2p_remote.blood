@@ -1,0 +1,641 @@
+/// Native pure-Blood `blood-p2p` remote PWA server task inside `larkd`.
+/// Runs `p2p_endpoint.Endpoint` (`raw_datachannel: true`, `manual_authorize: true`),
+/// handles `opencode-pair-token/2` single-use pairing and `lark-remote/1` Ed25519-authenticated
+/// multiplexed JSON/binary RPC + live state pushes without blocking the WebRTC reactor.
+namespace lark_daemon
+
+priv const P2P_STEP_WAIT_MS: u64 = 250u64
+priv const P2P_RPC_WORKERS: u64 = 4u64
+priv const P2P_RPC_QUEUE_CAP: u64 = 64u64
+priv const P2P_MAX_CONNS: u64 = 32u64
+priv const P2P_MAX_ACTIVE_INVITES: u64 = 8u64
+priv const P2P_TX_QUEUE_MAX_FRAMES: u64 = 512u64
+
+priv struct PublishedInviteMeta {
+    pair_id: p2p_pair.TokenPairId,
+    lookup_seed: [u8; 32],
+    seq: u64,
+    label: str,
+    owner_contact: str,
+    ttl_secs: u64,
+    published: bool,
+}
+
+@derive(Copy, Eq)
+priv enum P2pPeerRole { Pairing, Remote }
+
+priv struct P2pPeerConn {
+    conn: p2p_endpoint.Conn,
+    peer_hex: str,
+    role: P2pPeerRole,
+    connected: bool,
+    authed: bool,
+    challenge_sent: bool,
+    challenge_nonce: str,
+    device_id: str,
+    label: str,
+    next_msg_id: u32,
+    assembler: P2pAssembler,
+    tx_queue: std.VecDeque<Vec<u8>>,
+}
+
+priv enum P2pRpcKind {
+    Bootstrap { tab: str },
+    Http { method: str, target: str, content_type: str, body: Vec<u8> },
+}
+
+priv struct P2pRpcJob {
+    conn_id: p2p_core.ConnId,
+    req_id: u32,
+    scope: lark_core.RemoteTokenScope,
+    kind: P2pRpcKind,
+}
+
+priv struct P2pRpcReply {
+    conn_id: p2p_core.ConnId,
+    kind: u8,
+    payload: Vec<u8>,
+}
+
+priv fn make_peer_conn(conn: p2p_endpoint.Conn, role: P2pPeerRole, device_id: str, label: str) -> P2pPeerConn {
+    P2pPeerConn {
+        conn, peer_hex: std.enc.hex_str(conn.remote_key), role,
+        connected: false, authed: false, challenge_sent: false, challenge_nonce: "",
+        device_id: device_id.clone(), label: label.clone(), next_msg_id: 1u32, assembler: P2pAssembler.new(), tx_queue: std.VecDeque.new(),
+    }
+}
+
+priv fn find_peer_idx(peers: [P2pPeerConn], cid: p2p_core.ConnId) -> Option<u64> {
+    for i in 0u64..peers.len() { if peers[i].conn.id == cid { return .Some(i) } }
+    .None
+}
+
+priv fn enqueue_peer_frames(mut peer: P2pPeerConn, kind: u8, payload: [u8]) {
+    let msg_id = peer.next_msg_id
+    peer.next_msg_id = peer.next_msg_id.wrapping_add(1u32)
+    if peer.next_msg_id == 0u32 { peer.next_msg_id = 1u32 }
+    let frames = p2p_encode_frames(kind, msg_id, payload)
+    for f in move frames {
+        if peer.tx_queue.len() >= P2P_TX_QUEUE_MAX_FRAMES { let _ = peer.tx_queue.pop_front() }
+        peer.tx_queue.push_back(move f)
+    }
+}
+
+priv fn enqueue_peer_json(mut peer: P2pPeerConn, json_str: str) {
+    let raw = std.bytes.of_str(json_str)
+    enqueue_peer_frames(mut peer, P2P_FRAME_JSON, raw.view_of())
+}
+
+priv fn flush_peer_tx(mut ep: p2p_endpoint.Endpoint, mut peer: P2pPeerConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    if !peer.connected { return }
+    while peer.tx_queue.front() is .Some(frame) {
+        let st = p2p_endpoint.me_try_send(mut ep, peer.conn.id, 0u16, frame.view_of())
+        match st {
+            .Sent => { let _ = peer.tx_queue.pop_front() }
+            .WouldBlock | .Full => break,
+            .Closed | .InvalidFormat => { peer.tx_queue = std.VecDeque.new(); break }
+        }
+    }
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let secs = std.time.wall_ns() / 1_000_000_000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000i64 })
+}
+
+priv fn random_bytes_64() -> [u8; 64] needs { std.sys.Random } {
+    let out: [u8; 64] = [0u8; 64]
+    if (try std.sys.Random.bytes(64u64)) is .Ok(r) && r.len() == 64u64 {
+        for i in 0u64..64u64 { out[i] = r[i] }
+    }
+    out
+}
+
+priv fn random_nonce_hex() -> str needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(32u64)) {
+        .Ok(r) => std.enc.hex_str(r.view_of()),
+        .Err(_) => "",
+    }
+}
+
+priv fn is_binary_http_response(ct: str) -> bool {
+    let lo = std.text.ascii_lower_str(ct.trim())
+    !(lo.starts_with("application/json") || lo.starts_with("text/") || lo.starts_with("application/javascript"))
+}
+
+priv fn encode_rpc_http_reply(req_id: u32, move resp: lark_http.HttpResponse) -> (u8, Vec<u8>) {
+    match move resp {
+        .Regular { status, content_type, body, .. } => {
+            if is_binary_http_response(content_type) {
+                let meta = std.json.encode(P2pRpcResMeta { t: "res", id: req_id, status, content_type, body: "", binary: true })
+                (P2P_FRAME_BIN, p2p_pack_bin_msg(meta, body.view_of()))
+            } else {
+                let body_str = std.text.from_utf8_lossy(body.view_of())
+                let json = std.json.encode(P2pRpcResMeta { t: "res", id: req_id, status, content_type, body: body_str, binary: false })
+                (P2P_FRAME_JSON, std.bytes.of_str(json))
+            }
+        }
+        .Sse { .. } => {
+            let json = std.json.encode(P2pRpcResMeta { t: "res", id: req_id, status: 400u16, content_type: "application/json", body: "{\"error\":\"Use P2P push events instead of SSE\"}", binary: false })
+            (P2P_FRAME_JSON, std.bytes.of_str(json))
+        }
+    }
+}
+
+priv fn run_p2p_rpc_worker(
+    move router_box: Shared<Mutex<Option<lark_core.Router>>>,
+    move rx: Shared<std.sync.Channel<P2pRpcJob>>,
+    move replies: Shared<Mutex<std.VecDeque<P2pRpcReply>>>,
+    move waker_box: Shared<Mutex<Option<std.sys.Waker>>>,
+) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    let router_opt: Option<lark_core.Router> = Shared.with_mutex(router_box) { mut opt => match opt { .Some(r) => .Some(r.share()), .None => .None } }
+    Shared.release_mutex_with(move router_box) { move opt => if move opt is .Some(r) { lark_core.Router.release(move r) } }
+    defer Shared.release_mutex_with(move waker_box) { move opt => if move opt is .Some(w) { std.sys.Waker.release(move w) } }
+    defer Shared.release_with(move rx) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    defer Shared.release_mutex(move replies)
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+    let .Some(table) = lark_http.compile_p2p_remote_router() else {
+        log_daemon_warn("P2P RPC worker failed to compile route table")
+        return
+    }
+    while (Shared.with(rx) { ch => (try ch.recv()).ok() }) is .Some(job) {
+        let (kind, payload): (u8, Vec<u8>) = match move job.kind {
+            .Bootstrap { tab } => {
+                let init_json = lark_http.build_p2p_bootstrap_json(router, job.scope, tab)
+                let msg = std.json.encode(P2pBootstrapOkMsg { t: "bootstrap_ok", id: job.req_id, init_state: init_json })
+                (P2P_FRAME_JSON, std.bytes.of_str(msg))
+            }
+            .Http { method, target, content_type, body } => {
+                let hdrs: Vec<lark_http.HttpHeader> = if !content_type.is_empty() {
+                    [lark_http.HttpHeader { name: "content-type", value: content_type }]
+                } else { [] }
+                let resp = lark_http.dispatch_p2p_remote_request(table, router, job.scope, method, target, hdrs, move body)
+                encode_rpc_http_reply(job.req_id, move resp)
+            }
+        }
+        Shared.with_mutex(replies) { mut q => q.push_back(P2pRpcReply { conn_id: job.conn_id, kind, payload: move payload }) }
+        Shared.with_mutex(waker_box) { opt => if opt is .Some(w) { std.sys.Waker.wake(w) } }
+    }
+}
+
+priv fn build_p2p_endpoint_config(cfg: RuntimeConfig, seed: [u8; 32]) -> p2p_endpoint.EndpointConfig {
+    let ep_cfg = p2p_endpoint.me_config(seed)
+    let relay = cfg.p2p_relay_url.trim()
+    ep_cfg.relay_urls = if relay.is_empty() { [] } else { [relay] }
+    ep_cfg.raw_datachannel = true
+    ep_cfg.manual_authorize = true
+    ep_cfg.max_conns = P2P_MAX_CONNS
+    ep_cfg.conn.idle_timeout_ms = 60_000u64
+    ep_cfg.conn.max_rx_bytes = 8_388_608u64
+    ep_cfg.conn.max_stream_rx_bytes = 8_388_608u64
+    let turn_url = cfg.p2p_turn_url.trim()
+    if !turn_url.is_empty() {
+        ep_cfg.turn = .Some(p2p_endpoint.TurnConfig {
+            server: turn_url, username: cfg.p2p_turn_username.clone(), password: cfg.p2p_turn_password.clone(),
+        })
+    }
+    ep_cfg
+}
+
+priv fn sync_p2p_runtime_status(
+    router: lark_core.Router,
+    server_pub_hex: str,
+    relay_authed: bool,
+    peers: [P2pPeerConn],
+    active_invites: u64,
+) {
+    let online: Vec<str> = []
+    for p in peers {
+        if p.role == .Remote && p.authed { online.push(p.peer_hex.clone()) }
+    }
+    router.remote_set_p2p_runtime(server_pub_hex, relay_authed, move online, active_invites)
+}
+
+priv fn publish_pending_invites(
+    mut ep: p2p_endpoint.Endpoint,
+    router: lark_core.Router,
+    mut pair_table: p2p_pair.TokenTable,
+    mut invites: Vec<PublishedInviteMeta>,
+    relay_authed: bool,
+    now_ns: u64,
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
+    let _ = p2p_pair.mp_token_table_prune(mut pair_table, now_ns)
+    // Remove expired/completed metadata entries.
+    let kept: Vec<PublishedInviteMeta> = []
+    for inv in move std.mem.take(mut invites) {
+        if p2p_pair.mp_token_table_state(pair_table, inv.pair_id) is .Some(.Pending) {
+            kept.push(move inv)
+        }
+    }
+    invites = move kept
+    // Ingest newly requested invites from Router.
+    for req in router.remote_drain_pending_invites() {
+        let ttl_ns = req.ttl_secs * 1_000_000_000u64
+        match (try p2p_pair.mp_token_table_insert(mut pair_table, req.token, ttl_ns, now_ns)) {
+            .Ok(pair) => {
+                let (pid, keys) = pair
+                let lseed = keys.lookup_seed
+                keys.wipe()
+                invites.push(PublishedInviteMeta {
+                    pair_id: pid, lookup_seed: lseed, seq: 1u64,
+                    label: req.label.clone(), owner_contact: req.owner_contact.clone(), ttl_secs: req.ttl_secs, published: false,
+                })
+            }
+            .Err(e) => log_daemon_warn("P2P pair token insert failed: ${std.text.show(e)}"),
+        }
+    }
+    // Publish any unpublished invites once relay signaling is authenticated.
+    if relay_authed {
+        for i in 0u64..invites.len() {
+            if !invites[i].published {
+                match p2p_endpoint.me_pair_publish_start(mut ep, invites[i].lookup_seed, invites[i].seq, .Open, invites[i].ttl_secs) {
+                    .Ok(_) => { invites[i].published = true }
+                    .Err(e) => log_daemon_warn("P2P pair publish failed: ${std.text.show(e)}"),
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_pairing_frame(
+    mut ep: p2p_endpoint.Endpoint,
+    cfg: RuntimeConfig,
+    router: lark_core.Router,
+    server_seed: [u8; 32],
+    server_pub: [u8; 32],
+    mut pair_table: p2p_pair.TokenTable,
+    mut invites: Vec<PublishedInviteMeta>,
+    mut peer: P2pPeerConn,
+    frame: [u8],
+    now_ns: u64,
+) needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let claim_res = try p2p_pair.mp_token_table_claim_and_verify(mut pair_table, frame, now_ns)
+    let claim = match claim_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            log_daemon_warn("P2P pairing claim rejected from ${peer.peer_hex}: ${std.text.show(e)}")
+            p2p_endpoint.me_close_conn(mut ep, peer.conn.id)
+            return
+        }
+    }
+    let pid = claim.id
+    let enroll_req = claim.req
+    // Bind the enrolled Ed25519 key's canonical peer_id to the WebRTC connection's signaling peer_id.
+    if claim.device_peer_id != peer.conn.remote_key
+        || enroll_req.device_sig_alg != p2p_pair.MP_SIG_ALG_ED25519
+        || enroll_req.device_pub.len() != 32u64
+    {
+        log_daemon_warn("P2P pairing identity mismatch for ${peer.peer_hex}")
+        let _ = p2p_pair.mp_token_table_cancel(mut pair_table, pid)
+        p2p_endpoint.me_close_conn(mut ep, peer.conn.id)
+        return
+    }
+    let meta_idx: Option<u64> = .None
+    for i in 0u64..invites.len() { if invites[i].pair_id == pid { meta_idx = .Some(i); break } }
+    let (inv_label, inv_owner, lseed_opt, seq_next): (str, str, Option<[u8; 32]>, u64) = match meta_idx {
+        .Some(i) => (invites[i].label.clone(), invites[i].owner_contact.clone(), .Some(invites[i].lookup_seed), invites[i].seq + 1u64),
+        .None => ("", "", .None, 2u64),
+    }
+    let peer_hex = peer.peer_hex.clone()
+    let short_id = if peer_hex.len() >= 8u64 { peer_hex[0u64..8u64].clone() } else { peer_hex.clone() }
+    let device_id = "dev_${short_id}"
+    let assigned_name = if !inv_label.is_empty() { inv_label }
+        else if !enroll_req.name.trim().is_empty() { enroll_req.name.trim() }
+        else { "Lark Remote (${short_id})" }
+    let ts = now_rfc3339()
+    let row = lark_db.RemotePeerRow {
+        peer_pub: peer_hex.clone(), device_id: device_id.clone(), label: assigned_name.clone(),
+        owner_contact: inv_owner, platform: enroll_req.platform.trim(), created_at: ts.clone(), last_seen_at: ts,
+    }
+    if (try router.remote_register_peer(row)) is .Err(e) {
+        log_daemon_warn("P2P failed to persist paired peer ${device_id}: ${e.message()}")
+        p2p_endpoint.me_close_conn(mut ep, peer.conn.id)
+        return
+    }
+    let relay_urls: Vec<str> = if cfg.p2p_relay_url.trim().is_empty() { [] } else { [cfg.p2p_relay_url.trim()] }
+    let ext = p2p_turn_ext_bytes(cfg.p2p_turn_url, cfg.p2p_turn_username, cfg.p2p_turn_password)
+    let srv_pub_vec: Vec<u8> = Vec.with_capacity(32u64)
+    for b in server_pub { srv_pub_vec.push(b) }
+    let resp = p2p_pair.EnrollResp {
+        server_sig_alg: p2p_pair.MP_SIG_ALG_ED25519, server_pub: move srv_pub_vec,
+        device_id: device_id.clone(), assigned_name: assigned_name.clone(),
+        relay_urls, server_name: "Lark Household", ext,
+    }
+    let rand64 = random_bytes_64()
+    match (try p2p_pair.mp_token_table_finish_resp(mut pair_table, pid, server_seed, resp, rand64, now_ns)) {
+        .Ok(resp_frame) => {
+            peer.tx_queue.push_back(move resp_frame)
+            flush_peer_tx(mut ep, mut peer)
+            log_daemon("P2P paired remote device ${device_id} (${assigned_name})")
+            if lseed_opt is .Some(lseed) {
+                let _ = p2p_endpoint.me_pair_publish_start(mut ep, lseed, seq_next, .Used, 30u64)
+            }
+            if meta_idx is .Some(i) { match (try invites.remove(i)) { .Ok(_) => (), .Err(_) => () } }
+        }
+        .Err(e) => {
+            log_daemon_warn("P2P pairing finish_resp failed: ${std.text.show(e)}")
+            p2p_endpoint.me_close_conn(mut ep, peer.conn.id)
+        }
+    }
+}
+
+priv fn handle_remote_message(
+    mut ep: p2p_endpoint.Endpoint,
+    router: lark_core.Router,
+    server_seed: [u8; 32],
+    server_pub_hex: str,
+    mut peer: P2pPeerConn,
+    kind: u8,
+    payload: [u8],
+    rpc_tx: std.sync.Sink<P2pRpcJob>,
+) needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let (meta_str, bin_body): (str, Vec<u8>) = if kind == P2P_FRAME_BIN {
+        match p2p_unpack_bin_msg(payload) { .Some(pair) => pair, .None => return }
+    } else {
+        match (try std.text.from_utf8_slice(payload)) { .Ok(s) => (s, []), .Err(_) => return }
+    }
+    let .Ok(msg) = (try std.json.decode<P2pInboundMsg>(meta_str)) else { return }
+    if msg.t == "ping" {
+        enqueue_peer_json(mut peer, std.json.encode(P2pPongMsg { t: "pong", ts: msg.ts }))
+        return
+    }
+    if !peer.authed {
+        if msg.t != "auth" { return }
+        let .Some(row) = router.remote_lookup_peer(peer.peer_hex) else {
+            enqueue_peer_json(mut peer, std.json.encode(P2pRevokedMsg { t: "revoked", reason: "Device revoked" }))
+            flush_peer_tx(mut ep, mut peer)
+            p2p_endpoint.me_abort_conn(mut ep, peer.conn.id, .Revoked, 100u64); return
+        }
+        let auth_ctx = P2pAuthContext {
+            server_nonce: peer.challenge_nonce.clone(), client_nonce: msg.nonce.clone(),
+            server_pub_hex: server_pub_hex.clone(), client_pub_hex: peer.peer_hex.clone(),
+        }
+        if !p2p_verify_client_auth(auth_ctx, peer.conn.remote_key, msg.client_pub, msg.sig) {
+            log_daemon_warn("P2P Ed25519 client auth failed for ${peer.peer_hex}")
+            p2p_endpoint.me_abort_conn(mut ep, peer.conn.id, .IdentityMismatch, 100u64); return
+        }
+        let .Some(srv_sig) = p2p_sign_server_auth(server_seed, auth_ctx) else {
+            p2p_endpoint.me_close_conn(mut ep, peer.conn.id); return
+        }
+        peer.authed = true
+        peer.device_id = row.device_id.clone()
+        peer.label = if !row.label.is_empty() { row.label.clone() } else { row.device_id.clone() }
+        router.remote_touch_peer(peer.peer_hex, now_rfc3339())
+        enqueue_peer_json(mut peer, std.json.encode(P2pAuthOkMsg { t: "auth_ok", sig: srv_sig, device_id: peer.device_id.clone(), label: peer.label.clone() }))
+        log_daemon("P2P remote authenticated: ${peer.device_id} (${peer.label})")
+        return
+    }
+    let scope = lark_core.RemoteTokenScope {
+        scope_id: lark_db.HOUSEHOLD_SCOPE, contact: "p2p:${peer.peer_hex}", contact_name: peer.label.clone(),
+    }
+    if msg.t == "bootstrap" {
+        let _ = rpc_tx.try_send(P2pRpcJob { conn_id: peer.conn.id, req_id: msg.id, scope, kind: .Bootstrap { tab: msg.tab } })
+    } else if msg.t == "req" {
+        let body_bytes = if kind == P2P_FRAME_BIN { move bin_body } else { std.bytes.of_str(msg.body) }
+        let ct = if !msg.content_type.is_empty() { msg.content_type }
+            else if kind == P2P_FRAME_BIN { "application/octet-stream" }
+            else { "application/json" }
+        let _ = rpc_tx.try_send(P2pRpcJob {
+            conn_id: peer.conn.id, req_id: msg.id, scope,
+            kind: .Http { method: msg.method, target: msg.path, content_type: ct, body: move body_bytes },
+        })
+    }
+}
+
+priv fn drain_peer_rx(
+    mut ep: p2p_endpoint.Endpoint,
+    cfg: RuntimeConfig,
+    router: lark_core.Router,
+    server_seed: [u8; 32],
+    server_pub: [u8; 32],
+    server_pub_hex: str,
+    mut pair_table: p2p_pair.TokenTable,
+    mut invites: Vec<PublishedInviteMeta>,
+    mut peer: P2pPeerConn,
+    rpc_tx: std.sync.Sink<P2pRpcJob>,
+    now_ns: u64,
+) needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    loop {
+        match p2p_endpoint.me_try_recv(mut ep, peer.conn.id, 0u16) {
+            .Data { bytes } => {
+                if peer.role == .Pairing {
+                    handle_pairing_frame(mut ep, cfg, router, server_seed, server_pub, mut pair_table, mut invites, mut peer, bytes.view_of(), now_ns)
+                } else if peer.assembler.push(bytes.view_of()) is .Some(assembled) {
+                    let (kind, _mid, full) = assembled
+                    handle_remote_message(mut ep, router, server_seed, server_pub_hex, mut peer, kind, full.view_of(), rpc_tx)
+                }
+            }
+            .Empty | .Eof | .Reset { .. } | .Closed { .. } => break,
+        }
+    }
+}
+
+priv fn kick_revoked_peers(
+    mut ep: p2p_endpoint.Endpoint,
+    router: lark_core.Router,
+    mut peers: Vec<P2pPeerConn>,
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    for pub_hex in router.remote_drain_revoked_peers() {
+        let low = std.text.ascii_lower_str(pub_hex.trim())
+        for i in 0u64..peers.len() {
+            if peers[i].role == .Remote && peers[i].peer_hex == low {
+                enqueue_peer_json(mut peers[i], std.json.encode(P2pRevokedMsg { t: "revoked", reason: "Access revoked" }))
+                flush_peer_tx(mut ep, mut peers[i])
+                p2p_endpoint.me_abort_conn(mut ep, peers[i].conn.id, .Revoked, 100u64)
+                log_daemon("P2P disconnected revoked peer ${peers[i].device_id}")
+            }
+        }
+    }
+}
+
+priv fn broadcast_state_if_changed(
+    router: lark_core.Router,
+    mut last_version: u64,
+    mut last_state_json: str,
+    mut last_ui_json: str,
+    mut peers: Vec<P2pPeerConn>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let cur_ver = router.subscribe_version()
+    if cur_ver == last_version { return }
+    last_version = cur_ver
+    let has_authed = for p in peers { if p.role == .Remote && p.authed && p.connected { break true } } else { false }
+    if !has_authed { return }
+    let (state_json, ui_json) = lark_http.build_p2p_sse_payloads(router)
+    let state_changed = state_json != last_state_json
+    let ui_changed = ui_json != last_ui_json
+    if state_changed { last_state_json = state_json.clone() }
+    if ui_changed { last_ui_json = ui_json.clone() }
+    if !state_changed && !ui_changed { return }
+    let state_msg = if state_changed { std.json.encode(P2pPushEventMsg { t: "event", event: "state", data: state_json }) } else { "" }
+    let ui_msg = if ui_changed { std.json.encode(P2pPushEventMsg { t: "event", event: "ui_state", data: ui_json }) } else { "" }
+    for i in 0u64..peers.len() {
+        if peers[i].role == .Remote && peers[i].authed && peers[i].connected {
+            if state_changed { enqueue_peer_json(mut peers[i], state_msg) }
+            if ui_changed { enqueue_peer_json(mut peers[i], ui_msg) }
+        }
+    }
+}
+
+priv fn run_p2p_reactor_loop(
+    cfg: RuntimeConfig,
+    router: lark_core.Router,
+    flags: Shared<DaemonFlags>,
+    seed: [u8; 32],
+    rpc_tx: std.sync.Sink<P2pRpcJob>,
+    replies: Shared<Mutex<std.VecDeque<P2pRpcReply>>>,
+    waker_box: Shared<Mutex<Option<std.sys.Waker>>>,
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let ep_cfg = build_p2p_endpoint_config(cfg, seed)
+    let ep = match p2p_endpoint.me_bind(ep_cfg) {
+        .Ok(e) => move e,
+        .Err(e) => { log_daemon_warn("P2P endpoint bind failed: ${std.text.show(e)}"); return }
+    }
+    let server_pub = p2p_endpoint.me_public_key(ep)
+    let server_pub_hex = p2p_endpoint.me_peer_id_hex(ep)
+    log_daemon("P2P remote ready (pub=${server_pub_hex}, relay=${cfg.p2p_relay_url})")
+    if p2p_endpoint.me_waker(mut ep) is .Ok(w) {
+        router.set_p2p_waker(std.sys.Waker.share(w))
+        let prev = Shared.with_mutex(waker_box) { mut opt => std.mem.replace(mut opt, .Some(move w)) }
+        if move prev is .Some(old) { std.sys.Waker.release(move old) }
+    }
+    let pair_table = p2p_pair.mp_token_table_new(P2P_MAX_ACTIVE_INVITES)
+    let invites: Vec<PublishedInviteMeta> = []
+    let peers: Vec<P2pPeerConn> = []
+    let relay_authed = false
+    let last_version = router.subscribe_version()
+    let last_state_json = ""
+    let last_ui_json = ""
+    sync_p2p_runtime_status(router, server_pub_hex, false, peers.view_of(), 0u64)
+
+    while !flags_stopping(flags) {
+        let now_ns = std.sys.Clock.now()
+        publish_pending_invites(mut ep, router, mut pair_table, mut invites, relay_authed, now_ns)
+        kick_revoked_peers(mut ep, router, mut peers)
+
+        let done_replies: std.VecDeque<P2pRpcReply> = Shared.with_mutex(replies) { mut q => std.mem.replace(mut q, std.VecDeque.new()) }
+        while done_replies.pop_front() is .Some(rep) {
+            if find_peer_idx(peers.view_of(), rep.conn_id) is .Some(pi) {
+                enqueue_peer_frames(mut peers[pi], rep.kind, rep.payload.view_of())
+            }
+        }
+
+        broadcast_state_if_changed(router, mut last_version, mut last_state_json, mut last_ui_json, mut peers)
+        for i in 0u64..peers.len() { flush_peer_tx(mut ep, mut peers[i]) }
+
+        let _ = p2p_endpoint.me_step(mut ep, P2P_STEP_WAIT_MS)
+        let status_dirty = false
+        while p2p_endpoint.me_poll_event(mut ep) is .Some(ev) {
+            match ev {
+                .RelayState { authed, url, .. } => {
+                    if authed != relay_authed {
+                        relay_authed = authed
+                        status_dirty = true
+                        log_daemon(if authed { "P2P relay authenticated (${url})" } else { "P2P relay disconnected (${url})" })
+                    }
+                }
+                .IncomingOffer { token, peer_key, protocol } => {
+                    let phex = std.enc.hex_str(peer_key)
+                    if protocol == lark_api.P2P_PAIR_PROTOCOL {
+                        if p2p_pair.mp_token_table_active_count(pair_table) > 0u64 {
+                            if p2p_endpoint.me_authorize_offer(mut ep, token, .None) is .Ok(.Some(conn)) {
+                                peers.push(make_peer_conn(conn, .Pairing, "", ""))
+                            }
+                        } else {
+                            let _ = p2p_endpoint.me_authorize_offer(mut ep, token, .Some(.PolicyDenied))
+                        }
+                    } else if protocol == lark_api.P2P_REMOTE_PROTOCOL {
+                        match router.remote_lookup_peer(phex) {
+                            .Some(row) => {
+                                if p2p_endpoint.me_authorize_offer(mut ep, token, .None) is .Ok(.Some(conn)) {
+                                    peers.push(make_peer_conn(conn, .Remote, row.device_id, row.label))
+                                }
+                            }
+                            .None => {
+                                let _ = p2p_endpoint.me_authorize_offer(mut ep, token, .Some(.Revoked))
+                            }
+                        }
+                    } else {
+                        let _ = p2p_endpoint.me_authorize_offer(mut ep, token, .Some(.PolicyDenied))
+                    }
+                }
+                .Connected { conn, .. } => {
+                    if find_peer_idx(peers.view_of(), conn.id) is .Some(pi) {
+                        peers[pi].connected = true
+                        if peers[pi].role == .Remote && !peers[pi].challenge_sent {
+                            peers[pi].challenge_sent = true
+                            peers[pi].challenge_nonce = random_nonce_hex()
+                            enqueue_peer_json(mut peers[pi], std.json.encode(P2pChallengeMsg {
+                                t: "challenge", nonce: peers[pi].challenge_nonce.clone(), server_pub: server_pub_hex.clone(), v: 1u32,
+                            }))
+                            flush_peer_tx(mut ep, mut peers[pi])
+                        }
+                    }
+                }
+                .FrameReady { stream } => {
+                    if find_peer_idx(peers.view_of(), stream.conn) is .Some(pi) {
+                        let was_authed = peers[pi].authed
+                        let ev_now = std.sys.Clock.now()
+                        drain_peer_rx(mut ep, cfg, router, seed, server_pub, server_pub_hex, mut pair_table, mut invites, mut peers[pi], rpc_tx, ev_now)
+                        flush_peer_tx(mut ep, mut peers[pi])
+                        if peers[pi].authed != was_authed { status_dirty = true }
+                    }
+                }
+                .Closed { conn: cid, .. } => {
+                    if find_peer_idx(peers.view_of(), cid) is .Some(pi) {
+                        match (try peers.remove(pi)) { .Ok(_) => (), .Err(_) => () }
+                        status_dirty = true
+                    }
+                }
+                .SignalError { err } => log_daemon_warn("P2P signal error [${err.code}]: ${err.message}"),
+                _ => (),
+            }
+        }
+        if status_dirty {
+            sync_p2p_runtime_status(router, server_pub_hex, relay_authed, peers.view_of(), p2p_pair.mp_token_table_active_count(pair_table))
+        }
+    }
+    router.clear_p2p_waker()
+    let prev_w = Shared.with_mutex(waker_box) { mut opt => std.mem.replace(mut opt, .None) }
+    if move prev_w is .Some(old) { std.sys.Waker.release(move old) }
+    pair_table.wipe()
+    sync_p2p_runtime_status(router, server_pub_hex, false, [], 0u64)
+    p2p_endpoint.me_close(move ep, .Some(.Shutdown), 200u64)
+}
+
+/// Runs the native `blood-p2p` remote PWA listener until daemon shutdown.
+pub fn run_p2p_remote_loop(config: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let .Some(h) = clone_handle_box(move ctx) else { return }
+    defer DaemonHandle.release(move h)
+    if config.skip_p2p { return }
+    let seed = match (try h.router.remote_ensure_p2p_seed()) {
+        .Ok(s) => s,
+        .Err(e) => { log_daemon_warn("P2P identity init failed: ${e.message()}"); return }
+    }
+    let raw_chan: std.sync.Channel<P2pRpcJob> = std.sync.Channel.new(P2P_RPC_QUEUE_CAP)
+    let rpc_tx = raw_chan.sink()
+    let rpc_rx = Shared.new(move raw_chan)
+    defer Shared.release_with(move rpc_rx) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    let replies: Shared<Mutex<std.VecDeque<P2pRpcReply>>> = Shared.new_mutex(std.VecDeque.new())
+    defer Shared.release_mutex(move replies)
+    let router_box: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(h.router.share()))
+    defer Shared.release_mutex_with(move router_box) { move opt => if move opt is .Some(r) { lark_core.Router.release(move r) } }
+    let waker_box: Shared<Mutex<Option<std.sys.Waker>>> = Shared.new_mutex(.None)
+    defer Shared.release_mutex_with(move waker_box) { move opt => if move opt is .Some(w) { std.sys.Waker.release(move w) } }
+    let flags_box = h.flags.share()
+    defer release_daemon_flags_shared(move flags_box)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..P2P_RPC_WORKERS {
+            workers.push_linear(fork {
+                run_p2p_rpc_worker(router_box.share(), rpc_rx.share(), replies.share(), waker_box.share())
+            })
+        }
+        run_p2p_reactor_loop(config, h.router, flags_box, seed, rpc_tx, replies, waker_box)
+        std.sync.Sink.close(rpc_tx)
+        std.sync.Sink.release(move rpc_tx)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}

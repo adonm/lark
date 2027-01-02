@@ -57,6 +57,20 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             s.ui_busy = true
             post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEDIA_PREFS}", lark_api.MediaPrefsPatchRequest { prefer_cached_only: .Some(cached_only) }); true
         }
+        .RemotePairLabelInput => { s.pair_label_draft = ev.value.clone(); false }
+        .RemotePairCreate => {
+            cmds.prevent_default(); s.ui_busy = true
+            let lbl = s.pair_label_draft.trim()
+            let req_body = lark_api.RemotePairRequest { label: if lbl.is_empty() { .None } else { .Some(lbl) } }
+            post_json(mut s, mut cmds, .RemotePair, lark_api.REMOTE_API_PEERS_PAIR, req_body); true
+        }
+        .RemotePeerRevoke(idx) => {
+            cmds.prevent_default(); let i = idx.to_u64()
+            if i >= s.remote_peers.peers.len() { return false }
+            let dev_id = s.remote_peers.peers[i].device_id.clone()
+            s.ui_busy = true
+            del_json(mut s, mut cmds, .RemotePeers, "${lark_api.REMOTE_API_PEERS}/${web.percent_encode(dev_id)}"); true
+        }
         .RevokeClick => {
             cmds.prevent_default(); if !s.confirm_revoke { s.confirm_revoke = true; return true }
             s.ui_busy = true
@@ -135,16 +149,34 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
     }
 }
 
+priv fn handle_remote_peers_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.ui_busy = false
+    if reply.status != 200u32 { return set_flash(mut s, .Error, "Could not update remote devices (HTTP ${reply.status}).") }
+    let .Some(res) = decode_reply<lark_api.RemotePeersResponse>(reply) else { return false }
+    s.remote_peers = move res
+    true
+}
+
+priv fn handle_remote_pair_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.ui_busy = false
+    if reply.status != 200u32 { return set_flash(mut s, .Error, "Could not create pairing link (HTTP ${reply.status}).") }
+    let .Some(res) = decode_reply<lark_api.RemotePairResponse>(reply) else { return set_flash(mut s, .Error, "Invalid pairing response.") }
+    s.issued_pair = .Some(res); s.pair_label_draft = ""
+    set_flash(mut s, .Ok, "5-minute pairing link ready.")
+}
+
 priv fn notify_system_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     if s.reqs.take(.HistRefresh, id) { return .Some(handle_hist_reply(mut s, reply, false)) }
     if s.reqs.take(.HistMore, id) { return .Some(handle_hist_reply(mut s, reply, true)) }
     if s.reqs.take(.UiAction, id) { return .Some(handle_ui_action_reply(mut s, reply, mut cmds)) }
     if s.reqs.take(.Revoke, id) { return .Some(handle_revoke_reply(mut s, reply)) }
+    if s.reqs.take(.RemotePeers, id) { return .Some(handle_remote_peers_reply(mut s, reply)) }
+    if s.reqs.take(.RemotePair, id) { return .Some(handle_remote_pair_reply(mut s, reply)) }
     .None
 }
 
 priv fn notify_system_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
-    if s.reqs.take(.UiAction, id) || s.reqs.take(.Revoke, id) {
+    if s.reqs.take(.UiAction, id) || s.reqs.take(.Revoke, id) || s.reqs.take(.RemotePeers, id) || s.reqs.take(.RemotePair, id) {
         s.ui_busy = false
         return .Some(set_flash(mut s, .Error, "Network error: ${why}"))
     }

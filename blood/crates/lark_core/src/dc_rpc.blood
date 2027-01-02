@@ -66,8 +66,8 @@ pub fn welcome_text() -> str {
         "Lark household instrument ready. Text or send a voice note anytime.",
         "/say <words> — announce out loud on online rooms",
         "/private <words> — reply here only",
-        "/remote — open household remote controls",
-        "/remote off — revoke your remote link",
+        "/remote — pair a phone or browser remote (5-min link)",
+        "/remote off — revoke your remote devices",
         "/help — show these commands",
     ], "\n")
 }

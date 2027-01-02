@@ -100,7 +100,7 @@ pub fn HttpServer.shutdown(srv: HttpServer) { srv.handle.shutdown(); let _ = srv
 pub fn HttpServer.wait(srv: HttpServer) { srv.handle.wait() }
 pub fn HttpServer.into_slot(move srv: HttpServer) -> Shared<Mutex<Option<HttpServer>>> { Shared.new_mutex(.Some(move srv)) }
 pub fn serve_slot(move slot: Shared<Mutex<Option<HttpServer>>>)
-    needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let srv_opt = Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
     release_slot(move slot); if move srv_opt is .Some(srv) { srv.serve() }
 }
@@ -247,7 +247,7 @@ priv fn exchange_handle_request(
     streams: Shared<Mutex<SseStreamTable>>, asset_cache: Shared<Mutex<RemoteAssetCache>>,
     meta: http.RequestMeta, req: http.Request,
 ) -> http.Outcome
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let lark_req = from_pkg_request(req); let allow_gz = accepts_gzip(lark_req)
     if check_api_rate_limit(limiters, lark_req.path, std.sys.Clock.now()) is .Some(retry_s) {
         let limited = HttpResponse.json_with_headers(429u16, "{\"error\":\"Too many requests\"}", [HttpHeader { name: "Retry-After", value: "${retry_s}" }])
@@ -272,7 +272,7 @@ priv layer LarkExchange(
     ctrl: http.ServerHandle, streams: Shared<Mutex<SseStreamTable>>,
     asset_cache: Shared<Mutex<RemoteAssetCache>>, sse_cache: Shared<Mutex<SseRenderCache>>,
 ): http.Exchange
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req)
@@ -313,7 +313,7 @@ priv fn run_sse_notifier_watcher(
     }
 }
 pub fn HttpServer.serve(move srv: HttpServer)
-    needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let HttpServer { bound, handle, ready, config, router, limiters, asset_cache } = move srv
     defer {
         mark_ready_sync(ready); handle.release(); Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }

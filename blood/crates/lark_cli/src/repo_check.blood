@@ -133,8 +133,8 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
         if text.contains("std.sys.Stdio") {
             return .Some("library crate file ${rel} references std.sys.Stdio (confine Stdio to lark_daemon/lark_cli; use std.Log)")
         }
-        if rel != "blood/crates/lark_core/src/remote.blood" && text.contains("std.sys.Process") {
-            return .Some("library crate file ${rel} references std.sys.Process (isolate behind TunnelRunner or binary crates)")
+        if text.contains("std.sys.Process") {
+            return .Some("library crate file ${rel} references std.sys.Process (confine Process to binary crates)")
         }
     }
     .None

@@ -19,6 +19,7 @@ pub enum Msg {
     NoteAppendInput(u32), NoteAppendSubmit(u32), NoteRemoveItem(u32, u32),
     LogQueryInput, LogChannelInput, LogSortInput, LogFilterSubmit, LogLoadMore,
     WeatherInput, WeatherSubmit, MediaPrefQuality, MediaPrefAllowCam, MediaPrefCachedOnly, RevokeClick,
+    RemotePairLabelInput, RemotePairCreate, RemotePeerRevoke(u32),
     ListenQueryInput, ListenDeviceChange, ListenSearchSubmit,
     ListenResultPodcastLatest(u32), ListenResultPodcastResume(u32),
     ListenQueuePrev, ListenQueueNext, ListenHistoryResume(u32), ListenHistoryRestart(u32), ListenHistoryRemove(u32),
@@ -82,7 +83,7 @@ pub struct Flash { pub tone: FlashTone = FlashTone.Ok, pub msg: str = "" }
 pub enum ReqSlot {
     CalRefresh, HistRefresh, HistMore, Tap, Voice, MediaAction, MediaSearch, MediaPlay, MediaCtrl,
     UiAction, CalMutate, Revoke, ListenSearch, ListenPlay, ListenHistory, ListenProgress, ListenRemove,
-    ListenEpisodes, PlaybackQueue, PlaybackHandoff,
+    ListenEpisodes, PlaybackQueue, PlaybackHandoff, RemotePeers, RemotePair,
 }
 priv fn req_slot_index(slot: ReqSlot) -> u64 {
     match slot {
@@ -91,12 +92,13 @@ priv fn req_slot_index(slot: ReqSlot) -> u64 {
         .UiAction => 9u64, .CalMutate => 10u64, .Revoke => 11u64, .ListenSearch => 12u64,
         .ListenPlay => 13u64, .ListenHistory => 14u64, .ListenProgress => 15u64,
         .ListenRemove => 16u64, .ListenEpisodes => 17u64, .PlaybackQueue => 18u64, .PlaybackHandoff => 19u64,
+        .RemotePeers => 20u64, .RemotePair => 21u64,
     }
 }
 
 /// Compact table tracking active fetch request IDs by `ReqSlot`.
 @derive(Eq, Show)
-pub struct ReqBook { pub slots: [u32; 20] = [0u32; 20] }
+pub struct ReqBook { pub slots: [u32; 22] = [0u32; 22] }
 pub fn ReqBook.set(mut b: ReqBook, slot: ReqSlot, id: u32) {
     let i = req_slot_index(slot)
     b.slots[i] = id
@@ -138,6 +140,8 @@ pub struct State {
     pub confirm_del_cal_id: str = "", pub note_key: str = "", pub note_val: str = "",
     pub note_append_drafts: Vec<(str, str)> = [],
     pub weather_draft: str = "", pub confirm_revoke: bool = false, pub revoked: bool = false,
+    pub remote_peers: lark_api.RemotePeersResponse = lark_api.RemotePeersResponse {},
+    pub pair_label_draft: str = "", pub issued_pair: Option<lark_api.RemotePairResponse> = .None,
     pub pair: lark_api.PairView = lark_api.PairView {}, pub auth: Option<AuthView> = .None,
     pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {},
     pub history: HistoryView = HistoryView {},
@@ -156,6 +160,7 @@ pub fn init_state(raw: str) -> State {
         snapshot: init.snapshot.clone(), calendar: init.calendar.clone(),
         history: init.history.clone(), history_q: init.history_q.clone(),
         history_channel: init.history_channel.clone(), history_sort: init.history_sort.clone(),
+        remote_peers: init.remote_peers.clone(),
         pair: init.pair.clone(), auth: init.auth.clone(), metrics: init.metrics.clone(),
         ui_states, cal_date: init.calendar.today.clone(), weather_draft: init.snapshot.household.weather_location.clone(),
     }
@@ -188,7 +193,7 @@ priv fn refresh_active_tab(mut s: State, mut cmds: web.Cmds<Msg>, include_plan: 
         .Listen => { refresh_listen_workspace(mut s, mut cmds); refresh_playback_queue(mut s, mut cmds) }
         .Watch => refresh_playback_queue(mut s, mut cmds),
         .Plan => if include_plan { refresh_calendar(mut s, mut cmds) },
-        .System => if s.sys_sub == .Log { refresh_history(mut s, mut cmds) },
+        .System => if s.sys_sub == .Log { refresh_history(mut s, mut cmds) } else { get_json(mut s, mut cmds, .RemotePeers, lark_api.REMOTE_API_PEERS) },
     }
 }
 priv fn on_tab_activated(mut s: State, mut cmds: web.Cmds<Msg>, next: Tab) {
@@ -222,7 +227,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Tab(idx) => {
             cmds.prevent_default(); let next = Tab.from_u8(idx); if s.active_tab == next { return false }
             s.active_tab = next; s.flash = .None; s.confirm_del_cal_id = ""; s.confirm_revoke = false
-            cmds.push_state("/remote?tab=${next.as_str()}"); on_tab_activated(mut s, mut cmds, next); true
+            cmds.push_state("?tab=${next.as_str()}"); on_tab_activated(mut s, mut cmds, next); true
         }
         .ToggleDock => {
             s.dock_compact = !s.dock_compact; s.dock_rev += 1u64

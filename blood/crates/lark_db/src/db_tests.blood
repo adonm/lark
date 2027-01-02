@@ -766,3 +766,25 @@ priv fn web_volume_body(mut db: LarkDb) needs { std.sys.Fs, std.sys.Clock } fail
 }
 test "list_terminals_with_volume applies ID-aware default volumes" { provide { std.sys.MemFs, std.sys.Clock.Live } { mem_db(web_volume_body)? } }
 
+
+priv fn remote_peers_body(mut db: LarkDb) needs { std.sys.Fs } fails { DbError } {
+    let p1 = RemotePeerRow {
+        peer_pub: "AA".repeat(32u64), device_id: "dev_a1b2c3d4", label: "Alex iPhone",
+        owner_contact: "Alex@Example.org", platform: "iOS Safari", created_at: "2027-01-01T00:00:00Z", last_seen_at: "2027-01-01T00:00:00Z",
+    }
+    let p2 = RemotePeerRow {
+        peer_pub: "bb".repeat(32u64), device_id: "dev_e5f60708", label: "Kitchen iPad",
+        owner_contact: "alex@example.org", platform: "iPadOS", created_at: "2027-01-02T00:00:00Z", last_seen_at: "2027-01-02T00:00:00Z",
+    }
+    db.upsert_remote_peer(p1)?; db.upsert_remote_peer(p2)?
+    let listed = db.list_remote_peers()?
+    assert listed.len() == 2u64 && listed[0].device_id == "dev_e5f60708" && listed[1].peer_pub == "aa".repeat(32u64)
+    db.touch_remote_peer("aa".repeat(32u64), "2027-01-02T12:00:00Z")?
+    let .Some(got) = db.get_remote_peer("AA".repeat(32u64))? else { assert false; return }
+    assert got.last_seen_at == "2027-01-02T12:00:00Z" && got.owner_contact == "alex@example.org"
+    let .Some(del1) = db.delete_remote_peer("dev_e5f60708")? else { assert false; return }
+    assert del1.peer_pub == "bb".repeat(32u64) && db.list_remote_peers()?.len() == 1u64
+    let removed = db.delete_remote_peers_by_contact("ALEX@example.org")?
+    assert removed.len() == 1u64 && removed[0] == "aa".repeat(32u64) && db.list_remote_peers()?.is_empty()
+}
+test "lark_db: remote_peers CRUD, case normalization, touch, and contact revocation" { provide { std.sys.MemFs } { mem_db(remote_peers_body)? } }

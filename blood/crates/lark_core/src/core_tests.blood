@@ -1,5 +1,5 @@
 /// Native verification suite for `lark_core`: timers, weather, UI drawers, prompt `[state: ...]`,
-/// remote tokens/OpenTunnel, Delta Chat, intercom, `RemoteSnapshot`, `RouterToolHost`, voice streaming,
+/// remote tokens/P2P pairing, Delta Chat, intercom, `RemoteSnapshot`, `RouterToolHost`, voice streaming,
 /// media casting/checkpoints, listening, history limits, tracing, calendar ICS, playback queue, and `SimClock`.
 namespace lark_core
 
@@ -185,37 +185,40 @@ test "prompt: [state: ...] includes weather, station, timers, notes keys with +N
     }
 }
 
-// ---- 5. Remote tokens, OpenTunnel & Delta Chat ------------------------------
-test "remote: household SHA-256 token verification, restart restore, revocation, and parse_route_output" {
+// ---- 5. Remote tokens, P2P Pairing & Delta Chat -----------------------------
+test "remote: LAN tokens, persistent P2P seed, pairing invites, and peer revocation" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
-        assert parse_route_output("Route ready at https://home-abc.opentunnel.xyz/path") == .Some(ParsedRoute { route_name: "home-abc", url: "https://home-abc.opentunnel.xyz" }) && parse_route_output("http://insecure.example.com") is .None && parse_route_output("https://localhost") is .None; let mgr = RemoteManager.new(mut db, 8765u16, .Some("opentunnel"))
-        let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com", "Mom")?; let url = mgr.complete_issue(mut db, plan, TunnelResult { stdout: "Created https://lark-home.opentunnel.xyz\n", stderr: "", code: 0i32 }, "mom@example.com", "Mom", 1_795_651_200_000i64)?
-        assert url.starts_with("https://lark-home.opentunnel.xyz/remote?token="); let raw_tok = std.text.split_once(url, "?token=")?.after; assert raw_tok.len() == 64u64
-        let stored_meta = db.get_meta("remote_token:household:mom@example.com")? ?? ""; assert stored_meta.contains(token_hash(raw_tok)) && !stored_meta.contains(raw_tok)
-        let scope = mgr.verify_token(raw_tok); assert scope == .Some(RemoteTokenScope { scope_id: "household", contact: "mom@example.com", contact_name: "Mom" })
+        let seed1 = RemoteManager.ensure_identity_seed(mut db)?
+        let seed2 = RemoteManager.ensure_identity_seed(mut db)?
+        assert seed1 == seed2
+        let mgr = RemoteManager.new(mut db, 8765u16)
+        let local_url = mgr.issue_local(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com", "Mom")?
+        assert local_url.starts_with("http://127.0.0.1:8765/remote?token=")
+        let raw_tok = std.text.split_once(local_url, "?token=")?.after; assert raw_tok.len() == 64u64
+        let stored_meta = db.get_meta("remote_token:household:mom@example.com")? ?? ""
+        assert stored_meta.contains(token_hash(raw_tok)) && !stored_meta.contains(raw_tok)
+        let scope = mgr.verify_token(raw_tok)
+        assert scope == .Some(RemoteTokenScope { scope_id: "household", contact: "mom@example.com", contact_name: "Mom" })
         let mgr2 = RemoteManager.new(mut db, 8765u16); assert mgr2.verify_token(raw_tok) == scope
-        let teardown_cmds: Vec<str> = []; let left = mgr2.revoke_with_runner(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com") { args => teardown_cmds.push(std.text.join(args.to_vec(), " ")); TunnelResult { stdout: "", stderr: "", code: 0i32 } }?
-        assert left == 0u64 && mgr2.verify_token(raw_tok) is .None && teardown_cmds.len() == 2u64 && db.get_meta("remote_route:household")?.is_none()
+        let inv = mgr2.create_pair_invite("Mom iPhone", "mom@example.com", 1_795_651_200_000i64)?
+        assert inv.token.len() == 22u64 && inv.url == "${lark_api.REMOTE_PWA_URL}#pair=${inv.token}" && inv.expires_in_secs == REMOTE_PAIR_TTL_SECS
+        let drained = mgr2.drain_pending_invites()
+        assert drained.len() == 1u64 && drained[0].token == inv.token && drained[0].owner_contact == "mom@example.com"
+        assert mgr2.drain_pending_invites().is_empty()
+        let pub_hex = "aa".repeat(32u64)
+        db.upsert_remote_peer(lark_db.RemotePeerRow {
+            peer_pub: pub_hex.clone(), device_id: "dev_11223344", label: "Mom iPhone",
+            owner_contact: "mom@example.com", platform: "iOS", created_at: "2027-01-01T00:00:00Z", last_seen_at: "2027-01-01T00:00:00Z",
+        })?
+        mgr2.set_p2p_runtime("bb".repeat(32u64), true, [pub_hex.clone()], 0u64)
+        let listed = mgr2.list_peers(mut db)
+        assert listed.status.relay_connected && listed.status.paired_count == 1u64 && listed.status.online_count == 1u64 && listed.peers[0].online
+        let left = mgr2.revoke(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com")?
+        assert left == 0u64 && mgr2.verify_token(raw_tok) is .None && db.list_remote_peers()?.is_empty()
+        let kicks = mgr2.drain_revoked_peers()
+        assert kicks.len() == 1u64 && kicks[0] == pub_hex
     }
-}
-priv layer RecordingTunnelRunner(calls: Shared<Mutex<Vec<str>>>): TunnelRunner {
-    fn run(bin: str, args: [str], _timeout_ms: u64) -> TunnelResult {
-        Shared.with_mutex(calls) { mut log => log.push("${bin}:${std.text.join(args.to_vec(), " ")}") }; TunnelResult { stdout: "Created https://fake-tunnel.opentunnel.xyz\n", stderr: "", code: 0i32 }
-    }
-}
-test "remote: TunnelRunner service seam isolates opentunnel subprocesses" {
-    let calls: Shared<Mutex<Vec<str>>> = Shared.new_mutex([]); defer Shared.release_mutex(move calls)
-    provide { std.sys.Host, RecordingTunnelRunner(calls) } {
-        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
-        let mgr = RemoteManager.new(mut db, 8765u16, .Some("fake-opentunnel")); let plan = mgr.plan_issue(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com", "Bob")?
-        let url = match plan {
-            .Create { bin, args, .. } => mgr.complete_issue(mut db, plan, TunnelRunner.run(bin, args.view_of(), REMOTE_TUNNEL_TIMEOUT_MS), "bob@example.com", "Bob", 1_795_651_200_000i64)?,
-            _ => "",
-        }
-        assert url.starts_with("https://fake-tunnel.opentunnel.xyz/remote?token=") && mgr.revoke(mut db, lark_db.HOUSEHOLD_SCOPE, "bob@example.com")? == 0u64
-    }
-    let rec = Shared.with_mutex(calls) { c => c.clone() }; assert rec.len() == 3u64 && rec[0].starts_with("fake-opentunnel:") && rec[1].contains("route remove") && rec[2].contains("down --profile")
 }
 test "deltachat: native blood-mail store, pairing QR, slash commands, voice note & unpair" {
     provide { std.sys.Host } {

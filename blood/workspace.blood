@@ -12,5 +12,11 @@ Workspace {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net], source: .Blood }
         Grant { via: ["git", "diff"], source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
         Grant { via: ["git", "walk"], caps: [.Env, .Fs], source: .Blood, allow_ffi: true }
+        Grant { via: ["p2p_endpoint", "p2p_conn"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Grant { via: ["p2p_endpoint", "p2p_dtls"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_dtls" }, caps: [.Fs] }
+        Grant { via: ["p2p_endpoint", "p2p_ice"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Grant { via: ["p2p_endpoint", "p2p_relay"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Grant { via: ["p2p_endpoint", "p2p_conn", "p2p_sctp"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_sctp" }, caps: [.Fs] }
+        Grant { via: ["p2p_endpoint", "p2p_stun"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_stun" }, caps: [.Fs] }
     ]
 }

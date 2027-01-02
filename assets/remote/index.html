@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0E0F12">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Lark household voice and screen instrument remote control over encrypted P2P.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: https:; img-src 'self' data: blob: https:; media-src 'self' blob: https: http:; worker-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Lark">
+  <title>Lark Household Remote</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="stylesheet" href="./page.css">
+  <link rel="modulepreload" href="./blood-dom.js">
+  <link rel="modulepreload" href="./blood-canvas2d.js">
+  <link rel="modulepreload" href="./remote-hook.js">
+  <link rel="modulepreload" href="./p2p-client.js">
+  <link rel="modulepreload" href="./pwa-boot.js">
+</head>
+<body>
+  <div id="pwa-bar" class="pwa-bar" hidden></div>
+  <main id="pwa-stage" class="pwa-stage"></main>
+  <div id="lark-mount"></div>
+  <script type="module" src="./pwa-boot.js"></script>
+</body>
+</html>

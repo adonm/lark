@@ -66,7 +66,10 @@ test "parse_cli_args parses every remaining operator subcommand and rejects inva
         (["fw", "monitor"], .FwMonitor { port: .None }), (["check"], .Check { scope: .Full, fast_ref: "" }), (["check", "--fast", "HEAD~1"], .Check { scope: .Fast, fast_ref: "HEAD~1" }),
         (["check", "--fw"], .Check { scope: .FwOnly, fast_ref: "" }), (["check", "--docs"], .Check { scope: .DocsOnly, fast_ref: "" }), (["check", "--workflows"], .Check { scope: .WorkflowsOnly, fast_ref: "" }),
         (["hooks", "install"], .HooksInstall), (["deploy"], .Deploy), (["setup", "--models-only"], .Setup { models_only: true }),
-        (["check-repo", "--shims-only", "/tmp"], .CheckRepo { dir: "/tmp", mode: .ShimsOnly })]
+        (["check-repo", "--shims-only", "/tmp"], .CheckRepo { dir: "/tmp", mode: .ShimsOnly }),
+        (["remote"], .RemotePeers), (["remote", "peers"], .RemotePeers),
+        (["remote", "pair", "Living", "Room", "iPad"], .RemotePair { label: "Living Room iPad" }),
+        (["remote", "revoke", "dev_11223344"], .RemoteRevoke { id: "dev_11223344" })]
     for (argv, expected) in cases { assert parse_cli_args(argv.view_of())? == expected }
     let bad_cases: Vec<Vec<str>> = [["unknown-cmd"], ["tui"], ["eval"], ["puck-render"], ["abi-gen"], ["host", "env", "x"], ["fw", "bench"],
         ["volume", "vocat-33d8", "101"], ["timers", "add", "kitchen", "0"], ["say", "kitchen"], ["models", "set"]]
@@ -92,6 +95,15 @@ test "format_status, format_pair_output, and format_auth render operator section
     assert pair_out.contains("█") || pair_out.contains("▀") || pair_out.contains("▄")
     let auth_out = format_auth(lark_api.AuthInfo { ok: true, providers: [provider] })
     assert auth_out.contains("opencode-go\tready\toauth\tttl=27d\tauto-refresh")
+    let rp_out = format_remote_peers(lark_api.RemotePeersResponse {
+        status: lark_api.RemoteStatusInfo { enabled: true, relay_connected: true, pwa_url: lark_api.REMOTE_PWA_URL, relay_url: lark_api.P2P_RELAY_URL, paired_count: 1u64, online_count: 1u64 },
+        peers: [lark_api.RemotePeerInfo { device_id: "dev_aabbccdd", label: "Phone", platform: "iOS", online: true }],
+    })
+    assert rp_out.contains("relay_connected=true") && rp_out.contains("dev_aabbccdd\tPhone\tonline=true")
+    let pair_p2p = format_remote_pair_output(lark_api.RemotePairResponse {
+        token: "ABCDEFGHIJKLMNOPQRSTUV", url: "https://adonm.github.io/lark/remote/#pair=ABCDEFGHIJKLMNOPQRSTUV", expires_in_secs: 300u64,
+    })
+    assert pair_p2p.contains("Pair URL (expires in 300s):") && (pair_p2p.contains("█") || pair_p2p.contains("▀"))
 }
 test "fw_ops: /proc/net/tcp peer decoding and USB serial port selection" {
     let sample = """
@@ -141,7 +153,7 @@ test "repo_check: shim markers, text hygiene, capability confinement, and SVG va
         ("src/ok.blood", "fn main() {}\n", false), ("src/ws.blood", "fn main() {} \n", true), ("src/nl.blood", "fn main() {}", true), ("docs/diagrams/x.svg", "<svg> ", false),
         ("src/c.blood", "${"<<<<<"}<< HEAD\nfoo\n", true), ("src/k.txt", "${"-----BEG"}IN OPENSSH ${"PRIVATE K"}EY-----\n", true),
         ("blood/crates/lark_core/src/foo.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n", true), ("blood/crates/lark_http/src/foo.blood", "fn f() needs { ${sys_pfx}Process } {}\n", true),
-        ("blood/crates/lark_core/src/remote.blood", "fn f() needs { ${sys_pfx}Process } {}\n", false), ("blood/crates/lark_daemon/src/main.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n", false),
+        ("blood/crates/lark_core/src/remote.blood", "fn f() needs { ${sys_pfx}Process } {}\n", true), ("blood/crates/lark_daemon/src/main.blood", "fn f() needs { ${sys_pfx}Stdio } {}\n", false),
     ] {
         let found = check_text_file_hygiene(rel, text); if bad { assert found is .Some(_) } else { assert found is .None }
     }

@@ -128,7 +128,7 @@ Sibling directories under `~/.local/share/lark/`:
   5. **System** — **Daemon & Voice** (weather, pairing QR, provider auth, latency waterfall, revoke) and **Activity Log**.
 - **Single household Delta Chat bot.** One pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`) serves every room. Pairing uses the QR code from `lark pair` or `/remote` **System**; unverified senders are ignored.
 - **Text-only off-device traffic.** Voice notes decode 100% locally in pure Blood (WAV via `blood-voice/audio_dsp`, M4A/M4B via `lark_media.M4aDecoder`, Ogg Opus/Vorbis/MP3/FLAC via `lark_media.AudioTrack` / `korotkoff`), transcribe locally with **`blood-stt`**, and discard; Lark never sends audio attachments.
-- **Scoped `/remote` links.** Sending `/remote` rotates a SHA-256-hashed per-contact token behind an ephemeral OpenTunnel HTTPS subdomain with strict CSP and CSRF headers; `/remote off` or **Revoke** stops the tunnel and invalidates every token.
+- **Encrypted P2P `/remote` PWA.** `larkd` embeds `anomalyco/blood-p2p` (`p2p_endpoint` + `p2p_pair` over AWS-LC DTLS/TLS/Ed25519) so phones and browsers pair once via a 5-minute single-use `#pair=<token>` QR/link (from `lark remote pair`, the System tab, or Delta Chat `/remote`), persist their Ed25519 identity in IndexedDB on the static GitHub Pages PWA, and reconnect automatically over mutually authenticated WebRTC DataChannels; per-device revocation immediately aborts live connections.
 
 ## Embedded ESP32-S3 firmware (`blood-esp` + ESP-IDF 5.5)
 

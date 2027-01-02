@@ -62,6 +62,47 @@ only_from = ["lark_daemon"]
 reason = "LAN mDNS-SD advertisement belongs strictly in lark_daemon"
 
 [[boundary]]
+to = "p2p_endpoint"
+only_from = ["lark_daemon"]
+reason = "WebRTC/P2P remote transport belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "p2p_pair"
+only_from = ["lark_daemon"]
+reason = "P2P pairing token crypto belongs strictly in lark_daemon"
+
+
+[[boundary]]
+to = "p2p_core"
+only_from = ["lark_daemon"]
+reason = "P2P core IDs belong strictly in lark_daemon"
+
+[[boundary]]
+to = "crypto"
+only_from = ["lark_daemon"]
+reason = "P2P Ed25519 crypto service belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "crypto.awslc"
+only_from = ["lark_daemon"]
+reason = "AWS-LC crypto FFI belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "dtls"
+only_from = ["lark_daemon"]
+reason = "DTLS service belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "dtls.awslc"
+only_from = ["lark_daemon"]
+reason = "AWS-LC DTLS FFI belongs strictly in lark_daemon"
+
+[[boundary]]
+to = "tls.awslc"
+only_from = ["lark_daemon"]
+reason = "AWS-LC TLS FFI belongs strictly in lark_daemon"
+
+[[boundary]]
 to = "open_meteo"
 only_from = ["lark_core", "lark_http", "lark_daemon"]
 reason = "Open-Meteo weather client belongs in lark_core, lark_http, and lark_daemon"

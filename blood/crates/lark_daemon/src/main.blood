@@ -33,7 +33,7 @@ priv fn env_any_eq(names: [str], expected: str) -> bool needs { std.sys.Env } {
 }
 
 priv fn run_cli_daemon(flags: CliFlags, move sig_watcher: Option<std.sys.SignalWatcher>) -> u8
-    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
     defer close_signal_watcher_opt(move sig_watcher)
     let cfg_res = if flags.data_dir.is_some() { try { load_runtime_config(flags)? } }
         else { try { apply_cli_flags(load_runtime_config()?, flags) } }
@@ -75,15 +75,15 @@ priv fn run_cli_daemon(flags: CliFlags, move sig_watcher: Option<std.sys.SignalW
 }
 
 priv fn run_with_reactor(flags: CliFlags, mut sig_slot: Option<std.sys.SignalWatcher>, reactor_cfg: http.ClientReactorConfig) -> u8
-    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
-    provide { tls.Unaudited, http.Client.Reactor(reactor_cfg), lark_media.MediaFetcher.Live } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    provide { http.Client.Reactor(reactor_cfg), lark_media.MediaFetcher.Live } {
         let sw = std.mem.replace(mut sig_slot, .None)
         run_cli_daemon(flags, move sw)
     }
 }
 
 priv fn run_daemon_with_http_reactor(flags: CliFlags, move sig_watcher: Option<std.sys.SignalWatcher>, reactor_cfg: http.ClientReactorConfig) -> u8
-    needs { std.Log, FsWatchService, lark_core.TunnelRunner, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
     let exit_code = try {
         provide { http.HostLookup.Cached(DNS_CACHE_TTL_NS) } { run_with_reactor(flags, mut sig_slot, reactor_cfg) }
@@ -125,9 +125,9 @@ pub fn main() -> u8 {
                 log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }),
                 std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
             } {
-                // Confine `std.os.Libc` strictly to `FsWatchService.Live`.
+                // Confine `std.os.Libc` strictly to `FsWatchService.Live` and AWS-LC crypto/TLS/DTLS.
                 provide { std.os.Libc } {
-                    provide { FsWatchService.Live, lark_core.TunnelRunner.Live } {
+                    provide { FsWatchService.Live, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
                         let vk_opts = onnx_vk.VkOptions {
                             enabled: !env_any_eq(["LARK_ONNX_VULKAN", "ONNX_VULKAN"], "0"),
                             allow_igpu: env_any_eq(["LARK_VULKAN_IGPU", "ONNX_VULKAN_IGPU"], "1"),

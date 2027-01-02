@@ -22,7 +22,12 @@ pub struct RuntimeConfig {
     pub host: str = BIND_HOST, pub port: u16 = HTTP_PORT,
     pub edge_host: str = BIND_HOST, pub edge_port: u16 = DEVICE_PORT,
     pub media_proxy_port: u16 = MEDIA_PROXY_PORT, pub relay: str = lark_api.CHATMAIL_RELAY,
-    pub opentunnel_bin: Option<str> = .None,
+    pub p2p_relay_url: str = lark_api.P2P_RELAY_URL,
+    pub remote_pwa_url: str = lark_api.REMOTE_PWA_URL,
+    pub p2p_turn_url: str = "",
+    pub p2p_turn_username: str = "",
+    pub p2p_turn_password: str = "",
+    pub skip_p2p: bool = false,
     pub model_primary: Option<str> = .None, pub model_fallback: Option<str> = .None, pub model_deep: Option<str> = .None,
     pub llm_base_url: Option<str> = .None, pub llm_model: Option<str> = .None, pub weather_location: Option<str> = .None,
     pub skip_speech: bool = false, pub skip_dc: bool = false, pub otel_endpoint: str = "",
@@ -52,7 +57,7 @@ pub struct CliFlags {
     pub host: Option<str> = .None, pub port: Option<u16> = .None,
     pub edge_host: Option<str> = .None, pub edge_port: Option<u16> = .None,
     pub data_dir: Option<str> = .None, pub db_path: Option<str> = .None,
-    pub skip_speech: bool = false, pub skip_dc: bool = false,
+    pub skip_speech: bool = false, pub skip_dc: bool = false, pub skip_p2p: bool = false,
 }
 
 /// Returns the formatted version string printed by `--version`.
@@ -77,6 +82,7 @@ pub fn usage_text() -> str {
           --db-path <PATH>      SQLite database path (default: <data-dir>/lark.db; env: LARK_DB_PATH)
           --skip-speech         Skip local blood-stt, Phonon TTS, and ONNX warmup (env: LARK_SKIP_SPEECH=1)
           --skip-dc             Skip Delta Chat RPC supervisor (env: LARK_SKIP_DC=1)
+          --skip-p2p            Skip blood-p2p remote PWA listener (env: LARK_SKIP_P2P=1)
     """
 }
 
@@ -86,7 +92,8 @@ priv fn load_env_snapshot() -> config.Snapshot needs { std.sys.Env } {
         "HOME", "LARK_REPO_DIR", "LARK_DIRECTORY", "LARK_DATA_DIR", "LARK_DB_PATH",
         "LARK_AGENT_FILE", "LARK_STT_MODELS_DIR", "LARK_HOST", "LARK_PORT", "LARK_EDGE_HOST",
         "LARK_DEVICE_PORT", "LARK_EDGE_PORT", "LARK_MEDIA_PROXY_PORT", "LARK_CHATMAIL_RELAY",
-        "LARK_OPENTUNNEL_BIN", "LARK_DISABLE_TUNNELS", "LARK_MODEL_PRIMARY",
+        "LARK_P2P_RELAY_URL", "LARK_REMOTE_PWA_URL", "LARK_P2P_TURN_URL",
+        "LARK_P2P_TURN_USERNAME", "LARK_P2P_TURN_PASSWORD", "LARK_SKIP_P2P", "LARK_MODEL_PRIMARY",
         "LARK_MODEL_FALLBACK", "LARK_MODEL_DEEP", "LARK_LLM_BASE_URL", "LARK_LLM_MODEL",
         "LARK_WEATHER_LOCATION", "LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH", "LARK_SKIP_DC",
         "LARK_DISABLE_DC", "OTEL_EXPORTER_OTLP_ENDPOINT", "LARK_OTEL_ENDPOINT",
@@ -124,7 +131,6 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn read_trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } {
     let t = read_text_opt(path)?.trim(); if t.is_empty() { .None } else { .Some(t) }
 }
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } { !path.trim().is_empty() && ((try std.sys.Fs.exists(path)).ok() ?? false) }
 priv fn resolve_abs_dir(raw: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(raw)).ok() ?? std.path.normalize(raw) }
 priv fn ensure_config_dir(dir: str) needs { std.sys.Fs } fails { ConfigError } {
     let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail ConfigError { msg: "failed to create ${dir}: ${kind.message()}" } }
@@ -166,13 +172,6 @@ pub fn load_or_create_admin_token(data_dir: str) -> str needs { std.sys.Env, std
 pub fn load_device_token(data_dir: str, admin_token: str) -> str needs { std.sys.Env, std.sys.Fs } {
     lookup_token(data_dir, "LARK_DEVICE_TOKEN", "device-token") ?? admin_token.clone()
 }
-priv fn resolve_opentunnel_bin(data_dir: str, env: config.Snapshot) -> Option<str> needs { std.sys.Fs } {
-    if env_bool(env, ["LARK_DISABLE_TUNNELS"]) { return .None }
-    if env_first(env, ["LARK_OPENTUNNEL_BIN"]) is .Some(explicit) { return .Some(explicit) }
-    let in_data = std.path.join(data_dir, "bin/opentunnel"); if path_exists(in_data) { return .Some(in_data) }
-    if env_first(env, ["HOME"]) is .Some(home) { let p = std.path.join(home, ".local/bin/opentunnel"); if path_exists(p) { return .Some(p) } }
-    .None
-}
 priv fn require_non_empty(raw: str, flag_name: str) -> str fails { ConfigError } {
     let t = raw.trim(); if t.is_empty() { fail ConfigError { msg: "${flag_name} cannot be empty" } }; t
 }
@@ -193,6 +192,7 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
             "--print-openapi" => { flags.action = select_action(flags.action, .PrintOpenApi); continue }
             "--skip-speech" => { flags.skip_speech = true; continue }
             "--skip-dc" => { flags.skip_dc = true; continue }
+            "--skip-p2p" => { flags.skip_p2p = true; continue }
             _ => (),
         }
         let (opt_name, opt_val): (str, str) = match (try std.text.split_once(raw, "=")) {
@@ -225,6 +225,7 @@ pub fn apply_cli_flags(config: RuntimeConfig, flags: CliFlags) -> RuntimeConfig 
     if flags.edge_host is .Some(eh) { next.edge_host = eh.clone() }
     next.port = flags.port ?? next.port; next.edge_port = flags.edge_port ?? next.edge_port
     next.skip_speech = next.skip_speech || flags.skip_speech; next.skip_dc = next.skip_dc || flags.skip_dc
+    next.skip_p2p = next.skip_p2p || flags.skip_p2p
     next
 }
 
@@ -247,7 +248,12 @@ pub fn load_runtime_config(flags: CliFlags = CliFlags {}) -> RuntimeConfig needs
         edge_port: flags.edge_port ?? env_u16(env, ["LARK_DEVICE_PORT", "LARK_EDGE_PORT"], DEVICE_PORT),
         media_proxy_port: env_u16(env, ["LARK_MEDIA_PROXY_PORT"], MEDIA_PROXY_PORT),
         relay: env_str(env, "LARK_CHATMAIL_RELAY", lark_api.CHATMAIL_RELAY),
-        opentunnel_bin: resolve_opentunnel_bin(data_dir, env),
+        p2p_relay_url: env_str(env, "LARK_P2P_RELAY_URL", lark_api.P2P_RELAY_URL),
+        remote_pwa_url: env_str(env, "LARK_REMOTE_PWA_URL", lark_api.REMOTE_PWA_URL),
+        p2p_turn_url: env_str(env, "LARK_P2P_TURN_URL", ""),
+        p2p_turn_username: env_str(env, "LARK_P2P_TURN_USERNAME", ""),
+        p2p_turn_password: env_str(env, "LARK_P2P_TURN_PASSWORD", ""),
+        skip_p2p: flags.skip_p2p || env_bool(env, ["LARK_SKIP_P2P"]),
         model_primary: env_first(env, ["LARK_MODEL_PRIMARY"]), model_fallback: env_first(env, ["LARK_MODEL_FALLBACK"]),
         model_deep: env_first(env, ["LARK_MODEL_DEEP"]), llm_base_url: env_first(env, ["LARK_LLM_BASE_URL"]),
         llm_model: env_first(env, ["LARK_LLM_MODEL"]),

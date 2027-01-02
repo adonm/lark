@@ -6,6 +6,11 @@ pub enum CheckScope { Full, Fast, BloodOnly, BloodLintOnly, BandageOnly, ProtoOn
 
 priv struct ToolSpec { env_var: str, bin_name: str, require_env: str, label: str }
 
+pub fn resolve_blood_cc_env() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if env_nonempty("BLOOD_CC").is_some() { return [] }
+    if (try std.sys.Fs.exists("/usr/bin/clang")).ok() ?? false { return [("BLOOD_CC", "/usr/bin/clang")] }
+    []
+}
 priv fn resolve_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let fb: [str; 2] = [if home.is_empty() { "" } else { "${home}/.blood/bin/blood" }, if home.is_empty() { "" } else { "${home}/.local/blood/blood" }]
@@ -115,7 +120,8 @@ pub fn run_check_blood(repo: str, fast_mode: bool = false) -> str needs { std.sy
     }
     let blood_dir = std.path.join(repo, "blood")
     std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin")) catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create blood/bin: ${kind.message()}" } }
-    let spec = ProcSpec { cwd: blood_dir.clone(), env_drop: ["CC"] }
+    let blood_cc = resolve_blood_cc_env()
+    let spec = ProcSpec { cwd: blood_dir.clone(), env_set: blood_cc.clone(), env_drop: ["CC"] }
     run_blood_load_check_lint(blood_bin, spec)?
     let home = std.sys.Env.var("HOME") ?? ""
     if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", [if home.is_empty() { "" } else { "${home}/.local/bin/wasm-ld" }]) is .Some(wld) {
@@ -126,7 +132,8 @@ pub fn run_check_blood(repo: str, fast_mode: bool = false) -> str needs { std.sy
     let host_crates: [str; 8] = ["crates/lark_wasm/", "crates/lark_db/", "crates/lark_edge/", "crates/lark_llm/", "crates/lark_media/", "crates/lark_core/", "crates/lark_http/", "crates/lark_cli/"]
     if fast_mode {
         let vm_args: Vec<str> = ["test", "--skip-tag", "slow", "--skip-tag", "sim"]; push_crates(mut vm_args, pure_crates)
-        run_proc(blood_bin, vm_args, ProcSpec { cwd: blood_dir.clone(), env_set: [("BLOOD_TEST_VM", "1")], env_drop: ["CC"] })?
+        let vm_env = blood_cc.clone(); vm_env.push(("BLOOD_TEST_VM", "1"))
+        run_proc(blood_bin, vm_args, ProcSpec { cwd: blood_dir.clone(), env_set: vm_env, env_drop: ["CC"] })?
         run_proc(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], spec)?
         let dev_args: Vec<str> = ["test", "--dev", "--skip-tag", "slow", "--skip-tag", "sim"]; push_crates(mut dev_args, host_crates); dev_args.push("crates/lark_daemon/")
         run_proc(blood_bin, dev_args, spec)?
@@ -184,7 +191,7 @@ pub fn run_check(scope: CheckScope, fast_ref: str) -> str needs { std.sys.Env, s
         .BloodOnly => return run_check_blood(repo)?,
         .BloodLintOnly => {
             let .Some(b) = resolve_blood_bin() else { return "SKIP blood_check (blood not installed)\n" }
-            run_blood_load_check_lint(b, ProcSpec { cwd: std.path.join(repo, "blood"), env_drop: ["CC"] })?; return "PASS blood load, check, and lint\n"
+            run_blood_load_check_lint(b, ProcSpec { cwd: std.path.join(repo, "blood"), env_set: resolve_blood_cc_env(), env_drop: ["CC"] })?; return "PASS blood load, check, and lint\n"
         }
         .BandageOnly => return run_check_bandage(repo)?,
         .ProtoOnly => {

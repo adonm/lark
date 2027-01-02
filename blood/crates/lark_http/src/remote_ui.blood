@@ -70,6 +70,7 @@ priv struct RemoteInitState {
     history_q: str, history_channel: str, history_sort: str, pair: lark_api.PairView,
     @std.Json(omit_empty) auth: Option<llm_auth.AuthHealthSummary> = .None,
     metrics: lark_api.MetricsSummary, ui_states: Vec<lark_api.UiStateEntry>,
+    remote_peers: lark_api.RemotePeersResponse = lark_api.RemotePeersResponse {},
 }
 
 pub fn build_remote_init_state(
@@ -96,7 +97,25 @@ pub fn build_remote_init_state(
         history_q: q, history_channel: channel_name, history_sort: sort_name,
         pair: lark_api.PairView { qr: (try router.dc_pairing_qr()).ok() ?? "", address: snap.household.dc_address },
         auth: router.auth_health(), metrics: router.metrics_summary(), ui_states,
+        remote_peers: router.remote_list_peers(),
     })
+}
+
+/// Builds the initial JSON state payload for a P2P remote PWA bootstrap (using relative asset URLs).
+pub fn build_p2p_bootstrap_json(
+    router: lark_core.Router, scope: lark_core.RemoteTokenScope, tab: str = "home",
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = HttpRequest {
+        method: "GET", raw_target: "/remote?tab=${normalize_remote_tab(tab)}", path: "/remote",
+        query_raw: "tab=${normalize_remote_tab(tab)}",
+        query_params: [("tab", normalize_remote_tab(tab))], query_parsed: true,
+    }
+    build_remote_init_state(router, scope, req, "p2p", "./remote-hook.js", "./voice-worklet.js")
+}
+
+/// Renders the `(state, ui_state)` JSON push payloads for connected P2P remote clients.
+pub fn build_p2p_sse_payloads(router: lark_core.Router) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    (build_remote_snapshot(router).to_json(), build_vocat_ui_states_json(router))
 }
 
 pub fn build_vocat_ui_states_json(router: lark_core.Router) -> str needs { std.sys.Fs, std.sys.Clock } {

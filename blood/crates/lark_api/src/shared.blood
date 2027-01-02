@@ -10,6 +10,18 @@ pub const MEMORY_MAX_BYTES: u64 = 16_384u64
 /// Default Delta Chat/chatmail relay host.
 pub const CHATMAIL_RELAY: str = "nine.testrun.org"
 
+/// Hosted static PWA origin for P2P remote control (GitHub Pages).
+pub const REMOTE_PWA_URL: str = "https://adonm.github.io/lark/remote/"
+
+/// Blood-p2p signaling/STUN relay WebSocket URL.
+pub const P2P_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
+
+/// Protocol/ALPN name for authenticated Lark remote DataChannel sessions.
+pub const P2P_REMOTE_PROTOCOL: str = "lark-remote/1"
+
+/// Protocol/ALPN name for blood-p2p single-use pairing token exchange.
+pub const P2P_PAIR_PROTOCOL: str = "opencode-pair-token/2"
+
 /// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
 pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
     if (try w.field_raw(key, raw_json)).is_err() { w.field_str(key, raw_json) }
@@ -44,6 +56,8 @@ pub const REMOTE_API_PLAYBACK_QUEUE_MOVE: str = "/remote/api/playback/queue/move
 pub const REMOTE_API_PLAYBACK_QUEUE_NEXT: str = "/remote/api/playback/queue/next"
 pub const REMOTE_API_PLAYBACK_QUEUE_REMOVE: str = "/remote/api/playback/queue/remove"
 pub const REMOTE_API_PLAYBACK_QUEUE: str = "/remote/api/playback/queue"
+pub const REMOTE_API_PEERS: str = "/remote/api/peers"
+pub const REMOTE_API_PEERS_PAIR: str = "/remote/api/peers/pair"
 pub const REMOTE_API_REVOKE: str = "/remote/api/revoke"
 pub const REMOTE_API_STATION: str = "/remote/api/station"
 pub const REMOTE_API_TIMERS: str = "/remote/api/timers"

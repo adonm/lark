@@ -91,28 +91,87 @@ pub fn Router.remote_issue_local(r: Router, contact: str, contact_name: str) -> 
     Shared.with_mutex(r.state) { mut st => st.remote.issue_local(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact, contact_name)? }
 }
 
-/// Issues a full clickable `https://<route>.opentunnel.xyz/remote?token=...` household link.
-pub fn Router.remote_issue(r: Router, contact: str, contact_name: str, now_ms_opt: Option<i64> = .None) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, TunnelRunner } fails { CoreError } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let plan = Shared.with_mutex(r.state) { mut st => st.remote.plan_issue(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact, contact_name)? }
-    let url = match plan {
-        .Ready { url } => url.clone(),
-        .Create { bin, args, .. } | .Update { bin, args, .. } => {
-            let res = TunnelRunner.run(bin, args.view_of(), REMOTE_TUNNEL_TIMEOUT_MS)
-            Shared.with_mutex(r.state) { mut st => st.remote.complete_issue(mut st.db, plan, res, contact, contact_name, now_ms)? }
-        }
-    }
-    let _ = r.notifier.notify(); url
+/// Attaches a poller waker to the router's `ChangeNotifier` for sub-millisecond P2P wakeups.
+pub fn Router.set_p2p_waker(r: Router, move w: std.sys.Waker) { r.notifier.set_waker(move w) }
+
+/// Detaches any registered P2P poller waker.
+pub fn Router.clear_p2p_waker(r: Router) { r.notifier.clear_waker() }
+
+/// Loads or initializes the persistent 32-byte Ed25519 P2P identity seed.
+pub fn Router.remote_ensure_p2p_seed(r: Router) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
+    Shared.with_mutex(r.state) { mut st => RemoteManager.ensure_identity_seed(mut st.db)? }
 }
 
-/// Revokes a household remote contact token and notifies SSE listeners.
-pub fn Router.remote_revoke(r: Router, contact: str) -> u64 needs { std.sys.Fs, TunnelRunner } fails { CoreError } {
+/// Updates live P2P runtime metrics (relay state, server public key, connected peer keys, active invites).
+pub fn Router.remote_set_p2p_runtime(r: Router, server_pub: str, relay_connected: bool, move online_peers: Vec<str>, active_invites: u64) {
+    Shared.with_mutex(r.state) { mut st => st.remote.set_p2p_runtime(server_pub, relay_connected, move online_peers, active_invites) }
+}
+
+/// Returns current P2P remote status summary.
+pub fn Router.remote_status(r: Router) -> lark_api.RemoteStatusInfo needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st => st.remote.status(mut st.db) }
+}
+
+/// Lists paired P2P remote devices along with live connection status.
+pub fn Router.remote_list_peers(r: Router) -> lark_api.RemotePeersResponse needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st => st.remote.list_peers(mut st.db) }
+}
+
+/// Creates a single-use 5-minute P2P remote pairing invite and wakes the P2P runtime to publish it.
+pub fn Router.remote_create_pair_invite(r: Router, label: str = "", owner_contact: str = "", now_ms_opt: Option<i64> = .None) -> lark_api.RemotePairResponse needs { std.sys.Clock, std.sys.Random } fails { CoreError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let resp = Shared.with_mutex(r.state) { mut st => st.remote.create_pair_invite(label, owner_contact, now_ms)? }
+    let _ = r.notifier.notify()
+    resp
+}
+
+/// Drains queued P2P pairing invites for the daemon runtime to publish.
+pub fn Router.remote_drain_pending_invites(r: Router) -> Vec<P2pPendingInvite> {
+    Shared.with_mutex(r.state) { mut st => st.remote.drain_pending_invites() }
+}
+
+/// Persists a newly enrolled P2P remote peer and notifies UI subscribers.
+pub fn Router.remote_register_peer(r: Router, peer: lark_db.RemotePeerRow) needs { std.sys.Fs } fails { CoreError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.db.upsert_remote_peer(peer) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Looks up a paired P2P remote peer by 64-char hex Ed25519 public key.
+pub fn Router.remote_lookup_peer(r: Router, peer_pub: str) -> Option<lark_db.RemotePeerRow> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st => (try st.db.get_remote_peer(peer_pub)).ok() ?? .None }
+}
+
+/// Updates `last_seen_at` for a connected P2P remote peer.
+pub fn Router.remote_touch_peer(r: Router, peer_pub: str, last_seen_at: str) needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.touch_remote_peer(peer_pub, last_seen_at)) { .Ok(_) => (), .Err(_) => () }
+    }
+}
+
+/// Revokes a single paired P2P remote peer by `device_id` or `peer_pub` and wakes the P2P runtime.
+pub fn Router.remote_revoke_peer(r: Router, id_or_pub: str) -> Option<lark_db.RemotePeerRow> needs { std.sys.Fs } fails { CoreError } {
+    let removed = Shared.with_mutex(r.state) { mut st => st.remote.revoke_peer(mut st.db, id_or_pub)? }
+    if removed.is_some() { let _ = r.notifier.notify() }
+    removed
+}
+
+/// Drains recently revoked `peer_pub` keys so the P2P runtime disconnects them immediately.
+pub fn Router.remote_drain_revoked_peers(r: Router) -> Vec<str> {
+    Shared.with_mutex(r.state) { mut st => st.remote.drain_revoked_peers() }
+}
+
+/// Issues a clickable 5-minute P2P pairing URL (`https://.../remote/#pair=<token>`) for a household contact.
+pub fn Router.remote_issue(r: Router, contact: str, contact_name: str, now_ms_opt: Option<i64> = .None) -> str needs { std.sys.Clock, std.sys.Random } fails { CoreError } {
+    r.remote_create_pair_invite(contact_name, contact, now_ms_opt)?.url
+}
+
+/// Revokes a household remote contact's LAN token and paired P2P devices and notifies listeners.
+pub fn Router.remote_revoke(r: Router, contact: str) -> u64 needs { std.sys.Fs } fails { CoreError } {
     let left = Shared.with_mutex(r.state) { mut st => st.remote.revoke(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact)? }
     let _ = r.notifier.notify(); left
 }
-
-/// Lists active/persisted OpenTunnel routes.
-pub fn Router.remote_list_tunnels(r: Router) -> Vec<TunnelInfo> { Shared.with_mutex(r.state) { mut st => st.remote.list_tunnels() } }
 
 // ---- Single Household Delta Chat facade -------------------------------------
 
@@ -146,8 +205,8 @@ pub fn Router.dc_list_contacts(r: Router) -> Vec<DcContact> needs { std.sys.Fs }
     Shared.with_mutex(r.state) { st => let .Some(dc) = st.dc else { fail DeltaChatError { msg: "Delta Chat unavailable" } }; dc.list_paired_contacts()? }
 }
 
-/// Unpairs a Delta Chat contact from the household bot and revokes its remote token.
-pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, TunnelRunner } fails { DeltaChatError } {
+/// Unpairs a Delta Chat contact from the household bot and revokes its remote access.
+pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs } fails { DeltaChatError } {
     let key_opt = Shared.with_mutex(r.state) { st => let .Some(dc) = st.dc else { fail DeltaChatError { msg: "Delta Chat unavailable" } }; dc.unpair_contact(contact_id)? }
     if key_opt is .Some(k) { if (try r.remote_revoke(k)) is .Err(_) {} }; let _ = r.notifier.notify()
 }

@@ -3,7 +3,7 @@ namespace lark_db
 priv const DEFAULT_TERMINAL_VOLUME: i64 = 55
 priv const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
-pub const SCHEMA_VERSION: i64 = 2i64
+pub const SCHEMA_VERSION: i64 = 3i64
 pub const MESSAGE_RETENTION_DAYS: i64 = 30i64
 pub const MESSAGE_RETENTION_MS: i64 = 30i64 * 86_400_000i64
 
@@ -12,12 +12,12 @@ pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
     if terminal_id.starts_with("web-") { DEFAULT_VIRTUAL_TERMINAL_VOLUME } else { DEFAULT_TERMINAL_VOLUME }
 }
 
-priv const SCHEMA_TABLES: [str; 12] = [
+priv const SCHEMA_TABLES: [str; 13] = [
     "stations", "terminals", "terminal_prefs", "sessions", "messages", "memory",
-    "timers", "calendar_events", "meta", "playback_checkpoints", "listening_progress", "playback_queue",
+    "timers", "calendar_events", "meta", "playback_checkpoints", "listening_progress", "playback_queue", "remote_peers",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 22] = [
+priv const SCHEMA_STATEMENTS: [str; 24] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -40,6 +40,8 @@ priv const SCHEMA_STATEMENTS: [str; 22] = [
     "CREATE INDEX IF NOT EXISTS messages_station_ts_id ON messages (station_id, ts_ms DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS messages_channel_ts_id ON messages (channel, ts_ms DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS messages_peer_lower ON messages (peer)",
+    "CREATE TABLE IF NOT EXISTS remote_peers (peer_pub TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE, label TEXT NOT NULL DEFAULT '', owner_contact TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '', last_seen_at TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS remote_peers_owner ON remote_peers (owner_contact)",
 ]
 
 @derive(std.Eq, std.Show)
@@ -72,6 +74,7 @@ pub enum RemoteHistoryChannel { All, InPerson, DeltaChat }
 @derive(std.Eq, std.Show, std.Json) pub struct RemoveMemoryResult { pub row: Option<MemoryRow>, pub removed: u64 }
 @derive(std.Eq, std.Show, std.Json) pub struct TimerRow { pub id: str, pub station_id: str, pub label: str, pub say: str, pub chime: str, pub wake_agent: bool = false, pub created_at: str, pub fire_at: str, pub notes: Vec<str> = [], pub r#recur: str = "" }
 @derive(std.Eq, std.Show) pub struct TimerDueRow { pub id: str, pub fire_at: str, pub fire_at_ms: i64 = 0i64, pub r#recur: str = "" }
+@derive(std.Eq, std.Show, std.Json) pub struct RemotePeerRow { pub peer_pub: str, pub device_id: str, pub label: str = "", pub owner_contact: str = "", pub platform: str = "", pub created_at: str = "", pub last_seen_at: str = "" }
 
 /// Escapes SQL LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`.
 pub fn escape_like(value: str) -> str {

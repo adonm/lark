@@ -32,7 +32,7 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 - **13 capability-fenced crates:** `lark_edge`, `lark_llm`, `lark_media`, `lark_core`, `lark_http`, and `lark_daemon` each carry strict `blood/bandage.toml` boundary rules:
   - `lark_api` and `lark_ui` enforce `allow = ["std"]`; `lark_parse` enforces `allow = ["std", "xml", "date", "ics"]`.
   - `blood-onnx/pkg/onnx_vk` (Vulkan 1.3 via C11 dispatch trampolines + `bnaga`), `pkg/watch` (`inotify`/`epoll` via `FsWatchService.Live`, zero C files), and `pkg/log` are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`, with zero `std.Unsafe` and `std.os.Libc` confined to `FsWatchService.Live`.
-  - `lark_core.TunnelRunner` isolates `opentunnel` subprocess execution behind an injectable shareable service (`TunnelRunner.Live` provided in `lark_daemon`, `TunnelRunner.Disabled` / fake runners in tests); `lark check-repo` rejects any direct `std.sys.Stdio` or `std.sys.Process` in library crates (while upstream `pkg/bsqlite` and `pkg/http` still carry transitive manifest caps).
+  - `anomalyco/blood-p2p` (`p2p_endpoint`, `p2p_pair`) and AWS-LC (`crypto.awslc`, `dtls.awslc`, `tls.awslc`) are confined strictly to `lark_daemon`; `lark check-repo` rejects any direct `std.sys.Stdio` or `std.sys.Process` in all library crates (zero subprocess tunnels).
   - `lark_media` is the sole crate allowed to import `korotkoff` and `tls12`, with no `.Env` and no `.Stdio`.
   - `lark_edge` has no `.Env`, no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `onnx_vk`.
   - `lark_llm` can only touch `lark_db` and external HTTPS.
@@ -57,10 +57,10 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 | Resource pooling | `pkg/pool` (`Pool` / `KeyedPool`, zero-cap linear checkout tickets) | Planned (Phase B3) |
 | Dense typed IDs | `std.arena.Arena<Id, T>` + `@derive(std.arena.Ordinal)` | Planned (Phase B3) |
 | Deterministic simulation | `std.sim` + `std.Tape` deterministic concurrency schedules | Planned (Phase B4) |
-| TLS | `pkg/tls` (1.3) + `tls12` (`lark_media`); track `pkg/tls.awslc` for internet-facing prod | Trusted LAN / Tracking `tls.awslc` |
+| TLS, DTLS & P2P | `pkg/tls.awslc` + `pkg/dtls.awslc` + `pkg/crypto.awslc` + `anomalyco/blood-p2p` (`lark_daemon`) | Adopted |
 
-:::warning[Pre-alpha crypto & TLS notice]
-Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementations. Lark stays inside a trusted LAN boundary (`LARK_TOKEN`) with OpenTunnel handling external HTTPS termination for `/remote`. For direct internet-facing deployments, track `pkg/tls.awslc` (Phase B5).
+:::note[Audited AWS-LC transport in larkd]
+`lark_daemon` provides `crypto.awslc.Live`, `dtls.awslc.Live`, and `tls.awslc.Live` for outbound HTTPS/Delta Chat and `blood-p2p` WebRTC remote sessions, paired with mutual Ed25519 authentication and per-device SQLite allowlisting.
 :::
 
 ## 4. Linear types, contracts & lint discipline

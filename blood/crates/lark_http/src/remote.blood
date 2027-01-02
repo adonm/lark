@@ -196,8 +196,7 @@ priv fn handle_remote_history_get(router: lark_core.Router, scope: lark_core.Rem
     }
     HttpResponse.json(200u16, router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt).to_json())
 }
-priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
-    let (_, scope) = authorize_remote_read(router, req)?
+priv fn dispatch_remote_api_get_authed(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let .Some(rid) = route_id_of(req.route_id) else { fail http_error(404u16, "Not found") }
     match rid {
         .RemoteState => HttpResponse.json(200u16, build_remote_snapshot(router).to_json()),
@@ -205,6 +204,7 @@ priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> Htt
             let qr = router.dc_pairing_qr() catch { e => fail http_error(503u16, e.msg) }
             json_ok(RemotePairResp { qr, address: router.snapshot().household.dc_address, contacts: (try router.dc_list_contacts()).ok() ?? [] })
         },
+        .RemotePeersList => json_ok(router.remote_list_peers()),
         .RemoteHistory => handle_remote_history_get(router, scope, req)?,
         .VocatState => HttpResponse.json(200u16, build_vocat_ui_states_json(router)),
         .CalendarList => HttpResponse.json(200u16, build_remote_calendar_json(router)),
@@ -214,6 +214,10 @@ priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> Htt
         .ListenCover => handle_remote_listen_cover_get(req)?, .PlaybackHistory => handle_remote_playback_history_get(router, req)?,
         .PlaybackQueue => handle_remote_playback_queue_get(router)?, _ => fail http_error(404u16, "Not found"),
     }
+}
+priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let (_, scope) = authorize_remote_read(router, req)?
+    dispatch_remote_api_get_authed(router, scope, req)?
 }
 
 @derive(std.Json) priv struct RemoteSayReq { station_id: str = "", text: str = "" }
@@ -331,7 +335,7 @@ priv fn remote_mut_timer_set(router: lark_core.Router, req: HttpRequest) -> Http
 }
 priv fn remote_mut_core(
     router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
-) -> Option<HttpResponse> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
+) -> Option<HttpResponse> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
     let .Some(rid) = route_id_of(req.route_id) else { return .None }
     match rid {
         .RemoteSay => {
@@ -372,6 +376,14 @@ priv fn remote_mut_core(
             .Some(execute_memory_post(router, b, move (if cn.is_empty() { scope.contact.clone() } else { cn }), true)?)
         }
         .RemoteMemoryDelete => { delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?; .Some(ok_state_response(router, "Note deleted.")) }
+        .RemotePeerPairCreate => .Some(handle_remote_pair_invite_create(router, req)?),
+        .RemotePeerRevoke => {
+            let pid = req.path_param(0, "Peer ID is required")?
+            let .Some(_) = (router.remote_revoke_peer(pid) catch { e => fail map_core_error(e) }) else {
+                fail http_error(404u16, "Remote device not found")
+            }
+            .Some(json_ok(router.remote_list_peers()))
+        }
         .RemoteRevoke => {
             let _ = decode_json_body<EmptyReq>(req, true)?; let _ = router.remote_revoke(scope.contact) catch { e => fail map_core_error(e) }
             .Some(HttpResponse.json_with_headers(200u16, "{\"ok\":true,\"message\":\"Remote controls off.\"}", [
@@ -382,12 +394,11 @@ priv fn remote_mut_core(
         _ => .None,
     }
 }
-priv fn handle_remote_api_mutation(
-    router: lark_core.Router, req: HttpRequest,
+priv fn dispatch_remote_api_mutation_authed(
+    router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
-    let scope = enforce_remote_mutation(router, req)?
     if remote_mutation_media_flows(router, req)? is .Some(r) { return r }
     let .Some(rid) = route_id_of(req.route_id) else { fail http_error(404u16, "Not found") }
     if rid is .CalendarUpsert || rid is .CalendarImportIcs || rid is .CalendarImportBulk || rid is .CalendarDelete { return handle_remote_calendar_mutation(router, req)? }
@@ -395,11 +406,96 @@ priv fn handle_remote_api_mutation(
     if remote_mut_core(router, scope, req)? is .Some(r) { return r }
     fail http_error(404u16, "Not found")
 }
+priv fn handle_remote_api_mutation(
+    router: lark_core.Router, req: HttpRequest,
+) -> HttpResponse
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    fails { HttpError } {
+    let scope = enforce_remote_mutation(router, req)?
+    dispatch_remote_api_mutation_authed(router, scope, req)?
+}
+
+priv fn parse_p2p_method(raw: str) -> Option<http.Method> {
+    match std.text.ascii_upper_str(raw.trim()) {
+        "GET" => .Some(.Get), "HEAD" => .Some(.Head), "POST" => .Some(.Post),
+        "PUT" => .Some(.Put), "PATCH" => .Some(.Patch), "DELETE" => .Some(.Delete),
+        _ => .None,
+    }
+}
+
+priv fn handle_remote_pair_invite_create(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { std.sys.Clock, std.sys.Random } fails { HttpError } {
+    let b = decode_json_body<lark_api.RemotePairRequest>(req, true)?
+    let label = opt_str(b.label, 80u64, "label")? ?? ""
+    let owner = opt_str(b.owner_contact, 160u64, "owner_contact")? ?? ""
+    json_ok(router.remote_create_pair_invite(label, owner) catch { e => fail map_core_error(e) })
+}
+
+/// Compiles the canonical Lark HTTP route table for zero-duplication P2P `/remote/api/*` dispatch.
+pub fn compile_p2p_remote_router() -> Option<http.Router> {
+    let b = http.RouterBuilder.new()
+    if (try register_lark_routes(mut b)).is_err() { return .None }
+    (try b.compile()).ok()
+}
+
+/// Dispatches an authenticated P2P remote request through the canonical `/remote/api/*` handlers.
+/// Non-`/remote/api/*` routes are refused with HTTP 404.
+pub fn dispatch_p2p_remote_request(
+    table: http.Router,
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    method_str: str,
+    raw_target: str,
+    headers: Vec<HttpHeader>,
+    move body: Vec<u8>,
+) -> HttpResponse
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    let .Some(method) = parse_p2p_method(method_str) else { return HttpResponse.from_error(http_error(405u16, "Method not allowed")) }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let target_bytes = std.bytes.of_str(raw_target)
+    let matched = table.match_target_bytes(method, target_bytes.view_of(), mut spans)
+    let (route_id, param_count, query_raw) = match matched {
+        .Found { index, param_count, query, has_query, .. } => {
+            let q = if has_query && (query.off.to_u64() + query.len.to_u64()) <= target_bytes.len() {
+                std.text.from_utf8_lossy(target_bytes.view_of()[query.off.to_u64()..(query.off.to_u64() + query.len.to_u64())])
+            } else { "" }
+            (index.to_u32(), param_count.to_u64(), q)
+        }
+        .WrongMethod { .. } => return HttpResponse.from_error(http_error(405u16, "Method not allowed")),
+        .BadTarget => return HttpResponse.from_error(http_error(400u16, "Bad request target")),
+        .NotFound | .OptionsStar { .. } => return HttpResponse.from_error(http_error(404u16, "Not found")),
+    }
+    let .Some(spec) = lark_route_spec(route_id) else { return HttpResponse.from_error(http_error(404u16, "Not found")) }
+    if !spec.path.starts_with("${lark_api.REMOTE_PATH}/api/") {
+        return HttpResponse.from_error(http_error(404u16, "Not found"))
+    }
+    let (path, _) = match (try std.text.split_once(raw_target, "?")) { .Ok(p) => (p.before, p.after), .Err(_) => (raw_target.clone(), "") }
+    let params: Vec<str> = Vec.with_capacity(param_count)
+    for i in 0u64..param_count {
+        let sp = spans[i]
+        let s = sp.off.to_u64(); let e = s + sp.len.to_u64()
+        params.push(if e <= target_bytes.len() { std.text.from_utf8_lossy(target_bytes.view_of()[s..e]) } else { "" })
+    }
+    let query_params = parse_query_params(query_raw)
+    let canon_method = http.method_name(method)
+    let req = HttpRequest {
+        method: canon_method.clone(), raw_target: raw_target.clone(), path, query_raw,
+        headers: headers.clone(), body: move body, route_id, params, query_params: move query_params, query_parsed: true,
+    }
+    let res = if canon_method == "GET" || canon_method == "HEAD" {
+        try { dispatch_remote_api_get_authed(router, scope, req)? }
+    } else {
+        try { dispatch_remote_api_mutation_authed(router, scope, req)? }
+    }
+    match res {
+        .Ok(resp) => move resp,
+        .Err(err) => HttpResponse.from_error(err),
+    }
+}
 
 pub fn handle_remote(
     config: HttpConfig, router: lark_core.Router, asset_cache: view Shared<Mutex<RemoteAssetCache>>, req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let .Some(spec) = lark_route_spec(req.route_id) else { fail http_error(404u16, "Not found") }
     if spec.path.starts_with("${lark_api.REMOTE_PATH}/api/") {

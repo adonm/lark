@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'assets/remote/**'
+      - 'blood/crates/lark_wasm/**'
+      - 'blood/crates/lark_api/**'
+      - 'blood/crates/lark_ui/**'
+      - 'blood/package.lock'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -19,9 +24,51 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install wasm-ld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v0.0.30
+          key: ${{ runner.os }}-blood-v0.0.30-v2
+      - name: Install Blood v0.0.30
+        env:
+          CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/toolchains/v0.0.30"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            archive="$RUNNER_TEMP/blood-0.0.30-linux-x86_64.tar.gz"
+            curl -fsSL -o "$archive" \
+              https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+            printf '%s  %s\n' \
+              '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab' \
+              "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$dest"
+          fi
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood/*/pkgs
+          key: ${{ runner.os }}-blood-pkgs-v3-${{ hashFiles('blood/package.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-pkgs-v3-
+      - name: Build lark_wasm (vocat.wasm)
+        run: |
+          set -euo pipefail
+          cd blood
+          blood pkg fetch
+          mkdir -p bin
+          blood build lark_wasm --emit cdylib --target wasm32-unknown-unknown --release -o bin/vocat.wasm
       - name: Install bloody v0.3.3
         run: |
           set -euo pipefail
@@ -41,6 +88,12 @@ jobs:
         run: |
           bloody check --strict
           bloody build
+      - name: Stage static P2P remote PWA at /remote/
+        run: |
+          set -euo pipefail
+          mkdir -p docs/out/remote
+          cp assets/remote/* docs/out/remote/
+          cp blood/bin/vocat.wasm docs/out/remote/vocat.wasm
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

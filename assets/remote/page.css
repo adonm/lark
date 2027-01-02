@@ -1664,3 +1664,26 @@ dialog.listen-dialog[open]::backdrop {
 .listen-chapter-btn.is-active {
   color: var(--accent, #ff5a1f);
 }
+
+/* Static P2P PWA pairing shell & live connection bar */
+.pwa-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.45rem 1rem; font-size: 0.78rem; border-bottom: 1px solid var(--line, #2a2d36); background: var(--panel, #16181e); color: var(--fg, #f2efe9); }
+.pwa-bar[hidden], .pwa-stage[hidden] { display: none; }
+.pwa-bar-left, .pwa-bar-actions { display: flex; align-items: center; gap: 0.5rem; }
+.pwa-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; background: #8c92a4; }
+.pwa-dot-ok { background: #4ee0a8; }
+.pwa-dot-wait { background: #ff9f43; }
+.pwa-dot-err { background: #ff5a1f; }
+.pwa-stage { min-height: 100dvh; display: grid; place-items: center; padding: 1.25rem; }
+.pwa-card { width: min(100%, 440px); padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; }
+.pwa-brand { display: flex; align-items: center; gap: 0.9rem; }
+.pwa-logo { border-radius: 10px; flex-shrink: 0; }
+.pwa-title { margin: 0; font-size: 1.25rem; letter-spacing: 0.02em; }
+.pwa-sub { margin: 0.15rem 0 0; font-size: 0.85rem; opacity: 0.75; }
+.pwa-msg { margin: 0; font-size: 0.9rem; line-height: 1.45; }
+.pwa-msg-err { color: #ff6a3d; }
+.pwa-form { display: flex; flex-direction: column; gap: 0.65rem; }
+.pwa-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.75; }
+.pwa-advanced { font-size: 0.82rem; opacity: 0.85; }
+.pwa-advanced summary { cursor: pointer; margin-bottom: 0.4rem; }
+.pwa-submit { margin-top: 0.25rem; }
+.pwa-ios-tip { margin: 0; font-size: 0.8rem; opacity: 0.78; border-top: 1px solid var(--line, #2a2d36); padding-top: 0.75rem; }

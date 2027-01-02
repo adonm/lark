@@ -300,8 +300,10 @@ pub fn run_host_deploy(models_only: bool) -> str needs { std.sys.Env, std.sys.Fs
         for d in [blood_bin_dir.clone(), bin_dir.clone(), std.path.join(data_dir, "lib"), units_dir.clone(), std.path.join(config_home, "lark")] { std.sys.Fs.make_dir_all(d)? }
     } catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create Lark install directories" } }
     let (built_larkd, built_lark, built_wasm) = (std.path.join(blood_bin_dir, "larkd"), std.path.join(blood_bin_dir, "lark"), std.path.join(blood_bin_dir, "vocat.wasm"))
+    let daemon_env = resolve_blood_cc_env()
+    daemon_env.push(("BLOOD_CPU", std.sys.Env.var("BLOOD_CPU") ?? "native"))
     run_proc(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", built_larkd.clone()],
-        ProcSpec { cwd: blood_dir.clone(), env_set: [("BLOOD_CPU", std.sys.Env.var("BLOOD_CPU") ?? "native")] })?
+        ProcSpec { cwd: blood_dir.clone(), env_set: daemon_env, env_drop: ["CC"] })?
     run_proc(blood_bin, ["build", "lark_cli.main", "-o", built_lark.clone()], ProcSpec { cwd: blood_dir.clone(), env_drop: ["CC"] })?
     if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", [if home.is_empty() { "" } else { "${home}/.local/bin/wasm-ld" }]) is .Some(wld) {
         run_proc(blood_bin, ["build", "lark_wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "-o", built_wasm.clone()],

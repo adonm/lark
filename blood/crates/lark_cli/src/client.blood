@@ -226,3 +226,15 @@ pub fn fetch_device_ota_status(host: str, timeout_ms: u64) -> DeviceOtaStatus ne
     if !resp.is_ok() { fail CliError.Http { status: resp.status, msg: "GET http://$host/status: HTTP ${resp.status}" } }
     decode_json_or<DeviceOtaStatus>(resp.bytes(), move DeviceOtaStatus {})?
 }
+
+pub fn LarkClient.get_remote_peers(c: LarkClient) -> lark_api.RemotePeersResponse needs { http.Client } fails { CliError } {
+    c.get_json<lark_api.RemotePeersResponse>("/api/remote/peers", move lark_api.RemotePeersResponse {})?
+}
+pub fn LarkClient.create_remote_pair(c: LarkClient, label: str) -> lark_api.RemotePairResponse needs { http.Client } fails { CliError } {
+    let clean = label.trim()
+    let body = lark_api.RemotePairRequest { label: if clean.is_empty() { .None } else { .Some(clean) } }
+    c.send_json<lark_api.RemotePairRequest, lark_api.RemotePairResponse>(.Post, "/api/remote/pair", body, move lark_api.RemotePairResponse {})?
+}
+pub fn LarkClient.revoke_remote_peer(c: LarkClient, id: str) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
+    finish_ack(c.request_bytes(.Delete, "/api/remote/peers/${percent_encode(id)}", .None)?.view_of(), "Revoked remote device $id.")?
+}

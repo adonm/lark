@@ -19,7 +19,6 @@ priv struct StatusResp {
     ok: bool = true, health: lark_api.HealthInfo, household: lark_api.HouseholdInfo, stations: Vec<lark_api.StationInfo>,
     terminals: Vec<lark_api.TerminalInfo>, @std.Json(omit_empty) models: Option<lark_api.ModelsInfo> = .None, @std.Json(raw) diagnostics: str,
 }
-@derive(std.Json) priv struct TunnelsResp { tunnels: Vec<lark_core.TunnelInfo> }
 @derive(std.Json) priv struct RemoteTokenResp { ok: bool = true, scope_id: str, url: str, token: str }
 @derive(std.Json) priv struct ChimeResp { ok: bool = true, terminal_id: str, kind: str }
 @derive(std.Json) priv struct DeleteTerminalResp { ok: bool = true, id: str, deleted: bool = true }
@@ -102,7 +101,7 @@ priv fn station_param(req: HttpRequest) -> str fails { HttpError } { validate_st
 priv fn handle_admin_household(
     router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
         let .Some(rid) = route_id_of(req.route_id) else { fail http_error(404u16, "Not found") }
     match rid {
@@ -286,7 +285,7 @@ priv fn handle_admin_terminals(router: lark_core.Router, req: HttpRequest) -> Ht
 priv fn admin_domain_dispatch(
     router: lark_core.Router, req: HttpRequest,
 ) -> Option<HttpResponse>
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let .Some(rid) = route_id_of(req.route_id) else { return .None }
     match rid {
@@ -358,15 +357,25 @@ priv fn admin_system_dispatch(
             let (_, res) = run_intercom(router, req_str(b.text, 500u64, "text cannot be empty")?, b.to, (opt_str(b.from, 80u64, "from")? ?? "").trim())?
             .Some(intercom_resp(move res))
         }
-        .Tunnels => { .Some(json_ok(TunnelsResp { tunnels: router.remote_list_tunnels() })) }
+        .RemoteP2pStatus => .Some(json_ok(router.remote_status())),
         .RemoteToken => .Some(admin_route_remote_token(router, req)?),
+        .AdminRemotePeersList => .Some(json_ok(router.remote_list_peers())),
+        .AdminRemotePairCreate => .Some(handle_remote_pair_invite_create(router, req)?),
+        .AdminRemotePeerRevoke => {
+            let pid = req.path_param(0, "Peer ID is required")?
+            let .Some(removed) = (router.remote_revoke_peer(pid) catch { e => fail map_core_error(e) }) else {
+                fail http_error(404u16, "Remote device not found")
+            }
+            let lbl = if !removed.label.is_empty() { removed.label } else { removed.device_id }
+            .Some(json_ok(lark_api.ActionAck { ok: true, message: "Revoked remote device ${lbl}." }))
+        }
         _ => .None,
     }
 }
 pub fn handle_admin(
     config: HttpConfig, router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     require_admin_auth(config, req)?
     if admin_domain_dispatch(router, req)? is .Some(r) { return r }

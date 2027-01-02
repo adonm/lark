@@ -1,0 +1,270 @@
+/// Wire framing, chunk reassembly, Ed25519 mutual challenge-response, and RPC codecs for `lark-remote/1`.
+namespace lark_daemon
+
+pub const P2P_FRAME_JSON: u8 = 1u8
+pub const P2P_FRAME_BIN: u8 = 2u8
+pub const P2P_FRAME_HDR_BYTES: u64 = 9u64
+pub const P2P_CHUNK_MAX_BYTES: u64 = 56_000u64
+pub const P2P_MSG_MAX_BYTES: u64 = 4_194_304u64
+priv const P2P_ASSEMBLER_MAX_SLOTS: u64 = 16u64
+
+@derive(std.Json)
+pub struct P2pChallengeMsg {
+    pub t: str = "challenge",
+    pub nonce: str = "",
+    pub server_pub: str = "",
+    pub v: u32 = 1u32,
+}
+
+@derive(std.Json)
+pub struct P2pAuthOkMsg {
+    pub t: str = "auth_ok",
+    pub sig: str = "",
+    pub device_id: str = "",
+    pub label: str = "",
+}
+
+@derive(std.Json)
+pub struct P2pRevokedMsg {
+    pub t: str = "revoked",
+    pub reason: str = "",
+}
+
+@derive(std.Json)
+pub struct P2pBootstrapOkMsg {
+    pub t: str = "bootstrap_ok",
+    pub id: u32 = 0u32,
+    @std.Json(raw) pub init_state: str = "{}",
+}
+
+@derive(std.Json)
+pub struct P2pRpcResMeta {
+    pub t: str = "res",
+    pub id: u32 = 0u32,
+    pub status: u16 = 200u16,
+    pub content_type: str = "application/json",
+    @std.Json(omit_empty) pub body: str = "",
+    pub binary: bool = false,
+}
+
+@derive(std.Json)
+pub struct P2pPushEventMsg {
+    pub t: str = "event",
+    pub event: str = "",
+    @std.Json(raw) pub data: str = "{}",
+}
+
+@derive(std.Json)
+pub struct P2pPongMsg {
+    pub t: str = "pong",
+    pub ts: i64 = 0i64,
+}
+
+@derive(std.Json)
+pub struct P2pInboundMsg {
+    pub t: str = "",
+    pub id: u32 = 0u32,
+    pub nonce: str = "",
+    pub client_pub: str = "",
+    pub sig: str = "",
+    pub tab: str = "home",
+    pub method: str = "GET",
+    pub path: str = "",
+    pub content_type: str = "",
+    pub body: str = "",
+    pub ts: i64 = 0i64,
+}
+
+@derive(std.Json)
+priv struct P2pTurnIceServer {
+    urls: str,
+    username: str,
+    credential: str,
+}
+
+@derive(std.Json)
+priv struct P2pEnrollExt {
+    ice_servers: Vec<P2pTurnIceServer>,
+}
+
+/// Encodes optional TURN credentials for `EnrollResp.ext` so paired browsers receive matching ICE servers.
+pub fn p2p_turn_ext_bytes(turn_url: str, turn_user: str, turn_pass: str) -> Vec<u8> {
+    if turn_url.trim().is_empty() { return [] }
+    let ext = P2pEnrollExt {
+        ice_servers: [P2pTurnIceServer { urls: turn_url.trim(), username: turn_user.clone(), credential: turn_pass.clone() }],
+    }
+    std.bytes.of_str(std.json.encode(ext))
+}
+
+priv fn push_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    b.push_byte((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte((v & 0xffu32).to_u8())
+}
+
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+/// Splits one application payload into Safari-safe (`<= 56 KiB`) framed DataChannel messages.
+pub fn p2p_encode_frames(kind: u8, msg_id: u32, payload: [u8]) -> Vec<Vec<u8>> {
+    let total = payload.len()
+    let count: u64 = if total == 0u64 { 1u64 } else { (total + P2P_CHUNK_MAX_BYTES - 1u64) / P2P_CHUNK_MAX_BYTES }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for idx in 0u64..count {
+        let start = idx * P2P_CHUNK_MAX_BYTES
+        let end = std.num.min(total, start + P2P_CHUNK_MAX_BYTES)
+        let b = std.bytes.Bytes.with_capacity(P2P_FRAME_HDR_BYTES + (end - start))
+        b.push_byte(kind)
+        push_u32_be(mut b, msg_id)
+        push_u16_be(mut b, idx.to_u16())
+        push_u16_be(mut b, count.to_u16())
+        if end > start { b.push_bytes(payload[start..end]) }
+        out.push(b.into_vec())
+    }
+    out
+}
+
+/// Packs a binary RPC payload as `[u32_be meta_len][meta_json_utf8][raw_body_bytes]`.
+pub fn p2p_pack_bin_msg(meta_json: str, body: [u8]) -> Vec<u8> {
+    let meta_bytes = std.bytes.of_str(meta_json)
+    let b = std.bytes.Bytes.with_capacity(4u64 + meta_bytes.len() + body.len())
+    push_u32_be(mut b, meta_bytes.len().to_u32())
+    b.push_bytes(meta_bytes.view_of())
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+/// Unpacks `[u32_be meta_len][meta_json_utf8][raw_body_bytes]` into `(meta_json, body)`.
+pub fn p2p_unpack_bin_msg(raw: [u8]) -> Option<(str, Vec<u8>)> {
+    if raw.len() < 4u64 { return .None }
+    let meta_len = read_u32_be(raw, 0u64).to_u64()
+    if 4u64 + meta_len > raw.len() { return .None }
+    let .Ok(meta) = (try std.text.from_utf8_slice(raw[4u64..(4u64 + meta_len)])) else { return .None }
+    let body_b = std.bytes.Bytes.with_capacity(raw.len() - (4u64 + meta_len))
+    if 4u64 + meta_len < raw.len() { body_b.push_bytes(raw[(4u64 + meta_len)..raw.len()]) }
+    .Some((meta, body_b.into_vec()))
+}
+
+priv struct P2pChunkSlot {
+    kind: u8,
+    msg_id: u32,
+    total_chunks: u16,
+    received_chunks: u16,
+    total_bytes: u64,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+/// Bounded in-flight chunk reassembler for one `lark-remote/1` connection.
+pub struct P2pAssembler {
+    priv slots: Vec<P2pChunkSlot>,
+}
+
+pub fn P2pAssembler.new() -> P2pAssembler { P2pAssembler { slots: [] } }
+
+/// Feeds one raw DataChannel frame and returns `.Some((kind, msg_id, full_payload))` when complete.
+pub fn P2pAssembler.push(mut a: P2pAssembler, frame: [u8]) -> Option<(u8, u32, Vec<u8>)> {
+    if frame.len() < P2P_FRAME_HDR_BYTES { return .None }
+    let kind = frame[0u64]
+    if kind != P2P_FRAME_JSON && kind != P2P_FRAME_BIN { return .None }
+    let msg_id = read_u32_be(frame, 1u64)
+    let chunk_idx = read_u16_be(frame, 5u64)
+    let chunk_count = read_u16_be(frame, 7u64)
+    if chunk_count == 0u16 || chunk_idx >= chunk_count || chunk_count.to_u64() > 256u64 { return .None }
+    let data = frame[P2P_FRAME_HDR_BYTES..frame.len()]
+    if data.len() > P2P_MSG_MAX_BYTES { return .None }
+    if chunk_count == 1u16 {
+        let b = std.bytes.Bytes.with_capacity(data.len())
+        if !data.is_empty() { b.push_bytes(data) }
+        return .Some((kind, msg_id, b.into_vec()))
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..a.slots.len() {
+        if a.slots[i].msg_id == msg_id && a.slots[i].kind == kind { found_idx = .Some(i); break }
+    }
+    let si = match found_idx {
+        .Some(i) => i,
+        .None => {
+            if a.slots.len() >= P2P_ASSEMBLER_MAX_SLOTS { match (try a.slots.remove(0u64)) { .Ok(_) => (), .Err(_) => () } }
+            let parts: Vec<Option<Vec<u8>>> = Vec.with_capacity(chunk_count.to_u64())
+            for _ in 0u64..chunk_count.to_u64() { parts.push(.None) }
+            a.slots.push(P2pChunkSlot { kind, msg_id, total_chunks: chunk_count, received_chunks: 0u16, total_bytes: 0u64, parts })
+            a.slots.len() - 1u64
+        }
+    }
+    if a.slots[si].total_chunks != chunk_count { match (try a.slots.remove(si)) { .Ok(_) => (), .Err(_) => () }; return .None }
+    let ci = chunk_idx.to_u64()
+    if a.slots[si].parts[ci].is_some() { return .None }
+    if a.slots[si].total_bytes + data.len() > P2P_MSG_MAX_BYTES { match (try a.slots.remove(si)) { .Ok(_) => (), .Err(_) => () }; return .None }
+    let chunk_b = std.bytes.Bytes.with_capacity(data.len())
+    if !data.is_empty() { chunk_b.push_bytes(data) }
+    a.slots[si].parts[ci] = .Some(chunk_b.into_vec())
+    a.slots[si].received_chunks += 1u16
+    a.slots[si].total_bytes += data.len()
+    if a.slots[si].received_chunks < a.slots[si].total_chunks { return .None }
+    let .Ok(done) = (try a.slots.remove(si)) else { return .None }
+    let full = std.bytes.Bytes.with_capacity(done.total_bytes)
+    for part_opt in done.parts {
+        if part_opt is .Some(p) { full.push_bytes(p.view_of()) }
+    }
+    .Some((done.kind, done.msg_id, full.into_vec()))
+}
+
+/// Bound nonces and peer identities for one mutual Ed25519 session handshake.
+pub struct P2pAuthContext {
+    pub server_nonce: str,
+    pub client_nonce: str,
+    pub server_pub_hex: str,
+    pub client_pub_hex: str,
+}
+
+/// Builds the domain-separated mutual Ed25519 authentication transcript bytes.
+pub fn p2p_auth_transcript(role_tag: str, ctx: P2pAuthContext) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("lark-remote.v1."); b.push_str(role_tag); b.push_byte(0u8)
+    b.push_str(ctx.server_nonce); b.push_byte(0u8)
+    b.push_str(ctx.client_nonce); b.push_byte(0u8)
+    b.push_str(ctx.server_pub_hex); b.push_byte(0u8)
+    b.push_str(ctx.client_pub_hex)
+    b.into_vec()
+}
+
+/// Verifies a remote browser client's raw Ed25519 public key matches its canonical hashed `peer_id`
+/// and verifies its Ed25519 signature over the mutual auth transcript.
+pub fn p2p_verify_client_auth(
+    ctx: P2pAuthContext, client_peer_id: [u8; 32], client_pub_hex: str, sig_hex: str,
+) -> bool needs { crypto.Crypto } {
+    if ctx.client_nonce.len() < 32u64 || ctx.client_nonce.len() > 128u64 { return false }
+    if ctx.client_pub_hex != std.enc.hex_str(client_peer_id) { return false }
+    let .Ok(pub_vec) = (try std.enc.hex_decode_vec(client_pub_hex.trim())) else { return false }
+    if pub_vec.len() != 32u64 { return false }
+    let client_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { client_pub[i] = pub_vec[i] }
+    if p2p_pair.mp_peer_id(p2p_pair.MP_SIG_ALG_ED25519, client_pub) != client_peer_id { return false }
+    let .Ok(sig_vec) = (try std.enc.hex_decode_vec(sig_hex.trim())) else { return false }
+    if sig_vec.len() != 64u64 { return false }
+    let sig: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { sig[i] = sig_vec[i] }
+    let msg = p2p_auth_transcript("client", ctx)
+    crypto.Crypto.ed25519_verify(client_pub, msg.view_of(), sig)
+}
+
+/// Signs the daemon's server authentication proof over the shared mutual auth transcript.
+pub fn p2p_sign_server_auth(server_seed: [u8; 32], ctx: P2pAuthContext) -> Option<str> needs { crypto.Crypto } {
+    let msg = p2p_auth_transcript("server", ctx)
+    let .Ok(sig) = (try crypto.Crypto.ed25519_sign(server_seed, msg.view_of())) else { return .None }
+    .Some(std.enc.hex_str(sig))
+}

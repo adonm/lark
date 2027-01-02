@@ -66,6 +66,7 @@ pub struct InitStateView {
     pub pair: lark_api.PairView = lark_api.PairView {}, pub auth: Option<AuthView> = .None,
     pub metrics: lark_api.MetricsSummary = lark_api.MetricsSummary {},
     pub ui_states: Vec<lark_api.UiStateEntry> = [],
+    pub remote_peers: lark_api.RemotePeersResponse = lark_api.RemotePeersResponse {},
 }
 
 @derive(Eq, Show, std.Json)

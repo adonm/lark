@@ -1,0 +1,98 @@
+/// SQLite CRUD for paired P2P remote browser/PWA devices (`remote_peers`).
+namespace lark_db
+
+priv fn row_to_remote_peer(r: bsqlite.OutRow) -> RemotePeerRow {
+    RemotePeerRow {
+        peer_pub: col_str(r, 0u64),
+        device_id: col_str(r, 1u64),
+        label: col_str(r, 2u64),
+        owner_contact: col_str(r, 3u64),
+        platform: col_str(r, 4u64),
+        created_at: col_str(r, 5u64),
+        last_seen_at: col_str(r, 6u64),
+    }
+}
+
+/// Inserts or updates a paired P2P remote peer keyed by its 64-char hex Ed25519 public key.
+pub fn LarkDb.upsert_remote_peer(mut ldb: LarkDb, peer: RemotePeerRow) needs { std.sys.Fs } fails { DbError } {
+    let pub_key = std.text.ascii_lower_str(peer.peer_pub.trim())
+    let dev_id = peer.device_id.trim()
+    let owner = std.text.ascii_lower_str(peer.owner_contact.trim())
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO remote_peers (peer_pub, device_id, label, owner_contact, platform, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(peer_pub) DO UPDATE SET device_id = excluded.device_id, label = excluded.label, owner_contact = excluded.owner_contact, platform = excluded.platform, last_seen_at = excluded.last_seen_at",
+        [
+            val_text(pub_key), val_text(dev_id), val_text(peer.label.trim()), val_text(owner),
+            val_text(peer.platform.trim()), val_text(peer.created_at), val_text(peer.last_seen_at),
+        ],
+    )?
+}
+
+/// Looks up one paired remote peer by Ed25519 public key hex.
+pub fn LarkDb.get_remote_peer(mut ldb: LarkDb, peer_pub: str) -> Option<RemotePeerRow> needs { std.sys.Fs } fails { DbError } {
+    let key = std.text.ascii_lower_str(peer_pub.trim())
+    if key.is_empty() { return .None }
+    query_one(
+        mut ldb,
+        "SELECT peer_pub, device_id, label, owner_contact, platform, created_at, last_seen_at FROM remote_peers WHERE peer_pub = ?",
+        [val_text(key)],
+        row_to_remote_peer,
+    )?
+}
+
+/// Looks up one paired remote peer by either `device_id` or `peer_pub`.
+pub fn LarkDb.find_remote_peer(mut ldb: LarkDb, id_or_pub: str) -> Option<RemotePeerRow> needs { std.sys.Fs } fails { DbError } {
+    let raw = id_or_pub.trim()
+    if raw.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(raw)
+    query_one(
+        mut ldb,
+        "SELECT peer_pub, device_id, label, owner_contact, platform, created_at, last_seen_at FROM remote_peers WHERE device_id = ? OR peer_pub = ?",
+        [val_text(raw), val_text(low)],
+        row_to_remote_peer,
+    )?
+}
+
+/// Lists all paired P2P remote devices ordered newest-first.
+pub fn LarkDb.list_remote_peers(mut ldb: LarkDb) -> Vec<RemotePeerRow> needs { std.sys.Fs } fails { DbError } {
+    query_all(
+        mut ldb,
+        "SELECT peer_pub, device_id, label, owner_contact, platform, created_at, last_seen_at FROM remote_peers ORDER BY created_at DESC, device_id ASC",
+        [],
+        row_to_remote_peer,
+    )?
+}
+
+/// Updates `last_seen_at` (and optional `platform`) for an authenticated remote peer.
+pub fn LarkDb.touch_remote_peer(mut ldb: LarkDb, peer_pub: str, last_seen_at: str) needs { std.sys.Fs } fails { DbError } {
+    let key = std.text.ascii_lower_str(peer_pub.trim())
+    if key.is_empty() { return }
+    let _ = db_exec_params(
+        mut ldb,
+        "UPDATE remote_peers SET last_seen_at = ? WHERE peer_pub = ?",
+        [val_text(last_seen_at), val_text(key)],
+    )?
+}
+
+/// Deletes one paired remote peer by `device_id` or `peer_pub`, returning the removed row if found.
+pub fn LarkDb.delete_remote_peer(mut ldb: LarkDb, id_or_pub: str) -> Option<RemotePeerRow> needs { std.sys.Fs } fails { DbError } {
+    let .Some(found) = ldb.find_remote_peer(id_or_pub)? else { return .None }
+    let _ = db_exec_params(mut ldb, "DELETE FROM remote_peers WHERE peer_pub = ?", [val_text(found.peer_pub)])?
+    .Some(found)
+}
+
+/// Deletes all paired remote peers belonging to an `owner_contact`, returning the removed `peer_pub` keys.
+pub fn LarkDb.delete_remote_peers_by_contact(mut ldb: LarkDb, owner_contact: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
+    let owner = std.text.ascii_lower_str(owner_contact.trim())
+    if owner.is_empty() { return [] }
+    let pubs = query_all(
+        mut ldb,
+        "SELECT peer_pub FROM remote_peers WHERE owner_contact = ?",
+        [val_text(owner)],
+        { r => col_str(r, 0u64) },
+    )?
+    if !pubs.is_empty() {
+        let _ = db_exec_params(mut ldb, "DELETE FROM remote_peers WHERE owner_contact = ?", [val_text(owner)])?
+    }
+    pubs
+}

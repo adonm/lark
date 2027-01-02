@@ -155,7 +155,11 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     }
     let edge_port = edge.bound_port()
     let router = lark_core.Router.new(
-        lark_core.RouterConfig { data_dir: cfg.data_dir.clone(), http_port: cfg.port, opentunnel_bin: cfg.opentunnel_bin.clone(), dc_relay: cfg.relay.clone(), tz_offset_secs, tz_name },
+        lark_core.RouterConfig {
+            data_dir: cfg.data_dir.clone(), http_port: cfg.port,
+            p2p_enabled: !cfg.skip_p2p, p2p_relay_url: cfg.p2p_relay_url.clone(),
+            remote_pwa_url: cfg.remote_pwa_url.clone(), dc_relay: cfg.relay.clone(), tz_offset_secs, tz_name,
+        },
         move db, .Some(edge.share()), .Some(move brain),
     )
     match (try router.restore_timers()) {
@@ -419,7 +423,7 @@ priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_
     }
 }
 priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
-    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
+    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
     let client = match (try deltachat.Client.open(accounts_dir, cfg.relay, "Lark", true)) {
         .Ok(c) => move c, .Err(e) => { log_daemon_err("Delta Chat native open failed: ${e.msg}"); return }
@@ -473,7 +477,7 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
     }
 }
 priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
+    needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, http.Client, std.tasks.Tasks, onnx.GpuAccel, tls.Tls } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
     if cfg.skip_dc { return }
     let dc_capped = (try schedule.exponential(DC_RESTART_BACKOFF_NS).capped(schedule.secs(60u64))).ok() ?? schedule.spaced(DC_RESTART_BACKOFF_NS)
@@ -489,7 +493,7 @@ priv fn run_dc_supervisor(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
 
 /// Runs the full Lark daemon inside a single structured `scope` until `DaemonHandle.shutdown()`.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let Daemon { config, handle, edge_runner, http_srv, proxy_srv } = move d
     defer mark_daemon_done_and_release(move handle)
     let http_slot = lark_http.HttpServer.into_slot(move http_srv); defer lark_http.release_slot(move http_slot)
@@ -509,6 +513,7 @@ pub fn Daemon.run(move d: Daemon)
         tasks.push_linear(fork { run_mdns_announcer(edge_port, http_port, mdns_flags.share()) })
         tasks.push_linear(fork { FsWatchService.run_loop(config.clone(), ctx.share()) })
         tasks.push_linear(fork { run_dc_supervisor(config.clone(), ctx.share()) })
+        tasks.push_linear(fork { run_p2p_remote_loop(config.clone(), ctx.share()) })
         tasks.push_linear(fork { run_speech_warmup(config.clone(), ctx.share()) })
         let _ = handle.http_handle.wait_ready(5_000_000_000u64)
         Shared.with(handle.flags) { f => f.ready.notify_all() }
@@ -530,7 +535,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (`fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, tls.Tls } {
+    needs { std.Log, FsWatchService, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot); if move taken is .Some(d) { d.run() }
 }

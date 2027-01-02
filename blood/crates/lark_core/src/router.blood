@@ -7,7 +7,8 @@ namespace lark_core
 @derive(std.Eq, std.Show)
 pub struct RouterConfig {
     pub data_dir: str = "", pub http_port: u16 = 8765u16,
-    pub opentunnel_bin: Option<str> = .None, pub dc_relay: str = lark_api.CHATMAIL_RELAY,
+    pub p2p_enabled: bool = true, pub p2p_relay_url: str = lark_api.P2P_RELAY_URL,
+    pub remote_pwa_url: str = lark_api.REMOTE_PWA_URL, pub dc_relay: str = lark_api.CHATMAIL_RELAY,
     pub tz_offset_secs: Option<i32> = .None, pub tz_name: Option<str> = .None,
     pub timer_min_seconds: f64 = 1.0,
 }
@@ -107,7 +108,7 @@ pub linear struct Router {
 /// Constructs a new `Router` taking ownership of `db` and optional `edge` and `brain`.
 pub fn Router.new(config: RouterConfig, move db: lark_db.LarkDb, move edge: Option<lark_edge.Edge> = .None, move brain: Option<lark_llm.Brain> = .None) -> Router needs { std.sys.Fs } {
     let db_path = db.path.clone()
-    let remote = RemoteManager.new(mut db, config.http_port, config.opentunnel_bin)
+    let remote = RemoteManager.new(mut db, config.http_port, config.p2p_enabled, config.remote_pwa_url, config.p2p_relay_url)
     let timers = TimerScheduler.new(TimerSchedulerConfig {
         min_seconds: config.timer_min_seconds, tz_offset_secs: config.tz_offset_secs, tz_name: config.tz_name.clone(),
     })

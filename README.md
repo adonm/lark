@@ -160,8 +160,8 @@ locally with **`blood-stt`**, and discarded. Lark never sends audio attachments.
 | --- | --- |
 | `/say <words>` | Speak the words aloud across online stations. |
 | `/private <words>` | Reply only to the sender; stay silent in rooms. |
-| `/remote` | Mint a scoped, single-contact OpenTunnel HTTPS control link. |
-| `/remote off` | Stop the tunnel and revoke active tokens. |
+| `/remote` | Mint a 5-minute single-use P2P pairing link for the hosted remote PWA. |
+| `/remote off` | Revoke your paired remote devices and local tokens. |
 | `/help` | List available commands. |
 
 The `/remote` mobile UI is a **blood-web** island (server-rendered

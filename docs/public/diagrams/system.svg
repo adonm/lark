@@ -161,8 +161,8 @@
   <text x="856" y="468" text-anchor="end" class="tiny">keyless weather</text>
   <text x="654" y="496" class="body">Chatmail Relay</text>
   <text x="856" y="496" text-anchor="end" class="tiny">Delta Chat</text>
-  <text x="654" y="522" class="body">OpenTunnel</text>
-  <text x="856" y="522" text-anchor="end" class="tiny">/remote</text>
+  <text x="654" y="522" class="body">blood-p2p Relay</text>
+  <text x="856" y="522" text-anchor="end" class="tiny">WebRTC /remote</text>
 
   <!-- BOTTOM CLI BAR -->
   <rect x="32" y="564" width="856" height="42" class="box cli"/>

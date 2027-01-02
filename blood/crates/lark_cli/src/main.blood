@@ -5,6 +5,7 @@ namespace lark_cli
 pub enum CliCommand {
     Help, Status, Auth, AuthLogin { extra_args: Vec<str> }, Stations,
     Rename { station: str, name: str }, WeatherGet, WeatherSet { location: str }, Pair,
+    RemotePeers, RemotePair { label: str }, RemoteRevoke { id: str },
     TerminalsList, TerminalsAttach { terminal: str, station: str }, TerminalsDelete { terminal: str },
     Say { station: str, text: str }, Ask { station: str, text: str }, Intercom { to: str, text: str },
     MemoryList { station: str }, MemoryPut { scope: str, key: str, value: str, op: str }, MemoryDelete { scope: str, key: str },
@@ -181,12 +182,25 @@ priv fn parse_check_repo_args(args: [str]) -> CliCommand {
     .CheckRepo { dir, mode }
 }
 
+priv fn parse_remote_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage = "Usage: lark remote [status | peers | pair [device-name...] | revoke <device-id|peer-pub>]"
+    if args.len() <= 1u64 || ((args[1] == "status" || args[1] == "peers" || args[1] == "list") && args.len() == 2u64) {
+        return .RemotePeers
+    }
+    match args[1] {
+        "pair" => .RemotePair { label: if args.len() >= 3u64 { join_args(args, 2u64) } else { "" } },
+        "revoke" | "rm" if args.len() == 3u64 && !args[2].trim().is_empty() => .RemoteRevoke { id: args[2].trim() },
+        _ => fail CliError.Usage { msg: usage },
+    }
+}
+
 /// Parses CLI arguments (excluding argv[0]) into a typed `CliCommand`.
 pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if args.is_empty() { return .Help }
     match args[0] {
         "--help" | "-h" | "help" => .Help, "status" => .Status, "auth" => parse_auth_args(args)?,
         "stations" | "station" => .Stations, "weather" => parse_weather_args(args), "pair" => .Pair,
+        "remote" => parse_remote_args(args)?,
         "rename" => { let (station, name) = parse_target_text(args, "Usage: lark rename <station> <name...>")?; .Rename { station, name } }
         "terminals" | "terminal" => parse_terminals_args(args)?,
         "say" => { let (station, text) = parse_target_text(args, "Usage: lark say <station> <text...>")?; .Say { station, text } }
@@ -216,6 +230,7 @@ pub fn help_text() -> str {
       lark rename <station> <name...>                   Rename a room station
       lark weather [location...]                        Show or update household weather location
       lark pair                                         Print household Delta Chat pairing QR code & link
+      lark remote [peers|pair [name...]|revoke <id>]    Pair or manage P2P remote PWA devices
       lark terminals [list|attach <id> <st>|rm <id>]    List, attach, or remove hardware terminals
       lark say <station> <text...>                      Speak text on a station
       lark ask [--station <id>] <text...>               Ask the household assistant a question
@@ -292,6 +307,33 @@ pub fn format_pair_output(p: lark_api.PairInfo) -> str {
     }
     out
 }
+pub fn format_remote_peers(r: lark_api.RemotePeersResponse) -> str {
+    let st = r.status
+    let out = "P2P Remote: enabled=${st.enabled} relay_connected=${st.relay_connected} paired=${st.paired_count} online=${st.online_count}\n"
+    if !st.pwa_url.is_empty() { out.push("PWA: ${st.pwa_url}\n") }
+    if !st.relay_url.is_empty() { out.push("Relay: ${st.relay_url}\n") }
+    if !st.server_pub.is_empty() { out.push("Server key: ${st.server_pub}\n") }
+    if r.peers.is_empty() {
+        out.push("No paired remote devices. Run `lark remote pair [name]` to pair a phone or browser.\n")
+        return out
+    }
+    out.push("Paired devices (${r.peers.len()}):\n")
+    for p in r.peers {
+        let lbl = if !p.label.is_empty() { p.label.clone() } else { "-" }
+        out.push("  ${p.device_id}\t${lbl}\tonline=${p.online}")
+        if !p.platform.is_empty() { out.push("\tplatform=${p.platform}") }
+        if !p.last_seen_at.is_empty() { out.push("\tseen=${p.last_seen_at}") }
+        out.push("\n")
+    }
+    out
+}
+pub fn format_remote_pair_output(p: lark_api.RemotePairResponse) -> str {
+    let out = "Pair URL (expires in ${p.expires_in_secs}s): ${p.url}\nToken: ${p.token}\n"
+    if !p.url.trim().is_empty() && qr.encode_str(p.url.trim()) is .Some(m) {
+        out.push("\n${m.to_terminal()}"); if !out.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
     std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" } }
 }
@@ -314,6 +356,9 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand)
             write_stdout("Weather location set to ${hh.weather_location} (${hh.weather_lat}, ${hh.weather_lon}): ${if wl.is_empty() { "pending" } else { wl }}\n")?
         }
         .Pair => write_stdout(format_pair_output(client.get_pair_qr()?))?,
+        .RemotePeers => write_stdout(format_remote_peers(client.get_remote_peers()?))?,
+        .RemotePair { label } => write_stdout(format_remote_pair_output(client.create_remote_pair(label)?))?,
+        .RemoteRevoke { id } => write_stdout("${client.revoke_remote_peer(id)?.message}\n")?,
         .TerminalsList => { let out: str = ""; for t in client.list_terminals()? { out.push("${format_terminal_line(t)}\n") }; write_stdout(out)? }
         .TerminalsAttach { terminal, station } => { let u = client.attach_terminal(terminal, station)?; write_stdout("Attached ${u.id} -> ${u.station_id}\n")? }
         .TerminalsDelete { terminal } => write_stdout("${client.delete_terminal(terminal)?.message}\n")?,

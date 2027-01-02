@@ -587,9 +587,47 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             }
         }
     }
-    titled_card(mut v, "Remote Access") { v =>
-        meta_p(mut v, "Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.")
-        v.form { v => v.attr("method", "post"); v.on_submit(.RevokeClick); submit_btn(mut v, "btn-danger", if s.confirm_revoke { "Confirm Revoke Link" } else { "Revoke Remote Link" }, s.ui_busy) }
+    titled_card(mut v, "Remote Access (P2P PWA)") { v =>
+        let rp = s.remote_peers
+        let relay_label = if !rp.status.enabled { "P2P disabled" } else if rp.status.relay_connected { "Relay online" } else { "Relay reconnecting" }
+        meta_p(mut v, "${relay_label} · ${rp.status.paired_count} paired · ${rp.status.online_count} online")
+        v.form { v =>
+            v.attr("method", "post"); v.class("row-form"); v.on_submit(.RemotePairCreate)
+            field_group(mut v, "pair-label", "Device Name (optional)") { v =>
+                v.input { v => v.id("pair-label"); v.type_attr("text"); v.attr("maxlength", "80"); v.placeholder("Kitchen iPad"); v.prop_str("value", s.pair_label_draft.clone()); v.on_input(.RemotePairLabelInput) }
+            }
+            submit_btn(mut v, "", "Pair New Device", s.ui_busy)
+        }
+        if s.issued_pair is .Some(inv) && !inv.url.is_empty() {
+            meta_p(mut v, "Single-use link (expires in 5 min). Open on phone/browser or paste token:")
+            v.div { v => v.class("qr-box"); v.code { v => v.id("p2p-pair-url"); v.text(inv.url.clone()) } }
+            v.div { v =>
+                v.class("btn-row")
+                v.button { v => v.type_attr("button"); v.class("btn-ghost btn-sm"); v.attr("command", "--copy"); v.attr("commandfor", "p2p-pair-url"); v.text("Copy Pair Link") }
+                v.span { v => v.class("copy-tip"); v.role("status") }
+            }
+        }
+        if !rp.peers.is_empty() {
+            v.ul { v =>
+                v.class("item-list"); v.role("list")
+                for idx in 0u64..rp.peers.len() {
+                    let p = rp.peers[idx]
+                    let title = if !p.label.is_empty() { p.label.clone() } else { p.device_id.clone() }
+                    let detail = if !p.platform.is_empty() { "${p.device_id} · ${p.platform}" } else { p.device_id.clone() }
+                    v.li { v =>
+                        v.key("peer-${p.device_id}"); v.class("item-row")
+                        v.div { v => v.class("item-main"); v.div { v => v.class("item-title"); v.text(title) }; v.p { v => v.class("item-detail"); v.text(detail) } }
+                        v.div { v =>
+                            v.class("item-actions")
+                            badge(mut v, if p.online { "badge-ok" } else { "" }, if p.online { "online" } else { "offline" })
+                            btn(mut v, "btn-danger btn-sm", "Revoke", .RemotePeerRevoke(idx.to_u32()), s.ui_busy, "Revoke ${p.device_id}")
+                        }
+                    }
+                }
+            }
+        }
+        meta_p(mut v, "Revoking this session turns off current remote access immediately.")
+        v.form { v => v.attr("method", "post"); v.on_submit(.RevokeClick); submit_btn(mut v, "btn-danger", if s.confirm_revoke { "Confirm Revoke Access" } else { "Revoke This Access" }, s.ui_busy) }
     }
 }
 priv fn draw_footer(s: State, mut v: web.View<Msg>) {

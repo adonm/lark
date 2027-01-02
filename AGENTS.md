@@ -22,6 +22,7 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 - `~/.local/share/lark/lark auth [login [provider]]` — inspect non-secret LLM provider auth state or sign in natively via `pkg/http` OAuth device-code / `--key` (hot-reloaded by `larkd` without restart).
 - `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
 - `~/.local/share/lark/lark pair` — print the household Delta Chat bot address, pairing link, and scannable terminal QR code.
+- `~/.local/share/lark/lark remote [peers|pair [name...]|revoke <id>]` — mint a 5-minute P2P remote PWA pairing QR/link (`https://adonm.github.io/lark/remote/#pair=<token>`), list paired browsers, or revoke a device immediately.
 - `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.
 - `lark fw build` & `lark fw flash [serial-device]` — build and flash ESP-VoCat firmware.
 

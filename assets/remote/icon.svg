@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <title>Lark Household Remote</title>
+  <desc>Braun-inspired Lark household voice and screen instrument icon.</desc>
+  <rect width="192" height="192" rx="36" fill="#0E0F12"/>
+  <rect x="28" y="28" width="136" height="136" rx="22" fill="#181A20" stroke="#2E313B" stroke-width="4"/>
+  <circle cx="62" cy="62" r="10" fill="#FF5A1F"/>
+  <rect x="48" y="106" width="14" height="34" rx="2" fill="#F2EFE9"/>
+  <rect x="74" y="88" width="14" height="52" rx="2" fill="#FF5A1F"/>
+  <rect x="100" y="76" width="14" height="64" rx="2" fill="#FF5A1F"/>
+  <rect x="126" y="96" width="14" height="44" rx="2" fill="#4EE0A8"/>
+</svg>

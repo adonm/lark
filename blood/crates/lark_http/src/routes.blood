@@ -55,8 +55,11 @@ pub enum RouteId {
     TimerPatch,
     TimerPut,
     TimerDelete,
-    Tunnels,
+    RemoteP2pStatus,
     RemoteToken,
+    AdminRemotePeersList,
+    AdminRemotePairCreate,
+    AdminRemotePeerRevoke,
     RemoteIndex,
     RemoteEvents,
     PwaManifestWebmanifest,
@@ -113,6 +116,9 @@ pub enum RouteId {
     PlaybackQueueNext,
     PlaybackPlay,
     PlaybackHandoff,
+    RemotePeersList,
+    RemotePeerPairCreate,
+    RemotePeerRevoke,
 }
 
 priv fn route_domain_for_code(code: u32) -> RouteDomain {
@@ -133,6 +139,7 @@ pub fn route_id_of(code: u32) -> Option<RouteId> {
         10u32 => .Some(.ModelsPatch),
         11u32 => .Some(.ModelsPut),
         12u32 => .Some(.OtaAsset),
+        15u32 => .Some(.AdminRemotePeerRevoke),
         20u32 => .Some(.HouseholdGet),
         21u32 => .Some(.HouseholdPatch),
         22u32 => .Some(.HouseholdPut),
@@ -169,8 +176,10 @@ pub fn route_id_of(code: u32) -> Option<RouteId> {
         53u32 => .Some(.TimerPatch),
         54u32 => .Some(.TimerPut),
         55u32 => .Some(.TimerDelete),
-        56u32 => .Some(.Tunnels),
+        56u32 => .Some(.RemoteP2pStatus),
         57u32 => .Some(.RemoteToken),
+        58u32 => .Some(.AdminRemotePeersList),
+        59u32 => .Some(.AdminRemotePairCreate),
         60u32 => .Some(.RemoteIndex),
         62u32 => .Some(.RemoteEvents),
         63u32 => .Some(.PwaManifestWebmanifest),
@@ -227,6 +236,9 @@ pub fn route_id_of(code: u32) -> Option<RouteId> {
         176u32 => .Some(.PlaybackQueueNext),
         177u32 => .Some(.PlaybackPlay),
         178u32 => .Some(.PlaybackHandoff),
+        180u32 => .Some(.RemotePeersList),
+        181u32 => .Some(.RemotePeerPairCreate),
+        182u32 => .Some(.RemotePeerRevoke),
         _ => .None,
     }
 }
@@ -293,7 +305,9 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(50u32, .Delete, "/api/memories/{scope}/{key}", .Household, "Delete a household or station note"), make_spec(51u32, .Get, "/api/timers", .Household, "List active household timers"),
         make_spec(52u32, .Post, "/api/timers", .Household, "Create a one-shot or recurring timer"), make_spec(53u32, .Patch, "/api/timers/{id}", .Household, "Update an existing household timer"),
         make_spec(54u32, .Put, "/api/timers/{id}", .Household, "Update an existing household timer", false), make_spec(55u32, .Delete, "/api/timers/{id}", .Household, "Cancel a household timer"),
-        make_spec(56u32, .Get, "/api/remote/tunnels", .Remote, "List configured remote tunnel endpoints"), make_spec(57u32, .Post, "/api/remote/token", .Remote, "Issue a scoped /remote access token"),
+        make_spec(56u32, .Get, "/api/remote/status", .Remote, "Inspect blood-p2p remote PWA status and paired device count"), make_spec(57u32, .Post, "/api/remote/token", .Remote, "Issue a scoped local LAN /remote access token"),
+        make_spec(58u32, .Get, "/api/remote/peers", .Remote, "List paired P2P remote PWA devices"), make_spec(59u32, .Post, "/api/remote/pair", .Remote, "Generate a 5-minute single-use P2P remote pairing token and URL"),
+        make_spec(15u32, .Delete, "/api/remote/peers/{id}", .Remote, "Revoke a paired P2P remote PWA device"),
         // /remote blood-web SSR, SSE, PWA, assets, and JSON API
         make_spec(60u32, .Get, "/remote", .Remote, "blood-web SSR + WASM hydrated control console (token-gated)"), make_spec(62u32, .Get, "/remote/events", .Remote, "Server-Sent Events stream of household state and VoCat UI_STATE", true, .Sse),
         make_spec(63u32, .Get, "/remote/pwa/manifest.webmanifest", .Remote, "Remote PWA web manifest", false), make_spec(64u32, .Get, "/remote/pwa/manifest.json", .Remote, "Remote PWA web manifest alias", false),
@@ -327,6 +341,9 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(174u32, .Post, lark_api.REMOTE_API_PLAYBACK_QUEUE_MOVE, .Media, "Reorder an item up or down in the Up Next queue"), make_spec(175u32, .Post, lark_api.REMOTE_API_PLAYBACK_QUEUE_CLEAR, .Media, "Clear the Up Next queue"),
         make_spec(176u32, .Post, lark_api.REMOTE_API_PLAYBACK_QUEUE_NEXT, .Media, "Pop and play the next item from the Up Next queue"), make_spec(177u32, .Post, "/remote/api/playback/play", .Media, "Play any unified media item on browser, VoCat, or TV"),
         make_spec(178u32, .Post, lark_api.REMOTE_API_PLAYBACK_HANDOFF, .Media, "Hand off active playback across browser, VoCat rooms, and household TVs"),
+        make_spec(180u32, .Get, lark_api.REMOTE_API_PEERS, .Remote, "List paired P2P remote PWA devices and relay status"),
+        make_spec(181u32, .Post, lark_api.REMOTE_API_PEERS_PAIR, .Remote, "Generate a 5-minute single-use P2P remote pairing link"),
+        make_spec(182u32, .Delete, "/remote/api/peers/{id}", .Remote, "Revoke a paired P2P remote PWA device"),
     ]
 }
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 606" width="920" height="606" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
-  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with blood-stt, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
+  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with blood-stt, and replies stay text-only. For remote control, phones pair once via lark remote pair or /remote to the static GitHub Pages PWA and reconnect directly over anomalyco/blood-p2p WebRTC DataChannels with mutual Ed25519 authentication; revoking a device disconnects it immediately.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -120,33 +120,33 @@
 
   <!-- SECTION 3: REMOTE -->
   <rect x="32" y="420" width="856" height="164" class="panel"/>
-  <text x="50" y="444" class="label">3 · Scoped /remote phone control link</text>
+  <text x="50" y="444" class="label">3 · Encrypted P2P /remote PWA (GitHub Pages + blood-p2p)</text>
 
   <rect x="50" y="460" width="160" height="50" class="box ext"/>
-  <text x="130" y="481" text-anchor="middle" class="body">Contact phone</text>
-  <text x="130" y="497" text-anchor="middle" class="tiny">/remote link</text>
+  <text x="130" y="481" text-anchor="middle" class="body">Phone / PWA</text>
+  <text x="130" y="497" text-anchor="middle" class="tiny">IndexedDB Ed25519</text>
 
   <path d="M214 485 L266 485" class="accent" marker-end="url(#ae)"/>
-  <text x="240" y="476" text-anchor="middle" class="tiny">HTTPS</text>
+  <text x="240" y="476" text-anchor="middle" class="tiny">WebRTC</text>
 
   <rect x="272" y="460" width="164" height="50" class="box ext"/>
-  <text x="354" y="481" text-anchor="middle" class="body">OpenTunnel</text>
-  <text x="354" y="497" text-anchor="middle" class="tiny">ephemeral subdomain</text>
+  <text x="354" y="481" text-anchor="middle" class="body">blood-p2p</text>
+  <text x="354" y="497" text-anchor="middle" class="tiny">STUN + WSS signal</text>
 
   <path d="M440 485 L492 485" class="accent" marker-end="url(#ae)"/>
-  <text x="466" y="476" text-anchor="middle" class="tiny">route</text>
+  <text x="466" y="476" text-anchor="middle" class="tiny">DTLS 1.2</text>
 
   <rect x="498" y="460" width="176" height="50" class="box core"/>
-  <text x="586" y="481" text-anchor="middle" class="body">Scoped token</text>
-  <text x="586" y="497" text-anchor="middle" class="tiny">SHA-256 · CSRF guard</text>
+  <text x="586" y="481" text-anchor="middle" class="body">Mutual Ed25519</text>
+  <text x="586" y="497" text-anchor="middle" class="tiny">remote_peers allowlist</text>
 
   <path d="M678 485 L728 485" class="accent" marker-end="url(#ae)"/>
-  <text x="703" y="476" text-anchor="middle" class="tiny">SSE</text>
+  <text x="703" y="476" text-anchor="middle" class="tiny">RPC+Push</text>
 
   <rect x="734" y="460" width="136" height="50" class="box device"/>
   <text x="802" y="481" text-anchor="middle" class="body">Stations</text>
   <text x="802" y="497" text-anchor="middle" class="tiny">live controls</text>
 
-  <text x="50" y="536" class="small">Five tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan class="b">Home</tspan>, <tspan class="b">Listen</tspan> (podcasts/audiobooks), <tspan class="b">Watch</tspan> (TV cast/queue), <tspan class="b">Plan</tspan> (Cal/Notes), and <tspan class="b">System</tspan>.</text>
-  <text x="50" y="556" class="small">Each <tspan class="mono">/remote</tspan> rotates the token; <tspan class="mono">/remote off</tspan> or revoke stops the tunnel and invalidates every token.</text>
+  <text x="50" y="536" class="small">Five tabs over <tspan class="mono">/remote/api/…</tspan> + live push: <tspan class="b">Home</tspan>, <tspan class="b">Listen</tspan> (podcasts/audiobooks), <tspan class="b">Watch</tspan> (TV cast/queue), <tspan class="b">Plan</tspan> (Cal/Notes), and <tspan class="b">System</tspan>.</text>
+  <text x="50" y="556" class="small">Pair once via <tspan class="mono">lark remote pair</tspan> or <tspan class="mono">/remote</tspan>; revoke per device via <tspan class="mono">lark remote revoke</tspan> or System tab.</text>
 </svg>

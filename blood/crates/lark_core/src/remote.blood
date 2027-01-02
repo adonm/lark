@@ -1,13 +1,20 @@
-/// Scoped household remote links and lazy OpenTunnel route management (SHA-256 hashed tokens verified via `std.crypto.ct_eq`).
+/// Scoped household remote access: local LAN bearer tokens and blood-p2p remote PWA pairing/peer registry.
 namespace lark_core
 
-pub const REMOTE_TUNNEL_TIMEOUT_MS: u64 = 90_000u64
+pub const REMOTE_PAIR_TTL_SECS: u64 = 300u64
+priv const META_P2P_IDENTITY_SEED: str = "p2p_identity_seed_hex"
+priv const B64URL_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 @derive(std.Eq, std.Show, std.Json) pub struct RemoteTokenScope { pub scope_id: str, pub contact: str, pub contact_name: str }
-@derive(std.Eq, std.Show, std.Json) pub struct RemoteRoute { pub scope_id: str, pub route_name: str, pub url: str, pub local_port: u16, pub profile: str, pub created_at: str }
-@derive(std.Eq, std.Show) pub struct ParsedRoute { pub route_name: str, pub url: str }
-@derive(std.Eq, std.Show) pub struct TunnelResult { pub stdout: str, pub stderr: str, pub code: i32 }
-@derive(std.Eq, std.Show, std.Json) pub struct TunnelInfo { pub scope_id: str, pub url: str, pub route_name: str, pub active: bool, pub contacts: u64 }
+
+@derive(std.Eq, std.Show)
+pub struct P2pPendingInvite {
+    pub token: str,
+    pub label: str,
+    pub owner_contact: str,
+    pub ttl_secs: u64,
+    pub created_at_ms: i64,
+}
 
 /// Computes the lowercase 64-char hex SHA-256 hash of a raw token.
 pub fn token_hash(raw: str) -> str { std.enc.hex_str(std.crypto.sha256(raw)) }
@@ -19,244 +26,282 @@ pub fn safe_equal_hex(a: str, b: str) -> bool {
     !left.is_empty() && left.len() == right.len() && std.crypto.ct_eq(left.view_of(), right.view_of())
 }
 
-priv fn route_meta_key(scope_id: str) -> str { "remote_route:${std.text.lower(scope_id)}" }
+/// Encodes 16 random bytes into the canonical 22-character unpadded base64url `blood-p2p` pair token.
+pub fn encode_pair_token_16(raw: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(22u64)
+    for g in 0u64..5u64 {
+        let off = g * 3u64
+        let v: u32 = (raw[off].to_u32() << 16u32) | (raw[off + 1u64].to_u32() << 8u32) | raw[off + 2u64].to_u32()
+        out.push_byte(B64URL_ALPHA.byte(((v >> 18u32) & 0x3fu32).to_u64()))
+        out.push_byte(B64URL_ALPHA.byte(((v >> 12u32) & 0x3fu32).to_u64()))
+        out.push_byte(B64URL_ALPHA.byte(((v >> 6u32) & 0x3fu32).to_u64()))
+        out.push_byte(B64URL_ALPHA.byte((v & 0x3fu32).to_u64()))
+    }
+    let last: u32 = raw[15u64].to_u32()
+    out.push_byte(B64URL_ALPHA.byte(((last >> 2u32) & 0x3fu32).to_u64()))
+    out.push_byte(B64URL_ALPHA.byte(((last & 0x03u32) << 4u32).to_u64()))
+    (try out.to_str()).ok() ?? ""
+}
+
 priv fn token_meta_key(scope_id: str, contact: str) -> str { "remote_token:${std.text.lower(scope_id)}:${std.text.lower(contact)}" }
 priv fn normalize_scope_id(raw: str) -> str { let s = std.text.lower(raw.trim()); if s.is_empty() { lark_db.HOUSEHOLD_SCOPE } else { s } }
 priv fn scope_exists(mut db: lark_db.LarkDb, scope_id: str) -> bool needs { std.sys.Fs } {
     scope_id == lark_db.HOUSEHOLD_SCOPE || ((try db.get_station(scope_id)).ok() ?? .None).is_some()
 }
-priv fn is_alnum_lower(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) }
-priv fn is_host_char(b: u8) -> bool { is_alnum_lower(b) || b == '.' || b == '-' }
 
-priv fn is_valid_dns_host(host: str) -> bool {
-    if host.is_empty() || host.len() > 253u64 { return false }
-    let labels = host.split("."); if labels.len() < 2u64 { return false }
-    let last_idx = labels.len() - 1u64
-    for i in 0u64..labels.len() {
-        let lbl = labels[i]; let n = lbl.len(); let first = if n > 0u64 { lbl.byte(0u64) } else { 0u8 }
-        if i == last_idx { if n < 2u64 || n > 63u64 || first < 'a' || first > 'z' { return false } }
-        else if n < 1u64 || n > 63u64 || !is_alnum_lower(first) || !is_alnum_lower(lbl.byte(n - 1u64)) { return false }
-        for j in 0u64..n { let b = lbl.byte(j); if !is_alnum_lower(b) && b != '-' { return false } }
-    }
-    true
+priv fn normalize_pwa_url(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return lark_api.REMOTE_PWA_URL }
+    if s.ends_with("/") { s } else { "${s}/" }
 }
 
-/// Scans `opentunnel` stdout for a valid public HTTPS DNS URL, rejecting malformed hosts.
-pub fn parse_route_output(raw: str) -> Option<ParsedRoute> {
-    let prefix = "https://"; let pos: u64 = 0u64
-    while pos < raw.len() {
-        let .Ok(found) = (try raw.find_from(prefix, pos)) else { break }
-        let start = found + prefix.len(); let end = start
-        while end < raw.len() && is_host_char(raw.byte(end)) { end += 1u64 }
-        if end > start {
-            let host_v: view str = raw[start..end]; let host = host_v.to_owned()
-            if is_valid_dns_host(host) {
-                let first_label = match (try std.text.split_once(host, ".")) { .Ok(p) => p.before, .Err(_) => host.clone() }
-                return .Some(ParsedRoute { route_name: first_label, url: "https://${host}" })
+priv fn normalize_relay_url(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { lark_api.P2P_RELAY_URL } else { s }
+}
+
+priv fn build_pair_url(pwa_url: str, relay_url: str, token: str) -> str {
+    let base = normalize_pwa_url(pwa_url)
+    let rel = normalize_relay_url(relay_url)
+    if rel == lark_api.P2P_RELAY_URL { "${base}#pair=${token}" }
+    else { "${base}#pair=${token}&relay=${url_encode_component(rel)}" }
+}
+
+@derive(std.Json) priv struct StoredRemoteToken { hash: str = "", name: str = "" }
+
+/// Manages scoped LAN `/remote` tokens alongside the P2P remote PWA pairing/peer registry.
+pub struct RemoteManager {
+    pub local_port: u16,
+    pub p2p_enabled: bool,
+    pub pwa_url: str,
+    pub relay_url: str,
+    pub server_pub: str,
+    pub relay_connected: bool,
+    pub active_invites: u64,
+    priv tokens: Map<str, RemoteTokenScope>,
+    priv online_peers: Vec<str>,
+    priv pending_invites: Vec<P2pPendingInvite>,
+    priv revoked_peers: Vec<str>,
+    priv closed: bool,
+}
+
+/// Constructs a `RemoteManager` and restores persisted LAN tokens from `LarkDb`.
+pub fn RemoteManager.new(
+    mut db: lark_db.LarkDb,
+    local_port: u16,
+    p2p_enabled: bool = true,
+    pwa_url: str = lark_api.REMOTE_PWA_URL,
+    relay_url: str = lark_api.P2P_RELAY_URL,
+) -> RemoteManager needs { std.sys.Fs } {
+    let mgr = RemoteManager {
+        local_port,
+        p2p_enabled,
+        pwa_url: normalize_pwa_url(pwa_url),
+        relay_url: normalize_relay_url(relay_url),
+        server_pub: "",
+        relay_connected: false,
+        active_invites: 0u64,
+        tokens: Map.new(),
+        online_peers: [],
+        pending_invites: [],
+        revoked_peers: [],
+        closed: false,
+    }
+    mgr.restore_from_db(mut db)
+    mgr
+}
+
+priv fn RemoteManager.restore_from_db(mut mgr: RemoteManager, mut db: lark_db.LarkDb) needs { std.sys.Fs } {
+    for key in (try db.list_meta_keys("remote_token:%")).ok() ?? [] {
+        let rest = match (try std.text.split_once(key, "remote_token:")) { .Ok(p) => p.after, .Err(_) => continue }
+        let .Ok(parts) = (try std.text.split_once(rest, ":")) else { continue }
+        let (sid, contact) = (parts.before, parts.after)
+        if sid.is_empty() || contact.is_empty() { continue }
+        let raw_val = ((try db.get_meta(key)).ok() ?? .None) ?? ""
+        if raw_val.trim().is_empty() { continue }
+        if raw_val.starts_with("{") {
+            if (try std.json.decode<StoredRemoteToken>(raw_val)) is .Ok(st) && !st.hash.is_empty() {
+                let cname = if st.name.trim().is_empty() { contact.clone() } else { st.name.trim() }
+                mgr.tokens.insert(st.hash, RemoteTokenScope { scope_id: sid.clone(), contact: contact.clone(), contact_name: cname })
             }
+        } else {
+            mgr.tokens.insert(raw_val.trim(), RemoteTokenScope { scope_id: sid.clone(), contact: contact.clone(), contact_name: contact.clone() })
         }
-        pos = if end > found { end } else { found + 1u64 }
+    }
+}
+
+priv fn remove_tokens_matching(mut mgr: RemoteManager, sid: str, contact_opt: Option<str>) {
+    let drop_keys: Vec<str> = []
+    mgr.tokens.for_each { h, sc =>
+        if sc.scope_id == sid && (match contact_opt { .Some(c) => sc.contact == c, .None => true }) { drop_keys.push(h.clone()) }
+    }
+    for k in drop_keys { let _ = mgr.tokens.remove(k) }
+}
+
+/// Verifies a raw LAN remote token in constant time and returns its `RemoteTokenScope`.
+pub fn RemoteManager.verify_token(mgr: RemoteManager, raw: str) -> Option<RemoteTokenScope> {
+    let trimmed = raw.trim(); if trimmed.is_empty() { return .None }
+    let digest = token_hash(trimmed); let matched: Option<RemoteTokenScope> = .None
+    mgr.tokens.for_each { stored_h, sc => if safe_equal_hex(stored_h, digest) { matched = .Some(sc.clone()) } }
+    matched
+}
+
+priv fn RemoteManager.generate_token(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
+    let sid = normalize_scope_id(scope_id); let ckey = std.text.lower(contact.trim())
+    if ckey.is_empty() { fail CoreError.BadRequest { msg: "contact is required" } }
+    let cname = if contact_name.trim().is_empty() { ckey.clone() } else { contact_name.trim() }
+    let rand_tok = std.sys.Random.bytes(32u64) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    let raw_tok = std.enc.hex_str(rand_tok.view_of())
+    let h = token_hash(raw_tok)
+    remove_tokens_matching(mut mgr, sid, .Some(ckey.clone()))
+    mgr.tokens.insert(h.clone(), RemoteTokenScope { scope_id: sid.clone(), contact: ckey.clone(), contact_name: cname.clone() })
+    db.set_meta(token_meta_key(sid, ckey), std.json.encode(StoredRemoteToken { hash: h, name: cname })) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    raw_tok
+}
+
+/// Issues a local `http://127.0.0.1:<port>/remote?token=...` URL for LAN access or testing.
+pub fn RemoteManager.issue_local(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str = "") -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
+    let sid = normalize_scope_id(scope_id)
+    if !scope_exists(mut db, sid) { fail CoreError.NotFound { msg: "Unknown station '${scope_id}'." } }
+    let raw_tok = mgr.generate_token(mut db, sid, contact, contact_name)?
+    "http://127.0.0.1:${mgr.local_port}${lark_api.REMOTE_PATH}?token=${url_encode_component(raw_tok)}"
+}
+
+/// Loads or creates the persistent 32-byte Ed25519 daemon identity seed in SQLite `meta`.
+pub fn RemoteManager.ensure_identity_seed(mut db: lark_db.LarkDb) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
+    let existing = (db.get_meta(META_P2P_IDENTITY_SEED) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }) ?? ""
+    if existing.trim().len() == 64u64 {
+        if (try std.enc.hex_decode_vec(existing.trim())) is .Ok(raw) && raw.len() == 32u64 {
+            let seed: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { seed[i] = raw[i] }
+            return seed
+        }
+    }
+    let rand = std.sys.Random.bytes(32u64) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { seed[i] = rand[i] }
+    db.set_meta(META_P2P_IDENTITY_SEED, std.enc.hex_str(seed)) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    seed
+}
+
+/// Creates a single-use 5-minute P2P remote pairing invite and queues it for `blood-p2p` publication.
+pub fn RemoteManager.create_pair_invite(
+    mut mgr: RemoteManager, label: str, owner_contact: str, now_ms: i64,
+) -> lark_api.RemotePairResponse needs { std.sys.Random } fails { CoreError } {
+    if mgr.closed { fail CoreError.Unavailable { msg: "Remote manager is closed." } }
+    if !mgr.p2p_enabled { fail CoreError.Unavailable { msg: "P2P remote is disabled on this daemon." } }
+    let rand = std.sys.Random.bytes(16u64) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { raw[i] = rand[i] }
+    let token = encode_pair_token_16(raw)
+    let clean_label = label.trim()
+    let clean_owner = std.text.ascii_lower_str(owner_contact.trim())
+    mgr.pending_invites.push(P2pPendingInvite {
+        token: token.clone(), label: clean_label, owner_contact: clean_owner,
+        ttl_secs: REMOTE_PAIR_TTL_SECS, created_at_ms: now_ms,
+    })
+    let url = build_pair_url(mgr.pwa_url, mgr.relay_url, token)
+    lark_api.RemotePairResponse {
+        ok: true, token, url, expires_in_secs: REMOTE_PAIR_TTL_SECS,
+        server_pub: mgr.server_pub.clone(), relay_url: mgr.relay_url.clone(), pwa_url: mgr.pwa_url.clone(),
+    }
+}
+
+/// Drains newly queued pairing invites for the daemon P2P runtime to publish to the relay rendezvous.
+pub fn RemoteManager.drain_pending_invites(mut mgr: RemoteManager) -> Vec<P2pPendingInvite> {
+    std.mem.replace(mut mgr.pending_invites, [])
+}
+
+/// Updates live P2P runtime status reported by `lark_daemon`'s `p2p_endpoint` loop.
+pub fn RemoteManager.set_p2p_runtime(
+    mut mgr: RemoteManager, server_pub: str, relay_connected: bool, move online_peers: Vec<str>, active_invites: u64,
+) {
+    mgr.server_pub = server_pub.clone()
+    mgr.relay_connected = relay_connected
+    mgr.online_peers = move online_peers
+    mgr.active_invites = active_invites
+}
+
+priv fn peer_is_online(online_peers: [str], peer_pub: str) -> bool {
+    for p in online_peers { if p == peer_pub { return true } }
+    false
+}
+
+/// Returns current P2P remote status summary.
+pub fn RemoteManager.status(mgr: RemoteManager, mut db: lark_db.LarkDb) -> lark_api.RemoteStatusInfo needs { std.sys.Fs } {
+    let rows = (try db.list_remote_peers()).ok() ?? []
+    let online_count: u64 = 0u64
+    for r in rows { if peer_is_online(mgr.online_peers.view_of(), r.peer_pub) { online_count += 1u64 } }
+    lark_api.RemoteStatusInfo {
+        enabled: mgr.p2p_enabled,
+        relay_connected: mgr.relay_connected,
+        relay_url: mgr.relay_url.clone(),
+        pwa_url: mgr.pwa_url.clone(),
+        server_pub: mgr.server_pub.clone(),
+        paired_count: rows.len(),
+        online_count,
+        active_invites: mgr.active_invites + mgr.pending_invites.len(),
+    }
+}
+
+/// Lists all paired P2P remote devices combined with live online status.
+pub fn RemoteManager.list_peers(mgr: RemoteManager, mut db: lark_db.LarkDb) -> lark_api.RemotePeersResponse needs { std.sys.Fs } {
+    let rows = (try db.list_remote_peers()).ok() ?? []
+    let peers: Vec<lark_api.RemotePeerInfo> = Vec.with_capacity(rows.len())
+    let online_count: u64 = 0u64
+    for r in rows {
+        let on = peer_is_online(mgr.online_peers.view_of(), r.peer_pub)
+        if on { online_count += 1u64 }
+        peers.push(lark_api.RemotePeerInfo {
+            device_id: r.device_id.clone(), peer_pub: r.peer_pub.clone(), label: r.label.clone(),
+            owner_contact: r.owner_contact.clone(), platform: r.platform.clone(),
+            created_at: r.created_at.clone(), last_seen_at: r.last_seen_at.clone(), online: on,
+        })
+    }
+    let st = lark_api.RemoteStatusInfo {
+        enabled: mgr.p2p_enabled, relay_connected: mgr.relay_connected, relay_url: mgr.relay_url.clone(),
+        pwa_url: mgr.pwa_url.clone(), server_pub: mgr.server_pub.clone(),
+        paired_count: peers.len(), online_count, active_invites: mgr.active_invites + mgr.pending_invites.len(),
+    }
+    lark_api.RemotePeersResponse { ok: true, status: st, peers }
+}
+
+/// Revokes one paired P2P remote device by `device_id` or `peer_pub` and queues an immediate live kick.
+pub fn RemoteManager.revoke_peer(mut mgr: RemoteManager, mut db: lark_db.LarkDb, id_or_pub: str) -> Option<lark_db.RemotePeerRow> needs { std.sys.Fs } fails { CoreError } {
+    let removed = db.delete_remote_peer(id_or_pub) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+    if removed is .Some(row) {
+        mgr.revoked_peers.push(row.peer_pub.clone())
+        return .Some(row)
     }
     .None
 }
 
-/// Shareable service abstracting `opentunnel` subprocess execution.
-pub shareable service TunnelRunner default TunnelRunner.Disabled { fn run(bin: str, args: [str], timeout_ms: u64) -> TunnelResult; }
-pub layer TunnelRunner.Disabled: TunnelRunner {
-    fn run(_bin: str, _args: [str], _timeout_ms: u64) -> TunnelResult { TunnelResult { stdout: "", stderr: "opentunnel disabled in this environment", code: 1i32 } }
-}
-pub layer TunnelRunner.Live: TunnelRunner needs { std.sys.Process } {
-    fn run(bin: str, args: [str], timeout_ms: u64) -> TunnelResult { run_opentunnel(bin, args, timeout_ms) }
-}
-
-/// Executes `opentunnel` with `args` using `std.sys.Process.run_status`.
-pub fn run_opentunnel(bin: str, args: [str], timeout_ms: u64 = REMOTE_TUNNEL_TIMEOUT_MS) -> TunnelResult needs { std.sys.Process } {
-    let cmd = std.sys.command(bin); let arg_vec: Vec<str> = Vec.with_capacity(args.len())
-    for i in 0u64..args.len() { arg_vec.push(args[i].clone()) }
-    cmd.args = arg_vec; cmd.timeout_ns = timeout_ms * 1_000_000u64
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => TunnelResult { stdout: out.stdout, stderr: out.stderr, code: match out.status { .Code { code } => code.to_i32(), .Signal { number } => -number.to_i32(), .Unknown => 1i32 } },
-        .Err(e) => TunnelResult { stdout: "", stderr: e.kind.message(), code: 1i32 },
+/// Revokes a contact's LAN token and any P2P devices owned by that contact (or a `p2p:<peer_pub>` self-revoke).
+pub fn RemoteManager.revoke(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str) -> u64 needs { std.sys.Fs } fails { CoreError } {
+    let sid = normalize_scope_id(scope_id); let ckey = std.text.lower(contact.trim())
+    if ckey.starts_with("p2p:") {
+        let target = ckey[4u64..ckey.len()].clone()
+        let _ = mgr.revoke_peer(mut db, target)?
+    } else if !ckey.is_empty() {
+        remove_tokens_matching(mut mgr, sid, .Some(ckey.clone()))
+        db.delete_meta(token_meta_key(sid, ckey)) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+        let removed_pubs = db.delete_remote_peers_by_contact(ckey) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
+        for pub_hex in removed_pubs { mgr.revoked_peers.push(pub_hex.clone()) }
     }
+    let remaining: u64 = 0u64
+    mgr.tokens.for_each { _h, sc => if sc.scope_id == sid { remaining += 1u64 } }
+    remaining + ((try db.list_remote_peers()).ok() ?? []).len()
 }
 
-priv fn first_line(a: str, b: str) -> str {
-    for src in [a.clone(), b.clone()] { let t = src.trim(); if !t.is_empty() { let lines = t.lines(); if !lines.is_empty() { return lines[0].trim() } } }
-    "no output"
-}
-
-priv fn decode_stored_route(raw: str) -> Option<RemoteRoute> {
-    let .Ok(val) = (try std.json.Value.parse(raw)) else { return .None }
-    let .Some(sid) = val.get_view("scope_id")?.as_str() else { return .None }
-    let .Some(route_name) = val.get_view("route_name")?.as_str() else { return .None }; let .Some(url) = val.get_view("url")?.as_str() else { return .None }
-    let .Some(port) = val.get_view("local_port")?.as_i64() else { return .None }
-    let .Some(profile) = val.get_view("profile")?.as_str() else { return .None }; let .Some(created_at) = val.get_view("created_at")?.as_str() else { return .None }
-    let scope_id = normalize_scope_id(sid)
-    if scope_id.is_empty() || route_name.is_empty() || !url.starts_with("https://") || profile.is_empty() || port <= 0i64 || port > 65535i64 { return .None }
-    .Some(RemoteRoute { scope_id, route_name, url, local_port: port.to_u16(), profile, created_at })
-}
-
-priv fn decode_token_meta(raw: str) -> Option<(str, str)> {
-    let .Ok(val) = (try std.json.Value.parse(raw)) else { return .None }
-    let .Some(hash) = val.get_view("hash")?.as_str() else { return .None }
-    if hash.len() != 64u64 { return .None }
-    .Some((hash, match val.get_view("name") { .Some(nv) => nv.as_str() ?? "", .None => "" }))
-}
-
-/// Manages scoped remote tokens (SHA-256 hashed in `lark_db`) and lazy OpenTunnel routes.
-pub struct RemoteManager { pub local_port: u16, pub bin: Option<str>, priv tokens: Map<str, RemoteTokenScope>, priv routes: Map<str, RemoteRoute>, priv closed: bool }
-
-/// Creates a `RemoteManager` and restores durable routes and hashed tokens from `db`.
-pub fn RemoteManager.new(mut db: lark_db.LarkDb, local_port: u16, bin: Option<str> = .None) -> RemoteManager needs { std.sys.Fs } {
-    let mgr = RemoteManager { local_port, bin: bin.clone(), tokens: Map.new(), routes: Map.new(), closed: false }; mgr.restore(mut db); mgr
-}
-
-/// Restores durable `remote_route:*` and `remote_token:*` entries from `db`.
-pub fn RemoteManager.restore(mut mgr: RemoteManager, mut db: lark_db.LarkDb) needs { std.sys.Fs } {
-    for key in (try db.list_meta_keys("remote_route:%")).ok() ?? [] {
-        let .Some(raw) = ((try db.get_meta(key)).ok() ?? .None) else { continue }
-        let .Some(route) = decode_stored_route(raw) else { continue }
-        if scope_exists(mut db, route.scope_id) { mgr.routes.insert(route.scope_id.clone(), move route) }
-    }
-    let tok_prefix = "remote_token:"
-    for key in (try db.list_meta_keys("remote_token:%")).ok() ?? [] {
-        let .Some(raw) = ((try db.get_meta(key)).ok() ?? .None) else { continue }
-        if key.len() <= tok_prefix.len() { continue }
-        let rest_v: view str = key[tok_prefix.len()..key.len()]
-        let .Ok(pair) = (try std.text.split_once(rest_v.to_owned(), ":")) else { continue }
-        if pair.before.is_empty() || pair.after.is_empty() { continue }
-        let .Some((hash, name_raw)) = decode_token_meta(raw) else { continue }
-        if !scope_exists(mut db, pair.before) { continue }
-        let trimmed_name = name_raw.trim()
-        mgr.tokens.insert(hash, RemoteTokenScope { scope_id: pair.before, contact: pair.after.clone(), contact_name: if trimmed_name.is_empty() { pair.after } else { trimmed_name } })
-    }
-}
-
-/// Constant-time token verification against all stored SHA-256 token hashes.
-pub fn RemoteManager.verify_token(mgr: RemoteManager, raw: str) -> Option<RemoteTokenScope> {
-    let trimmed = raw.trim(); if trimmed.is_empty() { return .None }
-    let digest = token_hash(trimmed); let matched: Option<RemoteTokenScope> = .None
-    mgr.tokens.for_each { stored_hash, scope => if safe_equal_hex(stored_hash, digest) { matched = .Some(scope.clone()) } }
-    matched
-}
-
-priv fn remove_tokens_matching(mut mgr: RemoteManager, sid: str, peer_opt: Option<str>) {
-    let to_remove: Vec<str> = []
-    mgr.tokens.for_each { h, s => if s.scope_id == sid && match peer_opt { .Some(p) => s.contact == p, .None => true } { to_remove.push(h.clone()) } }
-    for h in to_remove { let _ = mgr.tokens.remove(h) }
-}
-
-priv fn store_token(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope: RemoteTokenScope, raw_token: str) needs { std.sys.Fs } fails { CoreError } {
-    let (sid, peer, given) = (normalize_scope_id(scope.scope_id), std.text.lower(scope.contact.trim()), scope.contact_name.trim())
-    let name = if given.is_empty() { peer.clone() } else { given }; let hash = token_hash(raw_token)
-    let encoded = finish_json_obj() { mut w => w.field_str("hash", hash); w.field_str("name", name) }
-    db.set_meta(token_meta_key(sid, peer), encoded) catch { e => fail CoreError.Internal { msg: "store remote token failed: ${std.text.show(e)}" } }
-    remove_tokens_matching(mut mgr, sid, .Some(peer.clone()))
-    mgr.tokens.insert(hash, RemoteTokenScope { scope_id: sid, contact: peer, contact_name: name })
-}
-
-priv fn random_hex_bytes(n: u64) -> str needs { std.sys.Random } fails { CoreError } {
-    std.enc.hex_str((std.sys.Random.bytes(n) catch { e => fail CoreError.Internal { msg: "random failed: ${std.text.show(e)}" } }).view_of())
-}
-
-priv fn issue_remote_url(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope: RemoteTokenScope, base_url: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    let raw = random_hex_bytes(32u64)?; store_token(mut mgr, mut db, scope, raw)?
-    "${llm_auth.trim_trailing_slash(base_url)}${lark_api.REMOTE_PATH}?token=${url_encode_component(raw)}"
-}
-
-/// Generates a 32-byte random hex token scoped to `(scope_id, contact)`, persists its SHA-256 hash, and returns it.
-pub fn RemoteManager.generate_token(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    if mgr.closed { fail CoreError.Unavailable { msg: "Remote controls shutting down" } }
-    let sid = normalize_scope_id(scope_id); if !scope_exists(mut db, sid) { fail CoreError.NotFound { msg: "Scope not found" } }
-    let raw = random_hex_bytes(32u64)?
-    store_token(mut mgr, mut db, RemoteTokenScope { scope_id: sid, contact: contact.clone(), contact_name: contact_name.clone() }, raw)?; raw
-}
-
-/// Issues a local-only `/remote?token=<raw>` link without provisioning a tunnel.
-pub fn RemoteManager.issue_local(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    "${lark_api.REMOTE_PATH}?token=${url_encode_component(mgr.generate_token(mut db, scope_id, contact, contact_name)?)}"
-}
-
-/// Two-phase OpenTunnel plan so `Router.remote_issue` runs the CLI outside any state mutex.
-@derive(std.Eq, std.Show)
-pub enum TunnelIssuePlan {
-    Ready { url: str }, Create { bin: str, sid: str, profile: str, args: Vec<str> }, Update { bin: str, sid: str, existing: RemoteRoute, args: Vec<str> },
-}
-
-/// Phase 1 of `Router.remote_issue`: reuses an active matching route or returns the `opentunnel` plan.
-pub fn RemoteManager.plan_issue(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, contact_name: str) -> TunnelIssuePlan needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    if mgr.closed { fail CoreError.Unavailable { msg: "Remote controls shutting down" } }
-    let .Some(bin) = mgr.bin else { fail CoreError.Unavailable { msg: "Remote controls need opentunnel; install it from opentunnel.xyz" } }
-    if bin.trim().is_empty() { fail CoreError.Unavailable { msg: "Remote controls need opentunnel; install it from opentunnel.xyz" } }
-    let sid = normalize_scope_id(scope_id); if !scope_exists(mut db, sid) { fail CoreError.NotFound { msg: "Scope not found" } }
-    match mgr.routes.lookup(sid) {
-        .Some(existing) if existing.local_port == mgr.local_port =>
-            .Ready { url: issue_remote_url(mut mgr, mut db, RemoteTokenScope { scope_id: sid, contact: contact.clone(), contact_name: contact_name.clone() }, existing.url)? },
-        .Some(existing) => .Update { bin: bin.clone(), sid, args: ["route", "add", "127.0.0.1:${mgr.local_port}", "--name", existing.route_name.clone(), "--profile", existing.profile.clone()], existing },
-        .None => { let profile = "lark-${random_hex_bytes(12u64)?}"; .Create { bin: bin.clone(), sid, args: ["route", "add", "127.0.0.1:${mgr.local_port}", "--profile", profile.clone()], profile } },
-    }
-}
-
-priv fn save_route_meta(mut mgr: RemoteManager, mut db: lark_db.LarkDb, sid: str, route: RemoteRoute) needs { std.sys.Fs } fails { CoreError } {
-    db.set_meta(route_meta_key(sid), std.json.encode(route.clone())) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
-    mgr.routes.insert(sid.clone(), route.clone())
-}
-
-/// Phase 2 of `Router.remote_issue`: persists the provisioned OpenTunnel route and returns the remote URL.
-pub fn RemoteManager.complete_issue(mut mgr: RemoteManager, mut db: lark_db.LarkDb, plan: TunnelIssuePlan, res: TunnelResult, contact: str, contact_name: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
-    if mgr.closed { fail CoreError.Unavailable { msg: "Remote controls shutting down" } }
-    let (sid, route): (str, RemoteRoute) = match plan {
-        .Ready { url } => return url.clone(),
-        .Update { sid, existing, .. } => {
-            if res.code != 0i32 { fail CoreError.BadGateway { msg: "OpenTunnel could not update the remote route: ${first_line(res.stderr, res.stdout)}" } }
-            let updated = RemoteRoute { local_port: mgr.local_port, ..existing.clone() }
-            save_route_meta(mut mgr, mut db, sid, updated)?; (sid.clone(), updated)
-        },
-        .Create { sid, profile, .. } => {
-            let .Some(parsed) = parse_route_output(res.stdout) else { fail CoreError.BadGateway { msg: "OpenTunnel did not return a usable remote URL: ${first_line(res.stderr, res.stdout)}" } }
-            let created = RemoteRoute { scope_id: sid.clone(), route_name: parsed.route_name, url: parsed.url, local_port: mgr.local_port, profile: profile.clone(), created_at: format_rfc3339_ms(now_ms) }
-            save_route_meta(mut mgr, mut db, sid, created)?; (sid.clone(), created)
-        },
-    }
-    issue_remote_url(mut mgr, mut db, RemoteTokenScope { scope_id: sid, contact: contact.clone(), contact_name: contact_name.clone() }, route.url)?
-}
-
-/// Revokes a single contact's token, tearing down the scope's OpenTunnel route if no contacts remain.
-pub fn RemoteManager.revoke_with_runner(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str, runner: ([str]) -> TunnelResult) -> u64 needs { std.sys.Fs } fails { CoreError } {
-    let (sid, peer) = (normalize_scope_id(scope_id), std.text.lower(contact.trim()))
-    db.delete_meta(token_meta_key(sid, peer)) catch { e => fail CoreError.Internal { msg: std.text.show(e) } }
-    remove_tokens_matching(mut mgr, sid, .Some(peer))
-    let left: u64 = 0u64; mgr.tokens.for_each { _h, scope => if scope.scope_id == sid { left += 1u64 } }
-    if left == 0u64 { stop_scope_inner(mut mgr, mut db, sid, runner) }; left
-}
-
-/// Revokes a single contact's token using the configured `opentunnel` binary (if any).
-pub fn RemoteManager.revoke(mut mgr: RemoteManager, mut db: lark_db.LarkDb, scope_id: str, contact: str) -> u64 needs { std.sys.Fs, TunnelRunner } fails { CoreError } {
-    let bin_opt = mgr.bin.clone()
-    mgr.revoke_with_runner(mut db, scope_id, contact) { args =>
-        match bin_opt { .Some(bin) if !bin.trim().is_empty() => TunnelRunner.run(bin, args, REMOTE_TUNNEL_TIMEOUT_MS), _ => TunnelResult { stdout: "", stderr: "", code: 0i32 } }
-    }?
-}
-
-priv fn stop_scope_inner(mut mgr: RemoteManager, mut db: lark_db.LarkDb, sid: str, runner: ([str]) -> TunnelResult) needs { std.sys.Fs } {
-    let route_opt = mgr.routes.remove(sid); remove_tokens_matching(mut mgr, sid, .None)
-    if route_opt is .Some(route) {
-        let _ = runner(["route", "remove", route.route_name.clone(), "--profile", route.profile.clone()])
-        let _ = runner(["down", "--profile", route.profile.clone()])
-    }
-    if (try db.delete_meta(route_meta_key(sid))) is .Err(_) {}
-    for k in (try db.list_meta_keys("remote_token:${sid}:%")).ok() ?? [] { if (try db.delete_meta(k)) is .Err(_) {} }
-}
-
-/// Lists all active/persisted tunnel routes sorted by `scope_id`.
-pub fn RemoteManager.list_tunnels(mgr: RemoteManager) -> Vec<TunnelInfo> {
-    let out: Vec<TunnelInfo> = []
-    mgr.routes.for_each { sid, route =>
-        let contacts: u64 = 0u64; mgr.tokens.for_each { _h, scope => if scope.scope_id == sid { contacts += 1u64 } }
-        out.push(TunnelInfo { scope_id: sid.clone(), url: route.url.clone(), route_name: route.route_name.clone(), active: contacts > 0u64, contacts })
-    }
-    out.sort_by { a, b => a.scope_id.cmp(b.scope_id) }; out
+/// Drains recently revoked `peer_pub` hex keys so the P2P runtime immediately aborts live connections.
+pub fn RemoteManager.drain_revoked_peers(mut mgr: RemoteManager) -> Vec<str> {
+    std.mem.replace(mut mgr.revoked_peers, [])
 }
 
 /// Closes `RemoteManager`, clearing in-memory token verification state.
-pub fn RemoteManager.close(mut mgr: RemoteManager) { mgr.closed = true; mgr.tokens = Map.new() }
+pub fn RemoteManager.close(mut mgr: RemoteManager) {
+    mgr.closed = true
+    mgr.tokens = Map.new()
+    mgr.online_peers = []
+    mgr.pending_invites = []
+}

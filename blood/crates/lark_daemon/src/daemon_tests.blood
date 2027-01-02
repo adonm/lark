@@ -210,15 +210,15 @@ priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: st
 @tag("slow")
 test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health, /api/memories, /api/status, live SSE, clean shutdown" {
     provide { std.sys.Host } {
-        provide { tls.Unaudited, std.Log.Null, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), FsWatchService.Disabled, lark_core.TunnelRunner.Disabled, lark_media.MediaFetcher.Live, onnx.NoGpuAccel } {
+        provide { std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live, tls.awslc.Sys, tls.awslc.Live, std.Log.Null, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), FsWatchService.Disabled, lark_media.MediaFetcher.Live, onnx.NoGpuAccel } {
             let tmp = std.test.TempDir.with_prefix("lark-daemon-e2e")?; defer std.test.TempDir.close_quiet(move tmp)
             let data_dir = std.path.join(tmp.path(), "data"); let agent_md = std.path.join(tmp.path(), "lark.md")
             std.sys.write_text(agent_md, "---\nname: lark\ndescription: Lark household companion\n---\nYou are a warm, concise voice companion living in a home.\n")?
             let admin_tok = "daemon-e2e-admin-secret"; let device_tok = "daemon-e2e-device-secret"
             let daemon = start_daemon(RuntimeConfig {
                 repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path_override: .Some(std.path.join(data_dir, "lark.db")), agent_file_override: .Some(agent_md), stt_models_dir_override: .Some(std.path.join(data_dir, "stt-models")),
-                admin_token: admin_tok.clone(), device_token: device_tok.clone(), host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16, skip_speech: true, skip_dc: true })?
+                admin_token: admin_tok.clone(), device_token: device_tok.clone(), host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16, skip_speech: true, skip_dc: true, skip_p2p: true })?
             let http_port = daemon.http_port(); let edge_port = daemon.edge_port(); assert http_port > 0u16 && edge_port > 0u16
             let handle = daemon.handle(); defer DaemonHandle.release(move handle)
             let router = handle.router(); defer lark_core.Router.release(move router)
@@ -311,5 +311,73 @@ test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch
             store.set_watch_active(true); std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v2-changed"}}"#))?
             assert !store.reload_from_disk(false); store.mark_disk_dirty(); assert store.reload_from_disk(false)
         }
+    }
+}
+
+test "p2p_wire: chunked framing, binary pack/unpack, and mutual Ed25519 auth" {
+    provide { std.sys.Host, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live } {
+        // 1. Multi-chunk JSON round-trip (>56 KiB -> 3 chunks)
+        let big = std.bytes.Bytes.with_capacity(130_000u64)
+        for i in 0u64..130_000u64 { big.push_byte(((i * 31u64 + 7u64) & 0xffu64).to_u8()) }
+        let big_vec = big.into_vec()
+        let frames = p2p_encode_frames(P2P_FRAME_BIN, 42u32, big_vec.view_of())
+        assert frames.len() == 3u64
+        let asm = P2pAssembler.new()
+        assert asm.push(frames[1u64].view_of()).is_none()
+        assert asm.push(frames[0u64].view_of()).is_none()
+        let .Some(done) = asm.push(frames[2u64].view_of()) else { assert false; return }
+        assert done.0 == P2P_FRAME_BIN && done.1 == 42u32 && done.2 == big_vec
+
+        // 2. Binary meta + body pack/unpack
+        let packed = p2p_pack_bin_msg("{\"t\":\"res\",\"id\":7}", [1u8, 2u8, 3u8, 4u8])
+        let .Some(unpacked) = p2p_unpack_bin_msg(packed.view_of()) else { assert false; return }
+        assert unpacked.0 == "{\"t\":\"res\",\"id\":7}" && unpacked.1 == [1u8, 2u8, 3u8, 4u8]
+
+        // 3. Mutual Ed25519 challenge-response verify & tamper reject (v2 hashed peer_id + raw Ed25519 pubkey)
+        let srv_seed: [u8; 32] = [0x11u8; 32]
+        let cli_seed: [u8; 32] = [0x22u8; 32]
+        let srv_pub = crypto.Crypto.ed25519_public_key(srv_seed)?
+        let cli_pub = crypto.Crypto.ed25519_public_key(cli_seed)?
+        let srv_pid = p2p_pair.mp_peer_id(p2p_pair.MP_SIG_ALG_ED25519, srv_pub)
+        let cli_pid = p2p_pair.mp_peer_id(p2p_pair.MP_SIG_ALG_ED25519, cli_pub)
+        let srv_pid_hex = std.enc.hex_str(srv_pid)
+        let cli_pid_hex = std.enc.hex_str(cli_pid)
+        let srv_pub_hex = std.enc.hex_str(srv_pub)
+        let cli_pub_hex = std.enc.hex_str(cli_pub)
+        let s_nonce = "a".repeat(64u64); let c_nonce = "b".repeat(64u64)
+        let auth_ctx = P2pAuthContext { server_nonce: s_nonce.clone(), client_nonce: c_nonce.clone(), server_pub_hex: srv_pid_hex.clone(), client_pub_hex: cli_pid_hex.clone() }
+        let c_msg = p2p_auth_transcript("client", auth_ctx)
+        let c_sig = crypto.Crypto.ed25519_sign(cli_seed, c_msg.view_of())?
+        assert p2p_verify_client_auth(auth_ctx, cli_pid, cli_pub_hex, std.enc.hex_str(c_sig))
+        let wrong_ctx = P2pAuthContext { server_nonce: s_nonce, client_nonce: c_nonce, server_pub_hex: srv_pid_hex.clone(), client_pub_hex: srv_pid_hex }
+        assert !p2p_verify_client_auth(wrong_ctx, srv_pid, srv_pub_hex, std.enc.hex_str(c_sig))
+        assert !p2p_verify_client_auth(auth_ctx, cli_pid, srv_pub_hex, std.enc.hex_str(c_sig))
+        let .Some(s_sig_hex) = p2p_sign_server_auth(srv_seed, auth_ctx) else { assert false; return }
+        let s_sig_vec = std.enc.hex_decode_vec(s_sig_hex)?
+        let s_sig: [u8; 64] = [0u8; 64]; for i in 0u64..64u64 { s_sig[i] = s_sig_vec[i] }
+        let s_msg = p2p_auth_transcript("server", auth_ctx)
+        assert crypto.Crypto.ed25519_verify(srv_pub, s_msg.view_of(), s_sig)
+
+        // 4. Token encoding matches p2p_pair.mp_parse_token & full v2 enrollment round-trip
+        let tok_raw: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let tok = lark_core.encode_pair_token_16(tok_raw)
+        assert p2p_pair.mp_parse_token(tok)? == tok_raw
+        let tbl = p2p_pair.mp_token_table_new(4u64)
+        let (pid, keys) = p2p_pair.mp_token_table_insert(mut tbl, tok, 300_000_000_000u64, 1_000u64)?
+        keys.wipe()
+        let cli_pub_v: Vec<u8> = Vec.with_capacity(32u64); for b in cli_pub { cli_pub_v.push(b) }
+        let srv_pub_v: Vec<u8> = Vec.with_capacity(32u64); for b in srv_pub { srv_pub_v.push(b) }
+        let (joiner, req_frame) = p2p_pair.mp_token_joiner_start(tok, cli_seed, p2p_pair.EnrollReq { device_sig_alg: p2p_pair.MP_SIG_ALG_ED25519, device_pub: cli_pub_v.clone(), role: "remote", name: "Phone", platform: "iOS" }, [0x33u8; 64])?
+        let claim = p2p_pair.mp_token_table_claim_and_verify(mut tbl, req_frame.view_of(), 2_000u64)?
+        assert claim.id == pid && claim.device_peer_id == cli_pid && claim.req.device_pub == cli_pub_v
+        let resp_frame = p2p_pair.mp_token_table_finish_resp(mut tbl, claim.id, srv_seed, p2p_pair.EnrollResp {
+            server_sig_alg: p2p_pair.MP_SIG_ALG_ED25519, server_pub: srv_pub_v.clone(),
+            device_id: "dev_22222222", assigned_name: "Phone",
+            relay_urls: [lark_api.P2P_RELAY_URL], server_name: "Lark Household",
+            ext: p2p_turn_ext_bytes("turn:turn.example:3478", "u", "p"),
+        }, [0x44u8; 64], 3_000u64)?
+        let joined = p2p_pair.mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
+        assert joined.server_peer_id == srv_pid && joined.resp.server_pub == srv_pub_v && joined.resp.device_id == "dev_22222222" && std.text.from_utf8_lossy(joined.resp.ext.view_of()).contains("turn:turn.example:3478")
+        tbl.wipe()
     }
 }

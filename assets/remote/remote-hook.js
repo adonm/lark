@@ -264,15 +264,18 @@ export default {
     st.listen.onVis = () => { if (document.visibilityState === "hidden") flushKeepalive(st); };
     window?.addEventListener("pagehide", st.listen.onHide);
     document?.addEventListener("visibilitychange", st.listen.onVis);
+    const pushUi = (raw) => {
+      if (!raw) return;
+      try { const s = JSON.parse(raw)?.stations || {}; ctx.push("ui_states", Object.keys(s).map((k) => k + "\t" + s[k]).join("\n")); } catch {}
+    };
     const sseUrl = el.getAttribute("data-sse-url");
-    if (sseUrl && typeof EventSource !== "undefined") {
+    if (typeof window !== "undefined" && window.__larkP2p?.subscribe) {
+      st.unsubP2p = window.__larkP2p.subscribe((raw) => raw && ctx.push("state", raw), pushUi);
+    } else if (sseUrl && typeof EventSource !== "undefined") {
       try {
         const es = (st.es = new EventSource(sseUrl));
         es.addEventListener("state", (ev) => ev.data && ctx.push("state", ev.data));
-        es.addEventListener("ui_state", (ev) => {
-          if (!ev.data) return;
-          try { const s = JSON.parse(ev.data)?.stations || {}; ctx.push("ui_states", Object.keys(s).map((k) => k + "\t" + s[k]).join("\n")); } catch {}
-        });
+        es.addEventListener("ui_state", (ev) => pushUi(ev.data));
       } catch {}
     }
   },
@@ -308,6 +311,7 @@ export default {
     window?.removeEventListener("pagehide", st.listen.onHide);
     document?.removeEventListener("visibilitychange", st.listen.onVis);
     try { st.listen.abort?.abort(); } catch {}
+    try { st.unsubP2p?.(); } catch {}
     try { st.es?.close(); } catch {}
     stopMic(st); stopPlayback(st); stopVU(st);
   },

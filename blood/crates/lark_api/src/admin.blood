@@ -108,3 +108,51 @@ pub struct PairInfo { pub ok: bool = false, pub qr: str = "", pub account_id: i6
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct ActionAck { pub ok: bool = true, pub message: str = "" }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemotePeerInfo {
+    pub device_id: str = "",
+    pub peer_pub: str = "",
+    pub label: str = "",
+    pub owner_contact: str = "",
+    pub platform: str = "",
+    pub created_at: str = "",
+    pub last_seen_at: str = "",
+    pub online: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemoteStatusInfo {
+    pub enabled: bool = false,
+    pub relay_connected: bool = false,
+    pub relay_url: str = "",
+    pub pwa_url: str = "",
+    pub server_pub: str = "",
+    pub paired_count: u64 = 0u64,
+    pub online_count: u64 = 0u64,
+    pub active_invites: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemotePeersResponse {
+    pub ok: bool = true,
+    pub status: RemoteStatusInfo = RemoteStatusInfo {},
+    pub peers: Vec<RemotePeerInfo> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemotePairRequest {
+    @std.Json(omit_empty) pub label: Option<str> = .None,
+    @std.Json(omit_empty) pub owner_contact: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemotePairResponse {
+    pub ok: bool = true,
+    pub token: str = "",
+    pub url: str = "",
+    pub expires_in_secs: u64 = 300u64,
+    pub server_pub: str = "",
+    pub relay_url: str = "",
+    pub pwa_url: str = "",
+}

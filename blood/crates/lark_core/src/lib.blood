@@ -42,7 +42,6 @@ pub fn CoreError.message(err: CoreError) -> str {
 
 priv fn wall_now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
 
-priv fn finish_json_obj(f: (mut std.json.Writer) -> ()) -> str { let w = std.json.Writer.new(); w.begin_object(); f(mut w); w.end_object(); w.finish() }
 priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
@@ -140,16 +139,17 @@ priv struct NotifierInner {
     version: u64,
     closed: bool,
     flag: Shared<std.sync.WaitFlag>,
+    waker: Option<std.sys.Waker>,
 }
 
-/// Thread-safe, zero-polling generation notifier for SSE state push (`/remote/events`).
+/// Thread-safe, zero-polling generation notifier for SSE and P2P state push.
 pub linear struct ChangeNotifier {
     priv inner: Shared<Mutex<NotifierInner>>,
 }
 
 /// Creates a fresh `ChangeNotifier` starting at version `0`.
 pub fn ChangeNotifier.new() -> ChangeNotifier {
-    ChangeNotifier { inner: Shared.new_mutex(NotifierInner { version: 0u64, closed: false, flag: Shared.new(std.sync.WaitFlag.new()) }) }
+    ChangeNotifier { inner: Shared.new_mutex(NotifierInner { version: 0u64, closed: false, flag: Shared.new(std.sync.WaitFlag.new()), waker: .None }) }
 }
 
 /// Shares another reference-counted handle to the same `ChangeNotifier`.
@@ -158,14 +158,28 @@ pub fn ChangeNotifier.share(n: ChangeNotifier) -> ChangeNotifier { ChangeNotifie
 /// Returns the current monotonic change version.
 pub fn ChangeNotifier.version(n: ChangeNotifier) -> u64 { Shared.with_mutex(n.inner) { mut st => st.version } }
 
+/// Attaches a cross-thread poller waker (e.g., `p2p_endpoint.me_waker`) signaled on every notify/close.
+pub fn ChangeNotifier.set_waker(n: ChangeNotifier, move w: std.sys.Waker) {
+    let prev = Shared.with_mutex(n.inner) { mut st => std.mem.replace(mut st.waker, .Some(move w)) }
+    if move prev is .Some(old) { std.sys.Waker.release(move old) }
+}
+
+/// Detaches and releases any registered poller waker.
+pub fn ChangeNotifier.clear_waker(n: ChangeNotifier) {
+    let prev = Shared.with_mutex(n.inner) { mut st => std.mem.replace(mut st.waker, .None) }
+    if move prev is .Some(old) { std.sys.Waker.release(move old) }
+}
+
 priv fn wake_notifier(n: ChangeNotifier, mark_closed: bool) -> u64 {
-    let (ver, old_flag) = Shared.with_mutex(n.inner) { mut st =>
+    let (ver, old_flag, waker_opt) = Shared.with_mutex(n.inner) { mut st =>
         if mark_closed { st.closed = true }
         st.version += 1u64
-        (st.version, std.mem.replace(mut st.flag, Shared.new(std.sync.WaitFlag.new())))
+        let wk: Option<std.sys.Waker> = match st.waker { .Some(w) => .Some(std.sys.Waker.share(w)), .None => .None }
+        (st.version, std.mem.replace(mut st.flag, Shared.new(std.sync.WaitFlag.new())), move wk)
     }
     Shared.with(old_flag) { f => f.notify_all() }
     Shared.release(move old_flag)
+    if move waker_opt is .Some(w) { std.sys.Waker.wake(w); std.sys.Waker.release(move w) }
     ver
 }
 
@@ -192,7 +206,8 @@ pub fn ChangeNotifier.wait_since(n: ChangeNotifier, since: u64, timeout_ns: u64)
 pub fn ChangeNotifier.release(move n: ChangeNotifier) {
     let ChangeNotifier { inner } = move n
     Shared.release_mutex_with(move inner) { move st =>
-        let NotifierInner { flag, .. } = move st
+        let NotifierInner { flag, waker, .. } = move st
         Shared.release(move flag)
+        if move waker is .Some(w) { std.sys.Waker.release(move w) }
     }
 }
