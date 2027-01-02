@@ -359,7 +359,7 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
     fn refresh_station(station_id: str) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.refresh_station(station_id) }
     fn on_memory_change() { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); let _ = router.notify() }
     fn on_station_updated(_session_id: str, station: lark_db.Station) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.refresh_station(station.id) }
-    fn on_household_updated(_household: lark_db.HouseholdSettings) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); let _ = router.notify() }
+    fn on_household_updated(_household: lark_db.HouseholdSettings) { let .Some(router) = share_router_box(router_box) else { return }; defer Router.release(move router); router.invalidate_household_cache(); let _ = router.notify() }
     fn media_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } { let router = require_router_box(router_box)?; defer Router.release(move router); std.json.encode(router.media_search(query, limit) catch { e => fail tool_err(e.message()) }) }
     fn media_play(req: lark_llm.MediaToolPlayRequest) -> str fails { lark_llm.LlmError } {
         let router = require_router_box(router_box)?; defer Router.release(move router)

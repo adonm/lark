@@ -472,18 +472,24 @@ priv fn handle_rotary_delta(mut db: lark_db.LarkDb, mut state: TerminalState, va
 }
 
 /// Processes a physical button, hardware mute switch, or IMU gesture input event.
-pub fn handle_terminal_input(mut db: lark_db.LarkDb, mut state: TerminalState, kind: u8, btn_id: u8, value: u8, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
-    if kind == lark_proto.INPUT_KIND_BUTTON_CLICK || kind == lark_proto.INPUT_KIND_BUTTON_LONG {
-        if state.info.board == "esp-vocat" { return }
-        if kind == lark_proto.INPUT_KIND_BUTTON_CLICK { handle_button_click(mut db, mut state, btn_id, env, mut effects); return }
-        handle_pointer(mut db, mut state, "stop", "", env, mut effects)
-        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Cancel }); return
+pub fn handle_terminal_input(mut db: lark_db.LarkDb, mut state: TerminalState, kind: lark_proto.InputKind, btn_id: u8, value: u8, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
+    match kind {
+        .ButtonClick | .ButtonLong => {
+            if state.info.board == "esp-vocat" { return }
+            if kind is .ButtonClick { handle_button_click(mut db, mut state, btn_id, env, mut effects); return }
+            handle_pointer(mut db, mut state, "stop", "", env, mut effects)
+            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Cancel }); return
+        }
+        .MuteChanged => { handle_mute_changed(mut db, mut state, value, env, mut effects); return }
+        .ImuShake => { wake_if_sleeping(state, mut effects); effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap }); return }
+        .ImuFlip => if value == 1u8 {
+            if (state.mode is .Speaking { .. }) || (state.mode is .TimerAlert { .. }) { handle_pointer(mut db, mut state, "stop", "", env, mut effects) }
+            return
+        }
+        .VoiceBargeIn => {
+            if (state.mode is .Speaking { .. }) || (state.mode is .TimerAlert { .. }) { handle_pointer(mut db, mut state, "stop", "", env, mut effects) }
+            return
+        }
+        .RotaryDelta => handle_rotary_delta(mut db, mut state, value, env, mut effects),
     }
-    if kind == lark_proto.INPUT_KIND_MUTE_CHANGED { handle_mute_changed(mut db, mut state, value, env, mut effects); return }
-    if kind == lark_proto.INPUT_KIND_IMU_SHAKE { wake_if_sleeping(state, mut effects); effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap }); return }
-    if (kind == lark_proto.INPUT_KIND_IMU_FLIP && value == 1u8) || kind == lark_proto.INPUT_KIND_VOICE_BARGE_IN {
-        if (state.mode is .Speaking { .. }) || (state.mode is .TimerAlert { .. }) { handle_pointer(mut db, mut state, "stop", "", env, mut effects) }
-        return
-    }
-    if kind == lark_proto.INPUT_KIND_ROTARY_DELTA { handle_rotary_delta(mut db, mut state, value, env, mut effects) }
 }

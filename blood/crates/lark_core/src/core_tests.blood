@@ -150,7 +150,7 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
         db.set_terminal_volume("vocat-2", 95i64)?; handle_pointer(mut db, mut tstate, "vol-up", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 100i64
         db.set_terminal_volume("vocat-2", 5i64)?; handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 0i64
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
-        handle_terminal_input(mut db, mut tstate, lark_proto.INPUT_KIND_VOICE_BARGE_IN, 0u8, 1u8, env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
+        handle_terminal_input(mut db, mut tstate, .VoiceBargeIn, 0u8, 1u8, env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && has_start_rec(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
         effs.clear(); handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
@@ -236,7 +236,7 @@ test "deltachat: native blood-mail store, pairing QR, slash commands, voice note
 }
 
 // ---- 6. Router snapshot, intercom, ToolHost, phantom buttons & verify -------
-test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
+test "router: household snapshot, intercom, weather, mic speech, TimerAlert, [confirm] & ToolHost" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-router")?; defer std.test.TempDir.close_quiet(move tmp)
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
@@ -278,8 +278,8 @@ test "esp-vocat ignores phantom capacitive shell buttons while hardware mute wor
         let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office" })?; let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }; let info = make_test_terminal_info("vocat-34c4")
         let vocat = TerminalState { id: info.id.clone(), station_id: "office", capabilities: info.capabilities, info }
         vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Hello", follow_up_eligible: true }
-        let effs: Vec<UiEffect> = []; handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut effs); handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut effs)
-        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }; handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut effs); assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
+        let effs: Vec<UiEffect> = []; handle_terminal_input(mut db, mut vocat, .ButtonClick, 0u8, 1u8, env, mut effs); handle_terminal_input(mut db, mut vocat, .ButtonClick, 1u8, 1u8, env, mut effs)
+        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }; handle_terminal_input(mut db, mut vocat, .MuteChanged, 0u8, 1u8, env, mut effs); assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
     }
 }
 
@@ -384,14 +384,13 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
         let dec = audio_dsp.decode_wav16(decode_voice_note_wav(in_path)?.view_of())?; assert dec.sample_rate == audio_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
     }
 }
-test "ui: Speaking lifecycle, on_audio_level ticks, and non-takeover card banner expiry" {
+test "ui: Speaking lifecycle, mic speech detection, and non-takeover card banner expiry" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
         let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_795_651_200_000i64; router.on_terminal_connected(make_test_terminal_info("vocat-tk"), .Some(t0))
         let .Some(sid) = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0)) else { assert false; return }
         let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64)); assert router.try_begin_follow_up("vocat-tk", term_listen_gen(router, "vocat-tk"), .Some(t0 + 2300i64))
-        router.on_audio_level("vocat-tk", AudioLevelSource.MicIdle, [10u8, 12u8], .Some(t0 + 2400i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => is_subtle_follow_up(t.mode), .None => false } }
-        router.on_audio_level("vocat-tk", AudioLevelSource.MicVoiced, [70u8, 85u8], .Some(t0 + 2500i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
+        let _ = router.handle_fast_edge_event(.MicSpeechDetected { terminal_id: "vocat-tk" }); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
         router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true }); let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0); assert resp.contains("\"ok\":true")
         let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms, _ => .None } }; let .Some(exp_ms) = exp_opt else { assert false; return }
         let _ = router.tick_clock_and_timers(.Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
@@ -433,8 +432,8 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
             let llm_task = fork { serve_mock_sse_llm(llm_box.share(), req_box.share(), ["Kensington Coles on Hay Street is open late. ", "Also try Good Grocer in South Perth for fresh produce."], 80i64) }; defer std.tasks.Task.join_ok(move llm_task)
             defer edge.close()
             let board_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)?; defer std.sys.Net.close_quiet(move board_fd)
-            let _ = try std.sys.Net.set_nonblocking(board_fd, true); let hello = lark_proto.encode_hello(lark_proto.HelloMsg { proto_version: lark_proto.PROTO_VERSION, flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM, width: 360u16, height: 360u16, shape: lark_proto.SHAPE_ROUND, id: "vocat-stream", board: "esp-vocat", firmware: "0.30.0", token: "tok-stream" })
-            let _ = std.sys.Net.send(board_fd, lark_proto.encode_envelope(lark_proto.MSG_HELLO, 1u16, hello.view_of())?.view_of())?; let .Some(.Connected { info }) = edge.recv_event_timeout(2_000u64) else { assert false; return }
+            let _ = try std.sys.Net.set_nonblocking(board_fd, true); let hello = lark_proto.encode_hello(lark_proto.HelloMsg { proto_version: lark_proto.PROTO_VERSION, flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM, width: 360u16, height: 360u16, shape: .Round, id: "vocat-stream", board: "esp-vocat", firmware: "0.30.0", token: "tok-stream" })
+            let _ = std.sys.Net.send(board_fd, lark_proto.encode_envelope(.Hello, 1u16, hello.view_of())?.view_of())?; let .Some(.Connected { info }) = edge.recv_event_timeout(2_000u64) else { assert false; return }
             router.on_terminal_connected(info, .Some(t0)); let reply_opt = provide { RouterToolHost(router.tool_host_box()) } { router.on_commit("vocat-stream", "Where should I shop for groceries near Kensington?", .Some(t0 + 100i64)) }
             let .Some(reply) = reply_opt else { assert false; return }
             assert reply.contains("Kensington Coles") && reply.contains("Good Grocer")
@@ -457,8 +456,8 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
                     .Ok(0u64) => break,
                     .Ok(_) => if move (try dec.push(rx.view_of())) is .Ok(envs) {
                         for env in move envs {
-                            if env.msg_type == lark_proto.MSG_UI_STATE { ticker_count += 1u64 }
-                            else if env.msg_type == lark_proto.MSG_TTS_CTRL && (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op == lark_proto.TTS_OP_END { saw_tts_end = true }
+                            if env.msg_type is .UiState { ticker_count += 1u64 }
+                            else if env.msg_type is .TtsCtrl && (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op is .End { saw_tts_end = true }
                         }
                     },
                     .Err(std.sys.IoError { kind: .WouldBlock, .. }) => if (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))).is_err() { break },
@@ -759,6 +758,21 @@ test "core: std.sys.Clock.Test advances virtual time deterministically with zero
     provide { std.sys.Clock.Test } {
         let t0 = std.sys.Clock.now(); std.sys.Clock.Test.advance(std.time.seconds(600i64))
         assert (std.sys.Clock.now() - t0) == 600_000_000_000u64
+    }
+}
+
+test "router: household settings cache persists across snapshots and invalidates on mutation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let hh0 = router.get_household_settings()?; assert hh0.weather_location == lark_db.DEFAULT_WEATHER_LOCATION
+        let updated = router.patch_household_settings(lark_db.HouseholdPatch { weather_location: .Some("Fremantle") })?; assert updated.weather_location == "Fremantle"
+        assert router.get_household_settings()?.weather_location == "Fremantle" && router.snapshot().household.weather_location == "Fremantle"
+        let wrote = Shared.with_mutex(router.state) { mut st => (try st.db.set_meta("weather_location", "Perth")).is_ok() }; assert wrote
+        assert router.get_household_settings()?.weather_location == "Fremantle"
+        router.invalidate_household_cache(); assert router.get_household_settings()?.weather_location == "Perth"
+        let before = router.subscribe_version(); let after = router.notify(); assert after == before + 1u64
+        let voice_res = try router.set_household_voice("juniper"); assert voice_res.is_ok()
+        let hh_after = router.get_household_settings()?; assert hh_after.voice == "juniper"
     }
 }
 

@@ -455,7 +455,7 @@ priv fn handle_fast_tap(r: Router, terminal_id: str, action: str, arg: str) -> F
     fast_ui_work(r, effects)
 }
 
-priv fn handle_fast_input(r: Router, terminal_id: str, kind: u8, id: u8, value: u8) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_fast_input(r: Router, terminal_id: str, kind: lark_proto.InputKind, id: u8, value: u8) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
@@ -496,9 +496,8 @@ pub fn Router.handle_fast_edge_event(r: Router, event: lark_edge.EdgeEvent) -> F
         .Disconnected { terminal_id, .. } => { r.on_terminal_disconnected(terminal_id); FastEventWork {} }
         .Telemetry { terminal_id, telemetry } => { r.on_telemetry(terminal_id, telemetry); FastEventWork {} }
         .Sensors { terminal_id, sensors } => { r.on_sensors(terminal_id, sensors); FastEventWork {} }
-        .AudioLevel { terminal_id, speaking, bars, voiced } => {
-            let src = if speaking { AudioLevelSource.Speaker } else if voiced { AudioLevelSource.MicVoiced } else { AudioLevelSource.MicIdle }
-            r.on_audio_level(terminal_id, src, bars, .None)
+        .MicSpeechDetected { terminal_id } => {
+            r.on_mic_speech_detected(terminal_id, .None)
             FastEventWork {}
         }
         .Tap { terminal_id, action, arg, .. } => handle_fast_tap(r, terminal_id, action, arg),

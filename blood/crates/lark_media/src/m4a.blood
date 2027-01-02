@@ -108,7 +108,7 @@ pub struct M4aDecoder {
     pub rate: u32 = 0u32, pub channels: u32 = 0u32, pub duration_secs: f64 = 0.0,
     priv data: Vec<u8> = [], priv samples: Vec<(u64, u32)> = [],
     priv decoder: Option<korotkoff.aac.Decoder> = .None, priv index: u64 = 0u64,
-    priv skip_frames: u64 = 0u64, priv frames_per_packet: u64 = 1024u64,
+    priv skip_frames: u64 = 0u64, priv frames_per_packet: u64 = 1024u64, priv scratch: Vec<f32> = [],
 }
 
 priv struct M4aTrackPlan {
@@ -228,7 +228,7 @@ pub fn M4aDecoder.open(move data: Vec<u8>, start_secs: f64) -> Result<M4aDecoder
         let dec = M4aDecoder {
             rate: plan.rate, channels: plan.channels, duration_secs: plan.duration_secs, data,
             samples: move plan.samples, decoder: .Some(move plan.decoder), index: 0u64,
-            skip_frames: 0u64, frames_per_packet: plan.frames_per_packet,
+            skip_frames: 0u64, frames_per_packet: plan.frames_per_packet, scratch: [],
         }
         if start_secs > 0.5 { dec.seek(start_secs) }
         return .Ok(dec)
@@ -243,18 +243,21 @@ pub fn M4aDecoder.next_buffered(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 {
         let (off, size) = d.samples[d.index]; d.index += 1u64
         if size == 0u32 || off + size.to_u64() > d.data.len() { continue }
         let .Some(dec) = std.mem.replace(mut d.decoder, .None) else { return 0u64 }
-        let tmp: Vec<f32> = []
-        let frames = dec.feed(d.data[off..off + size.to_u64()], mut tmp)
-        d.decoder = .Some(dec)
-        if frames == 0u64 || tmp.is_empty() { continue }
-        let total_frames = tmp.len() / ch
+        let scratch = std.mem.replace(mut d.scratch, [])
+        scratch.clear()
+        let frames = dec.feed(d.data[off..off + size.to_u64()], mut scratch)
+        d.decoder = .Some(dec); d.scratch = move scratch
+        if frames == 0u64 || d.scratch.is_empty() { continue }
+        let total_frames = d.scratch.len() / ch
         if d.skip_frames > 0u64 {
             if d.skip_frames >= total_frames { d.skip_frames -= total_frames; continue }
             let drop_frames = d.skip_frames; d.skip_frames = 0u64
-            for i in (drop_frames * ch)..tmp.len() { out.push(tmp[i]) }
+            let sample_view = d.scratch.view_of()
+            for i in (drop_frames * ch)..sample_view.len() { out.push(sample_view[i]) }
             return total_frames - drop_frames
         }
-        for x in tmp { out.push(x) }
+        let sample_view = d.scratch.view_of()
+        for i in 0u64..sample_view.len() { out.push(sample_view[i]) }
         return total_frames
     }
     0u64

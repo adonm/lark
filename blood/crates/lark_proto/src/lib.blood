@@ -97,9 +97,9 @@ pub const CHIME_RING: u8 = 4
 
 // ---- Wire envelope & errors ------------------------------------------------
 
-/// Decoded outer TCP envelope carrying message type, sequence number, and payload bytes.
+/// Decoded outer TCP envelope carrying typed message type, sequence number, and payload bytes.
 @derive(Eq, Show)
-pub struct WireEnvelope { pub msg_type: u8, pub seq: u16, pub payload: Vec<u8> }
+pub struct WireEnvelope { pub msg_type: MsgType, pub seq: u16, pub payload: Vec<u8> }
 
 /// Wire protocol encoding/decoding error.
 @derive(Eq, Show)
@@ -112,9 +112,9 @@ pub enum ProtoError {
 }
 
 @inline
-priv fn push_envelope(mut out: std.bytes.Bytes, msg_type: u8, seq: u16, payload: [u8]) {
+priv fn push_envelope(mut out: std.bytes.Bytes, msg_type: MsgType, seq: u16, payload: [u8]) {
     out.push_byte(PROTO_MAGIC)
-    out.push_byte(msg_type)
+    out.push_byte(msg_type.to_u8())
     out.push_u16_le(seq)
     out.push_u32_le(payload.len().to_u32())
     out.push_bytes(payload)
@@ -125,11 +125,11 @@ pub fn encode_tts_pcm_frame_into(seq: u16, pcm: [u8], mut out: std.bytes.Bytes) 
     ensures { _ => out.len() == PROTO_HDR_LEN + pcm.len() } {
     if pcm.len() > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: pcm.len() } }
     out.clear()
-    push_envelope(mut out, MSG_TTS_PCM, seq, pcm)
+    push_envelope(mut out, .TtsPcm, seq, pcm)
 }
 
 /// Encodes one 8-byte `'L'` wire envelope followed by `payload`.
-pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError }
+pub fn encode_envelope(msg_type: MsgType, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError }
     ensures { out => out.len() == PROTO_HDR_LEN + payload.len() } {
     if payload.len() > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: payload.len() } }
     let out = std.bytes.Bytes.with_capacity(PROTO_HDR_LEN + payload.len())
@@ -146,30 +146,80 @@ pub fn EnvelopeDecoder.new() -> EnvelopeDecoder { EnvelopeDecoder { buf: std.byt
 /// Clears all buffered partial bytes, retaining allocated buffer capacity.
 pub fn EnvelopeDecoder.clear(mut d: EnvelopeDecoder) { d.buf.clear() }
 
-/// Appends `chunk` and extracts every complete envelope available in order.
-pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnvelope> fails { ProtoError } {
-    if !chunk.is_empty() { d.buf.push_bytes(chunk) }
-    let out: Vec<WireEnvelope> = []
-    let pos: u64 = 0
-    defer d.buf.consume(pos)
+@inline priv fn msg_type_from_u8(raw: u8) -> MsgType { MsgType.from_u8(raw) ?? .Unknown(raw) }
+
+@inline priv fn decode_envelope_at(view: [u8], pos: u64, payload_len: u64) -> WireEnvelope {
+    let start = pos + PROTO_HDR_LEN
+    WireEnvelope {
+        msg_type: msg_type_from_u8(view[pos + 1u64]), seq: std.bytes.load_u16_le(view, pos + 2u64),
+        payload: view[start..start + payload_len].to_vec(),
+    }
+}
+
+priv fn EnvelopeDecoder.decode_direct(mut d: EnvelopeDecoder, chunk: [u8], mut out: Vec<WireEnvelope>, out_start: u64) -> () fails { ProtoError } {
+    let chunk_len = chunk.len()
+    let pos = 0u64
+    while pos < chunk_len {
+        let avail = chunk_len - pos
+        let magic = chunk[pos]
+        if magic != PROTO_MAGIC {
+            d.buf.push_bytes(chunk[pos..chunk_len]); out.truncate(out_start)
+            fail .BadMagic { byte: magic }
+        }
+        if avail < PROTO_HDR_LEN { break }
+        let payload_len = std.bytes.load_u32_le(chunk, pos + 4u64).to_u64()
+        if payload_len > PROTO_MAX_PAYLOAD {
+            d.buf.push_bytes(chunk[pos..chunk_len]); out.truncate(out_start)
+            fail .PayloadTooLarge { len: payload_len }
+        }
+        let total = PROTO_HDR_LEN + payload_len
+        if avail < total { break }
+        out.push(decode_envelope_at(chunk, pos, payload_len))
+        pos += total
+    }
+    if pos < chunk_len { d.buf.push_bytes(chunk[pos..chunk_len]) }
+}
+
+priv fn EnvelopeDecoder.decode_buffered(mut d: EnvelopeDecoder, mut out: Vec<WireEnvelope>, out_start: u64) -> () fails { ProtoError } {
+    let pos = 0u64
+    let failed: Option<ProtoError> = .None
     loop {
         let avail = d.buf.len() - pos
         if avail == 0 { break }
         let view = d.buf.view_of()
         let magic = view[pos]
-        if magic != PROTO_MAGIC { fail .BadMagic { byte: magic } }
+        if magic != PROTO_MAGIC { failed = .Some(.BadMagic { byte: magic }); break }
         if avail < PROTO_HDR_LEN { break }
-        let payload_len = std.bytes.load_u32_le(view, pos + 4).to_u64()
-        if payload_len > PROTO_MAX_PAYLOAD { fail .PayloadTooLarge { len: payload_len } }
+        let payload_len = std.bytes.load_u32_le(view, pos + 4u64).to_u64()
+        if payload_len > PROTO_MAX_PAYLOAD { failed = .Some(.PayloadTooLarge { len: payload_len }); break }
         let total = PROTO_HDR_LEN + payload_len
         if avail < total { break }
-        let start = pos + PROTO_HDR_LEN
-        out.push(WireEnvelope {
-            msg_type: view[pos + 1], seq: std.bytes.load_u16_le(view, pos + 2),
-            payload: view[start..start + payload_len].to_vec(),
-        })
+        out.push(decode_envelope_at(view, pos, payload_len))
         pos += total
     }
+    d.buf.consume(pos)
+    match move failed {
+        .Some(err) => { out.truncate(out_start); fail err }
+        .None => (),
+    }
+}
+
+/// Appends `chunk` and extracts every complete envelope available in order into `out`.
+/// Complete frames are decoded directly from `chunk` without copying when no partial bytes are buffered.
+pub fn EnvelopeDecoder.push_into(mut d: EnvelopeDecoder, chunk: [u8], mut out: Vec<WireEnvelope>) -> () fails { ProtoError } {
+    let out_start = out.len()
+    if d.buf.is_empty() {
+        d.decode_direct(chunk, mut out, out_start)?
+        return ()
+    }
+    if !chunk.is_empty() { d.buf.push_bytes(chunk) }
+    d.decode_buffered(mut out, out_start)?
+}
+
+/// Appends `chunk` and extracts every complete envelope available in order.
+pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnvelope> fails { ProtoError } {
+    let out: Vec<WireEnvelope> = []
+    d.push_into(chunk, mut out)?
     out
 }
 

@@ -87,6 +87,7 @@ priv struct RouterState {
     last_screens: Map<str, lark_edge.ScreenSpec>, models: Map<str, str>,
     weather: Option<open_meteo.WeatherSnapshot>, next_stream: u32,
     tz_offset_secs: Option<i32>, tz_name: Option<str>, closed: bool,
+    household_cache: Option<lark_db.HouseholdSettings>,
 }
 
 /// Thread-safe facade coordinating `LarkDb`, `Edge`, `Brain`, `TimerScheduler`,
@@ -122,6 +123,7 @@ pub fn Router.new(config: RouterConfig, move db: lark_db.LarkDb, move edge: Opti
         db: move db, env_models, auth_store, timers, remote, dc: move dc,
         terminals: Map.new(), virtual_terminals: Map.new(), last_screens: Map.new(), models: Map.new(),
         weather: .None, next_stream: 1u32, tz_offset_secs: config.tz_offset_secs, tz_name: config.tz_name.clone(), closed: false,
+        household_cache: .None,
     }
     Router {
         state: Shared.new_mutex(move st), brain_slot: Shared.new_mutex(BrainSlot { brain: move brain_opt, turn_db: .None, db_path }),
@@ -203,7 +205,8 @@ pub fn Router.otel_batch(r: Router) -> otel.SharedBatchProcessor { r.tracer.batc
 
 /// Returns the current monotonic state change version for SSE `/remote/events`.
 pub fn Router.subscribe_version(r: Router) -> u64 { r.notifier.version() }
-/// Notifies all SSE listeners that household/station/timer/memory/weather state changed.
+/// Notifies all SSE listeners that household/station/timer/memory/weather state changed
+/// (bumps the notifier version and wakes waiters without rebuilding a snapshot eagerly).
 pub fn Router.notify(r: Router) -> u64 { r.notifier.notify() }
 /// Blocks up to `timeout_ns` until state version advances past `since`.
 pub fn Router.wait_change(r: Router, since: u64, timeout_ns: u64) -> Option<u64> { r.notifier.wait_since(since, timeout_ns) }
@@ -314,13 +317,25 @@ priv fn build_ui_env(st: RouterState, now_ms: i64) -> UiRenderEnv needs { std.sy
     }
 }
 
+priv fn cached_household_locked(mut st: RouterState) -> lark_db.HouseholdSettings needs { std.sys.Fs } {
+    if st.household_cache is .Some(hh) { return hh.clone() }
+    let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    st.household_cache = .Some(hh.clone())
+    hh
+}
+
+/// Clears the cached household settings after out-of-band DB mutations.
+pub fn Router.invalidate_household_cache(r: Router) {
+    Shared.with_mutex(r.state) { mut st => st.household_cache = .None }
+}
+
 priv fn effective_voice_locked(mut st: RouterState, station_id: str) -> str needs { std.sys.Fs } {
     if !station_id.trim().is_empty() && station_id != lark_db.HOUSEHOLD_SCOPE {
         if ((try st.db.get_station(station_id)).ok() ?? .None) is .Some(s) && !s.voice.trim().is_empty() {
             return s.voice.trim()
         }
     }
-    let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let hh = cached_household_locked(mut st)
     if !hh.voice.trim().is_empty() { hh.voice.trim() } else { lark_api.DEFAULT_VOICE }
 }
 
@@ -478,7 +493,7 @@ pub fn Router.snapshot(r: Router, now_ms_opt: Option<i64> = .None) -> RemoteSnap
     let media_playback = r.media_playback_snapshot()
     let media_history = r.media_history_snapshot()
     Shared.with_mutex(r.state) { mut st =>
-        let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+        let hh = cached_household_locked(mut st)
         let dc_live = match st.dc { .Some(d) => d.household_address(), .None => "" }
         let dc_address = if !dc_live.is_empty() { dc_live } else { ((try st.db.get_meta("dc_address")).ok() ?? .None) ?? "" }
         let terminals = remote_terminals_all_locked(mut st)
@@ -587,9 +602,14 @@ pub fn Router.delete_station(r: Router, id: str) needs { std.sys.Fs } fails { la
     let _ = r.notifier.notify()
 }
 
-/// Reads shared household settings (`voice`, `dc_account_id`, `weather_location/lat/lon`).
+/// Reads shared household settings (`voice`, `dc_account_id`, `weather_location/lat/lon`) from cache.
 pub fn Router.get_household_settings(r: Router) -> lark_db.HouseholdSettings needs { std.sys.Fs } fails { lark_db.DbError } {
-    Shared.with_mutex(r.state) { mut st => st.db.get_household_settings()? }
+    Shared.with_mutex(r.state) { mut st =>
+        if st.household_cache is .Some(hh) { return hh.clone() }
+        let hh = st.db.get_household_settings()?
+        st.household_cache = .Some(hh.clone())
+        hh
+    }
 }
 
 /// Deletes messages older than the 30-day retention window and returns the removed count.
@@ -605,7 +625,11 @@ pub fn Router.prune_old_messages(r: Router, now_ms_opt: Option<i64> = .None) -> 
 
 /// Patches shared household settings and notifies SSE listeners.
 pub fn Router.patch_household_settings(r: Router, patch: lark_db.HouseholdPatch) -> lark_db.HouseholdSettings needs { std.sys.Fs } fails { lark_db.DbError } {
-    let hh = Shared.with_mutex(r.state) { mut st => st.db.patch_household_settings(patch)? }
+    let hh = Shared.with_mutex(r.state) { mut st =>
+        let updated = st.db.patch_household_settings(patch)?
+        st.household_cache = .Some(updated.clone())
+        updated
+    }
     let _ = r.notifier.notify()
     hh
 }
@@ -755,13 +779,8 @@ pub fn Router.on_sensors(r: Router, terminal_id: str, sensors: lark_edge.Termina
     if should_notify { let _ = r.notifier.notify() }
 }
 
-/// Source of a live `AudioLevel` meter update (making speaker vs mic-voiced states unambiguous).
-@derive(Copy, Eq, Show)
-pub enum AudioLevelSource { MicIdle, MicVoiced, Speaker }
-
 /// Promotes subtle hands-free follow-up Recording to active Recording when Silero VAD detects voice.
-pub fn Router.on_audio_level(r: Router, terminal_id: str, source: AudioLevelSource, _bars: Vec<u8>, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
-    if !(source is .MicVoiced) { return }
+pub fn Router.on_mic_speech_detected(r: Router, terminal_id: str, now_ms_opt: Option<i64> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
@@ -876,6 +895,7 @@ pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, 
     if phonon.voice_by_id(voice_id).is_none() { fail CoreError.BadRequest { msg: "Unknown voice" } }
     Shared.with_mutex(r.state) { mut st =>
         if (try st.db.patch_household_settings(lark_db.HouseholdPatch { voice: .Some(voice_id.clone()) })) is .Err(_) { () }
+        st.household_cache = .None
         for s in (try st.db.list_stations()).ok() ?? [] {
             if !s.voice.trim().is_empty() { if (try st.db.patch_station(s.id, lark_db.StationPatch { voice: .Some("") })) is .Err(_) { () } }
         }

@@ -434,7 +434,7 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
     if !addr.is_empty() { set_dc_meta(mut db, "dc_address", addr.clone()) }
     if (try client.pairing_qr()) is .Ok(full_qr) { set_dc_meta(mut db, "dc_pairing_qr", lark_core.shorten_deltachat_invite(full_qr)) }
     if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(1i64) })) is .Err(_) { () }
-    let _ = h.router.notify(); log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
+    h.router.invalidate_household_cache(); let _ = h.router.notify(); log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
     let poll_ms = DC_POLL_TIMEOUT_NS / 1_000_000u64
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !flags_stopping(h.flags) {

@@ -46,6 +46,44 @@ priv fn emit_final_transcribe(
     }
     emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
 }
+priv fn run_quiet_probe(
+    terminal_id: str, conn_id: u64, session: u16, probed_voiced_at_ms: u64, pcm: Vec<u8>,
+    reg: view Shared<Mutex<ServerRegistry>>, stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
+    smart_turn: view Shared<Mutex<Option<vad.SmartTurnEngine>>>,
+    wakers: view Shared<Mutex<WakerTable>>, events: view std.sync.Sink<EdgeEvent>,
+) needs { std.tasks.Tasks } {
+    let total = pcm.len()
+    let prob_opt: Option<f32> = if total >= SMART_TURN_MIN_BYTES {
+        let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
+        predict_smart_turn_tail(smart_turn, pcm.view_of()[start..total])
+    } else { .None }
+    let detached: Option<(CaptureSession, EndpointDecision, u64)> = Shared.with_mutex(reg) { mut reg_m =>
+        let res: Option<Option<(CaptureSession, EndpointDecision, u64)>> = reg_m.terminals.with_mut(terminal_id) { mut st =>
+            if st.conn_id != conn_id { return Option<(CaptureSession, EndpointDecision, u64)>.None }
+            let .Some(cap) = std.mem.replace(mut st.active_capture, .None) else { return .None }
+            if cap.session != session { st.active_capture = .Some(move cap); return .None }
+            cap.finish_quiet_probe(probed_voiced_at_ms)
+            if prob_opt is .Some(prob) { let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms) }
+            let post = cap.poll_silence(0)
+            if post.decision.stops() { return .Some((move cap, post.decision, post.audio_ms)) }
+            st.active_capture = .Some(move cap); .None
+        }
+        match move res { .Some(inner) => inner, .None => .None }
+    }
+    let .Some((cap, decision, aud_ms)) = detached else { return }
+    let mode = if decision.discards() { CaptureEndMode.StopAndDiscard } else { CaptureEndMode.StopAndTranscribe }
+    let (info, snap_pcm) = finish_capture_pcm(move cap, mode)
+    if commit_detached_finish(reg, terminal_id, conn_id, session, aud_ms, mode, info, move snap_pcm) is .Some((ev_opt, fb_opt)) {
+        wake_conn(wakers, conn_id)
+        if move ev_opt is .Some(ev) { emit_event(events, move ev) }
+        else if move fb_opt is .Some(cb_job) {
+            match move cb_job {
+                .FinalTranscribe { job: j } => emit_final_transcribe(j, reg, stt, events),
+                .QuietProbe { .. } => (),
+            }
+        }
+    }
+}
 priv fn run_capture_job(
     job: CaptureJob, reg: view Shared<Mutex<ServerRegistry>>,
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
@@ -53,33 +91,9 @@ priv fn run_capture_job(
     wakers: view Shared<Mutex<WakerTable>>, events: view std.sync.Sink<EdgeEvent>,
 ) needs { std.tasks.Tasks } {
     match job {
-        .FinalTranscribe { job: j } => emit_final_transcribe(j, reg, stt, events)
+        .FinalTranscribe { job: j } => emit_final_transcribe(j, reg, stt, events),
         .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, pcm } => {
-            let total = pcm.len()
-            let prob_opt: Option<f32> = if total >= SMART_TURN_MIN_BYTES {
-                let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
-                predict_smart_turn_tail(smart_turn, pcm.view_of()[start..total])
-            } else { .None }
-
-            let done_opt = Shared.with_mutex(reg) { mut reg_m => with_conn_locked(mut reg_m, terminal_id, conn_id) { mut r, mut st =>
-                let cap_opt = std.mem.replace(mut st.active_capture, .None)
-                let .Some(cap) = move cap_opt else { return .None }
-                if cap.session != session { st.active_capture = .Some(move cap); return .None }
-                cap.finish_quiet_probe(probed_voiced_at_ms)
-                if prob_opt is .Some(prob) { let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms) }
-                let post = cap.poll_silence(0)
-                if post.decision.stops() {
-                    let mode = if post.decision.discards() { CaptureEndMode.StopAndDiscard } else { CaptureEndMode.StopAndTranscribe }
-                    return .Some(finalize_capture_locked(mut r, mut st, move cap, terminal_id, post.audio_ms, mode))
-                }
-                st.active_capture = .Some(move cap); .None
-            }}
-
-            if move done_opt is .Some((ev_opt, fb_opt)) {
-                wake_conn(wakers, conn_id)
-                if move ev_opt is .Some(ev) { emit_event(events, move ev) }
-                else if move fb_opt is .Some(fb) { emit_final_transcribe(fb, reg, stt, events) }
-            }
+            run_quiet_probe(terminal_id, conn_id, session, probed_voiced_at_ms, pcm, reg, stt, smart_turn, wakers, events)
         }
     }
 }

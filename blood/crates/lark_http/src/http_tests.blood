@@ -38,14 +38,14 @@ priv fn test_remote_asset_tag(data_dir: str, filename: str) -> str needs { std.s
 }
 priv struct TestClient {
     priv config: HttpConfig, priv server: http.TestServer, priv router_box: Shared<Mutex<lark_core.Router>>,
-    priv limiters: Shared<ApiLimiters>, priv streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    priv limiters: Shared<ApiLimiters>, priv streams: Shared<Mutex<SseStreamTable>>,
     priv asset_cache: Shared<Mutex<RemoteAssetCache>>, priv sse_cache: Shared<Mutex<SseRenderCache>>,
 }
-priv layer TestLarkExchange(config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>, streams: Shared<Mutex<Map<u64, SseStreamState>>>, asset_cache: Shared<Mutex<RemoteAssetCache>>): http.Exchange
+priv layer TestLarkExchange(config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>, streams: Shared<Mutex<SseStreamTable>>, asset_cache: Shared<Mutex<RemoteAssetCache>>): http.Exchange
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req) }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { let _ = Shared.with_mutex(streams) { mut m => m.remove(meta.conn_id.raw()) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { let _ = Shared.with_mutex(streams) { mut tbl => tbl.remove(meta.conn_id.raw()) } }
 }
 priv layer TestRoutesExchange: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
@@ -76,7 +76,7 @@ priv fn run_inprocess_test(prefix: str, admin_rate: u64 = 30, admin_burst: u64 =
     let cfg = HttpConfig { host: "127.0.0.1", port: 0, admin_token: "admin-secret", data_dir: tmp.path().clone(), admin_rate_per_sec: admin_rate, admin_burst }
     let router_box = Shared.new_mutex(router)
     let limiters = Shared.new(ApiLimiters { admin: make_limiter(cfg.admin_rate_per_sec, cfg.admin_burst), remote: make_limiter(cfg.remote_rate_per_sec, cfg.remote_burst) })
-    let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new()); let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
+    let streams: Shared<Mutex<SseStreamTable>> = Shared.new_mutex(new_sse_stream_table()); let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
     let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0, state_json: "", ui_states_json: "" })
     let client = TestClient { config: cfg, server, router_box, limiters, streams, asset_cache, sse_cache }; defer TestClient.close(move client)
     match check(client, tok, tmp.path().clone()) { .Ok(()) => (), .Err(e) => fail e }
@@ -85,6 +85,54 @@ test "common: constant-time token compare, query, cookie, percent codec, and JSO
     assert token_matches("secret-123", "secret-123") && !token_matches("secret-124", "secret-123") && !token_matches("", "")
     assert is_json_content_type("application/json") && is_json_content_type("Application/JSON; charset=utf-8") && !is_json_content_type("text/plain")
     assert percent_decode("hello%20world%2F1")? == "hello world/1" && query_param("a=1&q=mars+rovers", "q") == .Some("mars rovers") && parse_cookie_value("foo=bar; lark_remote=tok%2B123", REMOTE_COOKIE) == .Some("tok+123")
+}
+
+test "http: cached query params, case-insensitive headers, and SseStreamTable in-place mutation" {
+    let raw = "a=1&q=mars+rovers&n=42"
+    let req = HttpRequest {
+        method: "GET", raw_target: "/x?${raw}", path: "/x", query_raw: raw,
+        headers: [HttpHeader { name: "Content-Type", value: "application/json" }, HttpHeader { name: "X-Test", value: "ok" }],
+        query_params: parse_query_params(raw), query_parsed: true,
+    }
+    assert req.query_param("q") == .Some("mars rovers") && req.query_param("n") == .Some("42") && req.query_param("missing") == .None
+    assert req.header("content-type") == .Some("application/json") && req.header("X-TEST") == .Some("ok") && req.header("absent") == .None
+    let legacy = HttpRequest { method: "GET", raw_target: "/x?a=1", path: "/x", query_raw: "a=1" }
+    assert legacy.query_param("a") == .Some("1")
+    let tbl = new_sse_stream_table()
+    tbl.insert(7u64, SseStreamState { scope_id: "household", raw_token: "tok", sent_init: false, init_since: .None,
+        last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 })
+    let mutated = tbl.with_mut(7u64) { mut s => s.last_version = 9u64; s.sent_init = true }
+    assert mutated.is_some()
+    let got = tbl.with_mut(7u64) { mut s => (s.last_version, s.sent_init) }
+    assert match got { .Some((9u64, true)) => true, _ => false }
+    assert tbl.with_mut(99u64) { mut s => s.last_version = 1u64 }.is_none()
+    assert tbl.remove(7u64) is .Some(_) && tbl.remove(7u64).is_none()
+    tbl.insert(8u64, SseStreamState { scope_id: "household", raw_token: "tok", sent_init: false, init_since: .None,
+        last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 })
+    assert tbl.remove(8u64) is .Some(_)
+}
+
+test "http: SSE step coalesces rapid version bumps and rejects revoked tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-sse-step")?; defer std.test.TempDir.close_quiet(move tmp)
+        let (router, tok) = build_test_router(tmp.path())?; defer lark_core.Router.release(move router)
+        let cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0u64, state_json: "", ui_states_json: "" }); defer Shared.release_mutex(move cache)
+        let st = SseStreamState { scope_id: "household", raw_token: tok, sent_init: false, init_since: .None,
+            last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 }
+        let base_ver = router.subscribe_version()
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let step1 = step_sse_stream(mut st, router, cache, 1000u64, mut out)
+        assert step1 is http.PullStep.More && st.sent_init && st.last_render_ms == 1000u64 && st.last_version == base_ver && out.len() > 0u64
+        let ver = router.notify(); assert ver == base_ver + 1u64
+        out.clear()
+        let step2 = step_sse_stream(mut st, router, cache, 1050u64, mut out)
+        assert step2 is http.PullStep.Wait && out.len() == 0u64 && st.last_version == base_ver
+        let step3 = step_sse_stream(mut st, router, cache, 1100u64, mut out)
+        assert step3 is http.PullStep.Wait && st.last_version == ver && st.last_render_ms == 1100u64
+        let bad = SseStreamState { scope_id: "household", raw_token: "revoked", sent_init: true, init_since: .None,
+            last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 1000u64, last_render_ms: 1000u64 }
+        assert step_sse_stream(mut bad, router, cache, 1100u64, mut out) is http.PullStep.Done
+    }
 }
 @tag("slow")
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {

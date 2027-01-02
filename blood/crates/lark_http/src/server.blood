@@ -3,6 +3,7 @@ namespace lark_http
 
 priv const SSE_KEEPALIVE_MS: u64 = 15_000u64
 priv const SSE_TICK_MS: u64 = 100u64
+priv const SSE_COALESCE_MS: u64 = 100u64
 priv const SSE_WATCH_SLICE_NS: u64 = 100_000_000u64
 priv const SERVER_DRAIN_MS: u64 = 150u64
 priv const GZIP_MIN_BYTES: u64 = 1024u64
@@ -115,24 +116,61 @@ pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } 
 
 priv struct SseStreamState {
     scope_id: str, raw_token: str, sent_init: bool, init_since: Option<u64>,
-    last_version: u64, last_state: str, last_ui_states: str, last_activity_ms: u64,
+    last_version: u64, last_state: str, last_ui_states: str, last_activity_ms: u64, last_render_ms: u64,
+}
+priv struct SseStreamTable { priv entries: Vec<(u64, Option<SseStreamState>)> }
+priv fn new_sse_stream_table() -> SseStreamTable { SseStreamTable { entries: [] } }
+pub fn SseStreamTable.insert(mut t: SseStreamTable, id: u64, move st: SseStreamState) {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].0 == id { t.entries[i].1 = .Some(move st); return }
+    }
+    t.entries.push((id, .Some(move st)))
+}
+pub fn SseStreamTable.remove(mut t: SseStreamTable, id: u64) -> Option<SseStreamState> {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].0 == id {
+            let held = std.mem.replace(mut t.entries[i].1, .None)
+            let .Ok(_removed) = (try t.entries.swap_remove(i)) else { return held }
+            return held
+        }
+    }
+    .None
+}
+pub fn SseStreamTable.with_mut<T>(mut t: SseStreamTable, id: u64, f: (mut SseStreamState) -> T) -> Option<T> {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].0 == id {
+            let held = std.mem.replace(mut t.entries[i].1, .None)
+            let .Some(st) = move held else { return .None }
+            let out = f(mut st)
+            t.entries[i].1 = .Some(move st)
+            return .Some(move out)
+        }
+    }
+    .None
 }
 priv struct SseRenderCache { version: u64, state_json: str, ui_states_json: str }
 priv fn get_cached_sse_payloads(cache: view Shared<Mutex<SseRenderCache>>, router: lark_core.Router, ver: u64) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
-    let hit: Option<(str, str)> = Shared.with_mutex(cache) { mut c =>
-        if c.version == ver && !c.state_json.is_empty() { .Some((c.state_json.clone(), c.ui_states_json.clone())) } else { .None }
+    Shared.with_mutex(cache) { mut c =>
+        if !c.state_json.is_empty() && c.version >= ver { return (c.state_json.clone(), c.ui_states_json.clone()) }
+        let (state_json, ui_states_json) = (build_remote_snapshot(router).to_json(), build_vocat_ui_states_json(router))
+        c.version = ver; c.state_json = state_json.clone(); c.ui_states_json = ui_states_json.clone()
+        (state_json, ui_states_json)
     }
-    if hit is .Some(pair) { return pair }
-    let (state_json, ui_states_json) = (build_remote_snapshot(router).to_json(), build_vocat_ui_states_json(router))
-    Shared.with_mutex(cache) { mut c => c.version = ver; c.state_json = state_json.clone(); c.ui_states_json = ui_states_json.clone() }
-    (state_json, ui_states_json)
 }
 priv fn parse_headers_from_span(rx: [u8], span: std.bytes.Span) -> Vec<HttpHeader> {
     let out: Vec<HttpHeader> = []; let (start, end) = (span.off.to_u64(), span.off.to_u64() + span.len.to_u64())
     if end > rx.len() || start >= end { return out }
-    for line in std.text.from_utf8_lossy(rx[start..end]).split("\r\n") {
-        if (try std.text.split_once(line, ":")) is .Ok(p) {
-            let name = p.before.trim(); if !name.is_empty() { out.push(HttpHeader { name, value: p.after.trim() }) }
+    let pos = start
+    while pos < end {
+        let line_start = pos
+        while pos + 1u64 < end && !(rx[pos] == 0x0du8 && rx[pos + 1u64] == 0x0au8) { pos += 1u64 }
+        let line_end = pos
+        if pos + 1u64 < end { pos += 2u64 } else { pos = end }
+        if line_end > line_start {
+            let line = std.text.from_utf8_lossy(rx[line_start..line_end])
+            if (try std.text.split_once(line, ":")) is .Ok(p) {
+                let name = p.before.trim(); if !name.is_empty() { out.push(HttpHeader { name, value: p.after.trim() }) }
+            }
         }
     }
     out
@@ -144,11 +182,12 @@ priv fn from_pkg_request(req: http.Request) -> HttpRequest {
     let (t_start, t_end) = (head.target.off.to_u64(), head.target.off.to_u64() + head.target.len.to_u64())
     let raw_target = if t_end <= rx.len() { std.text.from_utf8_lossy(rx[t_start..t_end]) } else { "/" }
     let (path, query_raw) = match (try std.text.split_once(raw_target, "?")) { .Ok(p) => (p.before, p.after), .Err(_) => (raw_target.clone(), "") }
+    let query_params = parse_query_params(query_raw)
     let body_slice = req.body_bytes(); let body_buf = std.bytes.Bytes.with_capacity(body_slice.len()); body_buf.push_bytes(body_slice)
-    HttpRequest { method: http.method_name(head.method), raw_target, path, query_raw, headers: parse_headers_from_span(rx, head.headers), body: std.bytes.Bytes.into_vec(move body_buf), route_id, params }
+    HttpRequest { method: http.method_name(head.method), raw_target, path, query_raw, headers: parse_headers_from_span(rx, head.headers), body: std.bytes.Bytes.into_vec(move body_buf), route_id, params, query_params: move query_params, query_parsed: true }
 }
 priv fn has_resp_header(headers: [HttpHeader], name_lower: str) -> bool {
-    for i in 0u64..headers.len() { if std.text.ascii_lower_str(headers[i].name) == name_lower { return true } }; false
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name_lower) { return true } }; false
 }
 priv fn is_compressible_ct(ct: str) -> bool {
     let lo = std.text.ascii_lower_str(ct)
@@ -187,11 +226,13 @@ priv fn step_sse_stream(
         let (init_state, init_ui) = get_cached_sse_payloads(sse_cache, r, cur_ver)
         out.push_str("retry: 2000\n\n")
         if st.init_since != .Some(cur_ver) { http.sse_event(mut out, "state", "", init_state); http.sse_event(mut out, "ui_state", "", init_ui) }
-        st.sent_init = true; st.last_version = cur_ver; st.last_state = init_state; st.last_ui_states = init_ui; st.last_activity_ms = now_ms
+        st.sent_init = true; st.last_version = cur_ver; st.last_state = init_state; st.last_ui_states = init_ui; st.last_activity_ms = now_ms; st.last_render_ms = now_ms
         return http.PullStep.More
     }
     if cur_ver != st.last_version {
-        st.last_version = cur_ver; let (next_state, next_ui) = get_cached_sse_payloads(sse_cache, r, cur_ver); let emitted = false
+        if st.last_render_ms > 0u64 && now_ms < st.last_render_ms + SSE_COALESCE_MS { return http.PullStep.Wait }
+        st.last_version = cur_ver; st.last_render_ms = now_ms
+        let (next_state, next_ui) = get_cached_sse_payloads(sse_cache, r, cur_ver); let emitted = false
         if next_state != st.last_state { st.last_state = next_state; http.sse_event(mut out, "state", "", st.last_state); emitted = true }
         if next_ui != st.last_ui_states { st.last_ui_states = next_ui; http.sse_event(mut out, "ui_state", "", st.last_ui_states); emitted = true }
         if emitted { st.last_activity_ms = now_ms; return http.PullStep.More }
@@ -203,7 +244,7 @@ priv fn step_sse_stream(
 }
 priv fn exchange_handle_request(
     config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>,
-    streams: Shared<Mutex<Map<u64, SseStreamState>>>, asset_cache: Shared<Mutex<RemoteAssetCache>>,
+    streams: Shared<Mutex<SseStreamTable>>, asset_cache: Shared<Mutex<RemoteAssetCache>>,
     meta: http.RequestMeta, req: http.Request,
 ) -> http.Outcome
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
@@ -212,13 +253,14 @@ priv fn exchange_handle_request(
         let limited = HttpResponse.json_with_headers(429u16, "{\"error\":\"Too many requests\"}", [HttpHeader { name: "Retry-After", value: "${retry_s}" }])
         return http.Outcome.Reply(to_pkg_response(move limited, false))
     }
-    let r = Shared.with_mutex(router_box) { mut rb => rb.share() }; defer lark_core.Router.release(move r)
     let init_since: Option<u64> = match lark_req.query_param("since") { .Some(raw) => (try std.num.parse_u64(raw.trim())).ok(), .None => .None }
-    match dispatch_request(config, r, asset_cache, lark_req) {
+    let r = Shared.with_mutex(router_box) { mut rb => rb.share() }; defer lark_core.Router.release(move r)
+    let resp = dispatch_request(config, r, asset_cache, lark_req)
+    match resp {
         .Sse { scope_id, raw_token } => {
             let fid = meta.conn_id.raw()
-            Shared.with_mutex(streams) { mut m =>
-                m.insert(fid, SseStreamState { scope_id, raw_token, sent_init: false, init_since, last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: std.sys.Clock.now() / 1_000_000u64 })
+            Shared.with_mutex(streams) { mut tbl =>
+                tbl.insert(fid, SseStreamState { scope_id, raw_token, sent_init: false, init_since, last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: std.sys.Clock.now() / 1_000_000u64, last_render_ms: 0u64 })
             }
             http.Outcome.Pull { head: make_sse_head(), flight: http.FlightId.new(fid) }
         }
@@ -227,7 +269,7 @@ priv fn exchange_handle_request(
 }
 priv layer LarkExchange(
     config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>,
-    ctrl: http.ServerHandle, streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    ctrl: http.ServerHandle, streams: Shared<Mutex<SseStreamTable>>,
     asset_cache: Shared<Mutex<RemoteAssetCache>>, sse_cache: Shared<Mutex<SseRenderCache>>,
 ): http.Exchange
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
@@ -237,14 +279,21 @@ priv layer LarkExchange(
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let fid = flight.raw()
-        let .Some(st) = Shared.with_mutex(streams) { mut m => m.remove(fid) } else { return http.PullStep.Done }
-        if ctrl.is_stopping() { return http.PullStep.Done }
-        let r = Shared.with_mutex(router_box) { mut rb => rb.share() }; defer lark_core.Router.release(move r)
-        let step = step_sse_stream(mut st, r, sse_cache, std.sys.Clock.now() / 1_000_000u64, mut out)
-        if step != http.PullStep.Done { Shared.with_mutex(streams) { mut m => m.insert(fid, move st) } }; step
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        Shared.with_mutex(streams) { mut tbl =>
+            if ctrl.is_stopping() { let _ = tbl.remove(fid); return http.PullStep.Done }
+            let step = tbl.with_mut(fid) { mut st =>
+                Shared.with_mutex(router_box) { mut rb => step_sse_stream(mut st, rb, sse_cache, now_ms, mut out) }
+            }
+            match step {
+                .Some(http.PullStep.Done) => { let _ = tbl.remove(fid); http.PullStep.Done }
+                .Some(s) => s,
+                .None => http.PullStep.Done,
+            }
+        }
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        let _ = Shared.with_mutex(streams) { mut m => m.remove(meta.conn_id.raw()) }
+        let _ = Shared.with_mutex(streams) { mut tbl => tbl.remove(meta.conn_id.raw()) }
     }
 }
 priv layer LarkTicker(ready: Shared<ReadySync>, ctrl: http.ServerHandle): http.Ticker {
@@ -270,7 +319,7 @@ pub fn HttpServer.serve(move srv: HttpServer)
         mark_ready_sync(ready); handle.release(); Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
         Shared.release(move limiters); Shared.release_mutex(move asset_cache); lark_core.Router.release(move router)
     }
-    let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new()); defer Shared.release_mutex(move streams)
+    let streams: Shared<Mutex<SseStreamTable>> = Shared.new_mutex(new_sse_stream_table()); defer Shared.release_mutex(move streams)
     let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0u64, state_json: "", ui_states_json: "" }); defer Shared.release_mutex(move sse_cache)
     let router_box: Shared<Mutex<lark_core.Router>> = Shared.new_mutex(router.share())
     defer Shared.release_mutex_with(move router_box) { move r => lark_core.Router.release(move r) }

@@ -9,7 +9,6 @@ pub const TTS_BUFFER_MS: u64 = 12000u64
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
 pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
 pub const DEFAULT_STT_LANG: str = "en"
-pub const AUDIO_BAR_COUNT: u64 = 12u64
 
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
@@ -103,10 +102,10 @@ pub struct TerminalSensors {
 /// LED animation mode for `MSG_LED`.
 @derive(Copy, Eq, Show, std.Json) pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
 
-pub fn LedMode.code(mode: LedMode) -> u8 {
+pub fn LedMode.code(mode: LedMode) -> lark_proto.LedMode {
     match mode {
-        .Off => lark_proto.LED_MODE_OFF, .On => lark_proto.LED_MODE_ON, .BlinkSlow => lark_proto.LED_MODE_BLINK_SLOW,
-        .BlinkFast => lark_proto.LED_MODE_BLINK_FAST, .Pulse => lark_proto.LED_MODE_PULSE
+        .Off => lark_proto.LedMode.Off, .On => lark_proto.LedMode.On, .BlinkSlow => lark_proto.LedMode.BlinkSlow,
+        .BlinkFast => lark_proto.LedMode.BlinkFast, .Pulse => lark_proto.LedMode.Pulse
     }
 }
 
@@ -119,10 +118,10 @@ pub struct LedCommand {
 /// Built-in hardware chime kind for `MSG_CHIME` and procedural chime synthesis.
 @derive(Copy, Eq, Show, std.Json) pub enum ChimeKind { Tap, Think, Cancel, Intercom, Celebrate, Ring }
 
-pub fn ChimeKind.code(kind: ChimeKind) -> u8 {
+pub fn ChimeKind.code(kind: ChimeKind) -> lark_proto.ChimeKind {
     match kind {
-        .Tap => lark_proto.CHIME_TAP, .Think => lark_proto.CHIME_THINK, .Cancel => lark_proto.CHIME_CANCEL,
-        .Intercom | .Celebrate => lark_proto.CHIME_INTERCOM, .Ring => lark_proto.CHIME_RING
+        .Tap => lark_proto.ChimeKind.Tap, .Think => lark_proto.ChimeKind.Think, .Cancel => lark_proto.ChimeKind.Cancel,
+        .Intercom | .Celebrate => lark_proto.ChimeKind.Intercom, .Ring => lark_proto.ChimeKind.Ring
     }
 }
 
@@ -291,10 +290,10 @@ priv fn to_ui_items(items: [ListItem]) -> Vec<lark_ui.UiItem> {
 pub enum EdgeEvent {
     Connected { info: TerminalInfo }, Disconnected { terminal_id: str, reason: str },
     Tap { terminal_id: str, action: str, arg: str, x: u16, y: u16 },
-    Input { terminal_id: str, kind: u8, id: u8, value: u8 },
+    Input { terminal_id: str, kind: lark_proto.InputKind, id: u8, value: u8 },
     Telemetry { terminal_id: str, telemetry: TerminalTelemetry }, Sensors { terminal_id: str, sensors: TerminalSensors },
     RecStart { terminal_id: str, session: u16 }, RecEnd { terminal_id: str, session: u16, cancelled: bool },
-    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false },
+    MicSpeechDetected { terminal_id: str },
     Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false },
     NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false },
     PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool },

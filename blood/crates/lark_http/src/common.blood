@@ -28,6 +28,7 @@ pub struct HttpRequest {
     pub method: str, pub raw_target: str, pub path: str, pub query_raw: str,
     pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [],
     pub route_id: u32 = http.NO_ROUTE, pub params: Vec<str> = [],
+    pub query_params: Vec<(str, str)> = [], pub query_parsed: bool = false,
 }
 pub fn HttpRequest.route_id(req: HttpRequest) -> u32 { req.route_id }
 pub fn HttpRequest.param(req: HttpRequest, idx: u64) -> Option<str> {
@@ -45,11 +46,16 @@ pub enum HttpResponse {
 }
 
 pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
-    let want = std.text.ascii_lower_str(name)
-    for h in req.headers { if std.text.ascii_lower_str(h.name) == want { return .Some(h.value.clone()) } }
+    for h in req.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) } }
     .None
 }
-pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> { lark_http.query_param(req.query_raw, name) }
+pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> {
+    if req.query_parsed {
+        for p in req.query_params { if p.0 == name { return .Some(p.1.clone()) } }
+        return .None
+    }
+    lark_http.query_param(req.query_raw, name)
+}
 pub fn HttpRequest.cookie(req: HttpRequest, name: str) -> Option<str> { parse_cookie_value(req.header("cookie")?, name) }
 pub fn HttpRequest.bearer_token(req: HttpRequest) -> Option<str> {
     let trimmed = req.header("authorization")?.trim(); if trimmed.len() <= 7u64 { return .None }
