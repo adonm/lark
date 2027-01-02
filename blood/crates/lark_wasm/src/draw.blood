@@ -513,6 +513,34 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             submit_btn(mut v, "", "Update", s.ui_busy)
         }
     }
+    titled_card(mut v, "Media Preferences") { v =>
+        let mp = s.snapshot.media
+        v.div { v =>
+            v.class("row-form")
+            field_group(mut v, "media-max-quality", "Max Quality") { v =>
+                v.select { v =>
+                    v.id("media-max-quality"); v.name_attr("max_quality"); v.disabled(s.ui_busy); v.on_change(.MediaPrefQuality)
+                    opt(mut v, "2160p", mp.max_quality == "2160p", "2160p (4K)")
+                    opt(mut v, "1080p", mp.max_quality == "1080p", "1080p")
+                    opt(mut v, "720p", mp.max_quality == "720p", "720p")
+                }
+            }
+            field_group(mut v, "media-allow-cam", "Camrips & Telesyncs") { v =>
+                v.select { v =>
+                    v.id("media-allow-cam"); v.name_attr("allow_cam"); v.disabled(s.ui_busy); v.on_change(.MediaPrefAllowCam)
+                    opt(mut v, "false", !mp.allow_cam, "Exclude camrips")
+                    opt(mut v, "true", mp.allow_cam, "Allow camrips")
+                }
+            }
+            field_group(mut v, "media-cached-only", "Stream Cache") { v =>
+                v.select { v =>
+                    v.id("media-cached-only"); v.name_attr("prefer_cached_only"); v.disabled(s.ui_busy); v.on_change(.MediaPrefCachedOnly)
+                    opt(mut v, "true", mp.prefer_cached_only, "Cached only")
+                    opt(mut v, "false", !mp.prefer_cached_only, "Queue uncached")
+                }
+            }
+        }
+    }
     titled_card(mut v, "Delta Chat Household Bot") { v =>
         if !s.pair.address.is_empty() { meta_p(mut v, "Address: ${s.pair.address}") }
         if !s.pair.qr.is_empty() {

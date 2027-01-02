@@ -14,7 +14,7 @@ Package {
         Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lark_core", source: .Path { path: "../lark_core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }, caps: [.Scheduler] }
-        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "d8bfc8f4eb2f894a81991eec17f0b515c1c1857a", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "a2210588d6864c8ebf7c221957de2253971f6cf1", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood }

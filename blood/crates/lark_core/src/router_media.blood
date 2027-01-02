@@ -18,6 +18,23 @@ pub fn Router.get_media_config_public(r: Router) -> lark_api.MediaConfigPublic n
     }
 }
 
+/// Updates household media preferences (`prefer_cached_only`, `max_quality`, `allow_cam`) and notifies `/remote` clients.
+pub fn Router.update_media_prefs(
+    r: Router,
+    prefer_cached_only: Option<bool>,
+    max_quality: Option<str>,
+    allow_cam: Option<bool>,
+) -> lark_api.MediaConfigPublic needs { std.sys.Fs } fails { CoreError } {
+    let pub_cfg = Shared.with_mutex(r.state) { mut st =>
+        let updated = st.db.set_media_prefs(prefer_cached_only, max_quality, allow_cam) catch {
+            e => fail CoreError.Internal { msg: "failed to update media preferences: ${e}" }
+        }
+        updated.to_public()
+    }
+    let _ = r.notifier.notify()
+    pub_cfg
+}
+
 /// Scans the local network via SSDP + mDNS for DLNA, AirPlay, and Google Cast devices,
 /// ordered by the household's configured `protocol_priority`.
 pub fn Router.discover_cast_devices(r: Router, timeout_ms: u64 = 1800u64) -> Vec<lark_api.DiscoveredCastDevice> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {

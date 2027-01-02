@@ -41,6 +41,7 @@ pub struct MediaConfigPublic {
     pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
+    pub allow_cam: bool = false
 }
 
 /// One discovered LAN TV / casting target returned by `Router.discover_cast_devices`.

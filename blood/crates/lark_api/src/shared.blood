@@ -34,6 +34,7 @@ pub const REMOTE_API_MEDIA_HISTORY_REMOVE: str = "/remote/api/media/history/remo
 pub const REMOTE_API_MEDIA_HISTORY_RESTART: str = "/remote/api/media/history/restart"
 pub const REMOTE_API_MEDIA_HISTORY_RESUME: str = "/remote/api/media/history/resume"
 pub const REMOTE_API_MEDIA_PLAY: str = "/remote/api/media/play"
+pub const REMOTE_API_MEDIA_PREFS: str = "/remote/api/media/prefs"
 pub const REMOTE_API_MEDIA_SEARCH: str = "/remote/api/media/search"
 pub const REMOTE_API_MEMORIES: str = "/remote/api/memories"
 pub const REMOTE_API_PLAYBACK_HANDOFF: str = "/remote/api/playback/handoff"

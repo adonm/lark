@@ -42,6 +42,21 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
             s.ui_busy = true
             post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_HOUSEHOLD}", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
         }
+        .MediaPrefQuality => {
+            let q = ev.value.trim(); if q.is_empty() { return false }
+            s.ui_busy = true
+            post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEDIA_PREFS}", lark_api.MediaPrefsPatchRequest { max_quality: .Some(q) }); true
+        }
+        .MediaPrefAllowCam => {
+            let allow = ev.value.trim() == "true"
+            s.ui_busy = true
+            post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEDIA_PREFS}", lark_api.MediaPrefsPatchRequest { allow_cam: .Some(allow) }); true
+        }
+        .MediaPrefCachedOnly => {
+            let cached_only = ev.value.trim() != "false"
+            s.ui_busy = true
+            post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_MEDIA_PREFS}", lark_api.MediaPrefsPatchRequest { prefer_cached_only: .Some(cached_only) }); true
+        }
         .RevokeClick => {
             cmds.prevent_default(); if !s.confirm_revoke { s.confirm_revoke = true; return true }
             s.ui_busy = true

@@ -15,7 +15,7 @@ Lark unifies household video casting, podcasts, and local/remote audiobooks behi
 
 ## Video & YouTube casting (`bloodstream` + `bs_proxy`)
 
-- **Debrid & catalog search (`bs_search`, `bs_debrid`):** Supports multiple configured debrid/Stremio sources with quality caps (`max_quality`) and cached-stream preference (`prefer_cached_only`).
+- **Debrid & catalog search (`bs_search`, `bs_debrid`):** Supports multiple configured debrid/Stremio sources with quality caps (`max_quality`), source-tier ranking (BluRay > WEB-DL > WEBRip > HDTV > DVD), default camrip/telesync exclusion (`allow_cam: false`), and cached-stream preference (`prefer_cached_only`), all adjustable in `/remote` Settings.
 - **LAN TV discovery & protocols (`bs_discovery`, `bs_cast`, `bs_airplay`, `bs_youtube`):** Discovers LAN renderers and casts over **DLNA**, **AirPlay** (including interactive PIN pairing in `/remote`), **Google Cast**, and **YouTube** (with device OAuth login and home/subscriptions/history/library feeds) following configurable `protocol_priority`.
 - **Caching LAN media proxy (`bloodstream/pkg/bs_proxy` + `lark_http.media_proxy`):**
   - Generic RFC 9110 Range caching, `WaitFlag` in-flight block dedup, seek-gen prefetching, HLS manifest rewriting, local file Range serving, and on-the-fly **MKV/MP4 → HLS VOD fMP4 remuxing** live in `bloodstream/pkg/bs_proxy` behind a `ProxyFetcher` seam.

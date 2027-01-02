@@ -191,8 +191,16 @@ test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media
     assert on(mut st, .NoteEdit(0u32), web.Event.empty(), mut cmds) && st.note_key == "groceries"
     assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.confirm_revoke && !st.reqs.is_active(.Revoke)
     assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.reqs.is_active(.Revoke)
-    let sse = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true}}"#
-    assert send_port(mut st, "state", sse).0 && st.snapshot.media.max_quality == "2160p"
+    let sse = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true,"allow_cam":false}}"#
+    assert send_port(mut st, "state", sse).0 && st.snapshot.media.max_quality == "2160p" && !st.snapshot.media.allow_cam
+    let html_sys = render_static(st); assert html_sys.contains("id=\"media-allow-cam\"") && html_sys.contains("id=\"media-max-quality\"") && html_sys.contains("id=\"media-cached-only\"")
+    let (d_cam, c_cam) = send_msg(mut st, .MediaPrefAllowCam, web.Event.text(web.EVENT_CHANGE, "true"))
+    assert d_cam && st.ui_busy && st.reqs.is_active(.UiAction)
+    let cam_fetch = find_host_cmd_text(c_cam, web.CMD_FETCH_EX) ?? ""; assert cam_fetch.contains("/remote/api/media/prefs") && cam_fetch.contains(r#""allow_cam":true"#)
+    let (d_q, c_q) = send_msg(mut st, .MediaPrefQuality, web.Event.text(web.EVENT_CHANGE, "1080p"))
+    assert d_q && (find_host_cmd_text(c_q, web.CMD_FETCH_EX) ?? "").contains(r#""max_quality":"1080p""#)
+    let (d_c, c_c) = send_msg(mut st, .MediaPrefCachedOnly, web.Event.text(web.EVENT_CHANGE, "false"))
+    assert d_c && (find_host_cmd_text(c_c, web.CMD_FETCH_EX) ?? "").contains(r#""prefer_cached_only":false"#)
 }
 test "lark_wasm: Listen tab SSR IDs, podcast search, RSS direct play, and TV device casting" {
     let st = init_state(sample_init_json()); let html0 = render_static(st)

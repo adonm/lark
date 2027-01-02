@@ -407,9 +407,10 @@ priv fn resolve_cast_target(cfg: lark_db.MediaConfigRecord, target_query: str, s
     ResolvedCastTarget { target_id: "lan:${protocol_slug(dev.protocol)}:${dev.host}:${dev.port}", device: dev, airplay_creds: .None }
 }
 
-priv fn build_device_profile(device: bs_core.CastDevice, max_quality: str) -> bs_core.DeviceProfile {
+priv fn build_device_profile(device: bs_core.CastDevice, max_quality: str, allow_cam: bool) -> bs_core.DeviceProfile {
     let profile = bloodstream.profile_for_device_remux(device)
     match lark_db.normalize_max_quality(max_quality) { "720p" => profile.max_resolution = .P720, "1080p" => profile.max_resolution = .P1080, _ => () }
+    profile.allow_cam = allow_cam
     profile
 }
 
@@ -481,7 +482,7 @@ priv fn resolve_media_for_request(req: lark_api.MediaPlayRequest, cfg: lark_db.M
         return ResolvedMediaBundle { item: bs_core.MediaItem { url: direct_url.clone(), title: title.clone(), content_type: bs_core.mime_of_path(direct_url), subtitles: subs }, title, kind: "url", imdb_id: "", season: 0u32, episode: 0u32, source_label: "Direct URL", quality_label: "" }
     }
     let sources = enabled_bs_sources(cfg); if sources.is_empty() { fail CoreError.BadRequest { msg: "No enabled debrid or Stremio sources configured. Add one in the Media tab." } }
-    let profile = build_device_profile(device, cfg.max_quality); let queue_if_uncached = !cfg.prefer_cached_only
+    let profile = build_device_profile(device, cfg.max_quality, cfg.allow_cam); let queue_if_uncached = !cfg.prefer_cached_only
     if !req.imdb_id.trim().is_empty() { return resolve_media_by_imdb(req, sources.view_of(), profile, queue_if_uncached)? }
     let q_raw = req.query.trim(); if q_raw.is_empty() { fail CoreError.BadRequest { msg: "Specify a title, query, or media URL to play" } }
     let q_lo = std.text.ascii_lower_str(q_raw)

@@ -230,7 +230,13 @@ priv fn media_body() needs { std.sys.Fs } fails { DbError } {
     assert pub_cfg.sources[0u64].has_api_key && pub_cfg.sources[0u64].key_hint == "••••9876" && pub_cfg.sources[0u64].status == "ok"
     assert pub_cfg.sources[1u64].endpoint_hint == "https://comet.example.org/…/manifest.json" && !pub_cfg.sources[1u64].enabled
     assert pub_cfg.cast_targets[0u64].airplay_paired
+    assert !loaded.allow_cam && !pub_cfg.allow_cam
     let pub_json = std.json.encode(pub_cfg); for secret in ["pm_secret_key_9876", "eyJhbGciOiJIUzI1NiJ9", "deadbeef"] { assert !pub_json.contains(secret) }
+    let patched = db.set_media_prefs(.Some(true), .Some("720p"), .Some(true))?
+    assert patched.prefer_cached_only && patched.max_quality == "720p" && patched.allow_cam
+    let reloaded = db.get_media_config()?
+    assert reloaded.prefer_cached_only && reloaded.max_quality == "720p" && reloaded.allow_cam && reloaded.to_public().allow_cam
+    assert reloaded.sources.len() == 2u64
 }
 test "media config loading, normalization, and secret redaction" { provide { std.sys.MemFs } { media_body()? } }
 
