@@ -18,7 +18,7 @@ pub enum Msg {
     NoteKeyInput, NoteValInput, NoteSaveSubmit, NoteEdit(u32), NoteDelete(u32),
     NoteAppendInput(u32), NoteAppendSubmit(u32), NoteRemoveItem(u32, u32),
     LogQueryInput, LogChannelInput, LogSortInput, LogFilterSubmit, LogLoadMore,
-    WeatherInput, WeatherSubmit, RevokeClick,
+    WeatherInput, WeatherSubmit, MediaPrefQuality, MediaPrefAllowCam, MediaPrefCachedOnly, RevokeClick,
     ListenQueryInput, ListenDeviceChange, ListenSearchSubmit,
     ListenResultPodcastLatest(u32), ListenResultPodcastResume(u32),
     ListenQueuePrev, ListenQueueNext, ListenHistoryResume(u32), ListenHistoryRestart(u32), ListenHistoryRemove(u32),

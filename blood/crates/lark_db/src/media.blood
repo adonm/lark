@@ -107,7 +107,7 @@ priv fn mask_endpoint_url(raw: str) -> str {
 /// Full persisted media & casting configuration stored in `meta["media_config"]`.
 @derive(Eq, Show, std.Json) pub struct MediaConfigRecord {
     pub sources: Vec<DebridSourceRecord> = [], pub cast_targets: Vec<CastTargetRecord> = [], pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"],
-    pub prefer_cached_only: bool = true, pub max_quality: str = "2160p",
+    pub prefer_cached_only: bool = true, pub max_quality: str = "2160p", pub allow_cam: bool = false,
 }
 
 /// Projects a full server-side `MediaConfigRecord` into a secret-free public view.
@@ -138,6 +138,7 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> lark_api.MediaC
         protocol_priority: normalize_protocol_priority(config.protocol_priority.view_of()),
         prefer_cached_only: config.prefer_cached_only,
         max_quality: normalize_max_quality(config.max_quality),
+        allow_cam: config.allow_cam,
     }
 }
 
@@ -151,6 +152,21 @@ pub fn LarkDb.get_media_config(mut ldb: LarkDb) -> MediaConfigRecord needs { std
     parsed.protocol_priority = normalize_protocol_priority(parsed.protocol_priority.view_of())
     parsed.max_quality = normalize_max_quality(parsed.max_quality)
     parsed
+}
+
+/// Updates household media preferences (`prefer_cached_only`, `max_quality`, `allow_cam`) in `meta["media_config"]`.
+pub fn LarkDb.set_media_prefs(
+    mut ldb: LarkDb,
+    prefer_cached_only: Option<bool>,
+    max_quality: Option<str>,
+    allow_cam: Option<bool>,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    if prefer_cached_only is .Some(v) { cfg.prefer_cached_only = v }
+    if max_quality is .Some(q) { cfg.max_quality = normalize_max_quality(q) }
+    if allow_cam is .Some(v) { cfg.allow_cam = v }
+    ldb.set_meta(MEDIA_CONFIG_META_KEY, std.json.encode(cfg))?
+    cfg
 }
 
 priv const CHECKPOINT_COLS: str = "media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms"

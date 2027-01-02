@@ -74,6 +74,20 @@ priv fn media_control_resp(router: lark_core.Router, req: HttpRequest) -> HttpRe
     media_pb_resp(router, "${pb.target_name}: ${pb.state}.", move pb)
 }
 
+priv fn media_prefs_resp(router: lark_core.Router, req: HttpRequest) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let b = decode_json_body<lark_api.MediaPrefsPatchRequest>(req, true)?
+    let max_q: Option<str> = match b.max_quality {
+        .Some(raw) => .Some(req_str(raw, 24u64, "max_quality cannot be empty")?),
+        .None => .None,
+    }
+    if b.prefer_cached_only.is_none() && max_q.is_none() && b.allow_cam.is_none() {
+        fail http_error(400u16, "Specify at least one media preference to update")
+    }
+    let _ = router.update_media_prefs(b.prefer_cached_only, max_q, b.allow_cam) catch { e => fail map_core_error(e) }
+    ok_state_response(router, "Media preferences updated.")
+}
+
 pub fn handle_remote_media_mutation(
     router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
@@ -86,6 +100,7 @@ pub fn handle_remote_media_mutation(
         .MediaSearch => media_search_resp(router, req)?,
         .MediaPlay => media_play_resp(router, req)?,
         .MediaControl => media_control_resp(router, req)?,
+        .MediaPrefs => media_prefs_resp(router, req)?,
         _ => fail http_error(404u16, "Not found"),
     }
 }

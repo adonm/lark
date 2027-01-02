@@ -74,6 +74,13 @@ pub struct HouseholdPatchRequest {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+pub struct MediaPrefsPatchRequest {
+    @std.Json(omit_empty) pub prefer_cached_only: Option<bool> = .None,
+    @std.Json(omit_empty) pub max_quality: Option<str> = .None,
+    @std.Json(omit_empty) pub allow_cam: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct MediaSearchRequest { pub query: str = "", pub limit: i64 = 12i64 }
 
 @derive(std.Eq, std.Show, std.Json)

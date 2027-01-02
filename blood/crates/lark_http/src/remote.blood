@@ -310,7 +310,7 @@ priv fn remote_mutation_media_flows(
 ) -> Option<HttpResponse> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { HttpError } {
     let .Some(rid) = route_id_of(req.route_id) else { return .None }
     match rid {
-        .MediaHistoryResume | .MediaHistoryRestart | .MediaHistoryRemove | .MediaSearch | .MediaPlay | .MediaControl => .Some(handle_remote_media_mutation(router, req)?),
+        .MediaHistoryResume | .MediaHistoryRestart | .MediaHistoryRemove | .MediaSearch | .MediaPlay | .MediaControl | .MediaPrefs => .Some(handle_remote_media_mutation(router, req)?),
         .ListenSearch | .ListenPlayPodcast | .ListenHandoff | .ListenProgress | .ListenHistoryRemove => .Some(handle_remote_listen_mutation(router, req)?),
         .PlaybackQueueAdd | .PlaybackQueueRemove | .PlaybackQueueMove | .PlaybackQueueClear | .PlaybackQueueNext | .PlaybackPlay | .PlaybackHandoff => .Some(handle_remote_playback_mutation(router, req)?),
         _ => .None,
