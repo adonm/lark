@@ -5,16 +5,16 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls12", source: .Git { url: "https://github.com/context-dot-dev/blood-browser.git", rev: "ffd5efa8f0cfba6b58e37a28cc61d596fa66c7dd", path: "pkg/tls12" }, caps: [.Fs] }
-        Dep { name: "mp4", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/mp4" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "mkv", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/mkv" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "resample", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/resample" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "aac", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/aac" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "mp3", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/mp3" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "flac", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/flac" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "opus", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/opus" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "vorbis", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/vorbis" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "ac3", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/ac3" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "dts", source: .Git { url: "https://github.com/adonm/smear.git", rev: "09186bb5e3ff6b888e90ccdc289b4988ee642065", path: "libs/dts" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mp4", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/mp4" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mkv", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/mkv" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/resample" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "aac", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/aac" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mp3", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/mp3" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "flac", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/flac" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "opus", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/opus" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "vorbis", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/vorbis" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "ac3", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/ac3" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "dts", source: .Git { url: "https://github.com/adonm/smear.git", rev: "501e71e18df95a72a1e3a612f70d69d920e3a477", path: "libs/dts" }, caps: [.Fs, .Scheduler] }
     ]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }

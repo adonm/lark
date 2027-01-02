@@ -126,3 +126,52 @@ test "lark_media: arbitrary audio bytes never trap and always respect frame boun
         }
     }
 }
+
+test "lark_media: decode_audio_pcm16 guards overflow, max_decoded_bytes, short reads, and Ogg BOS sniff" {
+    provide { std.tasks.PoolTasks } {
+        let mono_wav = build_pcm16_wav(16_000u32, 1u16, 4_000u64)
+        // 1. Overflow in max_secs * target_rate fails cleanly instead of wrapping.
+        assert (try decode_audio_pcm16(mono_wav.view_of(), DecodeAudioOptions { max_secs: std.u64.MAX })) is .Err(.BadRequest { .. })
+        // 2. Zero or too-small max_decoded_bytes fails cleanly before staging large PCM.
+        assert (try decode_audio_pcm16(mono_wav.view_of(), DecodeAudioOptions { max_decoded_bytes: 0u64 })) is .Err(.BadRequest { .. })
+        assert (try decode_audio_pcm16(mono_wav.view_of(), DecodeAudioOptions { max_decoded_bytes: 1_024u64 })) is .Err(.BadRequest { .. })
+        let flac_bytes = decode_b64(FIX_STEREO_FLAC_B64)
+        assert (try decode_audio_pcm16(flac_bytes.view_of(), DecodeAudioOptions { max_decoded_bytes: 1_024u64 })) is .Err(.BadRequest { .. })
+        // 3. Ogg BOS sniffer identifies Opus vs Vorbis directly in O(1) without double-scanning.
+        assert sniff_ogg_codec(decode_b64(FIX_STEREO_OPUS_B64).view_of()) == .Opus
+        assert sniff_ogg_codec(decode_b64(FIX_STEREO_VORBIS_B64).view_of()) == .Vorbis
+        assert sniff_ogg_codec(b"OggS") == .Unknown
+    }
+    // 4. read_fd_exact refuses silent EOF truncation instead of returning a short buffer.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/short", b"abcd".to_vec())?
+        let fd = std.sys.Fs.open("/short", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert (try read_fd_exact(fd, 0u64, 4u64)) is .Ok(_)
+        assert (try read_fd_exact(fd, 0u64, 16u64)) is .Err(.BadRequest { .. })
+    }
+}
+
+test "lark_media: decode_audio_pcm16 rejects truncated WAV and damaged MP3 payloads" {
+    provide { std.tasks.PoolTasks } {
+        // WAV header claiming 4,000 frames (8,000 bytes) but file truncated mid-payload -> must fail (no silent short read).
+        let trunc_wav = build_pcm16_wav(16_000u32, 1u16, 4_000u64)
+        trunc_wav.truncate(1_000u64)
+        assert (try decode_audio_pcm16(trunc_wav.view_of(), DecodeAudioOptions { target_rate: 16_000u32, target_channels: 1u16 })) is .Err(.BadRequest { .. })
+        // MP3 with corrupted side-info (invalid main_data_begin / big_values) inside a valid frame must fail when granules are lost.
+        let bad_mp3 = decode_b64(FIX_STEREO_MP3_B64)
+        let frame_at: u64 = 0u64
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/m.mp3", bad_mp3)?
+            let fd = std.sys.Fs.open("/m.mp3", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let idx = mp3.find_frames(fd)?
+            assert idx.frames.len() >= 3u64
+            frame_at = idx.frames[2u64].at
+        }
+        for i in (frame_at + 4u64)..std.num.min(frame_at + 24u64, bad_mp3.len()) {
+            bad_mp3[i] = 0xFFu8
+        }
+        assert (try decode_audio_pcm16(bad_mp3.view_of(), DecodeAudioOptions { target_rate: 16_000u32, target_channels: 1u16 })) is .Err(.BadRequest { .. })
+    }
+}
