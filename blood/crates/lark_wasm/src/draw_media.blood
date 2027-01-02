@@ -2,11 +2,14 @@
 /// controls, Up Next queue, Watch History, and catalog search/cast (SSR + WASM).
 namespace lark_wasm
 
-priv fn pad2_u64(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
 priv fn format_mmss(secs_f: f64) -> str {
     let total = if secs_f <= 0.0 { 0u64 } else { std.f64.floor(secs_f).to_u64() }
     let (hrs, mins, secs) = (total / 3600u64, (total % 3600u64) / 60u64, total % 60u64)
-    if hrs > 0u64 { "${hrs}:${pad2_u64(mins)}:${pad2_u64(secs)}" } else { "${pad2_u64(mins)}:${pad2_u64(secs)}" }
+    let out = ""
+    if hrs > 0u64 { out.push_u64(hrs); out.push(":") }
+    std.text.push_u64_pad_start(mut out, mins, 2u64, std.text.Char(48u32)); out.push(":")
+    std.text.push_u64_pad_start(mut out, secs, 2u64, std.text.Char(48u32))
+    out
 }
 priv fn format_pos_dur(pos: f64, dur: f64) -> str {
     if dur > 0.0 { "${format_mmss(pos)} / ${format_mmss(dur)}" } else if pos > 0.0 { format_mmss(pos) } else { "" }
@@ -40,7 +43,7 @@ priv fn draw_media_target_bar(s: State, mut v: web.View<Msg>) {
     }
 }
 priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
-    draw_tab_panel(mut v, "panel-watch", s.active_tab == "watch") { v =>
+    draw_tab_panel(mut v, "panel-watch", s.active_tab == .Watch) { v =>
         v.p { v => v.id("media-live-status"); v.role("status"); v.class("visually-hidden"); v.text(s.media_notice) }
         draw_media_target_bar(s, mut v); draw_media_now_playing_card(s, mut v); draw_playback_queue_card(s, mut v)
         draw_media_history_card(s, mut v); draw_media_watch_card(s, mut v)

@@ -105,10 +105,10 @@ priv fn draw_listen_episodes_box(ls: ListenState, mut v: web.View<Msg>) {
     }
 }
 
-/// First-class `Listen` tab panel (`active_tab == "listen"`).
+/// First-class `Listen` tab panel (`active_tab == .Listen`).
 priv fn draw_panel_listen(s: State, mut v: web.View<Msg>) {
     let ls = s.listen
-    draw_tab_panel(mut v, "panel-listen", s.active_tab == "listen") { v =>
+    draw_tab_panel(mut v, "panel-listen", s.active_tab == .Listen) { v =>
         card(mut v, "card listen-output-bar") { v =>
             v.div { v =>
                 v.class("listen-overlay-row"); v.label { v => v.class("field-label"); v.attr("for", "listen-device"); v.text("Play On") }

@@ -25,27 +25,26 @@ pub fn rgb565_fb(r: u8, g: u8, b: u8) -> u16 {
 pub fn rgb565_word_to_fb(c: u16) -> u16 { ((c & 0x00ffu16) << 8u16) | (c >> 8u16) }
 
 // Braun / Teenage Engineering dark-mode instrument palette (pre-swapped for SPI RGB565-BE DMA).
-pub fn col_bg() -> u16 { rgb565_fb(14u8, 15u8, 18u8) }
-pub fn col_surface() -> u16 { rgb565_fb(24u8, 26u8, 32u8) }
-pub fn col_surface_hi() -> u16 { rgb565_fb(38u8, 42u8, 52u8) }
-pub fn col_border() -> u16 { rgb565_fb(52u8, 56u8, 68u8) }
-pub fn col_rule() -> u16 { rgb565_fb(34u8, 37u8, 46u8) }
-pub fn col_bar_dim() -> u16 { rgb565_fb(44u8, 48u8, 60u8) }
-pub fn col_ink() -> u16 { rgb565_fb(242u8, 239u8, 233u8) }
-pub fn col_muted() -> u16 { rgb565_fb(139u8, 144u8, 156u8) }
-pub fn col_signal() -> u16 { rgb565_fb(255u8, 90u8, 31u8) }
-pub fn col_mint() -> u16 { rgb565_fb(78u8, 224u8, 168u8) }
-pub fn col_warn() -> u16 { rgb565_fb(245u8, 183u8, 79u8) }
-pub fn col_danger() -> u16 { rgb565_fb(242u8, 78u8, 78u8) }
-pub fn col_sky() -> u16 { rgb565_fb(104u8, 168u8, 245u8) }
-pub fn col_white() -> u16 { rgb565_fb(255u8, 255u8, 255u8) }
-pub fn col_black() -> u16 { rgb565_fb(0u8, 0u8, 0u8) }
+pub const COL_BG: u16 = 0x6208u16 // rgb(14, 15, 18)
+pub const COL_SURFACE: u16 = 0xc418u16 // rgb(24, 26, 32)
+pub const COL_SURFACE_HI: u16 = 0x4621u16 // rgb(38, 42, 52)
+pub const COL_BORDER: u16 = 0xc831u16 // rgb(52, 56, 68)
+pub const COL_RULE: u16 = 0x2521u16 // rgb(34, 37, 46)
+pub const COL_BAR_DIM: u16 = 0x8729u16 // rgb(44, 48, 60)
+pub const COL_INK: u16 = 0x7df7u16 // rgb(242, 239, 233)
+pub const COL_MUTED: u16 = 0x938cu16 // rgb(139, 144, 156)
+pub const COL_SIGNAL: u16 = 0xc3fau16 // rgb(255, 90, 31)
+pub const COL_MINT: u16 = 0x154fu16 // rgb(78, 224, 168)
+pub const COL_WARN: u16 = 0xa9f5u16 // rgb(245, 183, 79)
+pub const COL_DANGER: u16 = 0x69f2u16 // rgb(242, 78, 78)
+pub const COL_SKY: u16 = 0x5e6du16 // rgb(104, 168, 245)
+pub const COL_WHITE: u16 = 0xffffu16 // rgb(255, 255, 255)
+pub const COL_BLACK: u16 = 0x0000u16 // rgb(0, 0, 0)
 
-/// Resolves a named accent token (`"orange" | "mint" | "sky" | "warn" | "danger"`) to SPI RGB565.
-pub fn accent_col(name: str) -> u16 {
-    if name == "mint" { return col_mint() }
-    if name == "sky" { return col_sky() }
-    if name == "warn" { return col_warn() }
-    if name == "danger" { return col_danger() }
-    col_signal()
+/// Resolves a typed accent token to SPI RGB565.
+pub fn accent_col(accent: Accent) -> u16 {
+    match accent {
+        .Orange => COL_SIGNAL, .Mint => COL_MINT, .Sky => COL_SKY,
+        .Warn => COL_WARN, .Danger => COL_DANGER,
+    }
 }

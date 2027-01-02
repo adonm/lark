@@ -106,7 +106,7 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             assert info.capabilities.audio && info.capabilities.battery && info.capabilities.led
             let rev_lo = edge.render("vocat-1", .Home { state: HomeState {} })?; assert rev_lo == 1
             let .Some(decoded_ui) = lark_ui.decode_ui_state(board.expect(.UiState)?.view_of()) else { assert false; return }
-            assert decoded_ui.screen == "home" && decoded_ui.rev == rev_lo
+            assert decoded_ui.screen == .Home && decoded_ui.rev == rev_lo
             let (found_menu, mx, my) = find_menu_center(decoded_ui); assert found_menu
             board.send(.Tap, 2, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo: rev_lo + 1 }).view_of())?
             board.send(.Tap, 3, lark_proto.encode_tap(lark_proto.TapMsg { x: mx, y: my, rev_lo }).view_of())?
@@ -238,7 +238,7 @@ test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
             defer TestBoard.close(move board); assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
             assert edge.render("vocat-single", .Home { state: HomeState { status: .Recording } })? == 1u16
             let .Some(ui_st) = lark_ui.decode_ui_state(board.expect(.UiState)?.view_of()) else { assert false; return }
-            assert ui_st.status == "recording"
+            assert ui_st.status == .Recording
             let rec_sess = edge.rec_start_mode("vocat-single", false)?; let _ = board.expect(.RecCtrl)?
             let tone = audio_dsp.synth_chime("intercom", 16_000u32); let off: u64 = 0u64; let seq: u16 = 2u16
             while off + 640u64 <= tone.len() {

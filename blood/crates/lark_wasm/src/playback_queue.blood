@@ -27,10 +27,10 @@ priv fn handle_playback_handoff_reply(mut s: State, reply: web.FetchReply) -> bo
     s.ctrl_busy = false
     let rep = decode_reply<lark_api.PlaybackHandoffReply>(reply) ?? lark_api.PlaybackHandoffReply {}
     if reply.status < 200u32 || reply.status >= 300u32 || !rep.ok {
-        return set_media_msg(mut s, playback_err_msg(rep.error, rep.message, "Transfer failed"), .WatchStatus, "")
+        return set_media_msg(mut s, playback_err_msg(rep.error, rep.message, "Transfer failed"), .WatchStatus, .Some(.Error))
     }
     if !rep.playbacks.is_empty() { s.snapshot.media_playback = rep.playbacks }
-    if rep.outcome is .Some(out) { let _ = set_media_msg(mut s, "Moved '${out.title}' to ${out.target_name}", .WatchStatus, "") }
+    if rep.outcome is .Some(out) { let _ = set_media_msg(mut s, "Moved '${out.title}' to ${out.target_name}", .WatchStatus, .None) }
     true
 }
 

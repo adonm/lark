@@ -1,6 +1,18 @@
 /// Zero-allocation RGB565-BE software drawing primitives on a 360x360 framebuffer.
 namespace lark_ui
 
+/// Rectangle geometry in framebuffer pixel coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: i32 = 0i32, pub y: i32 = 0i32, pub w: i32 = 0i32, pub h: i32 = 0i32 }
+
+/// Style parameters for one scrolling ticker band.
+@derive(Copy, Eq, Show)
+pub struct TickerStyle { pub scale: u32, pub speed_px_s: u16, pub hold_ms: u16, pub bg: u16, pub fg: u16 }
+
+/// Palette for the 12-bar VU sparkline.
+@derive(Copy, Eq, Show)
+pub struct VuStyle { pub bg: u16, pub dim: u16, pub active: u16, pub peak: u16 }
+
 priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { std.num.clamp(v, lo, hi) }
 
 /// Fills an axis-aligned rectangle clipped to `[0..360) x [0..360)`.
@@ -11,7 +23,7 @@ pub fn fill_rect(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, px: u16) {
     if x1 <= x0 || y1 <= y0 { return }
     for yy in y0..y1 {
         let base = yy.to_u64() * SCREEN_W.to_u64()
-        for xx in x0..x1 { fb[base + xx.to_u64()] = px }
+        std.slice.fill(mut fb[base + x0.to_u64()..base + x1.to_u64()], px)
     }
 }
 
@@ -61,10 +73,14 @@ pub fn starts_with_emoji(text: str) -> bool {
     let t = text.trim(); !t.is_empty() && emoji_atlas_index(std.text.decode_char(t, 0u64).c).is_some()
 }
 priv fn draw_bitmap_row_clipped(mut fb: [u16], clip_x0: i32, clip_x1: i32, x: i32, py0: i32, sc: i32, cols: u32, bits: u16, top_bit: u16, fg: u16) {
-    for col in 0u32..cols {
-        if (bits & (top_bit >> col.to_u16())) == 0u16 { continue }
-        let px0 = x + col.to_i32() * sc
-        let (rx0, rx1) = (std.num.max(px0, clip_x0), std.num.min(px0 + sc, clip_x1))
+    let col = 0u32
+    while col < cols {
+        if (bits & (top_bit >> col.to_u16())) == 0u16 { col += 1u32; continue }
+        let run_start = col
+        while col < cols && (bits & (top_bit >> col.to_u16())) != 0u16 { col += 1u32 }
+        let px0 = x + run_start.to_i32() * sc
+        let px1 = x + col.to_i32() * sc
+        let (rx0, rx1) = (std.num.max(px0, clip_x0), std.num.min(px1, clip_x1))
         if rx1 > rx0 { fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg) }
     }
 }
@@ -87,23 +103,18 @@ priv fn draw_glyph_clipped(mut fb: [u16], clip_x0: i32, clip_x1: i32, x: i32, y:
     }
 }
 priv fn decode_utf8_bytes(b: [u8], pos: u64) -> (u32, u64) {
-    let n = b.len(); if pos >= n { return (0u32, 1u64) }
+    if pos >= b.len() { return (0u32, 1u64) }
     let b0 = b[pos]
     if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
-    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n { return (((b0 & 0x1Fu8).to_u32() << 6u32) | (b[pos + 1u64] & 0x3Fu8).to_u32(), 2u64) }
-    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
-        return (((b0 & 0x0Fu8).to_u32() << 12u32) | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 6u32) | (b[pos + 2u64] & 0x3Fu8).to_u32(), 3u64)
-    }
-    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
-        let cp = ((b0 & 0x07u8).to_u32() << 18u32) | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
-            | ((b[pos + 2u64] & 0x3Fu8).to_u32() << 6u32) | (b[pos + 3u64] & 0x3Fu8).to_u32()
-        return (cp, 4u64)
-    }
-    (0xFFFDu32, 1u64)
+    try {
+        let d = std.bytes.decode_utf8_at(b, pos)?
+        let cp: u32 = d.c
+        (cp, d.len)
+    } catch { std.Malformed { .. } => (0xFFFDu32, 1u64) }
 }
 
 /// Zero-allocation pixel width measurement directly over UTF-8 bytes `[u8]`.
-pub fn measure_utf8_bytes(b: [u8], scale: u32) -> u32 {
+pub fn measure_text(b: [u8], scale: u32) -> u32 {
     let sc = std.num.max(scale, 1u32); let (adv, e_adv) = (ATLAS_ADVANCE_PX * sc, EMOJI_ADVANCE_PX * sc)
     let (total, i, after_zwj): (u32, u64, bool) = (0u32, 0u64, false)
     while i < b.len() {
@@ -118,7 +129,7 @@ pub fn measure_utf8_bytes(b: [u8], scale: u32) -> u32 {
 }
 
 /// Zero-allocation UTF-8 byte-slice drawing clipped to `[clip_x0..clip_x1)`.
-pub fn draw_utf8_bytes_clipped(mut fb: [u16], clip_x0: i32, clip_x1: i32, x: i32, y: i32, b: [u8], scale: u32, fg: u16) {
+pub fn draw_text_clipped(mut fb: [u16], clip_x0: i32, clip_x1: i32, x: i32, y: i32, b: [u8], scale: u32, fg: u16) {
     if fb.len() < SCREEN_PIXELS || b.len() == 0u64 { return }
     let sc = std.num.max(scale, 1u32)
     let (adv, e_adv) = ((ATLAS_ADVANCE_PX * sc).to_i32(), (EMOJI_ADVANCE_PX * sc).to_i32())
@@ -146,58 +157,39 @@ priv fn ticker_scroll_for_width(text_w: u32, view_w: u16, elapsed_ms: u64, speed
 }
 
 /// Zero-allocation 60 FPS ticker renderer directly over UTF-8 bytes `[u8]`.
-pub fn draw_ticker_band_bytes(
-    mut fb: [u16], x: i32, y: i32, view_w: i32, h: i32, b: [u8], scale: u32, elapsed_ms: u64, speed_px_s: u16,
-    hold_ms: u16, bg: u16, fg: u16,
-) {
-    fill_rect(mut fb, x, y, view_w, h, bg)
-    if b.len() == 0u64 || view_w <= 0i32 || h <= 0i32 { return }
-    let sc = std.num.max(scale, 1u32); let ty = y + (h - (ATLAS_CELL_H * sc).to_i32()) / 2i32
-    let text_w = measure_utf8_bytes(b, sc)
-    if text_w.to_i32() <= view_w {
-        draw_utf8_bytes_clipped(mut fb, x, x + view_w, x + (view_w - text_w.to_i32()) / 2i32, ty, b, sc, fg); return
+pub fn draw_ticker_band(mut fb: [u16], r: Rect, b: [u8], elapsed_ms: u64, style: TickerStyle) {
+    fill_rect(mut fb, r.x, r.y, r.w, r.h, style.bg)
+    if b.len() == 0u64 || r.w <= 0i32 || r.h <= 0i32 { return }
+    let sc = std.num.max(style.scale, 1u32); let ty = r.y + (r.h - (ATLAS_CELL_H * sc).to_i32()) / 2i32
+    let text_w = measure_text(b, sc)
+    if text_w.to_i32() <= r.w {
+        draw_text_clipped(mut fb, r.x, r.x + r.w, r.x + (r.w - text_w.to_i32()) / 2i32, ty, b, sc, style.fg); return
     }
-    let scroll = ticker_scroll_for_width(text_w, view_w.to_u16(), elapsed_ms, speed_px_s, hold_ms, TICKER_GAP_PX).to_i32()
-    let (period, x1) = (text_w.to_i32() + TICKER_GAP_PX.to_i32(), x - scroll)
-    draw_utf8_bytes_clipped(mut fb, x, x + view_w, x1, ty, b, sc, fg)
-    if x1 + period < x + view_w { draw_utf8_bytes_clipped(mut fb, x, x + view_w, x1 + period, ty, b, sc, fg) }
-}
-
-/// Measures the exact pixel width of `text` rendered with `DEPARTURE_ATLAS` + `EMOJI_ATLAS` at integer `scale`.
-pub fn measure_text(text: str, scale: u32) -> u32 { measure_utf8_bytes(text, scale) }
-
-/// Draws UTF-8 text (including monochrome emojis) horizontally clipped to `[clip_x0..clip_x1)`.
-pub fn draw_text_clipped(mut fb: [u16], clip_x0: i32, clip_x1: i32, x: i32, y: i32, text: str, scale: u32, fg: u16) {
-    draw_utf8_bytes_clipped(mut fb, clip_x0, clip_x1, x, y, text, scale, fg)
+    let scroll = ticker_scroll_for_width(text_w, r.w.to_u16(), elapsed_ms, style.speed_px_s, style.hold_ms, TICKER_GAP_PX).to_i32()
+    let (period, x1) = (text_w.to_i32() + TICKER_GAP_PX.to_i32(), r.x - scroll)
+    draw_text_clipped(mut fb, r.x, r.x + r.w, x1, ty, b, sc, style.fg)
+    if x1 + period < r.x + r.w { draw_text_clipped(mut fb, r.x, r.x + r.w, x1 + period, ty, b, sc, style.fg) }
 }
 
 /// Draws UTF-8 text left-aligned at `(x, y)` with full screen clip.
 pub fn draw_text(mut fb: [u16], x: i32, y: i32, text: str, scale: u32, fg: u16) {
-    draw_utf8_bytes_clipped(mut fb, 0i32, SCREEN_W.to_i32(), x, y, text, scale, fg)
+    draw_text_clipped(mut fb, 0i32, SCREEN_W.to_i32(), x, y, text, scale, fg)
 }
 
 /// Draws UTF-8 text horizontally centered inside `[box_x..box_x + box_w)`.
 pub fn draw_text_centered(mut fb: [u16], box_x: i32, box_w: i32, y: i32, text: str, scale: u32, fg: u16) {
-    let tw = measure_utf8_bytes(text, scale).to_i32()
-    draw_utf8_bytes_clipped(mut fb, box_x, box_x + box_w, if tw < box_w { box_x + (box_w - tw) / 2i32 } else { box_x }, y, text, scale, fg)
+    let tw = measure_text(text, scale).to_i32()
+    draw_text_clipped(mut fb, box_x, box_x + box_w, if tw < box_w { box_x + (box_w - tw) / 2i32 } else { box_x }, y, text, scale, fg)
 }
 
 /// Draws UTF-8 text right-aligned inside `[box_x..box_x + box_w)`.
 pub fn draw_text_right(mut fb: [u16], box_x: i32, box_w: i32, y: i32, text: str, scale: u32, fg: u16) {
-    draw_utf8_bytes_clipped(mut fb, box_x, box_x + box_w, box_x + box_w - measure_utf8_bytes(text, scale).to_i32(), y, text, scale, fg)
+    draw_text_clipped(mut fb, box_x, box_x + box_w, box_x + box_w - measure_text(text, scale).to_i32(), y, text, scale, fg)
 }
 
 /// Computes horizontal scroll offset (in pixels) for a continuous 60 FPS ticker.
 pub fn compute_ticker_scroll_px(text: str, scale: u32, view_w: u16, elapsed_ms: u64, speed_px_s: u16, hold_ms: u16, gap_px: u16) -> u32 {
-    ticker_scroll_for_width(measure_utf8_bytes(text, scale), view_w, elapsed_ms, speed_px_s, hold_ms, gap_px)
-}
-
-/// Renders one 60 FPS scrolled ticker band directly from UTF-8 text into `fb` (zero strip buffer).
-pub fn draw_ticker_band(
-    mut fb: [u16], x: i32, y: i32, view_w: i32, h: i32, text: str, scale: u32, elapsed_ms: u64,
-    speed_px_s: u16, hold_ms: u16, bg: u16, fg: u16,
-) {
-    draw_ticker_band_bytes(mut fb, x, y, view_w, h, text, scale, elapsed_ms, speed_px_s, hold_ms, bg, fg)
+    ticker_scroll_for_width(measure_text(text, scale), view_w, elapsed_ms, speed_px_s, hold_ms, gap_px)
 }
 
 /// Word-wraps `text` into at most `max_lines` lines fitting within `max_px` at `scale`.
@@ -210,7 +202,7 @@ pub fn wrap_lines(text: str, max_px: u32, scale: u32, max_lines: u64) -> Vec<str
         let (cur, cur_len): (str, u64) = ("", 0u64)
         for word in para.split(" ") {
             let w = word.trim(); if w.is_empty() { continue }
-            let wl = (measure_utf8_bytes(w, sc) / adv).to_u64()
+            let wl = (measure_text(w, sc) / adv).to_u64()
             if cur_len == 0u64 { cur = w.clone(); cur_len = wl }
             else if cur_len + 1u64 + wl <= lim { cur.push(" "); cur.push(w); cur_len += 1u64 + wl }
             else { out.push(cur); if out.len() >= max_lines { return out }; cur = w.clone(); cur_len = wl }
@@ -248,21 +240,18 @@ pub fn draw_icon_11(mut fb: [u16], x: i32, y: i32, name: str, scale: u32, fg: u1
 }
 
 /// Draws the 12-bar audio-synced VU sparkline directly into `fb`.
-pub fn draw_vu_bars(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, bars: [u8], bg: u16, dim: u16, active: u16, peak: u16) {
-    if w <= 0i32 || h < 4i32 || fb.len() < SCREEN_PIXELS { return }
-    fill_rect(mut fb, x, y, w, h, bg)
+pub fn draw_vu_bars(mut fb: [u16], r: Rect, bars: [u8], style: VuStyle) {
+    if r.w <= 0i32 || r.h < 4i32 || fb.len() < SCREEN_PIXELS { return }
+    fill_rect(mut fb, r.x, r.y, r.w, r.h, style.bg)
     let (cnt, gap) = (VU_BAR_COUNT.to_i32(), VU_GAP_PX.to_i32()); let total_gap = (cnt - 1i32) * gap
-    if w <= total_gap + cnt { return }
-    let (avail, min_bar) = (w - total_gap, if h >= 18i32 { 3i32 } else { 2i32 }); let span = std.num.max(h - min_bar, 0i32)
+    if r.w <= total_gap + cnt { return }
+    let (avail, min_bar) = (r.w - total_gap, if r.h >= 18i32 { 3i32 } else { 2i32 }); let span = std.num.max(r.h - min_bar, 0i32)
     for i in 0u64..VU_BAR_COUNT {
         let lvl = clamp_i32((if i < bars.len() { bars[i] } else { 0u8 }).to_i32(), 0i32, 100i32); let ii = i.to_i32()
-        let (x0, x1) = (x + (ii * avail) / cnt + ii * gap, x + ((ii + 1i32) * avail) / cnt + ii * gap)
-        let bh = clamp_i32(min_bar + (lvl * span + 50i32) / 100i32, min_bar, h)
-        fill_rect(mut fb, x0, y + h - bh, std.num.max(x1 - x0, 1i32), bh, if lvl >= 86i32 { peak } else if lvl >= 10i32 { active } else { dim })
+        let (x0, x1) = (r.x + (ii * avail) / cnt + ii * gap, r.x + ((ii + 1i32) * avail) / cnt + ii * gap)
+        let bh = clamp_i32(min_bar + (lvl * span + 50i32) / 100i32, min_bar, r.h)
+        fill_rect(mut fb, x0, r.y + r.h - bh, std.num.max(x1 - x0, 1i32), bh, if lvl >= 86i32 { style.peak } else if lvl >= 10i32 { style.active } else { style.dim })
     }
-}
-priv fn hex_val(b: u8) -> u8 {
-    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 } else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 } else { 0u8 }
 }
 
 /// Draws a 1..2 px Bresenham line from `(x0, y0)` to `(x1, y1)` clipped to `[0..360)`.
@@ -286,11 +275,11 @@ priv fn arg_i32(parts: [str], idx: u64, fallback: i32) -> i32 {
 }
 priv fn named_canvas_col(name: str) -> u16 {
     match std.text.lower(name.trim()) {
-        "orange" | "signal" => col_signal(), "mint" | "green" => col_mint(),
-        "sky" | "blue" => col_sky(), "warn" | "amber" | "yellow" => col_warn(),
-        "danger" | "red" => col_danger(), "muted" | "gray" | "grey" => col_muted(),
-        "surface" => col_surface(), "border" => col_border(), "black" | "bg" => col_bg(),
-        _ => col_ink(),
+        "orange" | "signal" => COL_SIGNAL, "mint" | "green" => COL_MINT,
+        "sky" | "blue" => COL_SKY, "warn" | "amber" | "yellow" => COL_WARN,
+        "danger" | "red" => COL_DANGER, "muted" | "gray" | "grey" => COL_MUTED,
+        "surface" => COL_SURFACE, "border" => COL_BORDER, "black" | "bg" => COL_BG,
+        _ => COL_INK,
     }
 }
 priv fn draw_canvas_spark(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, col: u16, csv: str) {
@@ -314,14 +303,14 @@ priv fn canvas_op_rect(mut fb: [u16], p: [str], n: u64) {
 }
 priv fn canvas_op_bar(mut fb: [u16], p: [str]) {
     let (x, y, w, h) = (arg_i32(p, 1u64, 60i32), arg_i32(p, 2u64, 160i32), arg_i32(p, 3u64, 240i32), arg_i32(p, 4u64, 18i32))
-    fill_panel(mut fb, x, y, w, h, col_surface(), col_border(), 2i32)
+    fill_panel(mut fb, x, y, w, h, COL_SURFACE, COL_BORDER, 2i32)
     let fw = ((w - 6i32) * clamp_i32(arg_i32(p, 5u64, 0i32), 0i32, 100i32)) / 100i32
     if fw > 0i32 && h > 6i32 { fill_rect(mut fb, x + 3i32, y + 3i32, fw, h - 6i32, named_canvas_col(p[6u64])) }
 }
 priv fn canvas_op_text(mut fb: [u16], p: [str], n: u64) {
     let sc = clamp_i32(arg_i32(p, 3u64, 2i32), 1i32, 5i32).to_u32(); let msg: Vec<str> = []
     for ti in 5u64..n { msg.push(p[ti].clone()) }
-    draw_utf8_bytes_clipped(mut fb, 44i32, 316i32, arg_i32(p, 1u64, 60i32), arg_i32(p, 2u64, 100i32), std.text.join(msg, " "), sc, named_canvas_col(p[4u64]))
+    draw_text_clipped(mut fb, 44i32, 316i32, arg_i32(p, 1u64, 60i32), arg_i32(p, 2u64, 100i32), std.text.join(msg, " "), sc, named_canvas_col(p[4u64]))
 }
 
 /// Executes newline-separated declarative canvas draw commands inside `fb`.
@@ -348,13 +337,16 @@ pub fn draw_qr(mut fb: [u16], cx: i32, y: i32, max_side: i32, qr_size: u16, bits
     let qs = qr_size.to_i32(); if qs <= 0i32 || max_side < qs + 4i32 || bits_hex.is_empty() { return }
     let mod_px = max_side / (qs + 4i32); if mod_px <= 0i32 { return }
     let side = (qs + 4i32) * mod_px; let x0 = cx - side / 2i32
-    let (white, black, hex_len) = (col_white(), col_black(), bits_hex.len())
-    fill_rect(mut fb, x0, y, side, side, white)
+    let hex_len = bits_hex.len()
+    fill_rect(mut fb, x0, y, side, side, COL_WHITE)
     for my in 0i32..qs {
         for mx in 0i32..qs {
             let bit_idx = (my * qs + mx).to_u64(); let nib_idx = bit_idx / 4u64
-            if nib_idx < hex_len && ((hex_val(bits_hex.byte(nib_idx)) >> (3u64 - (bit_idx % 4u64)).to_u8()) & 1u8) != 0u8 {
-                fill_rect(mut fb, x0 + (mx + 2i32) * mod_px, y + (my + 2i32) * mod_px, mod_px, mod_px, black)
+            if nib_idx < hex_len {
+                let nib = std.enc.hex_nibble(bits_hex.byte(nib_idx)) ?? 0u8
+                if ((nib >> (3u64 - (bit_idx % 4u64)).to_u8()) & 1u8) != 0u8 {
+                    fill_rect(mut fb, x0 + (mx + 2i32) * mod_px, y + (my + 2i32) * mod_px, mod_px, mod_px, COL_BLACK)
+                }
             }
         }
     }

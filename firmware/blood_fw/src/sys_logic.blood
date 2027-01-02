@@ -5,25 +5,13 @@ namespace lark_fw
 pub const IMU_SHAKE_COOLDOWN_MS: u32 = 1200u32
 pub const IMU_FLIP_DEBOUNCE: u32 = 4u32
 
-pub const LED_OFF: u8 = 0u8
-pub const LED_ON: u8 = 1u8
-pub const LED_BLINK_SLOW: u8 = 2u8
-pub const LED_BLINK_FAST: u8 = 3u8
-pub const LED_PULSE: u8 = 4u8
 pub const LED_PERIOD_MIN_MS: u16 = 100u16
 pub const LED_PERIOD_MAX_MS: u16 = 10000u16
 pub const LED_DEFAULT_SLOW_MS: u16 = 1000u16
 pub const LED_DEFAULT_FAST_MS: u16 = 500u16
 pub const LED_DEFAULT_PULSE_MS: u16 = 1200u16
 
-pub const INPUT_IMU_SHAKE: u8 = 3u8
-pub const INPUT_IMU_FLIP: u8 = 4u8
 
-pub const SENSOR_TEMP_ABSENT: i16 = -32768i16
-pub const SENSOR_HUMIDITY_ABSENT: u16 = 0xffffu16
-pub const SENSOR_MUTED: u8 = 1u8
-pub const SENSOR_ENV_VALID: u8 = 2u8
-pub const SENSOR_IMU_VALID: u8 = 4u8
 
 pub const TELEMETRY_STATUS_AWAKE_MS: i32 = 5000i32
 pub const TELEMETRY_STATUS_SLEEPING_MS: i32 = 15000i32
@@ -68,7 +56,7 @@ priv fn imu_update_flip(mut state: [u32], az_g: f32, thresh: f32, mut out_ev: [u
     }
     if state[3u64] == dir { return false }
     state[3u64] = dir
-    out_ev[0u64] = INPUT_IMU_FLIP; out_ev[1u64] = 0u8; out_ev[2u64] = dir.to_u8()
+    out_ev[0u64] = lark_proto.INPUT_KIND_IMU_FLIP; out_ev[1u64] = 0u8; out_ev[2u64] = dir.to_u8()
     true
 }
 
@@ -86,7 +74,7 @@ pub fn lark_fw_peripherals_imu_update(
         state[5u64] = 0u32
         if state[0u64] != 0u32 && now_ms.wrapping_sub(state[1u64]) < IMU_SHAKE_COOLDOWN_MS { return false }
         state[0u64] = 1u32; state[1u64] = now_ms
-        out_ev[0u64] = INPUT_IMU_SHAKE; out_ev[1u64] = 0u8; out_ev[2u64] = imu_shake_intensity(dev, shake_thresh)
+        out_ev[0u64] = lark_proto.INPUT_KIND_IMU_SHAKE; out_ev[1u64] = 0u8; out_ev[2u64] = imu_shake_intensity(dev, shake_thresh)
         return true
     }
     imu_update_flip(mut state, az_g, 0.75f32, mut out_ev)
@@ -101,16 +89,16 @@ pub fn lark_fw_peripherals_pack_sensors(
     has_env: bool, temp_c: f32, humidity_pct: f32, battery_mv: u16, muted: bool, has_imu: bool, mut out: [u8],
 ) -> bool {
     if out.len() < 8u64 { return false }
-    let temp_x100: i16 = SENSOR_TEMP_ABSENT
-    let hum_x100: u16 = SENSOR_HUMIDITY_ABSENT
-    let flags: u8 = (if muted { SENSOR_MUTED } else { 0u8 }) | (if has_imu { SENSOR_IMU_VALID } else { 0u8 })
+    let temp_x100: i16 = lark_proto.SENSOR_TEMP_ABSENT
+    let hum_x100: u16 = lark_proto.SENSOR_HUMIDITY_ABSENT
+    let flags: u8 = (if muted { lark_proto.SENSOR_FLAG_MUTED } else { 0u8 }) | (if has_imu { lark_proto.SENSOR_FLAG_IMU_VALID } else { 0u8 })
     if has_env && temp_c == temp_c && humidity_pct == humidity_pct {
         let tc = clamp_f32(temp_c, -40.0f32, 125.0f32)
         let ti_raw = (tc * 100.0f32 + (if tc >= 0.0f32 { 0.5f32 } else { -0.5f32 })).to_i32()
         temp_x100 = clamp_i32(ti_raw, -4000i32, 12500i32).to_i16()
         let hc = clamp_f32(humidity_pct, 0.0f32, 100.0f32)
         hum_x100 = clamp_i32((hc * 100.0f32 + 0.5f32).to_i32(), 0i32, 10000i32).to_u16()
-        flags = flags | SENSOR_ENV_VALID
+        flags = flags | lark_proto.SENSOR_FLAG_ENV_VALID
     }
     put_u16_le(mut out, 0u64, temp_x100.to_u16())
     put_u16_le(mut out, 2u64, hum_x100)
@@ -123,12 +111,12 @@ pub fn lark_fw_peripherals_pack_sensors(
 @export("lark_fw_peripherals_led_normalize")
 pub fn lark_fw_peripherals_led_normalize(mode_in: u8, period_in: u16, mut out: [u16]) {
     if out.len() < 2u64 { return }
-    let mode = if mode_in > LED_PULSE { LED_OFF } else { mode_in }
+    let mode = if mode_in > lark_proto.LED_MODE_PULSE { lark_proto.LED_MODE_OFF } else { mode_in }
     let period: u16 = if period_in == 0u16 {
         match mode {
-            LED_BLINK_SLOW => LED_DEFAULT_SLOW_MS,
-            LED_BLINK_FAST => LED_DEFAULT_FAST_MS,
-            LED_PULSE => LED_DEFAULT_PULSE_MS,
+            lark_proto.LED_MODE_BLINK_SLOW => LED_DEFAULT_SLOW_MS,
+            lark_proto.LED_MODE_BLINK_FAST => LED_DEFAULT_FAST_MS,
+            lark_proto.LED_MODE_PULSE => LED_DEFAULT_PULSE_MS,
             _ => 0u16,
         }
     } else if period_in < LED_PERIOD_MIN_MS {
@@ -553,16 +541,7 @@ pub fn lark_fw_telemetry_format_status_json(
 
 // ---- Peripherals, KALLSUP Seesaw crown, mute switch, and SK6812RGBW halo ---
 
-pub const INPUT_BUTTON_CLICK: u8 = 0u8
-pub const INPUT_BUTTON_LONG: u8 = 1u8
-pub const INPUT_MUTE_CHANGED: u8 = 2u8
-pub const INPUT_ROTARY_DELTA: u8 = 6u8
 
-pub const HELLO_FLAG_LED: u8 = 1u8 << 2u8
-pub const HELLO_FLAG_BUTTONS: u8 = 1u8 << 3u8
-pub const HELLO_FLAG_IMU: u8 = 1u8 << 4u8
-pub const HELLO_FLAG_ENV_SENSOR: u8 = 1u8 << 5u8
-pub const HELLO_FLAG_MUTE_SWITCH: u8 = 1u8 << 6u8
 
 pub const CROWN_DEBOUNCE_COUNT: i32 = 2i32
 pub const CROWN_LONG_PRESS_MS: u32 = 600u32
@@ -575,11 +554,11 @@ pub const HALO_GRBW_BYTES: u64 = 48u64
 pub fn lark_fw_peripherals_hello_flags(
     has_led: bool, has_buttons: bool, has_imu: bool, has_env: bool, has_mute_switch: bool,
 ) -> u8 {
-    (if has_led { HELLO_FLAG_LED } else { 0u8 })
-        | (if has_buttons { HELLO_FLAG_BUTTONS } else { 0u8 })
-        | (if has_imu { HELLO_FLAG_IMU } else { 0u8 })
-        | (if has_env { HELLO_FLAG_ENV_SENSOR } else { 0u8 })
-        | (if has_mute_switch { HELLO_FLAG_MUTE_SWITCH } else { 0u8 })
+    (if has_led { lark_proto.HELLO_FLAG_LED } else { 0u8 })
+        | (if has_buttons { lark_proto.HELLO_FLAG_BUTTONS } else { 0u8 })
+        | (if has_imu { lark_proto.HELLO_FLAG_IMU } else { 0u8 })
+        | (if has_env { lark_proto.HELLO_FLAG_ENV_SENSOR } else { 0u8 })
+        | (if has_mute_switch { lark_proto.HELLO_FLAG_MUTE_SWITCH } else { 0u8 })
 }
 
 /// Maps normalized LED mode to discrete effect (`0=OFF, 1=ON, 2=SLOW/PULSE, 3=FAST`) into `out[0..3]`.
@@ -590,9 +569,9 @@ pub fn lark_fw_peripherals_led_effect(mode_in: u8, period_in: u16, cur_effect: i
     lark_fw_peripherals_led_normalize(mode_in, period_in, mut norm)
     let mode = norm[0u64].to_u8()
     let effect: i32 = match mode {
-        LED_ON => 1i32,
-        LED_BLINK_SLOW | LED_PULSE => 2i32,
-        LED_BLINK_FAST => 3i32,
+        lark_proto.LED_MODE_ON => 1i32,
+        lark_proto.LED_MODE_BLINK_SLOW | lark_proto.LED_MODE_PULSE => 2i32,
+        lark_proto.LED_MODE_BLINK_FAST => 3i32,
         _ => 0i32,
     }
     out[0u64] = effect; out[1u64] = mode.to_i32(); out[2u64] = norm[1u64].to_i32()
@@ -622,7 +601,7 @@ pub fn lark_fw_crown_update(
     let step = clamp_i32(total_delta, -127i32, 127i32)
     state[5u64] = total_delta - step
     if step != 0i32 {
-        out_events[0u64] = INPUT_ROTARY_DELTA; out_events[1u64] = 0u8; out_events[2u64] = step.to_i8().to_u8()
+        out_events[0u64] = lark_proto.INPUT_KIND_ROTARY_DELTA; out_events[1u64] = 0u8; out_events[2u64] = step.to_i8().to_u8()
         count = 1u8
     }
     let raw_b = if btn_raw_pressed { 1i32 } else { 0i32 }
@@ -638,20 +617,20 @@ pub fn lark_fw_crown_update(
             state[3u64] = now_ms.to_i32(); state[4u64] = 0i32
         } else {
             if state[4u64] == 0i32 {
-                out_events[ev_off] = INPUT_BUTTON_CLICK; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8
+                out_events[ev_off] = lark_proto.INPUT_KIND_BUTTON_CLICK; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8
                 count += 1u8
             }
             state[4u64] = 0i32
         }
     } else if state[0u64] == 1i32 && state[4u64] == 0i32 && now_ms.wrapping_sub(state[3u64].to_u32()) >= CROWN_LONG_PRESS_MS {
         state[4u64] = 1i32
-        out_events[ev_off] = INPUT_BUTTON_LONG; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8
+        out_events[ev_off] = lark_proto.INPUT_KIND_BUTTON_LONG; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8
         count += 1u8
     }
     count
 }
 
-/// Debounces the KALLSUP GPIO43 hardware mute slide switch (`LOW` = muted); emits `[INPUT_MUTE_CHANGED, 0, muted]`.
+/// Debounces the KALLSUP GPIO43 hardware mute slide switch (`LOW` = muted); emits `[lark_proto.INPUT_KIND_MUTE_CHANGED, 0, muted]`.
 @export("lark_fw_mute_switch_update")
 pub fn lark_fw_mute_switch_update(mut state: [u32], gpio_low: bool, mut out_ev: [u8]) -> bool {
     if state.len() < 4u64 || out_ev.len() < 3u64 { return false }
@@ -665,7 +644,7 @@ pub fn lark_fw_mute_switch_update(mut state: [u32], gpio_low: bool, mut out_ev: 
     if state[0u64] == 0u32 { state[0u64] = 1u32; state[1u64] = dir; return false }
     if state[1u64] == dir { return false }
     state[1u64] = dir
-    out_ev[0u64] = INPUT_MUTE_CHANGED; out_ev[1u64] = 0u8; out_ev[2u64] = dir.to_u8()
+    out_ev[0u64] = lark_proto.INPUT_KIND_MUTE_CHANGED; out_ev[1u64] = 0u8; out_ev[2u64] = dir.to_u8()
     true
 }
 
@@ -700,9 +679,9 @@ pub fn lark_fw_halo_render_grbw(
     lark_fw_peripherals_led_normalize(mode_in, period_in, mut norm)
     let (mode, period) = (norm[0u64].to_u8(), norm[1u64].to_u32())
     let scale: u32 = match mode {
-        LED_OFF => 0u32,
-        LED_ON => 255u32,
-        LED_BLINK_SLOW | LED_BLINK_FAST => if period > 0u32 && (elapsed_ms % period) < (period / 2u32) { 255u32 } else { 0u32 },
+        lark_proto.LED_MODE_OFF => 0u32,
+        lark_proto.LED_MODE_ON => 255u32,
+        lark_proto.LED_MODE_BLINK_SLOW | lark_proto.LED_MODE_BLINK_FAST => if period > 0u32 && (elapsed_ms % period) < (period / 2u32) { 255u32 } else { 0u32 },
         _ => halo_pulse_scale(elapsed_ms, if period == 0u32 { 1200u32 } else { period }),
     }
     let w_rg = if r < g { r } else { g }

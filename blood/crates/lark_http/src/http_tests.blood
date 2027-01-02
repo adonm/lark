@@ -229,10 +229,10 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
         ensure(match decode_b64_ui(virt_b64) { .Some(ui) => ui.volume == 100u8, .None => false }, "virtual volume 100")?
         let tap_menu = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-open","arg":"menu"}"#))?
         let menu_b64 = match parse_json_body(tap_menu)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
-        ensure(tap_menu.status == 200u16 && match decode_b64_ui(menu_b64) { .Some(ui) => ui.screen == "menu" && !ui.items.is_empty(), .None => false }, "tap menu")?
+        ensure(tap_menu.status == 200u16 && match decode_b64_ui(menu_b64) { .Some(ui) => ui.screen == .Menu && !ui.items.is_empty(), .None => false }, "tap menu")?
         let tap_back = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-back","arg":""}"#))?
         let back_b64 = match parse_json_body(tap_back)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
-        ensure(tap_back.status == 200u16 && match decode_b64_ui(back_b64) { .Some(ui) => ui.screen == "home", .None => false }, "tap back")?
+        ensure(tap_back.status == 200u16 && match decode_b64_ui(back_b64) { .Some(ui) => ui.screen == .Home, .None => false }, "tap back")?
         ensure(do_call(client, .Post, "/remote/api/vocat/voice", [("Content-Type", "application/json")], .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 401u16, "voice 401")?
         ensure(do_call(client, .Post, "/remote/api/vocat/voice", hdr_json, .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 400u16, "voice 400")?
     } }? }

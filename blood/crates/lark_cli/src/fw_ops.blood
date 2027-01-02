@@ -121,15 +121,18 @@ priv fn sync_blood_src_dir(src_dir: str, dst_dir: str) needs { std.sys.Fs } fail
         for e in std.sys.Fs.list(src_dir)? { if e.name.ends_with(".blood") { let _ = std.sys.Fs.copy_file(std.path.join(src_dir, e.name), std.path.join(dst_dir, e.name))? } }
     } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to sync Blood sources from $src_dir to $dst_dir: ${kind.message()}" } }
 }
-priv struct FwWorkspaceStage { stage_ws: str, ui_crate: str, fw_crate: str, err_prefix: str }
+priv struct FwWorkspaceStage { stage_ws: str, ui_crate: str, proto_crate: str, fw_crate: str, err_prefix: str }
 priv fn stage_fw_blood_workspace(spec: FwWorkspaceStage) needs { std.sys.Fs } fails { CliError } {
     try {
-        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_ui"))?; std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_fw"))?
-        std.sys.Fs.write_atomic(std.path.join(spec.stage_ws, "workspace.blood"), std.bytes.of_str("Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n").view_of())?
+        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_ui"))?; std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_proto"))?
+        std.sys.Fs.make_dir_all(std.path.join(spec.stage_ws, "lark_fw"))?
+        std.sys.Fs.write_atomic(std.path.join(spec.stage_ws, "workspace.blood"), std.bytes.of_str("Workspace {\n    members: [\"lark_ui\", \"lark_proto\", \"lark_fw\"]\n}\n").view_of())?
         let _ = std.sys.Fs.copy_file(std.path.join(spec.ui_crate, "package.blood"), std.path.join(spec.stage_ws, "lark_ui/package.blood"))?
+        let _ = std.sys.Fs.copy_file(std.path.join(spec.proto_crate, "package.blood"), std.path.join(spec.stage_ws, "lark_proto/package.blood"))?
         let _ = std.sys.Fs.copy_file(std.path.join(spec.fw_crate, "package.blood"), std.path.join(spec.stage_ws, "lark_fw/package.blood"))?
     } catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "${spec.err_prefix}: ${kind.message()}" } }
     sync_blood_src_dir(std.path.join(spec.ui_crate, "src"), std.path.join(spec.stage_ws, "lark_ui/src"))?
+    sync_blood_src_dir(std.path.join(spec.proto_crate, "src"), std.path.join(spec.stage_ws, "lark_proto/src"))?
     sync_blood_src_dir(std.path.join(spec.fw_crate, "src"), std.path.join(spec.stage_ws, "lark_fw/src"))?
 }
 
@@ -143,6 +146,7 @@ pub fn run_fw_blood() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     let (out_lib, out_hdr) = (std.path.join(out_dir, "liblark_fw.a"), std.path.join(out_dir, "lark_fw_blood.h"))
     stage_fw_blood_workspace(FwWorkspaceStage {
         stage_ws: stage_ws.clone(), ui_crate: std.path.join(repo, "blood/crates/lark_ui"),
+        proto_crate: std.path.join(repo, "blood/crates/lark_proto"),
         fw_crate: std.path.join(repo, "firmware/blood_fw"), err_prefix: "unable to stage Blood firmware workspace",
     })?
     std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ${out_dir}: ${kind.message()}" } }
@@ -205,7 +209,9 @@ pub fn run_fw_build(force: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys
     if (std.sys.Env.var("LARK_SKIP_BLOOD_FW") ?? "0") != "1" && resolve_blood_esp_bin() is .Some(_) && find_esp_clang_bin() is .Some(_) {
         let need_blood = force || match (try std.sys.Fs.stat(std.path.join(firmware, "main/blood_gen/liblark_fw.a"))) {
             .Err(_) => true,
-            .Ok(st) => dir_has_newer_file(std.path.join(repo, "blood/crates/lark_ui"), st.modified.ns) || dir_has_newer_file(std.path.join(firmware, "blood_fw"), st.modified.ns),
+            .Ok(st) => dir_has_newer_file(std.path.join(repo, "blood/crates/lark_ui"), st.modified.ns)
+                || dir_has_newer_file(std.path.join(repo, "blood/crates/lark_proto"), st.modified.ns)
+                || dir_has_newer_file(std.path.join(firmware, "blood_fw"), st.modified.ns),
         }
         if need_blood { write_stdout(run_fw_blood()?)? }
     }

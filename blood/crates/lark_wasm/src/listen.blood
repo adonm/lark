@@ -15,8 +15,6 @@ pub struct ListenState {
     pub sleep_mins: u32 = 0u32, pub sleep_remaining_secs: i64 = 0i64,
     pub current_time_secs: f64 = 0.0, pub duration_secs: f64 = 0.0, pub last_checkpoint_secs: f64 = -100.0,
     pub orig_audio_url: str = "", pub used_proxy: bool = false, pub finished: bool = false,
-    pub search_req: u32 = 0u32, pub play_req: u32 = 0u32, pub hist_req: u32 = 0u32,
-    pub progress_req: u32 = 0u32, pub remove_req: u32 = 0u32, pub ep_req: u32 = 0u32,
 }
 
 priv fn listen_is_http_url(q: str) -> bool { let low = std.text.ascii_lower_str(q); low.starts_with("http://") || low.starts_with("https://") }
@@ -253,7 +251,7 @@ priv fn handle_listen_episodes_reply(mut s: State, reply: web.FetchReply) -> boo
 priv fn handle_listen_progress_reply(mut s: State, reply: web.FetchReply) -> bool {
     let .Some(rep) = decode_reply<lark_api.ListenProgressReply>(reply) else { return false }
     if reply.status >= 400u32 || !rep.ok { return false }
-    if rep.listen_history is .Some(lh) { apply_listen_history(mut s, move lh); return s.active_tab == "listen" }
+    if rep.listen_history is .Some(lh) { apply_listen_history(mut s, move lh); return s.active_tab == .Listen }
     false
 }
 priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool {
@@ -265,11 +263,11 @@ priv fn handle_listen_remove_reply(mut s: State, reply: web.FetchReply) -> bool 
     s.listen.status = "Removed from listening history."; true
 }
 priv fn handle_listen_fetch_err(mut s: State, id: u32, why: str) -> bool {
-    if take_req(mut s.listen.search_req, id) { s.listen.status = "Search network error: ${why}"; return true }
-    if take_req(mut s.listen.play_req, id) { s.listen.status = "Playback network error: ${why}"; return true }
-    if take_req(mut s.listen.hist_req, id) { s.listen.history_error = "History network error: ${why}"; return true }
-    if take_req(mut s.listen.progress_req, id) { return false }
-    if take_req(mut s.listen.remove_req, id) { s.listen.status = "Remove failed: ${why}"; return true }
-    if take_req(mut s.listen.ep_req, id) { s.listen.status = "Episodes error: ${why}"; return true }
+    if s.reqs.take(.ListenSearch, id) { s.listen.status = "Search network error: ${why}"; return true }
+    if s.reqs.take(.ListenPlay, id) { s.listen.status = "Playback network error: ${why}"; return true }
+    if s.reqs.take(.ListenHistory, id) { s.listen.history_error = "History network error: ${why}"; return true }
+    if s.reqs.take(.ListenProgress, id) { return false }
+    if s.reqs.take(.ListenRemove, id) { s.listen.status = "Remove failed: ${why}"; return true }
+    if s.reqs.take(.ListenEpisodes, id) { s.listen.status = "Episodes error: ${why}"; return true }
     false
 }

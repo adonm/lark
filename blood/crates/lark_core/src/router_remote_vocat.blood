@@ -27,7 +27,11 @@ priv fn make_virtual_terminal_state(target_id: str, station_id: str, station_nam
     }
 }
 
-priv struct HomeUiInput { terminal_id: str, station_id: str, station_name: str, status: str, caption: str }
+priv struct HomeUiInput { terminal_id: str, station_id: str, station_name: str, status: lark_ui.UiStatus, caption: str }
+
+priv fn ui_status_from_live(s: LiveStatus) -> lark_ui.UiStatus {
+    match s { .Idle => .Idle, .Recording => .Recording, .Thinking => .Thinking, .Speaking => .Speaking }
+}
 
 priv fn home_ui_state_for(mut db: lark_db.LarkDb, input: HomeUiInput, env: UiRenderEnv) -> lark_ui.UiState needs { std.sys.Fs } {
     let active_timers = sorted_active_timer_list(mut db, .None)
@@ -35,18 +39,18 @@ priv fn home_ui_state_for(mut db: lark_db.LarkDb, input: HomeUiInput, env: UiRen
     let auto_listen = if input.station_id == lark_db.HOUSEHOLD_SCOPE { true } else { get_auto_listen_db(mut db, input.station_id) }
     let vol = clamp_i64((try db.get_terminal_volume(input.terminal_id)).ok() ?? lark_db.default_terminal_volume_for(input.terminal_id), 0i64, 100i64).to_u8()
     let minute_unix_ms = (env.now_ms / 60_000i64) * 60_000i64
-    let status_label = match input.status { "speaking" => "SPEAKING", "recording" => "LISTENING", "thinking" => "THINKING", _ => "" }
+    let status_label = match input.status { .Speaking => "SPEAKING", .Recording => "LISTENING", .Thinking => "THINKING", _ => "" }
     lark_ui.UiState {
-        screen: "home", rev: 1u16, status: input.status.clone(), station_name: input.station_name.clone(),
+        screen: .Home, rev: 1u16, status: input.status, station_name: input.station_name.clone(),
         unix_ms: minute_unix_ms, tz_offset_secs: env.tz_offset_secs, weather_text: env.weather_text.clone(),
-        timer_label, timer_end_ms, status_label, caption: input.caption.clone(), show_intercom: input.status == "idle", auto_listen, volume: vol,
+        timer_label, timer_end_ms, status_label, caption: input.caption.clone(), show_intercom: input.status == .Idle, auto_listen, volume: vol,
     }
 }
 
 priv fn ui_state_from_terminal_state(mut st: RouterState, t: TerminalState, env: UiRenderEnv) -> lark_ui.UiState needs { std.sys.Fs } {
     if st.last_screens.lookup(t.id) is .Some(scr) {
         let ui = lark_edge.screen_spec_to_ui_state(scr, (t.spec_seq & 0xffffu64).to_u16())
-        if ui.screen == "home" && ui.unix_ms == 0i64 { ui.unix_ms = (env.now_ms / 60_000i64) * 60_000i64; ui.tz_offset_secs = env.tz_offset_secs }
+        if ui.screen == .Home && ui.unix_ms == 0i64 { ui.unix_ms = (env.now_ms / 60_000i64) * 60_000i64; ui.tz_offset_secs = env.tz_offset_secs }
         return ui
     }
     let st_name = if !t.cached_station_name.trim().is_empty() { t.cached_station_name.clone() } else {
@@ -60,13 +64,13 @@ priv fn ui_state_from_terminal_state(mut st: RouterState, t: TerminalState, env:
         _ => emit_render_home(mut st.db, mut t_copy, status_of(t_copy), .None, env, mut effects),
     }
     for eff in effects { if eff is .Render { screen, .. } { return lark_edge.screen_spec_to_ui_state(screen, (t_copy.spec_seq & 0xffffu64).to_u16()) } }
-    home_ui_state_for(mut st.db, HomeUiInput { terminal_id: t.id.clone(), station_id: t.station_id.clone(), station_name: st_name, status: status_of(t).as_str(), caption: "" }, env)
+    home_ui_state_for(mut st.db, HomeUiInput { terminal_id: t.id.clone(), station_id: t.station_id.clone(), station_name: st_name, status: ui_status_from_live(status_of(t)), caption: "" }, env)
 }
 
 priv fn virtual_ui_state_locked(mut st: RouterState, env: UiRenderEnv) -> lark_ui.UiState needs { std.sys.Fs } {
     match st.virtual_terminals.lookup("virtual") {
         .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
-        .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-virtual", station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
+        .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-virtual", station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: .Idle, caption: "" }, env),
     }
 }
 
@@ -75,11 +79,11 @@ priv fn station_ui_state_locked(mut st: RouterState, station_id: str, station_na
     st.terminals.for_each { tid, t => if live_tid.is_none() && t.station_id == station_id { live_tid = .Some(tid.clone()) } }
     if live_tid is .Some(tid) {
         if st.terminals.lookup(tid) is .Some(t) { return ui_state_from_terminal_state(mut st, t, env) }
-        return home_ui_state_for(mut st.db, HomeUiInput { terminal_id: tid, station_id: station_id.clone(), station_name: station_name.clone(), status: "idle", caption: "" }, env)
+        return home_ui_state_for(mut st.db, HomeUiInput { terminal_id: tid, station_id: station_id.clone(), station_name: station_name.clone(), status: .Idle, caption: "" }, env)
     }
     match st.virtual_terminals.lookup(station_id) {
         .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
-        .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${station_id}", station_id: station_id.clone(), station_name: station_name.clone(), status: "idle", caption: "" }, env),
+        .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${station_id}", station_id: station_id.clone(), station_name: station_name.clone(), status: .Idle, caption: "" }, env),
     }
 }
 
@@ -106,7 +110,7 @@ pub fn Router.station_ui_state(r: Router, target_id: str) -> lark_ui.UiState nee
         if live_tid is .Some(tid) { if st.terminals.lookup(tid) is .Some(t) { return ui_state_from_terminal_state(mut st, t, env) } }
         if st.virtual_terminals.lookup(eff) is .Some(vt) { return ui_state_from_terminal_state(mut st, vt, env) }
         if ((try st.db.get_station(eff)).ok() ?? .None) is .Some(s) {
-            return home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${s.id}", station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env)
+            return home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${s.id}", station_id: s.id.clone(), station_name: s.name.clone(), status: .Idle, caption: "" }, env)
         }
         virtual_ui_state_locked(mut st, env)
     }
@@ -226,7 +230,7 @@ pub fn Router.remote_vocat_voice(r: Router, station_id_raw: str, speaker_raw: st
     let ui_state = Shared.with_mutex(r.state) { mut st =>
         home_ui_state_for(mut st.db, HomeUiInput {
             terminal_id: "web-${target_id}", station_id: eff_station_id, station_name: eff_station_name,
-            status: if !tts_pcm.is_empty() { "speaking" } else { "idle" }, caption: reply_text.clone(),
+            status: if !tts_pcm.is_empty() { .Speaking } else { .Idle }, caption: reply_text.clone(),
         }, build_ui_env(st, wall_now_ms()))
     }
     RemoteVocatVoiceResult { transcript: transcript_raw, reply: reply_text, pcm16: move tts_pcm, pcm_chunks: move tts_chunks, ui_state: move ui_state }

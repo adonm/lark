@@ -160,6 +160,162 @@ priv fn validate_tracked_bytes(rel: str, bytes: [u8], max_bytes: u64) fails { Cl
     }
 }
 
+/// Verifies firmware `@export("lark_fw_*")` symbols and wire constants stay in sync with shared sources.
+priv fn find_token(text: str, name: str) -> Option<u64> {
+    if name.is_empty() || name.len() > text.len() { return .None }
+    let n = text.len(); let m = name.len(); let pos: u64 = 0u64
+    loop {
+        if pos + m > n { return .None }
+        match (try text.find_from(name, pos)) {
+            .Ok(at) => {
+                let left_ok = at == 0u64 || !is_word_char(text.byte(at - 1u64))
+                let right_ok = at + m == n || !is_word_char(text.byte(at + m))
+                if left_ok && right_ok { return .Some(at) }
+                pos = at + 1u64
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+priv fn parse_digits_radix(text: str, radix: u32, mut pos: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0u64; let start = pos; let n = text.len()
+    while pos < n {
+        let b = text.byte(pos)
+        let digit: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if radix == 16u32 && b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10u32 }
+            else if radix == 16u32 && b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10u32 }
+            else { 255u32 }
+        if digit >= radix { break }
+        v = v * radix.to_u64() + digit.to_u64(); pos += 1u64
+    }
+    if pos == start { .None } else { .Some((v, pos)) }
+}
+priv fn const_value(text: str, name: str) -> Option<i64> {
+    let .Some(at) = find_token(text, name) else { return .None }
+    let n = text.len(); let p = at + name.len()
+    let .Ok(eq_at) = (try text.find_from("=", p)) else { return .None }
+    let r0 = eq_at + 1u64
+    let r = r0
+    while r < n && (text.byte(r) == ' ' || text.byte(r) == '\t') { r += 1u64 }
+    if r >= n { return .None }
+    let neg = text.byte(r) == '-'
+    if neg { r += 1u64 }
+    let is_hex = r + 1u64 < n && text.byte(r) == '0' && (text.byte(r + 1u64) == 'x' || text.byte(r + 1u64) == 'X')
+    let start_digits = if is_hex { r + 2u64 } else { r }
+    let radix = if is_hex { 16u32 } else { 10u32 }
+    let .Some((mag, _)) = parse_digits_radix(text, radix, mut start_digits) else { return .None }
+    if neg { .Some(0i64 - mag.to_i64()) } else { .Some(mag.to_i64()) }
+}
+priv fn collect_lark_fw_exports(src: str, mut out: Vec<str>) {
+    let pos: u64 = 0u64
+    loop {
+        match (try src.find_from(r#"@export("lark_fw_"#, pos)) {
+            .Ok(at) => {
+                let start = at + 9u64
+                match (try src.find_from("\"", start)) {
+                    .Ok(end) => { out.push(src[start..end].clone()); pos = end + 1u64 },
+                    .Err(_) => return,
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+}
+priv fn collect_quoted_prefix(src: str, prefix: str, mut out: Vec<str>) {
+    let pos: u64 = 0u64
+    loop {
+        match (try src.find_from("\"", pos)) {
+            .Ok(a) => {
+                let start = a + 1u64
+                match (try src.find_from("\"", start)) {
+                    .Ok(b) => {
+                        let sym = src[start..b].clone()
+                        if sym.starts_with(prefix) { out.push(sym) }
+                        pos = b + 1u64
+                    },
+                    .Err(_) => return,
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Checks firmware `@export("lark_fw_*")` symbols and `proto.h` constants against `lark_proto` / `package.blood`.
+pub fn check_fw_export_proto_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let src_dir = std.path.join(repo_dir, "firmware/blood_fw/src")
+    let exports: Vec<str> = []
+    for e in (try std.sys.Fs.list(src_dir)).ok() ?? [] {
+        if e.kind is .File && e.name.ends_with(".blood") {
+            if read_text_opt(std.path.join(src_dir, e.name)) is .Some(text) { collect_lark_fw_exports(text, mut exports) }
+        }
+    }
+    let .Some(pkg) = read_text_opt(std.path.join(repo_dir, "firmware/blood_fw/package.blood")) else {
+        fail CliError.Io { msg: "missing firmware/blood_fw/package.blood" }
+    }
+    let listed: Vec<str> = []
+    collect_quoted_prefix(pkg, "lark_fw_", mut listed)
+    exports.sort(); listed.sort()
+    let missing: Vec<str> = []; for sym in listed { if !exports.contains(sym) { missing.push(sym.clone()) } }
+    let stale: Vec<str> = []; for sym in exports { if !listed.contains(sym) { stale.push(sym.clone()) } }
+    if !missing.is_empty() || !stale.is_empty() {
+        fail CliError.Io { msg: "firmware export/package.blood symbol mismatch: unexported=[${std.text.join(missing, ", ")}] undeclared=[${std.text.join(stale, ", ")}]" }
+    }
+    let .Some(proto_h) = read_text_opt(std.path.join(repo_dir, "firmware/main/proto.h")) else {
+        fail CliError.Io { msg: "missing firmware/main/proto.h" }
+    }
+    let .Some(proto_blood) = read_text_opt(std.path.join(repo_dir, "blood/crates/lark_proto/src/lib.blood")) else {
+        fail CliError.Io { msg: "missing blood/crates/lark_proto/src/lib.blood" }
+    }
+    let pairs: [(str, str); 72] = [
+        ("LARK_PROTO_MAGIC", "PROTO_MAGIC"), ("LARK_PROTO_VERSION", "PROTO_VERSION"),
+        ("LARK_PROTO_HDR_SIZE", "PROTO_HDR_LEN"), ("LARK_PROTO_MAX_PAYLOAD", "PROTO_MAX_PAYLOAD"),
+        ("LARK_DEFAULT_DEVICE_PORT", "DEFAULT_DEVICE_PORT"),
+        ("LARK_HELLO_BATTERY", "HELLO_FLAG_BATTERY"), ("LARK_HELLO_AUDIO", "HELLO_FLAG_AUDIO"),
+        ("LARK_HELLO_LED", "HELLO_FLAG_LED"), ("LARK_HELLO_BUTTONS", "HELLO_FLAG_BUTTONS"),
+        ("LARK_HELLO_IMU", "HELLO_FLAG_IMU"), ("LARK_HELLO_ENV_SENSOR", "HELLO_FLAG_ENV_SENSOR"),
+        ("LARK_HELLO_MUTE_SWITCH", "HELLO_FLAG_MUTE_SWITCH"), ("LARK_HELLO_LOCAL_ANIM", "HELLO_FLAG_LOCAL_ANIM"),
+        ("LARK_VU_OFF", "VU_MODE_OFF"), ("LARK_VU_MIC", "VU_MODE_MIC"), ("LARK_VU_SPEAKER", "VU_MODE_SPEAKER"),
+        ("LARK_TELEMETRY_SLEEPING", "TELEMETRY_FLAG_SLEEPING"), ("LARK_TELEMETRY_CHARGING", "TELEMETRY_FLAG_CHARGING"),
+        ("LARK_INPUT_BUTTON_CLICK", "INPUT_KIND_BUTTON_CLICK"), ("LARK_INPUT_BUTTON_LONG", "INPUT_KIND_BUTTON_LONG"),
+        ("LARK_INPUT_MUTE_CHANGED", "INPUT_KIND_MUTE_CHANGED"), ("LARK_INPUT_IMU_SHAKE", "INPUT_KIND_IMU_SHAKE"),
+        ("LARK_INPUT_IMU_FLIP", "INPUT_KIND_IMU_FLIP"), ("LARK_INPUT_VOICE_BARGE_IN", "INPUT_KIND_VOICE_BARGE_IN"),
+        ("LARK_INPUT_ROTARY_DELTA", "INPUT_KIND_ROTARY_DELTA"),
+        ("LARK_SENSOR_MUTED", "SENSOR_FLAG_MUTED"), ("LARK_SENSOR_ENV_VALID", "SENSOR_FLAG_ENV_VALID"),
+        ("LARK_SENSOR_IMU_VALID", "SENSOR_FLAG_IMU_VALID"), ("LARK_SENSOR_TEMP_ABSENT", "SENSOR_TEMP_ABSENT"),
+        ("LARK_SENSOR_HUMIDITY_ABSENT", "SENSOR_HUMIDITY_ABSENT"),
+        ("LARK_LED_OFF", "LED_MODE_OFF"), ("LARK_LED_ON", "LED_MODE_ON"),
+        ("LARK_LED_BLINK_SLOW", "LED_MODE_BLINK_SLOW"), ("LARK_LED_BLINK_FAST", "LED_MODE_BLINK_FAST"),
+        ("LARK_LED_PULSE", "LED_MODE_PULSE"),
+        ("LARK_SHAPE_ROUND", "SHAPE_ROUND"), ("LARK_SHAPE_RECT", "SHAPE_RECT"),
+        ("LARK_REC_STOP", "REC_OP_STOP"), ("LARK_REC_START", "REC_OP_START"), ("LARK_REC_CANCEL", "REC_OP_CANCEL"),
+        ("LARK_REC_PCM_BYTES", "REC_PCM_BYTES"),
+        ("LARK_TTS_STOP", "TTS_OP_STOP"), ("LARK_TTS_START", "TTS_OP_START"), ("LARK_TTS_END", "TTS_OP_END"),
+        ("LARK_REJECT_BAD_TOKEN", "REJECT_BAD_TOKEN"), ("LARK_REJECT_BAD_VERSION", "REJECT_BAD_VERSION"),
+        ("LARK_REJECT_BAD_HELLO", "REJECT_BAD_HELLO"),
+        ("LARK_CHIME_TAP", "CHIME_TAP"), ("LARK_CHIME_THINK", "CHIME_THINK"),
+        ("LARK_CHIME_CANCEL", "CHIME_CANCEL"), ("LARK_CHIME_INTERCOM", "CHIME_INTERCOM"),
+        ("LARK_CHIME_RING", "CHIME_RING"),
+        ("LARK_MSG_HELLO", "MSG_HELLO"), ("LARK_MSG_TELEMETRY", "MSG_TELEMETRY"), ("LARK_MSG_TAP", "MSG_TAP"),
+        ("LARK_MSG_REC_PCM", "MSG_REC_PCM"), ("LARK_MSG_REC_END", "MSG_REC_END"),
+        ("LARK_MSG_TTS_ACK", "MSG_TTS_ACK"), ("LARK_MSG_INPUT", "MSG_INPUT"), ("LARK_MSG_SENSORS", "MSG_SENSORS"),
+        ("LARK_MSG_PING", "MSG_PING"), ("LARK_MSG_PONG", "MSG_PONG"), ("LARK_MSG_WELCOME", "MSG_WELCOME"),
+        ("LARK_MSG_REJECT", "MSG_REJECT"), ("LARK_MSG_REC_CTRL", "MSG_REC_CTRL"),
+        ("LARK_MSG_TTS_CTRL", "MSG_TTS_CTRL"), ("LARK_MSG_TTS_PCM", "MSG_TTS_PCM"),
+        ("LARK_MSG_CHIME", "MSG_CHIME"), ("LARK_MSG_POWER", "MSG_POWER"), ("LARK_MSG_VOLUME", "MSG_VOLUME"),
+        ("LARK_MSG_LED", "MSG_LED"), ("LARK_MSG_UI_STATE", "MSG_UI_STATE"),
+    ]
+    for (h_name, b_name) in pairs {
+        let .Some(hv) = const_value(proto_h, h_name) else { fail CliError.Io { msg: "missing ${h_name} in firmware/main/proto.h" } }
+        let .Some(bv) = const_value(proto_blood, b_name) else { fail CliError.Io { msg: "missing ${b_name} in lark_proto/src/lib.blood" } }
+        if hv != bv { fail CliError.Io { msg: "wire constant mismatch: ${h_name}=${hv} != lark_proto.${b_name}=${bv}" } }
+    }
+    let .Some(samples_v) = const_value(proto_h, "LARK_REC_PCM_SAMPLES") else { fail CliError.Io { msg: "missing LARK_REC_PCM_SAMPLES in firmware/main/proto.h" } }
+    let .Some(bytes_v) = const_value(proto_blood, "REC_PCM_BYTES") else { fail CliError.Io { msg: "missing REC_PCM_BYTES in lark_proto/src/lib.blood" } }
+    if samples_v * 2i64 != bytes_v { fail CliError.Io { msg: "wire constant mismatch: LARK_REC_PCM_SAMPLES*2 != lark_proto.REC_PCM_BYTES" } }
+    "PASS firmware export/proto sync\n"
+}
+
 /// Verifies tracked-file hygiene via `pkg/git` index inspection (zero `git` subprocesses).
 pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
     let .Some(repo) = (try git.open(repo_dir)).ok() else { fail CliError.Io { msg: "git.open($repo_dir) failed" } }
@@ -182,6 +338,7 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { Cli
         validate_tracked_bytes(rel, bytes.view_of(), max_bytes)?
     }
     let _ = check_repo_shims(repo_dir)?
+    let _ = check_fw_export_proto_sync(repo_dir)?
     "PASS tracked-file hygiene\n"
 }
 

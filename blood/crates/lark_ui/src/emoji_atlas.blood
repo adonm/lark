@@ -106,6 +106,7 @@ pub const EMOJI_ATLAS: [u16; 3157] = [
 
 /// Binary-searches `EMOJI_CODEPOINTS` for `cp`; returns glyph index `0..EMOJI_GLYPH_COUNT`.
 pub fn emoji_atlas_index(cp: u32) -> Option<u64> {
+    if cp < EMOJI_CODEPOINTS[0] || cp > EMOJI_CODEPOINTS[EMOJI_GLYPH_COUNT - 1] { return .None }
     let lo: u64 = 0u64
     let hi: u64 = EMOJI_GLYPH_COUNT
     while lo < hi {

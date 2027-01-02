@@ -102,9 +102,6 @@ pub fn lark_fw_boot_banner() -> u32 needs { EspHal } {
     packed_version()
 }
 
-@inline
-priv fn rgb565_to_fb(c: u16) -> u16 { ((c & 0x00ffu16) << 8u16) | (c >> 8u16) }
-
 priv fn isqrt32(x_in: u32) -> u32 {
     let x = x_in; let res: u32 = 0u32; let bit: u32 = 1u32 << 30u32
     while bit > x { bit = bit >> 2u32 }
@@ -159,7 +156,7 @@ pub fn lark_fw_anim_vu_update(pcm: [i16], mut smoothed: [u8]) {
 priv fn fill_fb_rect(mut fb: [u16], x0: u32, y0: u32, x1: u32, y1: u32, px: u16) {
     for yy in y0..y1 {
         let row = yy.to_u64() * FRAME_WIDTH
-        for xx in x0..x1 { fb[row + xx.to_u64()] = px }
+        std.slice.fill(mut fb[row + x0.to_u64()..row + x1.to_u64()], px)
     }
 }
 
@@ -177,7 +174,8 @@ pub fn lark_fw_anim_vu_render(
         return false
     }
     let (bg_px, dim_px, act_px, peak_px) = (
-        rgb565_to_fb(bg_rgb565), rgb565_to_fb(dim_rgb565), rgb565_to_fb(active_rgb565), rgb565_to_fb(peak_rgb565),
+        lark_ui.rgb565_word_to_fb(bg_rgb565), lark_ui.rgb565_word_to_fb(dim_rgb565),
+        lark_ui.rgb565_word_to_fb(active_rgb565), lark_ui.rgb565_word_to_fb(peak_rgb565),
     )
     fill_fb_rect(mut fb, xu, yu, xu + wu, yu + hu, bg_px)
     let avail = wu - total_gap
@@ -199,7 +197,7 @@ pub fn lark_fw_anim_vu_render(
 }
 
 priv fn decode_ui_or_default(state_json: [u8]) -> lark_ui.UiState {
-    lark_ui.decode_ui_state(state_json) ?? lark_ui.UiState { screen: "home", status: "idle", station_name: "LARK" }
+    lark_ui.decode_ui_state(state_json) ?? lark_ui.UiState { station_name: "LARK" }
 }
 
 /// Renders the shared pure-Blood `lark_ui` screen into the 360x360 RGB565 framebuffer and `out_meta[0..12]`.
@@ -219,7 +217,7 @@ pub fn lark_fw_ui_render(
     )
     out_meta[0u64] = res.dirty.x0; out_meta[1u64] = res.dirty.y0
     out_meta[2u64] = res.dirty.x1; out_meta[3u64] = res.dirty.y1
-    out_meta[4u64] = anim_kind.to_u16(); out_meta[5u64] = res.vu_mode.to_u16()
+    out_meta[4u64] = anim_kind.to_u16(); out_meta[5u64] = res.vu_mode.to_u8().to_u16()
     out_meta[6u64] = rev; out_meta[7u64] = redraw_ms
     out_meta[8u64] = cap_off; out_meta[9u64] = cap_len
     out_meta[10u64] = speed_px_s; out_meta[11u64] = hold_ms

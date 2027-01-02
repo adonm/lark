@@ -1,11 +1,10 @@
 /// Benchmarks for `lark_ui` 60 FPS zero-alloc animation ticks, full home renders, and hit-tests.
 namespace lark_ui
 
-/// Benchmarks zero-allocation 60 FPS speaking ticker + VU partial render.
-pub fn bench_ui_anim_tick_speaking(mut b: std.perf.Bencher) -> u64 {
+priv fn bench_anim_tick_caption(mut b: std.perf.Bencher, caption: str) -> u64 {
     let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
     let vu: Vec<u8> = [20u8, 40u8, 60u8, 80u8, 90u8, 70u8, 50u8, 30u8, 25u8, 45u8, 65u8, 85u8]
-    let cap = std.bytes.of_str("Setting a ten minute pasta timer for dinner.")
+    let cap = std.bytes.of_str(caption)
     let acc: u64 = 0u64
     let t: u64 = 0u64
     while b.step() {
@@ -25,11 +24,43 @@ pub fn bench_ui_anim_tick_speaking(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Benchmarks zero-allocation 60 FPS speaking ticker + VU partial render.
+pub fn bench_ui_anim_tick_speaking(mut b: std.perf.Bencher) -> u64 {
+    bench_anim_tick_caption(mut b, "Setting a ten minute pasta timer for dinner.")
+}
+
+/// Benchmarks zero-allocation 60 FPS ticker + VU partial render over a long emoji caption.
+pub fn bench_ui_anim_tick_emoji_long(mut b: std.perf.Bencher) -> u64 {
+    bench_anim_tick_caption(mut b, "☀️ Sunny 34° in Perth right now with a very long scrolling household announcement! 🎉")
+}
+
+/// Benchmarks a full Home full-screen render including wrapped banner and glyph rasterization.
+pub fn bench_ui_full_render_home(mut b: std.perf.Bencher) -> u64 {
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = Vec.filled(12, 0u8)
+    let st = UiState {
+        screen: .Home,
+        status: .Idle,
+        station_name: "Kitchen",
+        title: "TIMER",
+        heading: "PASTA",
+        body: "8 minutes remaining on the kitchen timer",
+        accent: .Mint,
+        has_banner: true,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let res = render_ui(st, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+        acc = acc.wrapping_add(res.dirty.x1.to_u64() + res.dirty.y1.to_u64())
+    }
+    acc
+}
+
 /// Benchmarks layout-only hit-testing on the Home screen (`Arena<HitId, HitBox>`).
 pub fn bench_ui_hit_test_home(mut b: std.perf.Bencher) -> u64 {
     let st = UiState {
-        screen: "home",
-        status: "idle",
+        screen: .Home,
+        status: .Idle,
         station_name: "Kitchen",
     }
     let acc: u64 = 0u64

@@ -160,6 +160,33 @@ test "repo_check: shim markers, text hygiene, capability confinement, and SVG va
         assert (try check_repo_shims(tmp.path())).is_err()
     }
 }
+test "repo_check: firmware exports and proto.h constants stay in sync with lark_proto" {
+    provide { std.sys.Host } {
+        let repo = resolve_repo_dir()?
+        assert check_fw_export_proto_sync(repo)?.contains("PASS firmware export/proto sync")
+        let tmp = std.r#test.TempDir.with_prefix("lark-fw-sync-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let fw_src = std.path.join(root, "firmware/blood_fw/src"); std.sys.Fs.make_dir_all(fw_src)?
+        let main_dir = std.path.join(root, "firmware/main"); std.sys.Fs.make_dir_all(main_dir)?
+        let proto_dir = std.path.join(root, "blood/crates/lark_proto/src"); std.sys.Fs.make_dir_all(proto_dir)?
+        for e in (try std.sys.Fs.list(std.path.join(repo, "firmware/blood_fw/src"))).ok() ?? [] {
+            if e.kind is .File && e.name.ends_with(".blood") {
+                let _ = std.sys.Fs.copy_file(std.path.join(std.path.join(repo, "firmware/blood_fw/src"), e.name), std.path.join(fw_src, e.name))?
+            }
+        }
+        let _ = std.sys.Fs.copy_file(std.path.join(repo, "firmware/blood_fw/package.blood"), std.path.join(root, "firmware/blood_fw/package.blood"))?
+        let _ = std.sys.Fs.copy_file(std.path.join(repo, "firmware/main/proto.h"), std.path.join(main_dir, "proto.h"))?
+        let _ = std.sys.Fs.copy_file(std.path.join(repo, "blood/crates/lark_proto/src/lib.blood"), std.path.join(proto_dir, "lib.blood"))?
+        assert check_fw_export_proto_sync(root)?.contains("PASS firmware export/proto sync")
+        std.sys.Fs.write(std.path.join(fw_src, "stale.blood"), std.bytes.of_str("@export(\"lark_fw_stale\")\npub fn lark_fw_stale() {}\n"))?
+        assert (try check_fw_export_proto_sync(root)).is_err()
+        std.sys.Fs.remove(std.path.join(fw_src, "stale.blood"))?
+        let bad_proto = std.text.replace(std.sys.Fs.read_text(std.path.join(main_dir, "proto.h"))?, "LARK_PROTO_VERSION = 2", "LARK_PROTO_VERSION = 3")
+        std.sys.Fs.write(std.path.join(main_dir, "proto.h"), std.bytes.of_str(bad_proto))?
+        assert (try check_fw_export_proto_sync(root)).is_err()
+    }
+}
 priv fn json_reply(status: u16, body: str) -> http.Outcome {
     http.Outcome.Reply(http.Response.text(status, body.clone()).with_content_type("application/json"))
 }

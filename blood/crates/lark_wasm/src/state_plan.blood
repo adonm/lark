@@ -2,20 +2,18 @@
 namespace lark_wasm
 
 priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.cal_req == 0u32 { get_json(mut s, mut cmds, .CalRefresh, "/remote/api/calendar") }
+    if !s.reqs.is_active(.CalRefresh) { get_json(mut s, mut cmds, .CalRefresh, "/remote/api/calendar") }
 }
 
 priv fn note_scope(m: MemoryView) -> str { if m.scope.is_empty() { "shared" } else { m.scope.clone() } }
 
 priv fn encode_note_set(key: str, val_trim: str) -> str {
-    if (val_trim.starts_with("[") || val_trim.starts_with("{")) && (try std.json.Value.parse(val_trim)) is .Ok(parsed) {
-        let w = std.json.Writer.new(); w.begin_object(); w.field_str("op", "set"); w.field_str("scope", "shared"); w.field_str("key", key); w.field("value", parsed)
-        w.end_object(); return w.finish()
+    let value: std.json.Value = if (val_trim.starts_with("[") || val_trim.starts_with("{")) && (try std.json.Value.parse(val_trim)) is .Ok(parsed) {
+        parsed
+    } else {
+        std.json.Value.Str { value: val_trim.clone() }
     }
-    std.json.encode(lark_api.MemoryPostRequest {
-        op: .Some("set"), scope: .Some("shared"), key: key.clone(),
-        value: std.json.Value.Str { value: val_trim.clone() },
-    })
+    std.json.encode(lark_api.MemoryPostRequest { op: .Some("set"), scope: .Some("shared"), key: key.clone(), value })
 }
 
 priv fn on_plan_cal_inputs(mut s: State, msg: Msg, ev: web.Event) -> Option<bool> {
@@ -32,7 +30,7 @@ priv fn on_plan_cal_inputs(mut s: State, msg: Msg, ev: web.Event) -> Option<bool
 
 priv fn plan_cal_add_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     cmds.prevent_default(); let title = s.cal_title.trim(); let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
-    if title.is_empty() || date.is_empty() { return set_flash(mut s, "error", "Event title and date are required.") }
+    if title.is_empty() || date.is_empty() { return set_flash(mut s, .Error, "Event title and date are required.") }
     s.ui_busy = true
     let payload = lark_api.CalendarEventRequest {
         title, start_date: date, start_time: s.cal_time.trim(),
@@ -57,9 +55,9 @@ priv fn plan_cal_delete_click(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -
 priv fn on_plan_cal_actions(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> Option<bool> {
     match msg {
         .PlanSubTab(idx) => {
-            let next = if idx == 1u8 { "notes" } else { "calendar" }
+            let next = PlanSub.from_u8(idx)
             if s.plan_sub == next { return .Some(false) }
-            s.plan_sub = next.clone(); if next == "calendar" { refresh_calendar(mut s, mut cmds) }
+            s.plan_sub = next; if next == .Calendar { refresh_calendar(mut s, mut cmds) }
             .Some(true)
         }
         .CalAddSubmit => .Some(plan_cal_add_submit(mut s, mut cmds)),
@@ -81,7 +79,7 @@ priv fn on_plan_note_inputs(mut s: State, msg: Msg, ev: web.Event) -> Option<boo
 }
 
 priv fn plan_note_save_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
-    cmds.prevent_default(); let key = s.note_key.trim(); if key.is_empty() { return set_flash(mut s, "error", "Enter a name for the note or list.") }
+    cmds.prevent_default(); let key = s.note_key.trim(); if key.is_empty() { return set_flash(mut s, .Error, "Enter a name for the note or list.") }
     s.ui_busy = true
     let payload = encode_note_set(key, s.note_val.trim()); s.note_key = ""; s.note_val = ""
     let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload); true
@@ -132,13 +130,11 @@ priv fn on_plan_note_actions(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) ->
     }
 }
 
-priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
-    handled = true
+priv fn on_plan(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     if on_plan_cal_inputs(mut s, msg, ev) is .Some(d) { return d }
     if on_plan_cal_actions(mut s, msg, mut cmds) is .Some(d) { return d }
     if on_plan_note_inputs(mut s, msg, ev) is .Some(d) { return d }
     if on_plan_note_actions(mut s, msg, mut cmds) is .Some(d) { return d }
-    handled = false
     false
 }
 
@@ -154,21 +150,21 @@ priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
 priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.ui_busy = false
     let .Some(res) = decode_reply<ActionStateReplyView>(reply) else {
-        return set_flash(mut s, "error", "Calendar request failed (HTTP ${reply.status}).")
+        return set_flash(mut s, .Error, "Calendar request failed (HTTP ${reply.status}).")
     }
     if reply.status != 200u32 || !res.ok {
-        return set_flash(mut s, "error", if !res.error.is_empty() { res.error } else { "Calendar update failed." })
+        return set_flash(mut s, .Error, if !res.error.is_empty() { res.error } else { "Calendar update failed." })
     }
-    refresh_calendar(mut s, mut cmds); set_flash(mut s, "ok", if !res.message.is_empty() { res.message } else { "Calendar updated." })
+    refresh_calendar(mut s, mut cmds); set_flash(mut s, .Ok, if !res.message.is_empty() { res.message } else { "Calendar updated." })
 }
 
 priv fn notify_plan_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
-    if take_req(mut s.cal_req, id) { return .Some(handle_cal_reply(mut s, reply)) }
-    if take_req(mut s.cal_mut_req, id) { return .Some(handle_cal_mutate_reply(mut s, reply, mut cmds)) }
+    if s.reqs.take(.CalRefresh, id) { return .Some(handle_cal_reply(mut s, reply)) }
+    if s.reqs.take(.CalMutate, id) { return .Some(handle_cal_mutate_reply(mut s, reply, mut cmds)) }
     .None
 }
 
 priv fn notify_plan_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
-    if take_req(mut s.cal_mut_req, id) { s.ui_busy = false; return .Some(set_flash(mut s, "error", "Network error: ${why}")) }
+    if s.reqs.take(.CalMutate, id) { s.ui_busy = false; return .Some(set_flash(mut s, .Error, "Network error: ${why}")) }
     .None
 }
