@@ -1,7 +1,7 @@
 ---
 title: Media & Listening
 description: Unified playback queue, cross-device handoff, bloodstream/bs_proxy HLS remuxing, local audiobook library, and deploy auto-resume.
-keywords: [media, bloodstream, bs_proxy, dlna, airplay, cast, youtube, hls, podcasts, audiobooks, korotkoff, queue, handoff, history]
+keywords: [media, bloodstream, bs_proxy, dlna, airplay, cast, youtube, hls, podcasts, audiobooks, smear, queue, handoff, history]
 ---
 
 Lark unifies household video casting, podcasts, and local/remote audiobooks behind a single playback core (`lark_core/src/playback.blood`), controllable by voice (`lark_media` / `lark_listen` + zero-LLM fast-paths), Delta Chat, on-device VoCat/KALLSUP Now Playing controls, or the `/remote` **Listen** and **Watch** tabs.
@@ -31,7 +31,7 @@ Lark unifies household video casting, podcasts, and local/remote audiobooks behi
 - **Three playback targets:**
   1. **`/remote` browser player:** Persistent bottom mini-player + native `<dialog>` audio player with MediaSession lock-screen controls, sleep timer, playback speed, and chapter/bookmark navigation.
   2. **LAN TVs:** Cast via `bloodstream` and `bs_proxy`.
-  3. **ESP-VoCat / KALLSUP room speakers:** Pure-Blood MP3/FLAC/WAV/Ogg decoding (`sithtoast/korotkoff`) and M4A/M4B demuxing stream 16 kHz PCM over wire protocol v2 with voice ducking/barge-in, an on-device `lark_ui` Now Playing screen (`TerminalMode.Listening`), touch Play/Pause/`±15s`/Stop controls, and rotary crown volume/play-pause mapping.
+  3. **ESP-VoCat / KALLSUP room speakers:** Pure-Blood WAV/MP4/MKV/Ogg/AAC/Opus/Vorbis/MP3/FLAC/AC-3/DTS decoding and polyphase resampling (`smear`) stream 16 kHz PCM over wire protocol v2 with voice ducking/barge-in, an on-device `lark_ui` Now Playing screen (`TerminalMode.Listening`), touch Play/Pause/`±15s`/Stop controls, and rotary crown volume/play-pause mapping.
 
 ## Persisted history & finished-first pruning
 

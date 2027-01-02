@@ -9,7 +9,7 @@ pub fn dispatch_request(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let method = req.method.clone()
     let path = req.path.clone()
     dispatch_inner(config, router, asset_cache, req) catch {
@@ -28,7 +28,7 @@ priv fn dispatch_inner(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let .Some(spec) = lark_route_spec(req.route_id) else { fail http_error(404u16, "Not found") }
     if !route_allows_method(spec, req.method) { fail http_error(405u16, "Method not allowed") }

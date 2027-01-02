@@ -138,9 +138,54 @@ only_from = ["lark_core", "lark_http", "lark_daemon"]
 reason = "LAN media proxy state and serving belong in lark_core / lark_http / lark_daemon"
 
 [[boundary]]
-to = "korotkoff"
+to = "mp4"
 only_from = ["lark_media"]
-reason = "Audio codec decoding and ID3v2 tag reading belong in lark_media"
+reason = "smear MP4/M4A container demuxing belongs strictly in lark_media"
+
+[[boundary]]
+to = "mkv"
+only_from = ["lark_media"]
+reason = "smear Matroska/WebM container demuxing belongs strictly in lark_media"
+
+[[boundary]]
+to = "resample"
+only_from = ["lark_media"]
+reason = "smear WAV reading, channel downmixing, and polyphase resampling belong strictly in lark_media"
+
+[[boundary]]
+to = "aac"
+only_from = ["lark_media"]
+reason = "smear AAC-LC audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "mp3"
+only_from = ["lark_media"]
+reason = "smear MP3 audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "flac"
+only_from = ["lark_media"]
+reason = "smear FLAC audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "opus"
+only_from = ["lark_media"]
+reason = "smear Opus audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "vorbis"
+only_from = ["lark_media"]
+reason = "smear Vorbis audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "ac3"
+only_from = ["lark_media"]
+reason = "smear AC-3/E-AC-3 audio decoding belongs strictly in lark_media"
+
+[[boundary]]
+to = "dts"
+only_from = ["lark_media"]
+reason = "smear DTS audio decoding belongs strictly in lark_media"
 
 [[boundary]]
 to = "tls12"

@@ -72,11 +72,12 @@ pub fn DcService.send_welcome_if_needed(_svc: DcService, mut db: lark_db.LarkDb,
     true
 }
 
-/// Decodes a 16 kHz mono WAV buffer and transcribes it through `edge.transcribe_pcm`.
-pub fn transcribe_voice_wav(edge: lark_edge.Edge, wav_bytes: [u8]) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
-    let wav = audio_dsp.decode_wav16(wav_bytes) catch { e => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" } }
-    let pcm16 = if wav.sample_rate != audio_dsp.SAMPLE_RATE { audio_dsp.resample_pcm16(wav.pcm.view_of(), wav.sample_rate, audio_dsp.SAMPLE_RATE) } else { wav.pcm }
-    let text = edge.transcribe_pcm(pcm16.view_of()) catch { e => fail DeltaChatError { msg: "voice note STT failed: ${e.message()}" } }
+/// Transcribes a 16 kHz mono signed 16-bit PCM buffer through `edge.transcribe_pcm`.
+pub fn transcribe_voice_pcm16(edge: lark_edge.Edge, pcm16: [u8]) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
+    if pcm16.is_empty() || pcm16.len() % 2u64 != 0u64 {
+        fail DeltaChatError { msg: "invalid decoded voice PCM buffer (${pcm16.len()} bytes)" }
+    }
+    let text = edge.transcribe_pcm(pcm16) catch { e => fail DeltaChatError { msg: "voice note STT failed: ${e.message()}" } }
     text.trim()
 }
 
@@ -133,6 +134,7 @@ pub fn DcService.handle_incoming(
     on_remote_issue: (str, str) -> Result<str, str>, on_remote_revoke: (str) -> (),
     on_turn: (DcPeerTurn) -> Option<str>, on_send: (i64, str) -> Result<(), DeltaChatError>,
 ) -> bool needs { std.sys.Fs } {
+    if !is_verified_human_contact(msg.contact, "") { return false }
     let text = if msg.is_voice {
         let .Some(f) = msg.voice_path else { return false }
         match on_transcribe(f) { .Ok(t) => t.trim(), .Err(_) => return false }

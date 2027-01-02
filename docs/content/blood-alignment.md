@@ -33,7 +33,7 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
   - `lark_api` and `lark_ui` enforce `allow = ["std"]`; `lark_parse` enforces `allow = ["std", "xml", "date", "ics"]`.
   - `blood-onnx/pkg/onnx_vk` (Vulkan 1.3 via C11 dispatch trampolines + `bnaga`), `pkg/watch` (`inotify`/`epoll` via `FsWatchService.Live`, zero C files), and `pkg/log` are confined strictly to `lark_daemon` — the only server crate with `allow_ffi: true`, with zero `std.Unsafe` and `std.os.Libc` confined to `FsWatchService.Live`.
   - `anomalyco/blood-p2p` (`p2p_endpoint`, `p2p_pair`) and AWS-LC (`crypto.awslc`, `dtls.awslc`, `tls.awslc`) are confined strictly to `lark_daemon`; `lark check-repo` rejects any direct `std.sys.Stdio` or `std.sys.Process` in all library crates (zero subprocess tunnels).
-  - `lark_media` is the sole crate allowed to import `korotkoff` and `tls12`, with no `.Env` and no `.Stdio`.
+  - `lark_media` is the sole crate allowed to import `smear` audio/container packages and `tls12`, with no `.Env` and no `.Stdio`.
   - `lark_edge` has no `.Env`, no `.Process`, no `.Stdio`, no FFI, and cannot import `lark_db`, `lark_llm`, `lark_core`, `lark_http`, or `onnx_vk`.
   - `lark_llm` can only touch `lark_db` and external HTTPS.
 - **Zero-FFI native binary:** `ldd blood/bin/larkd` links strictly `libc` and `libm` (no Python, no Node, no FFmpeg, no `libonnxruntime`, no OpenSSL, no `libsqlite3`).

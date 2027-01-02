@@ -135,7 +135,7 @@
 
   <rect x="64" y="462" width="166" height="54" class="chip"/>
   <text x="147" y="484" text-anchor="middle" class="body">Casting &amp; Listening</text>
-  <text x="147" y="501" text-anchor="middle" class="tiny">queue · handoff · korotkoff</text>
+  <text x="147" y="501" text-anchor="middle" class="tiny">queue · handoff · smear</text>
 
   <rect x="240" y="462" width="166" height="54" class="chip"/>
   <text x="323" y="484" text-anchor="middle" class="body">Intercom &amp; Delta Chat</text>

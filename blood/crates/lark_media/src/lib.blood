@@ -1,90 +1,134 @@
-/// Pure-Blood media transport and in-memory audio decoders (`lark_media`).
+/// Pure-Blood media transport and `smear`-backed universal audio decoding (`lark_media`).
 namespace lark_media
 
 /// Typed error returned by `lark_media` range fetch and audio decoders.
 @derive(Eq)
-pub enum MediaCodecError { BadRequest { pub msg: str }, BadGateway { pub msg: str } }
+pub enum MediaCodecError {
+    BadRequest { pub msg: str },
+    BadGateway { pub msg: str },
+    RangeNotSatisfiable { pub total: u64 },
+}
 
 pub fn MediaCodecError.message(e: MediaCodecError) -> str {
-    match e { .BadRequest { msg } | .BadGateway { msg } => msg.clone() }
+    match e {
+        .BadRequest { msg } | .BadGateway { msg } => msg.clone(),
+        .RangeNotSatisfiable { .. } => "Requested byte range not satisfiable",
+    }
 }
 
 /// Bounded HTTP byte-range slice returned by `media_http_range`.
 pub struct MediaHttpRange { pub body: Vec<u8> = [], pub total: u64 = 0u64 }
 
-priv fn parse_u64_digits(s: str) -> u64 { (try std.num.parse_u64(s.trim())).ok() ?? 0u64 }
+@derive(Copy, Eq)
+priv enum ParsedContentRange {
+    Bytes { start: u64, end: u64, total: Option<u64> },
+    Unsatisfied { total: u64 },
+}
 
-priv fn parse_content_range_total(raw: str) -> u64 {
-    let t = raw.trim()
-    let slash = match (try t.find("/")) {
-        .Ok(i) => i,
-        .Err(_) => return 0u64,
+priv fn parse_u64_opt(s: str) -> Option<u64> { try std.num.parse_u64(s) }
+
+priv fn parse_content_range(raw: str) -> Option<ParsedContentRange> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if !low.starts_with("bytes ") { return .None }
+    let rest = low[6u64..low.len()].trim()
+    let .Ok(slash) = (try std.text.split_once(rest, "/")) else { return .None }
+    let spec = slash.before.trim()
+    let total_raw = slash.after.trim()
+    if spec == "*" {
+        let .Some(total) = parse_u64_opt(total_raw) else { return .None }
+        return .Some(.Unsatisfied { total })
     }
-    if slash + 1u64 >= t.len() { return 0u64 }
-    parse_u64_digits(t[slash + 1u64..t.len()])
+    let .Ok(dash) = (try std.text.split_once(spec, "-")) else { return .None }
+    let .Some(start) = parse_u64_opt(dash.before.trim()) else { return .None }
+    let .Some(end) = parse_u64_opt(dash.after.trim()) else { return .None }
+    if end < start { return .None }
+    if total_raw == "*" { return .Some(.Bytes { start, end, total: .None }) }
+    let .Some(total) = parse_u64_opt(total_raw) else { return .None }
+    if total <= end { return .None }
+    .Some(.Bytes { start, end, total: .Some(total) })
+}
+
+/// Executes a bounded public HTTP GET request through `MediaFetcher`, validating hop 0
+/// and every redirect target with `check_url`.
+pub fn media_fetch_public(
+    req: http.ClientRequest, check_url: (str) -> Result<(), str>,
+) -> http.ClientResponse needs { MediaFetcher } fails { MediaCodecError } {
+    let trimmed = req.url.trim()
+    if trimmed.is_empty() { fail MediaCodecError.BadRequest { msg: "URL is required" } }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        fail MediaCodecError.BadRequest { msg: "Only http(s) URLs are supported" }
+    }
+    let cfg = http.RedirectConfig { max_redirects: 5u32, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
+    media_fetch_checked_redirects(req, cfg, check_url) catch {
+        http.ClientError.Request { kind: http.RequestError.BadRedirect { detail }, .. } => {
+            fail MediaCodecError.BadRequest { msg: detail.clone() }
+        }
+        e => fail MediaCodecError.BadGateway { msg: "upstream request failed for '${trimmed}': ${e.describe()}" },
+    }
 }
 
 /// Fetches a bounded HTTP byte range `[start, end]` (inclusive) for remote audio stream proxying.
-pub fn media_http_range(url: str, start: u64, end: u64) -> Result<MediaHttpRange, MediaCodecError> needs { http.Client } {
+/// Validates hop 0 and every redirect hop with `check_url`, validates `Content-Range` on 206,
+/// and surfaces 416 / out-of-bounds slices as `MediaCodecError.RangeNotSatisfiable`.
+pub fn media_http_range(
+    url: str, start: u64, end: u64, check_url: (str) -> Result<(), str>,
+) -> MediaHttpRange needs { MediaFetcher } fails { MediaCodecError } {
     let trimmed = url.trim()
-    if trimmed.is_empty() { return .Err(.BadRequest { msg: "URL is required" }) }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return .Err(.BadRequest { msg: "Only http(s) URLs are supported" }) }
-    if end < start { return .Err(.BadRequest { msg: "Invalid HTTP byte range" }) }
-    let req0 = http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.41 (household listening)") catch {
-        e => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
+    if trimmed.is_empty() { fail MediaCodecError.BadRequest { msg: "URL is required" } }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        fail MediaCodecError.BadRequest { msg: "Only http(s) URLs are supported" }
+    }
+    if end < start { fail MediaCodecError.BadRequest { msg: "Invalid HTTP byte range" } }
+    let req0 = http.ClientRequest.get(trimmed).with_header("User-Agent", "Lark/0.45 (household listening)") catch {
+        e => fail MediaCodecError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" },
     }
     let req1 = req0.with_header("Range", "bytes=${start}-${end}") catch {
-        e => return .Err(.BadRequest { msg: "invalid range header: ${std.text.show(e)}" }),
+        e => fail MediaCodecError.BadRequest { msg: "invalid range header: ${std.text.show(e)}" },
     }
     let req2 = req1.with_header("Accept", "*/*") catch {
-        e => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
+        e => fail MediaCodecError.BadRequest { msg: "invalid request header: ${std.text.show(e)}" },
     }
     let want_len = (end - start) + 1u64
     let min_cap: u64 = 8_388_608u64; let max_cap: u64 = 33_554_432u64
     let resp_cap = if want_len + 65_536u64 > max_cap { max_cap }
         else if want_len + 65_536u64 > min_cap { want_len + 65_536u64 } else { min_cap }
-    let req = req2.with_max_response_bytes(resp_cap)
-    let resp = http.execute_with_redirects(req, http.RedirectConfig {}) catch {
-        e => return .Err(.BadGateway { msg: "range request failed for '${trimmed}': ${e.describe()}" }),
+    let resp = media_fetch_public(req2.with_max_response_bytes(resp_cap), check_url)?
+    decode_range_response(trimmed, start, end, want_len, move resp)?
+}
+
+priv fn decode_partial_range(trimmed: str, start: u64, want_len: u64, range_hdr: Option<str>, move body: Vec<u8>) -> MediaHttpRange fails { MediaCodecError } {
+    let .Some(raw) = range_hdr else {
+        fail MediaCodecError.BadGateway { msg: "range response for '${trimmed}' missing Content-Range header" }
     }
+    let .Some(.Bytes { start: r_start, end: r_end, total: r_total }) = parse_content_range(raw) else {
+        fail MediaCodecError.BadGateway { msg: "range response for '${trimmed}' returned malformed Content-Range '${raw}'" }
+    }
+    if r_start != start {
+        fail MediaCodecError.BadGateway { msg: "range response for '${trimmed}' started at ${r_start}, expected ${start}" }
+    }
+    let span = (r_end - r_start) + 1u64
+    if body.len() > span || body.len() > want_len {
+        fail MediaCodecError.BadGateway { msg: "range response for '${trimmed}' exceeded requested byte window" }
+    }
+    MediaHttpRange { body: move body, total: r_total ?? (r_end + 1u64) }
+}
+
+priv fn decode_range_response(trimmed: str, start: u64, end: u64, want_len: u64, move resp: http.ClientResponse) -> MediaHttpRange fails { MediaCodecError } {
     let status = resp.status
-    if status != 206u16 && status != 200u16 {
-        return .Err(.BadGateway { msg: "range request failed for '${trimmed}': HTTP ${status}" })
-    }
     let range_hdr: Option<str> = resp.header("content-range")
-    let ok = resp.filter_status_ok() catch {
-        e => return .Err(.BadGateway { msg: "range request failed for '${trimmed}': ${e.describe()}" }),
+    if status == 416u16 {
+        let total = match range_hdr {
+            .Some(raw) => match parse_content_range(raw) { .Some(.Unsatisfied { total }) => total, _ => 0u64 },
+            .None => 0u64,
+        }
+        fail MediaCodecError.RangeNotSatisfiable { total }
     }
-    let body_full = ok.body
+    if status == 206u16 { return decode_partial_range(trimmed, start, want_len, range_hdr, move resp.body)? }
+    if status != 200u16 { fail MediaCodecError.BadGateway { msg: "range request failed for '${trimmed}': HTTP ${status}" } }
+    let body_full = move resp.body
     let body_len = body_full.len()
-    let total: u64 = match range_hdr {
-        .Some(raw) => { let parsed = parse_content_range_total(raw); if parsed > 0u64 { parsed } else { body_len } },
-        .None => body_len,
-    }
-    if status == 206u16 { return .Ok(MediaHttpRange { body: body_full, total }) }
-    if start >= body_len { return .Ok(MediaHttpRange { body: [], total: body_len }) }
+    if start >= body_len { fail MediaCodecError.RangeNotSatisfiable { total: body_len } }
     let slice_end = if end >= body_len { body_len } else { end + 1u64 }
-    .Ok(MediaHttpRange { body: body_full[start..slice_end].to_vec(), total: body_len })
+    if start == 0u64 && slice_end == body_len { return MediaHttpRange { body: move body_full, total: body_len } }
+    MediaHttpRange { body: body_full[start..slice_end].to_vec(), total: body_len }
 }
-
-/// Pure-Blood in-memory decoded audio track backed by `korotkoff` (MP3/FLAC/WAV/Vorbis/Opus).
-pub struct AudioTrack {
-    priv song: korotkoff.Song,
-    pub rate: u32,
-    pub channels: u32,
-}
-
-/// Opens an in-memory audio container via `korotkoff` (MP3, FLAC, WAV, Ogg Vorbis, Opus).
-pub fn AudioTrack.open_bytes(move bytes: Vec<u8>) -> Result<AudioTrack, MediaCodecError> {
-    let song = match (try korotkoff.open(move bytes)) {
-        .Ok(s) => s,
-        .Err(e) => return .Err(.BadRequest { msg: "cannot decode audio (${e.why}); MP3, FLAC, WAV, Ogg Vorbis and Opus are supported" }),
-    }
-    let rate = song.info.format.rate
-    let channels = song.info.format.channels
-    if rate == 0u32 || channels == 0u32 { return .Err(.BadRequest { msg: "Audio file has no usable format" }) }
-    .Ok(AudioTrack { song, rate, channels })
-}
-
-/// Decodes the next batch of interleaved `f32` samples into `out`.
-pub fn AudioTrack.next(mut t: AudioTrack, mut out: Vec<f32>) -> u64 { t.song.next(mut out) }

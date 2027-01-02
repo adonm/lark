@@ -1,27 +1,28 @@
-/// Upstream HTTP fetcher for the LAN media proxy with transparent pure-Blood TLS 1.2/1.3 fallback.
+/// Upstream HTTP fetcher for media proxy and remote listening with per-hop pure-Blood TLS 1.2 fallback
+/// and a single unified redirect runner supporting SSRF URL validation and cross-origin header stripping.
 namespace lark_media
 
-/// Fetch seam used by `media_proxy` so tests can inject a fake upstream.
+/// Single-hop HTTP fetch seam used by `media_proxy`, `media_http_range`, and `media_fetch_public`.
 pub shareable service MediaFetcher {
-    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError };
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
 }
 
-/// Production path for callers that already provide `http.Client`.
+/// Production/test path for callers that already provide `http.Client`.
 pub layer MediaFetcher.FromClient: MediaFetcher needs { http.Client } {
-    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
-        http.execute_with_redirects(req, config)?
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        http.Client.execute(req)?
     }
 }
 
-/// Live upstream fetcher: tries `http.Client` first, then retries https handshake failures via TLS 1.2.
+/// Live upstream fetcher: tries `http.Client` first per hop, then retries https handshake failures via TLS 1.2.
 pub layer MediaFetcher.Live: MediaFetcher needs { std.Log, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
-        let first: Result<http.ClientResponse, http.ClientError> = try { Result.Ok(http.execute_with_redirects(req, config)?) } catch { err => Result.Err(err) }
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let first: Result<http.ClientResponse, http.ClientError> = try { Result.Ok(http.Client.execute(req)?) } catch { err => Result.Err(err) }
         match first {
             .Ok(resp) => resp,
             .Err(err) => if media_is_tls12_fallback_error(req.url, err) {
                 std.Log.info("lark_media: TLS 1.3 handshake failed for ${req.url}; retrying via TLS 1.2 fallback")
-                media_tls12_execute_with_redirects(req, config)?
+                media_tls12_send_once(req)?
             } else {
                 std.Log.warn("lark_media: upstream request failed for ${req.url}: ${err.describe()}")
                 fail err
@@ -63,11 +64,113 @@ priv fn media_is_tls12_fallback_error(url: str, err: http.ClientError) -> bool {
     url.starts_with("https://") && err is http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, .. }, .. }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn media_is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
 priv fn media_url_text(u: http.Url) -> str {
     let scheme = if u.scheme is .Https { "https" } else { "http" }
     let host = if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }
     let auth = if u.port.to_u64() == http.default_port(u.scheme).to_u64() { host } else { "${host}:${u.port}" }
     "${scheme}://${auth}${u.target}"
+}
+
+priv fn media_same_origin(a: http.Url, b: http.Url) -> bool {
+    let same_scheme = (a.scheme is .Https && b.scheme is .Https) || (a.scheme is .Http && b.scheme is .Http)
+    same_scheme && a.port == b.port && std.text.ascii_lower_str(a.host) == std.text.ascii_lower_str(b.host)
+}
+
+priv fn media_strip_fragment(raw: str) -> str {
+    match (try std.text.split_once(raw, "#")) { .Ok(p) => p.before.clone(), .Err(_) => raw.clone() }
+}
+
+priv fn media_clone_request(req: http.ClientRequest) -> http.ClientRequest {
+    http.ClientRequest {
+        method: req.method,
+        url: req.url.clone(),
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+        timeout: req.timeout,
+        max_response_bytes: req.max_response_bytes,
+    }
+}
+
+priv fn media_plan_redirect(
+    status: u16, loc: str, cur_url: http.Url, cur_req: http.ClientRequest,
+    config: http.RedirectConfig, c: FetchContext,
+) -> (http.Url, http.ClientRequest) fails { http.ClientError } {
+    let clean_loc = media_strip_fragment(loc.trim())
+    let next_url: http.Url = http.resolve_location(cur_url, clean_loc) catch {
+        http.FetchError.BadRedirect { why } => fail c.req_err(move http.RequestError.BadRedirect { detail: why.clone() }),
+        _ => fail c.req_err(move http.RequestError.BadRedirect { detail: "invalid Location" }),
+    }
+    let next_text = media_url_text(next_url)
+    if cur_url.scheme is .Https && next_url.scheme is .Http && !config.allow_https_downgrade {
+        fail c.req_err(move http.RequestError.Downgrade { target: next_text })
+    }
+    let next_method = cur_req.method
+    let next_body = cur_req.body.clone()
+    let next_headers = cur_req.headers.clone()
+    let drop_body = (status == 303u16 && !(next_method is .Get || next_method is .Head))
+        || ((status == 301u16 || status == 302u16) && next_method is .Post)
+    if drop_body {
+        next_method = http.Method.Get
+        next_body = http.ClientBody.Empty
+        next_headers.remove("content-type")
+        next_headers.remove("content-length")
+        next_headers.remove("content-encoding")
+        next_headers.remove("transfer-encoding")
+    }
+    if config.strip_sensitive_cross_origin && !media_same_origin(cur_url, next_url) {
+        next_headers.remove("authorization")
+        next_headers.remove("proxy-authorization")
+        next_headers.remove("cookie")
+    }
+    let next_req = http.ClientRequest {
+        method: next_method, url: next_text, headers: next_headers, body: next_body,
+        timeout: cur_req.timeout, max_response_bytes: cur_req.max_response_bytes,
+    }
+    (next_url, next_req)
+}
+
+/// Executes `req` through `MediaFetcher`, following redirects per `config` and validating
+/// hop 0 plus every redirect target with `check_url`.
+pub fn media_fetch_checked_redirects(
+    req: http.ClientRequest, config: http.RedirectConfig, check_url: (str) -> Result<(), str>,
+) -> http.ClientResponse needs { MediaFetcher } fails { http.ClientError } {
+    let init_req = media_clone_request(req)
+    let init_ctx = FetchContext { method: init_req.method, url: init_req.url.clone() }
+    if check_url(init_req.url) is .Err(reason) {
+        fail init_ctx.req_err(move http.RequestError.BadRedirect { detail: reason })
+    }
+    let init_url = http.parse_url(init_req.url) catch {
+        err => fail init_ctx.req_err(move http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" }),
+    }
+    loop (cur_url: http.Url = init_url, cur_req: http.ClientRequest = init_req, hop: u32 = 0u32) {
+        let cur_ctx = FetchContext { method: cur_req.method, url: cur_req.url.clone() }
+        let resp = MediaFetcher.send(cur_req)?
+        if !media_is_redirect_status(resp.status) { break resp }
+        let .Some(loc) = resp.headers.get("location") else { break resp }
+        if loc.trim().is_empty() { break resp }
+        if hop >= config.max_redirects {
+            let max_u8 = if config.max_redirects > 255u32 { 255u8 } else { config.max_redirects.to_u8() }
+            fail cur_ctx.req_err(move http.RequestError.TooManyRedirects { max: max_u8 })
+        }
+        let (next_url, next_req) = media_plan_redirect(resp.status, loc, cur_url, cur_req, config, cur_ctx)?
+        if check_url(next_req.url) is .Err(reason) {
+            fail (FetchContext { method: next_req.method, url: next_req.url.clone() })
+                .req_err(move http.RequestError.BadRedirect { detail: reason })
+        }
+        continue(next_url, next_req, hop + 1u32)
+    }
+}
+
+/// Executes `req` through `MediaFetcher`, following redirects per `config` without a custom URL filter.
+pub fn media_fetch_with_redirects(
+    req: http.ClientRequest, config: http.RedirectConfig,
+) -> http.ClientResponse needs { MediaFetcher } fails { http.ClientError } {
+    media_fetch_checked_redirects(req, config) { _u => .Ok(()) }?
 }
 
 priv fn media_deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
@@ -234,9 +337,13 @@ priv fn media_tls12_handshake(
     }
 }
 
-priv fn media_tls12_fetch_once(
-    req: http.ClientRequest, u: http.Url, c: FetchContext, headers_text: str,
+priv fn media_tls12_send_once(
+    req: http.ClientRequest,
 ) -> http.ClientResponse needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+    let c = FetchContext { method: req.method, url: req.url.clone() }
+    let headers_text = media_format_request_headers(req, c)?
+    let u = http.parse_url(req.url) catch { err => fail c.req_err(move http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" }) }
+    if u.scheme is .Http { fail c.req_err(move http.RequestError.Insecure) }
     let connect_deadline = media_deadline_after_ms(req.timeout.connect_ms)
     let total_deadline = media_deadline_after_ms(req.timeout.total_ms)
     let fd: std.os.Fd = media_dial_tcp(media_resolve_addr(u, c)?, connect_deadline, c)?
@@ -273,34 +380,4 @@ priv fn media_tls12_fetch_once(
     let close_wire = std.bytes.Bytes.new(); conn.close(mut close_wire)
     if !close_wire.is_empty() { let _ = std.sys.Net.send_from(fd, close_wire, 0u64) ?? 0u64 }
     http.ClientResponse { status: reply.status, headers: media_reply_headers(reply.headers, c)?, body: reply.body, method: c.method, url: c.url.clone() }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn media_is_redirect_status(status: u16) -> bool {
-    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
-}
-
-priv fn media_tls12_execute_with_redirects(
-    req: http.ClientRequest, config: http.RedirectConfig,
-) -> http.ClientResponse needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
-    let init_ctx = FetchContext { method: req.method, url: req.url.clone() }
-    let headers_text = media_format_request_headers(req, init_ctx)?
-    let initial = http.parse_url(req.url) catch { err => fail init_ctx.req_err(move http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" }) }
-    loop (current: http.Url = initial, hop: u32 = 0u32) {
-        let cur_ctx = FetchContext { method: req.method, url: media_url_text(current) }
-        if current.scheme is .Http { fail cur_ctx.req_err(move http.RequestError.Insecure) }
-        let resp = media_tls12_fetch_once(req, current, cur_ctx, headers_text)?
-        if media_is_redirect_status(resp.status) && resp.headers.get("location") is .Some(loc) {
-            if hop >= config.max_redirects { fail cur_ctx.req_err(move http.RequestError.BadRedirect { detail: "too many redirects" }) }
-            let next: http.Url = http.resolve_location(current, loc) catch {
-                http.FetchError.BadRedirect { why } => fail cur_ctx.req_err(move http.RequestError.BadRedirect { detail: why.clone() }),
-                _ => fail cur_ctx.req_err(move http.RequestError.BadRedirect { detail: "invalid Location" }),
-            }
-            if next.scheme is .Http && !config.allow_https_downgrade {
-                fail (FetchContext { method: req.method, url: media_url_text(next) }).req_err(move http.RequestError.BadRedirect { detail: "https downgrade refused" })
-            }
-            continue(next, hop + 1u32)
-        }
-        break resp
-    }
 }

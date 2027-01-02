@@ -11,6 +11,16 @@ test "media_fetch: TLS 1.2 fallback only retries https TLS handshake failures" {
     assert media_is_redirect_status(308u16) && !media_is_redirect_status(200u16)
 }
 
+test "media_fetch: parse_content_range validates RFC 9110 syntax and bounds" {
+    assert parse_content_range("bytes 0-99/500") == .Some(.Bytes { start: 0u64, end: 99u64, total: .Some(500u64) })
+    assert parse_content_range("BYTES 10-19/*") == .Some(.Bytes { start: 10u64, end: 19u64, total: .None })
+    assert parse_content_range("bytes */1234") == .Some(.Unsatisfied { total: 1234u64 })
+    assert parse_content_range("bytes 50-10/500").is_none()
+    assert parse_content_range("bytes 0-500/500").is_none()
+    assert parse_content_range("items 0-1/2").is_none()
+    assert parse_content_range("garbage").is_none()
+}
+
 priv layer MediaCaptureLog(buf: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
     fn enabled(_level: std.log.Level, _target: str) -> bool { true }
     fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
@@ -25,10 +35,108 @@ test "media_fetch: MediaFetcher.Live emits structured std.Log warning on non-TLS
     defer std.sync.Shared.release_mutex(move buf)
     provide { std.sys.Host } {
         provide { MediaCaptureLog(buf), http.LiteralLookup, http.Client.Stub(.empty()), MediaFetcher.Live } {
-            let res = try MediaFetcher.execute(http.ClientRequest.get("http://cdn.example.test/fail.mp3"), http.RedirectConfig {})
+            let res = try media_fetch_with_redirects(http.ClientRequest.get("http://cdn.example.test/fail.mp3"), http.RedirectConfig {})
             assert res is .Err(_)
         }
     }
     let captured = std.sync.Shared.with_mutex(buf) { out => out.clone() }
     assert !captured.is_empty() && captured[0].starts_with("warn|lark_media: upstream request failed")
+}
+
+priv struct FakeHopReply { status: u16, location: str = "", content_range: str = "", body: Vec<u8> = [] }
+
+priv layer ScriptedMediaFetcher(
+    replies: std.sync.Shared<std.sync.Mutex<Vec<FakeHopReply>>>,
+    seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): MediaFetcher {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let auth = req.headers.get("authorization") ?? ""
+        let cookie = req.headers.get("cookie") ?? ""
+        std.sync.Shared.with_mutex(seen) { mut log => log.push("${req.url}|auth=${auth}|cookie=${cookie}") }
+        let next_opt: Option<FakeHopReply> = std.sync.Shared.with_mutex(replies) { mut q =>
+            if q.is_empty() { Option.None } else {
+                let first = q[0u64].clone()
+                let rest: Vec<FakeHopReply> = []
+                for i in 1u64..q.len() { rest.push(q[i].clone()) }
+                q = move rest
+                Option.Some(move first)
+            }
+        }
+        let .Some(rep) = move next_opt else {
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "no scripted reply" } }
+        }
+        let hdrs = http.ClientHeaders.new()
+        if !rep.location.is_empty() { let _ = try hdrs.append("location", rep.location) }
+        if !rep.content_range.is_empty() { let _ = try hdrs.append("content-range", rep.content_range) }
+        http.ClientResponse { status: rep.status, headers: hdrs, body: move rep.body, method: req.method, url: req.url.clone() }
+    }
+}
+
+test "media_fetch: checked redirects strip sensitive cross-origin headers and block SSRF hops" {
+    let replies = std.sync.Shared.new_mutex<Vec<FakeHopReply>>([
+        FakeHopReply { status: 302u16, location: "https://media.other.example/file.mp3" },
+        FakeHopReply { status: 200u16, body: std.bytes.of_str("ok") },
+    ])
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move replies)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { ScriptedMediaFetcher(replies, seen) } {
+        let req = http.ClientRequest.get("https://origin.example/start.mp3")
+            .with_header("Authorization", "Bearer secret")?
+            .with_header("Cookie", "sid=1")?
+        let resp = media_fetch_checked_redirects(req, http.RedirectConfig {}) { u =>
+            if u.contains("127.0.0.1") { .Err("Refusing private or local URL") } else { .Ok(()) }
+        }?
+        assert resp.status == 200u16 && resp.body == std.bytes.of_str("ok")
+    }
+    let log = std.sync.Shared.with_mutex(seen) { v => v.clone() }
+    assert log.len() == 2u64
+    assert log[0u64] == "https://origin.example/start.mp3|auth=Bearer secret|cookie=sid=1"
+    assert log[1u64] == "https://media.other.example/file.mp3|auth=|cookie="
+
+    // SSRF redirect to 127.0.0.1 must be blocked BEFORE contacting hop 1.
+    let ssrf_replies = std.sync.Shared.new_mutex<Vec<FakeHopReply>>([
+        FakeHopReply { status: 302u16, location: "https://127.0.0.1/api/status" },
+        FakeHopReply { status: 200u16, body: std.bytes.of_str("leaked") },
+    ])
+    let ssrf_seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move ssrf_replies)
+    defer std.sync.Shared.release_mutex(move ssrf_seen)
+    provide { ScriptedMediaFetcher(ssrf_replies, ssrf_seen) } {
+        let res = try media_fetch_public(http.ClientRequest.get("https://origin.example/evil.mp3")) { u =>
+            if u.contains("127.0.0.1") { .Err("Refusing private or local URL") } else { .Ok(()) }
+        }
+        assert res is .Err(.BadRequest { .. })
+    }
+    assert std.sync.Shared.with_mutex(ssrf_seen) { v => v.len() } == 1u64
+}
+
+test "media_fetch: media_http_range validates 206 Content-Range and surfaces 416 / out-of-range 200" {
+    let replies = std.sync.Shared.new_mutex<Vec<FakeHopReply>>([
+        // 1. 206 missing Content-Range -> BadGateway
+        FakeHopReply { status: 206u16, body: std.bytes.of_str("abcd") },
+        // 2. 206 mismatched start offset -> BadGateway
+        FakeHopReply { status: 206u16, content_range: "bytes 4-7/10", body: std.bytes.of_str("efgh") },
+        // 3. Valid 206 -> Ok
+        FakeHopReply { status: 206u16, content_range: "bytes 2-5/10", body: std.bytes.of_str("cdef") },
+        // 4. Upstream 416 -> RangeNotSatisfiable with total
+        FakeHopReply { status: 416u16, content_range: "bytes */10" },
+        // 5. Upstream 200 with start >= body_len -> RangeNotSatisfiable with total
+        FakeHopReply { status: 200u16, body: std.bytes.of_str("0123456789") },
+        // 6. Upstream 200 full slice -> zero-copy Ok
+        FakeHopReply { status: 200u16, body: std.bytes.of_str("0123456789") },
+    ])
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move replies)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { ScriptedMediaFetcher(replies, seen) } {
+        assert (try media_http_range("https://cdn.example/a.mp3", 0u64, 3u64) { _u => .Ok(()) }) is .Err(.BadGateway { .. })
+        assert (try media_http_range("https://cdn.example/a.mp3", 0u64, 3u64) { _u => .Ok(()) }) is .Err(.BadGateway { .. })
+        let ok = media_http_range("https://cdn.example/a.mp3", 2u64, 5u64) { _u => .Ok(()) }?
+        assert ok.total == 10u64 && ok.body == std.bytes.of_str("cdef")
+        assert (try media_http_range("https://cdn.example/a.mp3", 20u64, 30u64) { _u => .Ok(()) }) is .Err(.RangeNotSatisfiable { total: 10u64 })
+        assert (try media_http_range("https://cdn.example/a.mp3", 10u64, 20u64) { _u => .Ok(()) }) is .Err(.RangeNotSatisfiable { total: 10u64 })
+        let full = media_http_range("https://cdn.example/a.mp3", 0u64, 9u64) { _u => .Ok(()) }?
+        assert full.total == 10u64 && full.body == std.bytes.of_str("0123456789")
+    }
 }

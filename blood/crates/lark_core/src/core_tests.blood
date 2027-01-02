@@ -246,7 +246,15 @@ test "deltachat: native blood-mail store, pairing QR, slash commands, voice note
             { turn => assert turn.text == "Add milk to groceries" && turn.sender == "Mom" && !turn.is_private; .Some("Added milk.") },
             { _cid, body => sent_replies.push(body.clone()); .Ok(()) },
         )
-        assert ok && sent_replies.len() == 1u64 && sent_replies[0u64] == "Added milk."; assert dc.unpair_contact(saved_mom_id)? == .Some("mom@example.com") && dc.list_paired_contacts()?.is_empty()
+        assert ok && sent_replies.len() == 1u64 && sent_replies[0u64] == "Added milk."
+        let unverified = DcContact { id: 99i64, address: "stranger@example.com", display_name: "Stranger", name: "Stranger", is_verified: false, is_bot: false, is_blocked: false }
+        let blocked = dc.handle_incoming(mut db,
+            DcInboundMessage { contact: unverified, text: "/remote", is_voice: false, voice_path: .None, now_ms: 1_795_651_220_000i64, remote_enabled: true },
+            { _p => .Ok("") }, { _w => true }, { _k, _n => .Ok("https://x.test/should-not-issue") }, { _k => () },
+            { _turn => .Some("nope") }, { _cid, body => sent_replies.push(body.clone()); .Ok(()) },
+        )
+        assert !blocked && sent_replies.len() == 1u64
+        assert dc.unpair_contact(saved_mom_id)? == .Some("mom@example.com") && dc.list_paired_contacts()?.is_empty()
     }
 }
 
@@ -393,12 +401,12 @@ test "timers: Router.restore_timers prunes expired one-shots, advances recurring
         assert summary.terminals_online == 1i64 && summary.timers_fired_total == 1u64 && prom.contains("lark_timers_fired_total 1") && prom.contains("lark_terminals_online 1"); router.on_terminal_disconnected("vocat-met", .Some(t_boot + 20_000i64)); assert router.metrics_summary().terminals_online == 0i64
     }
 }
-test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffmpeg" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("lark-dc-wav-")?; defer std.r#test.TempDir.close_quiet(move tmp)
-        let in_path = tmp.join("note.wav")?
-        std.sys.Fs.write(in_path, audio_dsp.encode_wav16(Vec.filled(960u64, 0x18u8).view_of(), 24_000u32))?
-        let dec = audio_dsp.decode_wav16(decode_voice_note_wav(in_path)?.view_of())?; assert dec.sample_rate == audio_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
+test "dc: decode_voice_note_pcm16 resamples WAV to 16 kHz mono PCM16 via smear without ffmpeg" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let in_path = "/voice_24k.wav"
+        std.sys.Fs.write(in_path, audio_dsp.encode_wav16(Vec.filled(4800u64, 0x18u8).view_of(), 24_000u32))?
+        let pcm = decode_voice_note_pcm16(in_path)?
+        assert pcm.len() >= 3000u64 && pcm.len() <= 3400u64 && pcm.len() % 2u64 == 0u64
     }
 }
 test "ui: Speaking lifecycle, mic speech detection, and non-takeover card banner expiry" {
@@ -659,15 +667,10 @@ test "media: playback checkpoints save every 30s, survive restart, and resume on
 test "listening: in-memory M4A AAC demux decodes and seeks cleanly" {
     let b64 = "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"
     let .Ok(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) else { assert false; return }
-    let .Ok(dec) = lark_media.M4aDecoder.open(move bytes, 0.0) else { assert false; return }
-    assert dec.rate == 44100u32 && dec.channels == 1u32 && dec.duration_secs > 0.2 && dec.duration_secs < 0.5
-    let (out, total): (std.Vec<f32>, u64) = ([], 0u64)
-    loop { let n = dec.next_buffered(mut out); if n == 0u64 { break }; total += n }
-    assert total >= 10000u64 && out.len() == total
-    dec.seek(0.15)
-    let (out2, total2): (std.Vec<f32>, u64) = ([], 0u64)
-    loop { let n = dec.next_buffered(mut out2); if n == 0u64 { break }; total2 += n }
-    assert total2 > 1000u64 && total2 < total
+    provide { std.tasks.PoolTasks } {
+        let dec = lark_media.decode_audio_pcm16(bytes.view_of(), lark_media.DecodeAudioOptions { target_rate: 16_000u32, target_channels: 1u16 })?
+        assert dec.sample_rate == 16_000u32 && dec.channels == 1u16 && dec.frame_count >= 4000u64 && dec.frame_count <= 7000u64 && dec.pcm.len() == dec.frame_count * 2u64
+    }
 }
 test "listening: browser podcast playback persists and resumes progress" {
     let rss = "<rss version=\"2.0\"><channel><title>Test Show</title><item><title>Episode One</title><guid>guid-1</guid><pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate><enclosure url=\"https://cdn.example/ep1.mp3\" type=\"audio/mpeg\" length=\"12345\"/></item></channel></rss>"

@@ -147,7 +147,7 @@ priv fn run_p2p_rpc_worker(
     move rx: Shared<std.sync.Channel<P2pRpcJob>>,
     move replies: Shared<Mutex<std.VecDeque<P2pRpcReply>>>,
     move waker_box: Shared<Mutex<Option<std.sys.Waker>>>,
-) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let router_opt: Option<lark_core.Router> = Shared.with_mutex(router_box) { mut opt => match opt { .Some(r) => .Some(r.share()), .None => .None } }
     Shared.release_mutex_with(move router_box) { move opt => if move opt is .Some(r) { lark_core.Router.release(move r) } }
     defer Shared.release_mutex_with(move waker_box) { move opt => if move opt is .Some(w) { std.sys.Waker.release(move w) } }
@@ -605,7 +605,7 @@ priv fn run_p2p_reactor_loop(
 
 /// Runs the native `blood-p2p` remote PWA listener until daemon shutdown.
 pub fn run_p2p_remote_loop(config: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
     if config.skip_p2p { return }

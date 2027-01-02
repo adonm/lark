@@ -153,7 +153,7 @@ in-repo Bloody docs validation (`bloody check --strict` when installed), and
 ### From Delta Chat & `/remote`
 
 All off-device traffic stays text-only: incoming voice notes are decoded
-100% locally in pure Blood (`blood-voice/audio_dsp` + `lark_media`/`korotkoff`), transcribed
+100% locally in pure Blood (`lark_media`/`smear` WAV/MP4/MKV/Ogg/AAC/Opus/Vorbis/MP3/FLAC/AC-3/DTS + polyphase resampling), transcribed
 locally with **`blood-stt`**, and discarded. Lark never sends audio attachments.
 
 | Command | Effect |

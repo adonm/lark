@@ -42,7 +42,7 @@ priv struct TestClient {
     priv asset_cache: Shared<Mutex<RemoteAssetCache>>, priv sse_cache: Shared<Mutex<SseRenderCache>>,
 }
 priv layer TestLarkExchange(config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>, streams: Shared<Mutex<SseStreamTable>>, asset_cache: Shared<Mutex<RemoteAssetCache>>): http.Exchange
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { let _ = Shared.with_mutex(streams) { mut tbl => tbl.remove(meta.conn_id.raw()) } }
@@ -55,7 +55,7 @@ priv fn make_test_server() -> http.TestServer fails { HttpError } {
     provide { TestRoutesExchange } { http.TestServer.new() catch { e => fail http_error(500u16, "route conflict: ${std.text.show(e)}") } }
 }
 priv fn TestClient.call(client: TestClient, req: http.TestReq) -> http.TestRes needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
-    provide { TestLarkExchange(client.config, client.router_box, client.limiters, client.streams, client.asset_cache), tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, onnx.NoGpuAccel } { client.server.call(req) }
+    provide { TestLarkExchange(client.config, client.router_box, client.limiters, client.streams, client.asset_cache), tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), lark_media.MediaFetcher.FromClient, std.Log.Null, onnx.NoGpuAccel } { client.server.call(req) }
 }
 priv fn TestClient.close(move client: TestClient) needs { std.sys.Fs, std.sys.Net } {
     let TestClient { router_box, limiters, streams, asset_cache, sse_cache, .. } = move client
@@ -282,7 +282,7 @@ priv fn has_header_containing(headers: [HttpHeader], name_lower: str, needle: st
 }
 @tag("slow")
 test "http: /remote caches static assets, serves gzip, emits modulepreload, and sets PWA cache headers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), std.Log.Null, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient, std.Log.Null, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-remote-cache-")?; defer std.test.TempDir.close_quiet(move tmp)
         let remote_dir = std.path.join(tmp.path(), "remote"); std.sys.Fs.make_dir_all(remote_dir)?
         let css_body = std.bytes.Bytes.new(); for _ in 0..120 { css_body.push_str(".card { background: var(--surface); border: 1px solid var(--border); }\n") }
@@ -333,7 +333,7 @@ priv layer HttpCaptureLog(items: Shared<Mutex<Vec<str>>>): std.Log {
 }
 test "lark_http: dispatch_request logs 5xx errors via std.Log" {
     let items: Shared<Mutex<Vec<str>>> = Shared.new_mutex([]); defer Shared.release_mutex(move items)
-    provide { std.sys.Host, HttpCaptureLog(items), std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+    provide { std.sys.Host, HttpCaptureLog(items), std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-log")?; defer std.test.TempDir.close_quiet(move tmp)
         let (router, _tok) = build_test_router(tmp.path())?; defer { lark_core.Router.close(router); lark_core.Router.release(move router) }
         let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache { entries: Map.new() }); defer Shared.release_mutex(move asset_cache)
@@ -465,7 +465,7 @@ priv fn extract_since_param(html: view str) -> u64 {
 @tag("slow")
 test "http: live TCP /remote/events SSE re-verifies token and honors per-client since dedup" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, onnx.NoGpuAccel } {
+        provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_cfg()), lark_media.MediaFetcher.FromClient, std.Log.Null, onnx.NoGpuAccel } {
             let tmp = std.test.TempDir.with_prefix("lark-http-live-sse")?; defer std.test.TempDir.close_quiet(move tmp)
             let (router, tok) = build_test_router(tmp.path())?; let cfg = HttpConfig { host: "127.0.0.1", port: 0, admin_token: "admin-secret", data_dir: tmp.path().clone() }
             let srv = HttpServer.start(cfg, move router)?; let port = srv.bound_port(); let base = "http://127.0.0.1:${port}"
@@ -504,7 +504,7 @@ priv fn batch5_seed_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } f
     db
 }
 priv fn do_get(cfg: HttpConfig, router: lark_core.Router, cache: view Shared<Mutex<RemoteAssetCache>>, path: str, rid: u32, headers: Vec<HttpHeader>, expected: str) -> bool
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let req = HttpRequest { method: "GET", raw_target: path.clone(), path: path.clone(), query_raw: "", headers: headers.clone(), route_id: rid }
     let resp = dispatch_request(cfg, router, cache, req)
     match resp { .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()) == expected, .Sse { .. } => false }
@@ -521,7 +521,7 @@ test "golden: admin and /remote HTTP JSON endpoints preserve exact wire bytes" {
     let models_golden = r#"{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"},"overrides":{}}"#
     let timers_golden = r#"{"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","notes":["C5:150"],"recur":"daily","wake_agent":false,"created_at":"2026-11-26T00:00:00Z","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"remaining_seconds":1795651800}]}"#
     let remote_state_golden = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}],"terminals":[{"id":"term-kitchen","station_id":"kitchen","online":false,"volume":55}],"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"recur":"daily"}],"memories":[{"scope":"shared","key":"dinner","value":"Tacos at 6","version":1,"updated_at":1795651202000,"updated_by":"Dad"}],"voices":[{"id":"edwin","name":"Edwin"},{"id":"maeve","name":"Maeve"},{"id":"bryony","name":"Bryony"},{"id":"tilly","name":"Tilly"},{"id":"imogen","name":"Imogen"},{"id":"pippa","name":"Pippa"},{"id":"toby","name":"Toby"},{"id":"hugh","name":"Hugh"},{"id":"reuben","name":"Reuben"},{"id":"juniper","name":"Juniper"},{"id":"sterling","name":"Sterling"},{"id":"zoey","name":"Zoey"},{"id":"marlowe","name":"Marlowe"},{"id":"hadley","name":"Hadley"},{"id":"miles","name":"Miles"},{"id":"everly","name":"Everly"}],"models":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"}},"media":{"sources":[],"cast_targets":[],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p","allow_cam":false},"media_playback":[],"media_history":[]}"#
-    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient, onnx.NoGpuAccel } {
         let router = lark_core.Router.new(lark_core.RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, batch5_seed_db()?); defer lark_core.Router.release(move router)
         router.set_weather(.Some(open_meteo.WeatherSnapshot { location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64 }), .Some(1_795_651_200_000i64))
         router.set_model_status("stt", "ready"); router.set_model_status("tts", "ready"); router.set_model_status("smart_turn", "loading")
@@ -538,7 +538,7 @@ test "golden: admin and /remote HTTP JSON endpoints preserve exact wire bytes" {
 }
 
 test "http: P2P remote dispatch serves /remote/api/* and refuses admin routes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), std.Log.Null, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient, std.Log.Null, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-p2p")?; defer std.test.TempDir.close_quiet(move tmp)
         let (router, _tok) = build_test_router(tmp.path())?; defer { lark_core.Router.close(router); lark_core.Router.release(move router) }
         let .Some(table) = compile_p2p_remote_router() else { assert false; return }
@@ -551,5 +551,67 @@ test "http: P2P remote dispatch serves /remote/api/* and refuses admin routes" {
         assert match move r_pair { .Regular { status, body, .. } => status == 200u16 && std.text.from_utf8_lossy(body.view_of()).contains("#pair="), _ => false }
         let r_admin = dispatch_p2p_remote_request(table, router, scope, "GET", "/api/status", [], [])
         assert match move r_admin { .Regular { status, .. } => status == 404u16, _ => false }
+    }
+}
+
+priv layer ListenStreamTestFetcher: lark_media.MediaFetcher {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let hdrs = http.ClientHeaders.new()
+        if req.url.contains("/redir-local.mp3") {
+            let _ = try hdrs.append("location", "https://127.0.0.1:8765/api/status")
+            return http.ClientResponse { status: 302u16, headers: hdrs, body: [], method: req.method, url: req.url.clone() }
+        }
+        if req.url.contains("/redir-downgrade.mp3") {
+            let _ = try hdrs.append("location", "http://cdn.example/plain.mp3")
+            return http.ClientResponse { status: 302u16, headers: hdrs, body: [], method: req.method, url: req.url.clone() }
+        }
+        let payload = std.bytes.of_str("0123456789")
+        let range = req.headers.get("range") ?? ""
+        if range == "bytes=0-0" {
+            let _ = try hdrs.append("content-range", "bytes 0-0/10")
+            return http.ClientResponse { status: 206u16, headers: hdrs, body: payload[0u64..1u64].to_vec(), method: req.method, url: req.url.clone() }
+        }
+        if range == "bytes=6-9" {
+            let _ = try hdrs.append("content-range", "bytes 6-9/10")
+            return http.ClientResponse { status: 206u16, headers: hdrs, body: payload[6u64..10u64].to_vec(), method: req.method, url: req.url.clone() }
+        }
+        let _ = try hdrs.append("content-range", "bytes */10")
+        http.ClientResponse { status: 416u16, headers: hdrs, body: [], method: req.method, url: req.url.clone() }
+    }
+}
+
+test "http: remote listen stream resolves suffix ranges as 206 and blocks SSRF redirects with 403" {
+    provide { ListenStreamTestFetcher } {
+        let req_suf = HttpRequest {
+            method: "GET", raw_target: "/remote/api/listen/stream?url=https%3A%2F%2Fcdn.example%2Fep.mp3",
+            path: "/remote/api/listen/stream", query_raw: "url=https%3A%2F%2Fcdn.example%2Fep.mp3",
+            headers: [HttpHeader { name: "range", value: "bytes=-4" }],
+            body: [], route_id: 0u32, params: [], query_params: [("url", "https://cdn.example/ep.mp3")], query_parsed: true,
+        }
+        let resp_suf = handle_remote_listen_stream_get(req_suf)?
+        assert match move resp_suf {
+            .Regular { status, body, headers, .. } => {
+                let has_cr = false
+                for h in headers { if h.name == "Content-Range" && h.value == "bytes 6-9/10" { has_cr = true } }
+                status == 206u16 && body == std.bytes.of_str("6789") && has_cr
+            }
+            _ => false,
+        }
+        let req_ssrf = HttpRequest {
+            method: "GET", raw_target: "/remote/api/listen/stream?url=https%3A%2F%2Fcdn.example%2Fredir-local.mp3",
+            path: "/remote/api/listen/stream", query_raw: "url=https%3A%2F%2Fcdn.example%2Fredir-local.mp3",
+            headers: [], body: [], route_id: 0u32, params: [],
+            query_params: [("url", "https://cdn.example/redir-local.mp3")], query_parsed: true,
+        }
+        let err_ssrf = try handle_remote_listen_stream_get(req_ssrf)
+        assert match err_ssrf { .Err(e) => e.status == 403u16, .Ok(_) => false }
+        let req_dg = HttpRequest {
+            method: "GET", raw_target: "/remote/api/listen/stream?url=https%3A%2F%2Fcdn.example%2Fredir-downgrade.mp3",
+            path: "/remote/api/listen/stream", query_raw: "url=https%3A%2F%2Fcdn.example%2Fredir-downgrade.mp3",
+            headers: [], body: [], route_id: 0u32, params: [],
+            query_params: [("url", "https://cdn.example/redir-downgrade.mp3")], query_parsed: true,
+        }
+        let err_dg = try handle_remote_listen_stream_get(req_dg)
+        assert match err_dg { .Err(e) => e.status == 502u16, .Ok(_) => false }
     }
 }

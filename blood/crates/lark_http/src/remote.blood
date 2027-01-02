@@ -196,7 +196,7 @@ priv fn handle_remote_history_get(router: lark_core.Router, scope: lark_core.Rem
     }
     HttpResponse.json(200u16, router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt).to_json())
 }
-priv fn dispatch_remote_api_get_authed(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
+priv fn dispatch_remote_api_get_authed(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let .Some(rid) = route_id_of(req.route_id) else { fail http_error(404u16, "Not found") }
     match rid {
         .RemoteState => HttpResponse.json(200u16, build_remote_snapshot(router).to_json()),
@@ -215,7 +215,7 @@ priv fn dispatch_remote_api_get_authed(router: lark_core.Router, scope: lark_cor
         .PlaybackQueue => handle_remote_playback_queue_get(router)?, _ => fail http_error(404u16, "Not found"),
     }
 }
-priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
+priv fn handle_remote_api_get(router: lark_core.Router, req: HttpRequest) -> HttpResponse needs { http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
     dispatch_remote_api_get_authed(router, scope, req)?
 }
@@ -448,7 +448,7 @@ pub fn dispatch_p2p_remote_request(
     headers: Vec<HttpHeader>,
     move body: Vec<u8>,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(method) = parse_p2p_method(method_str) else { return HttpResponse.from_error(http_error(405u16, "Method not allowed")) }
     let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
     let target_bytes = std.bytes.of_str(raw_target)
@@ -495,7 +495,7 @@ pub fn dispatch_p2p_remote_request(
 pub fn handle_remote(
     config: HttpConfig, router: lark_core.Router, asset_cache: view Shared<Mutex<RemoteAssetCache>>, req: HttpRequest,
 ) -> HttpResponse
-    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, lark_media.MediaFetcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let .Some(spec) = lark_route_spec(req.route_id) else { fail http_error(404u16, "Not found") }
     if spec.path.starts_with("${lark_api.REMOTE_PATH}/api/") {

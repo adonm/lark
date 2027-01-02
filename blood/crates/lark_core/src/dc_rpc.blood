@@ -130,84 +130,18 @@ pub fn dispatch_slash_command(contact: DcContact, command: SlashCommand, flags: 
     }
 }
 
-// ---- Voice note decoding (100% pure Blood: WAV, Ogg/Opus, Vorbis, MP3, FLAC, M4A) ----
+// ---- Voice note decoding (100% pure Blood via smear in lark_media) ----
 
-priv fn resample_encode_wav16(move pcm: Vec<u8>, src_rate: u32) -> Vec<u8> {
-    let pcm_16k = if src_rate == audio_dsp.SAMPLE_RATE { move pcm }
-        else { audio_dsp.resample_pcm16(pcm.view_of(), src_rate, audio_dsp.SAMPLE_RATE) }
-    audio_dsp.encode_wav16(pcm_16k.view_of(), audio_dsp.SAMPLE_RATE)
-}
-
-priv fn decode_f32_to_wav16(mono_samples: [f32], src_rate: u32) -> Vec<u8> {
-    let raw_pcm = std.bytes.Bytes.with_capacity(mono_samples.len() * 2u64)
-    for i in 0u64..mono_samples.len() {
-        let s = mono_samples[i]
-        let c = if s > 1.0f32 { 1.0f32 } else if s < -1.0f32 { -1.0f32 } else { s }
-        raw_pcm.push_u16_le((c * 32767.0f32).to_i32().to_i16().to_u16())
+/// Decodes an inbound Delta Chat voice/audio file directly into 16 kHz mono signed 16-bit PCM.
+pub fn decode_voice_note_pcm16(audio_path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { DeltaChatError } {
+    let opts = lark_media.DecodeAudioOptions { target_rate: audio_dsp.SAMPLE_RATE, target_channels: 1u16 }
+    let st = std.sys.Fs.stat(audio_path) catch { e => fail DeltaChatError { msg: "cannot stat voice note: ${e.kind.message()}" } }
+    if st.len > opts.max_input_bytes {
+        fail DeltaChatError { msg: "voice note (${st.len} bytes) exceeds limit (${opts.max_input_bytes} bytes)" }
     }
-    resample_encode_wav16(std.bytes.Bytes.into_vec(move raw_pcm), src_rate)
-}
-
-priv fn downmix_interleaved_to_mono(buf: [f32], n: u64, ch: u64, max_mono: u64, mut mono: Vec<f32>) {
-    for f in 0u64..(n / ch) {
-        if mono.len() >= max_mono { break }
-        let sum: f32 = 0.0f32
-        for c in 0u64..ch { sum += buf[f * ch + c] }
-        mono.push(sum / ch.to_f32())
-    }
-}
-
-priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>, DeltaChatError> {
-    let is_mp4 = raw_bytes.len() >= 12u64 && raw_bytes[4u64..8u64].eq(b"ftyp")
-    let mono: Vec<f32> = []
-    let buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
-    let rate: u32 = 0u32
-    if is_mp4 {
-        let dec = match lark_media.M4aDecoder.open(move raw_bytes, 0.0) { .Ok(d) => d, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode M4A voice note: ${e.message()}" }) }
-        rate = dec.rate
-        let (ch, max_mono) = ((if dec.channels == 0u32 { 1u32 } else { dec.channels }).to_u64(), rate.to_u64() * 180u64)
-        while mono.len() < max_mono {
-            buf.clear(); let n = dec.next_buffered(mut buf); if n == 0u64 { break }
-            downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
-        }
-    } else {
-        let track = match lark_media.AudioTrack.open_bytes(move raw_bytes) { .Ok(t) => t, .Err(e) => return .Err(DeltaChatError { msg: "cannot decode voice note: ${e.message()}" }) }
-        rate = track.rate
-        let (ch, max_mono) = ((if track.channels == 0u32 { 1u32 } else { track.channels }).to_u64(), rate.to_u64() * 180u64)
-        while mono.len() < max_mono {
-            let n = track.next(mut buf); if n == 0u64 { break }
-            downmix_interleaved_to_mono(buf.view_of(), n, ch, max_mono, mut mono)
-        }
-    }
-    if rate == 0u32 || mono.is_empty() { return .Err(DeltaChatError { msg: "voice note contained no decodable audio samples" }) }
-    .Ok(decode_f32_to_wav16(mono.view_of(), rate))
-}
-
-priv fn try_decode_wav_pure_blood(raw: [u8]) -> Option<Vec<u8>> {
-    if raw.len() < 44u64 || !raw[0u64..4u64].eq(b"RIFF") || !raw[8u64..12u64].eq(b"WAVE") { return .None }
-    let .Ok(decoded) = (try audio_dsp.decode_wav16(raw)) else { return .None }
-    let max_samples = decoded.sample_rate.to_u64() * 180u64
-    let mono_pcm: Vec<u8> = if decoded.channels == 1u16 {
-        let n = if decoded.pcm.len() > max_samples * 2u64 { max_samples * 2u64 } else { decoded.pcm.len() }
-        let out = std.bytes.Bytes.with_capacity(n)
-        out.push_bytes(decoded.pcm.view_of()[0u64..n])
-        std.bytes.Bytes.into_vec(move out)
-    } else if decoded.channels == 2u16 {
-        let take = if decoded.pcm.len() / 4u64 > max_samples { max_samples } else { decoded.pcm.len() / 4u64 }
-        let out = std.bytes.Bytes.with_capacity(take * 2u64)
-        let v = decoded.pcm.view_of()
-        for i in 0u64..take {
-            let avg = ((std.bytes.load_i16_le(v, i * 4u64).to_i32() + std.bytes.load_i16_le(v, i * 4u64 + 2u64).to_i32()) / 2i32).to_i16()
-            out.push_u16_le(avg.to_u16())
-        }
-        std.bytes.Bytes.into_vec(move out)
-    } else { return .None }
-    .Some(resample_encode_wav16(move mono_pcm, decoded.sample_rate))
-}
-
-/// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV buffer in 100% pure Blood.
-pub fn decode_voice_note_wav(audio_path: str) -> Vec<u8> needs { std.sys.Fs } fails { DeltaChatError } {
     let raw_bytes = std.sys.Fs.read(audio_path) catch { e => fail DeltaChatError { msg: "cannot read voice note: ${e.kind.message()}" } }
-    if try_decode_wav_pure_blood(raw_bytes.view_of()) is .Some(wav) { return wav }
-    match decode_compressed_pure_blood(move raw_bytes) { .Ok(wav) => wav, .Err(e) => fail e }
+    let dec = lark_media.decode_audio_pcm16(raw_bytes.view_of(), opts) catch {
+        e => fail DeltaChatError { msg: "cannot decode voice note: ${e.message()}" },
+    }
+    move dec.pcm
 }

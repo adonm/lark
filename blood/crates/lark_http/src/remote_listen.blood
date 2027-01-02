@@ -87,6 +87,13 @@ pub fn handle_remote_listen_episodes_get(router: lark_core.Router, req: HttpRequ
     })
 }
 
+priv fn check_public_listen_url(url: str) -> Result<(), str> {
+    let t = url.trim()
+    if !(t.starts_with("https://") || t.starts_with("http://")) { return .Err("Only http(s) URLs are supported") }
+    if web_lookup.is_private_or_local_url(t) { return .Err("Refusing private or local URL") }
+    .Ok(())
+}
+
 priv fn require_public_http_url(req: HttpRequest, kind: str) -> str fails { HttpError } {
     let url = (req.query_param("url") ?? "").trim()
     if url.is_empty() { fail http_error(400u16, "${kind} URL is required") }
@@ -95,6 +102,22 @@ priv fn require_public_http_url(req: HttpRequest, kind: str) -> str fails { Http
     }
     if web_lookup.is_private_or_local_url(url) { fail http_error(403u16, "Refusing private or local ${std.text.ascii_lower_str(kind)} URL") }
     url
+}
+
+priv fn map_media_fetch_error(e: lark_media.MediaCodecError) -> HttpError {
+    match e {
+        .BadRequest { msg } => {
+            if msg.contains("private or local") { http_error(403u16, msg) } else { http_error(400u16, msg) }
+        }
+        .RangeNotSatisfiable { .. } => http_error(416u16, "Requested byte range not satisfiable"),
+        .BadGateway { msg } => http_error(502u16, msg),
+    }
+}
+
+priv fn range_not_satisfiable_response(total: u64) -> HttpResponse {
+    HttpResponse.bytes(416u16, "text/plain; charset=utf-8", std.bytes.of_str("Requested byte range not satisfiable"), [
+        HttpHeader { name: "Content-Range", value: "bytes */${total}" },
+    ])
 }
 
 priv fn guess_audio_content_type(url: str) -> str {
@@ -107,15 +130,27 @@ priv fn guess_audio_content_type(url: str) -> str {
     else { "audio/mpeg" }
 }
 
-pub fn handle_remote_listen_stream_get(req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
+pub fn handle_remote_listen_stream_get(req: HttpRequest) -> HttpResponse needs { lark_media.MediaFetcher } fails { HttpError } {
+    let url = require_public_http_url(req, "Audio")?
     let (start, end_req, want_partial): (u64, u64, bool) = match bs_proxy.parse_proxy_range(req.header("range"), .None, REMOTE_LISTEN_STREAM_MAX_SLICE) {
         .Window { start, end, is_partial } => (start, end, is_partial),
-        .NeedTotalForSuffix { .. } => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
+        .NeedTotalForSuffix { suffix_len } => {
+            if suffix_len == 0u64 { return range_not_satisfiable_response(0u64) }
+            let total = (lark_media.media_http_range(url, 0u64, 0u64, check_public_listen_url) catch {
+                lark_media.MediaCodecError.RangeNotSatisfiable { total } => lark_media.MediaHttpRange { total },
+                e => fail map_media_fetch_error(e),
+            }).total
+            if total == 0u64 { return range_not_satisfiable_response(0u64) }
+            let s = if suffix_len >= total { 0u64 } else { total - suffix_len }
+            let max_end = s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64
+            let e = if total - 1u64 < max_end { total - 1u64 } else { max_end }
+            (s, e, true)
+        }
         .Unsatisfiable => fail http_error(416u16, "Requested byte range not satisfiable"),
     }
-    let url = require_public_http_url(req, "Audio")?
-    let slice = match lark_media.media_http_range(url, start, end_req) {
-        .Ok(v) => v, .Err(e) => fail http_error(502u16, e.message()),
+    let slice = lark_media.media_http_range(url, start, end_req, check_public_listen_url) catch {
+        lark_media.MediaCodecError.RangeNotSatisfiable { total } => return range_not_satisfiable_response(total),
+        e => fail map_media_fetch_error(e),
     }
     let ct = guess_audio_content_type(url)
     let len = slice.body.len()
@@ -131,12 +166,12 @@ pub fn handle_remote_listen_stream_get(req: HttpRequest) -> HttpResponse needs {
     HttpResponse.bytes(200u16, ct, move slice.body, move hdrs)
 }
 
-pub fn handle_remote_listen_cover_get(req: HttpRequest) -> HttpResponse needs { http.Client } fails { HttpError } {
+pub fn handle_remote_listen_cover_get(req: HttpRequest) -> HttpResponse needs { lark_media.MediaFetcher } fails { HttpError } {
     let url = require_public_http_url(req, "Cover")?
     let req0 = http.ClientRequest.get(url).with_max_response_bytes(REMOTE_LISTEN_COVER_MAX_BYTES)
-        .with_header("User-Agent", "Lark/0.41 (household listening)") catch { _ => fail http_error(400u16, "Invalid cover request") }
-    let resp = http.execute_with_redirects(req0, http.RedirectConfig {}) catch {
-        e => fail http_error(502u16, "Cover fetch failed: ${e.describe()}"),
+        .with_header("User-Agent", "Lark/0.45 (household listening)") catch { _ => fail http_error(400u16, "Invalid cover request") }
+    let resp = lark_media.media_fetch_public(req0, check_public_listen_url) catch {
+        e => fail map_media_fetch_error(e),
     }
     if !resp.is_ok() { fail http_error(502u16, "Cover upstream returned HTTP ${resp.status}") }
     let ct = resp.header("content-type") ?? "image/jpeg"

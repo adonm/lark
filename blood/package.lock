@@ -1,6 +1,26 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aac"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:00bd3f6b40467c8c76959504ca0ac29d8c1c034d5c05443a9e3c0dc913463aec"
+      path: "libs/aac"
+      deps: ["loud", "mp4"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "ac3"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:008d8c2518cae276ad6965217bb775d946329e84dd845a83ee021244d42fada6"
+      path: "libs/ac3"
+      deps: ["mkv", "mp4"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
       name: "audio"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -267,6 +287,16 @@ Lock {
       allow_ffi: true
     }
     LockedDep {
+      name: "dts"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:c175c9f428da663ed17c05705be95d7f42777180bcad39ead7524dc729b31c1a"
+      path: "libs/dts"
+      deps: ["mkv", "mp4", "resample"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
       name: "ears"
       url: "https://github.com/adonm/blood-stt.git"
       version: "0.1.2"
@@ -274,6 +304,15 @@ Lock {
       hash: "blake3:4ed209b1d1cfd0e43be5ca856f78b281bc20444da2f5a2ec48e4310b5322b0bc"
       path: "pkg/ears"
       caps: [.Clock, .Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "flac"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:0a29b91fa3eea19d2af371fa99416f737afd24ec18467867a25ebe4cb5e10ffe"
+      path: "libs/flac"
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "git"
@@ -334,14 +373,6 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Random]
     }
     LockedDep {
-      name: "korotkoff"
-      url: "https://github.com/sithtoast/korotkoff.git"
-      version: "0.5.0"
-      ref: "refs/tags/v0.5.0"
-      commit: "b7e5b660ae4f211240658ccd6a3e1a4f68f4b2cd"
-      hash: "blake3:f0aa4ad1ee4f286a67af0c4c4b9e5fa922ae00a9abed6f3447674f301611f3d6"
-    }
-    LockedDep {
       name: "llm"
       url: "https://github.com/adonm/blood-llm.git"
       version: "0.1.1"
@@ -372,6 +403,15 @@ Lock {
       hash: "blake3:0ae7797c14be79232df55cdc83f6677f893ed8da6acac93282450dc6b39554ef"
       path: "pkg/log"
       caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "loud"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:81c0b53382e777cae4dc3aab6e9fbf5057c26a9d28476bd74259061dc5a829e8"
+      path: "libs/loud"
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "mail_tls"
@@ -421,6 +461,34 @@ Lock {
       commit: "ce0818c9a060ece36d227b3600010baafa829b89"
       hash: "blake3:c45d55d31c4b8ae2fe699701b13e7af004398ef8044d30c4eb08667928766d29"
       path: "pkg/mime"
+    }
+    LockedDep {
+      name: "mkv"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:4aac627fad396419e1ff960d2ccc100d7fd764eed117e31cd35982cf40ea5d38"
+      path: "libs/mkv"
+      deps: ["mp4", "subs"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "mp3"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:ef25bcc928e6fac6148f6cff85c05025b7d19f98c3ba829bdf94b863d63d6d40"
+      path: "libs/mp3"
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "mp4"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:c427531b380cb7d0c72eb0c3eae2b1d7a0048a2e002fbe55521a5fe3ab5de22a"
+      path: "libs/mp4"
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "neotales.darwin.plist"
@@ -473,6 +541,16 @@ Lock {
       commit: "3a67664caff2e139b2218b922ea9ef411afcb1bd"
       hash: "blake3:ea94940eb8544b25377c319b6ae9c8998775e54ff2e40004548c9684d51d31e9"
       caps: [.Random]
+    }
+    LockedDep {
+      name: "opus"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:34c010d82e8f2447b5a9f4a69275db7f186e5b99b7f5b641db98f90104baff28"
+      path: "libs/opus"
+      deps: ["loud", "mkv", "mp4", "resample"]
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "otel"
@@ -633,6 +711,15 @@ Lock {
       path: "pkg/ratelimit"
     }
     LockedDep {
+      name: "resample"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:3791609e3d72bcc13b85ffac52589f0095ae81c193bc5e261adcc25d0c36206c"
+      path: "libs/resample"
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -651,6 +738,16 @@ Lock {
       path: "pkg/smtp"
       deps: ["mail_tls", "tls"]
       caps: [.Clock, .Fs, .Net, .Random]
+    }
+    LockedDep {
+      name: "subs"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:2dfc97df29714ce7e5f6d0af50a354af564618515fa6a354fa03ecceb41f8d52"
+      path: "libs/subs"
+      deps: ["mp4"]
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "time"
@@ -733,6 +830,16 @@ Lock {
       hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "vorbis"
+      url: "https://github.com/adonm/smear.git"
+      version: "0.1.0"
+      commit: "09186bb5e3ff6b888e90ccdc289b4988ee642065"
+      hash: "blake3:0a6342cc86b5e82a096d661b4c344cce72e6725de054d87e97a4b2ddbf79c2d7"
+      path: "libs/vorbis"
+      deps: ["aac", "mkv", "mp4", "opus", "resample"]
+      caps: [.Fs, .Scheduler]
     }
     LockedDep {
       name: "walk"

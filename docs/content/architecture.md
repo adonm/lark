@@ -24,7 +24,7 @@ graph TD
   HTTP --> WASM[lark_wasm · wasm32]
   CORE --> EDGE[lark_edge · TCP :8766 + speech]
   CORE --> LLM[lark_llm · TLS SSE + 11 tools]
-  CORE --> MEDIA[lark_media · korotkoff + tls12]
+  CORE --> MEDIA[lark_media · smear + tls12]
   CORE --> DB[lark_db · bsqlite WAL v2]
   CORE --> API
   CORE --> PARSE[lark_parse · zero-cap parsers]
@@ -51,7 +51,7 @@ graph TD
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns 18-table `pkg/bsqlite` WAL v2 store with periodic/shutdown checkpointing. |
 | `lark_edge` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | None | TCP `:8766` terminal registry, `MSG_UI_STATE` + `blood-qr`, `blood-voice`/`blood-stt` VAD/STT/TTS streaming, debug ring. Denies higher crates. |
 | `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Thin household adapter over `blood-llm` (`llm`, `llm_auth`, `web_lookup`, `calc`) + 11 tools. Touches only `lark_db` and HTTPS. |
-| `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` (MP3/FLAC/WAV/Ogg) + M4A/M4B demux + `tls12` (`MediaFetcher`). |
+| `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `smear` (WAV/MP4/MKV/Ogg + AAC/Opus/Vorbis/MP3/FLAC/AC-3/DTS + `resample`) and `tls12` (`MediaFetcher`). |
 | `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Household `Router`, `pkg/metrics`, `pkg/otel`, fast-paths, unified playback/queue/handoff, `deploy_resume`, `deltachat`, `bloodstream`. |
 | `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` + `RouterBuilder` + OpenAPI 3.1 (82 paths / 93 ops), `pkg/ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE. |
 | `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `onnx_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (zero `std.Unsafe`; `std.os.Libc` confined to `FsWatchService.Live`), provides `TunnelRunner.Live` & `pkg/log` sink, `pkg/semver` auto-OTA, `pkg/schedule`, `otel.http`, `http.Client.Reactor`, `blood-net/mdns`. |
@@ -122,7 +122,7 @@ State lives in `~/.local/share/lark/lark.db` (`pkg/bsqlite` WAL v2, `0700` dir, 
 ![Pairing, messaging, and remote links](/lark/diagrams/remote-and-messaging.svg)
 
 - **Pure-Blood `/remote` UI:** Served from `larkd` HTTP `:8765` as a `blood-web` SSR + WASM island (`lark_wasm` → `vocat.wasm`, hydrated via `blood-dom.js` + `blood-canvas2d.js`) over JSON API + SSE with **5 primary tabs**: **Home** (stations, virtual VoCat dial, intercom, volume, timers), **Listen** (podcasts, audiobooks, local library upload, chapters, bookmarks, Up Next queue, mini-player + native `<dialog>` audio player), **Watch** (movies/TV/YouTube, debrid, TV cast/AirPlay PIN, Up Next queue, 1-tap TV transfer, history), **Plan** (Calendar with `.ics` bulk paste & Notes), and **System** (Daemon & Voice settings, pairing QR, auth, latency waterfall, and Activity Log).
-- **Single household Delta Chat bot:** Pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`); voice notes decode 100% locally in pure Blood (`lark_media` / `korotkoff` + M4A), transcribe locally via `blood-stt`, and reply text-only.
+- **Single household Delta Chat bot:** Pure-Blood IMAP/SMTP/OpenPGP bot (`"Lark"`); voice notes decode 100% locally in pure Blood (`lark_media` / `smear`), transcribe locally via `blood-stt`, and reply text-only.
 - **Encrypted P2P `/remote` PWA:** `larkd` runs `anomalyco/blood-p2p` (`p2p_endpoint` + `p2p_pair`) over AWS-LC DTLS/Ed25519 so browsers pair once via `lark remote pair` or `/remote`, persist identity in IndexedDB on GitHub Pages, and reconnect automatically; per-device revocation disconnects immediately.
 
 ## Embedded ESP32-S3 firmware (`blood-esp` + ESP-IDF 5.5)

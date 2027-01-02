@@ -453,7 +453,10 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
                     }
                     let _ = dc.handle_incoming(
                         mut db, inbound,
-                        { file_path => try { lark_core.transcribe_voice_wav(h.edge, lark_core.decode_voice_note_wav(file_path)?.view_of())? } },
+                        { file_path => match (try { lark_core.transcribe_voice_pcm16(h.edge, lark_core.decode_voice_note_pcm16(file_path)?.view_of())? }) {
+                            .Ok(t) => .Ok(t)
+                            .Err(err) => { log_daemon_warn("Delta Chat voice note failed for ${contact_addr}: ${err.msg}"); .Err(err) }
+                        } },
                         { words => h.router.broadcast(words).count > 0u64 },
                         { key, cname => match (try h.router.remote_issue(key, cname)) {
                             .Ok(url) => { log_daemon("Delta Chat remote_issue ok for ${key}"); .Ok(url) }

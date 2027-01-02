@@ -3,7 +3,7 @@ namespace lark_http
 
 priv layer LarkProxyFetcher: bs_proxy.ProxyFetcher needs { lark_media.MediaFetcher } {
     fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
-        lark_media.MediaFetcher.execute(req, config)?
+        lark_media.media_fetch_with_redirects(req, config)?
     }
 }
 
@@ -25,8 +25,9 @@ pub linear struct MediaProxyServer {
     priv router: lark_core.Router,
 }
 
-priv fn generate_proxy_secret() -> str needs { std.sys.Random } {
-    match (try std.sys.Random.bytes(16u64)) { .Ok(raw) => std.enc.hex_str(raw.view_of()), .Err(_) => "larkproxy0000000000000000" }
+priv fn generate_proxy_secret() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = std.sys.Random.bytes(16u64) catch { _ => fail std.sys.IoError { path: "/dev/urandom", kind: .Other { code: 5i32 } } }
+    std.enc.hex_str(raw.view_of())
 }
 
 priv fn bind_proxy_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -46,8 +47,8 @@ pub fn MediaProxyServer.start(
     host: str, port: u16, move router: lark_core.Router, secret_override: Option<str> = .None,
 ) -> MediaProxyServer needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     errdefer lark_core.Router.release(move router)
+    let secret = match secret_override { .Some(s) if !s.trim().is_empty() => s.trim(), _ => generate_proxy_secret()? }
     let (listener, bound_port) = bind_proxy_listener(host, port)?
-    let secret = match secret_override { .Some(s) if !s.trim().is_empty() => s.trim(), _ => generate_proxy_secret() }
     router.configure_media_proxy(bound_port, secret)
     let srv_cfg = http.ServerConfig {
         port: bound_port,

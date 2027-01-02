@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 606" width="920" height="606" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
-  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / korotkoff + M4A, zero ffmpeg) and transcribed with blood-stt, and replies stay text-only. For remote control, phones pair once via lark remote pair or /remote to the static GitHub Pages PWA and reconnect directly over anomalyco/blood-p2p WebRTC DataChannels with mutual Ed25519 authentication; revoking a device disconnects it immediately.</desc>
+  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded locally in pure Blood (lark_media / smear, zero ffmpeg) and transcribed with blood-stt, and replies stay text-only. For remote control, phones pair once via lark remote pair or /remote to the static GitHub Pages PWA and reconnect directly over anomalyco/blood-p2p WebRTC DataChannels with mutual Ed25519 authentication; revoking a device disconnects it immediately.</desc>
   <style>
     svg {
       --bg: #fafaf8;

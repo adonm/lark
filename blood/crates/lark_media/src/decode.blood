@@ -1,0 +1,524 @@
+/// Pure-Blood universal audio decoder and polyphase sinc resampler backed by `smear`.
+///
+/// Supports WAV (RIFF/RF64/BW64, S16/S24/S32/F32), MP4/M4A/M4B (AAC-LC, AC-3, E-AC-3, DTS),
+/// Matroska/WebM (Opus, Vorbis, AC-3, E-AC-3, DTS), Ogg (Opus, Vorbis), MP3, FLAC,
+/// raw AC-3/E-AC-3, and raw DTS — all inside an isolated ephemeral `std.sys.MemFs` with zero
+/// disk I/O and strict sample-count bounds to prevent decompression bombs.
+namespace lark_media
+
+/// Target output format and safety bounds for `decode_audio_pcm16`.
+@derive(Copy)
+pub struct DecodeAudioOptions {
+    pub target_rate: u32 = 16_000u32,
+    pub target_channels: u16 = 1u16,
+    pub max_secs: u64 = 180u64,
+    pub max_input_bytes: u64 = 50_331_648u64,
+}
+
+/// Decoded interleaved signed 16-bit little-endian PCM audio.
+pub struct DecodedPcm16 {
+    pub pcm: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frame_count: u64,
+}
+
+priv const MKV_AUDIO_KIND: u64 = 2u64
+priv const FLAC_CHUNK_BYTES: u64 = 262_144u64
+
+@derive(Copy, Eq)
+priv enum DetectedContainer {
+    Wav,
+    Mp4,
+    Matroska,
+    Ogg,
+    Flac,
+    Ac3Raw,
+    DtsRaw,
+    Mp3OrFallback,
+}
+
+priv fn media_bad(msg: str) -> MediaCodecError { MediaCodecError.BadRequest { msg: msg.clone() } }
+
+@budget(max_heap_allocs: 0)
+priv fn max_in_samples_for_rate(src_rate: u64, max_secs: u64) -> u64 {
+    let base = src_rate * max_secs
+    let tail = if src_rate < 4096u64 { src_rate } else { 4096u64 }
+    base + tail
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skip_id3v2_offset(b: [u8]) -> u64 {
+    if b.len() < 10u64 || b[0u64] != 0x49u8 || b[1u64] != 0x44u8 || b[2u64] != 0x33u8 { return 0u64 }
+    if (b[6u64] | b[7u64] | b[8u64] | b[9u64]) >= 0x80u8 { return 0u64 }
+    let body = ((b[6u64].to_u64() & 0x7Fu64) << 21u64)
+        | ((b[7u64].to_u64() & 0x7Fu64) << 14u64)
+        | ((b[8u64].to_u64() & 0x7Fu64) << 7u64)
+        | (b[9u64].to_u64() & 0x7Fu64)
+    let total = 10u64 + body + (if (b[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 })
+    if total < b.len() { total } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_mp4_box_tag(tag: u32) -> bool {
+    tag == 0x66747970u32 || tag == 0x6D6F6F76u32 || tag == 0x6D646174u32 || tag == 0x66726565u32
+        || tag == 0x736B6970u32 || tag == 0x77696465u32 || tag == 0x73747970u32 || tag == 0x6D6F6F66u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sniff_container(bytes: [u8]) -> DetectedContainer {
+    if bytes.len() >= 12u64 {
+        let m0 = std.bytes.load_u32_be(bytes, 0u64)
+        let m8 = std.bytes.load_u32_be(bytes, 8u64)
+        if m8 == 0x57415645u32 && (m0 == 0x52494646u32 || m0 == 0x52463634u32 || m0 == 0x42573634u32) {
+            return .Wav
+        }
+    }
+    if bytes.len() >= 8u64 && is_mp4_box_tag(std.bytes.load_u32_be(bytes, 4u64)) { return .Mp4 }
+    if bytes.len() >= 4u64 && std.bytes.load_u32_be(bytes, 0u64) == 0x1A45DFA3u32 { return .Matroska }
+    let off = skip_id3v2_offset(bytes)
+    if bytes.len() >= off + 4u64 {
+        let m = std.bytes.load_u32_be(bytes, off)
+        if m == 0x4F676753u32 { return .Ogg }
+        if m == 0x664C6143u32 { return .Flac }
+    }
+    if bytes.len() >= 2u64 && bytes[0u64] == 0x0Bu8 && bytes[1u64] == 0x77u8 { return .Ac3Raw }
+    if bytes.len() >= 8u64 && dts.packing_at(bytes, 0u64).is_some() { return .DtsRaw }
+    .Mp3OrFallback
+}
+
+priv fn write_fd_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { MediaCodecError } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..]) catch {
+            e => fail media_bad("failed to buffer decoded audio: ${e.kind.message()}"),
+        }
+        if n == 0u64 { fail media_bad("short write while buffering decoded audio") }
+        done += n
+    }
+}
+
+priv fn read_fd_exact(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { MediaCodecError } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out) catch {
+            e => fail media_bad("failed to read decoded audio: ${e.kind.message()}"),
+        }
+        if n == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cap_edit_pieces(mut pieces: Vec<(u64, u64)>, max_samples: u64) -> (u64, u64) {
+    let kept: Vec<(u64, u64)> = []
+    let total: u64 = 0u64
+    let max_end: u64 = 0u64
+    for (a, b) in pieces {
+        if total >= max_samples { break }
+        if b <= a { continue }
+        let rem = max_samples - total
+        let span = b - a
+        let end = if span <= rem { b } else { a + rem }
+        kept.push((a, end))
+        total += end - a
+        if end > max_end { max_end = end }
+    }
+    pieces = move kept
+    (total, max_end)
+}
+
+priv fn decode_aac_bounded(movie: mp4.Movie, in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let song = aac.read_song(movie) catch {
+        aac.Refused { why } => fail media_bad("cannot decode MP4/AAC audio: ${why}"),
+        mp4.Bad { why } => fail media_bad("cannot decode MP4/AAC audio: ${why}"),
+    }
+    let max_in = max_in_samples_for_rate(song.rate, max_secs)
+    let (heard, max_end) = cap_edit_pieces(mut song.pieces, max_in)
+    if heard == 0u64 { fail media_bad("MP4/AAC audio contains no playable samples") }
+    let need_packets = (max_end + 1023u64) / 1024u64
+    if need_packets < song.place.len() {
+        song.place.truncate(need_packets)
+        song.size.truncate(need_packets)
+    }
+    let floating = song.channels > 2u64
+    aac.play_all(song, in_fd, raw_fd, 1u64, floating) catch {
+        aac.Refused { why } => fail media_bad("cannot decode MP4/AAC audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode MP4/AAC audio: ${kind.message()}"),
+    }
+    resample.read_wav(raw_fd) catch {
+        resample.Bad { why } => fail media_bad("invalid decoded AAC WAV: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot read decoded AAC WAV: ${kind.message()}"),
+    }
+}
+
+priv fn decode_mp3_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let idx = mp3.find_frames(in_fd) catch {
+        mp3.Bad { why } => fail media_bad("cannot decode MP3 audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode MP3 audio: ${kind.message()}"),
+    }
+    let rate = idx.first.rate()
+    let channels = idx.channels
+    let spf = idx.first.granules() * 576u64
+    if rate == 0u64 || channels == 0u64 || spf == 0u64 { fail media_bad("MP3 audio has invalid stream parameters") }
+    let all = idx.frames.len() * spf
+    let avail = if all > idx.skip + idx.drop { all - idx.skip - idx.drop } else { 0u64 }
+    let total = std.num.min(avail, max_in_samples_for_rate(rate, max_secs))
+    if total == 0u64 { fail media_bad("MP3 audio contains no playable samples") }
+    let need_frames = (idx.skip + total + spf - 1u64) / spf + 1u64
+    if need_frames < idx.frames.len() { idx.frames.truncate(need_frames) }
+    let job = mp3.Job { x: move idx, block: mp3.USUAL_BLOCK, kind: .S16, channels, out_at: 0u64, total }
+    let workers: Vec<mp3.Worker> = [mp3.Worker.new()]
+    let _ = mp3.unpack(job, mp3.Tools.new(), in_fd, raw_fd, mut workers) catch {
+        mp3.Bad { why } => fail media_bad("cannot decode MP3 audio: ${why}"),
+    }
+    resample.Wav {
+        f: resample.Format { kind: .S16, channels, rate, mask: resample.usual_mask(channels) },
+        data_at: 0u64, frames: total,
+    }
+}
+
+priv fn decode_flac_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs } fails { MediaCodecError } {
+    let extra = flac.Extra { tags: [], lost: [] }
+    let (info, begin) = flac.read_blocks(in_fd, mut extra) catch {
+        flac.Bad { why } => fail media_bad("cannot decode FLAC audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode FLAC audio: ${kind.message()}"),
+    }
+    if info.channels == 0u64 || info.channels > resample.MAX_CHANNELS || info.rate < resample.MIN_RATE || info.rate > resample.MAX_RATE {
+        fail media_bad("FLAC audio format (${info.channels}ch @ ${info.rate} Hz) is not supported")
+    }
+    let file_size = std.sys.Fs.size(in_fd) catch { e => fail media_bad("cannot size FLAC input: ${e.kind.message()}") }
+    let res_kind: resample.Kind = if info.depth <= 16u64 { .S16 } else if info.depth <= 24u64 { .S24 } else { .S32 }
+    let flac_kind: flac.Kind = if info.depth <= 16u64 { .S16 } else if info.depth <= 24u64 { .S24 } else { .S32 }
+    let shape = flac.Shape { kind: flac_kind, pad: res_kind.bytes() * 8u64 - info.depth }
+    let frame_bytes = res_kind.bytes() * info.channels
+    let max_in = max_in_samples_for_rate(info.rate, max_secs)
+    let task = flac.Task { info, shape, size: file_size }
+    let bench = flac.Bench.new(info.channels)
+    let piece = flac.Piece.new()
+    let buf = std.bytes.Bytes.with_capacity(FLAC_CHUNK_BYTES + flac.PAD)
+    let at = begin
+    let out_at: u64 = 0u64
+    let decoded: u64 = 0u64
+    let prior: Option<flac.Mark> = .None
+    while at < file_size && decoded < max_in {
+        decode_flac_chunk(in_fd, at, file_size, prior, task, mut bench, mut buf, mut piece)?
+        if piece.samples == 0u64 { break }
+        let take = std.num.min(piece.samples, max_in - decoded)
+        let take_bytes = take * frame_bytes
+        write_fd_all(raw_fd, out_at, piece.pcm.view_of()[0u64..take_bytes])?
+        out_at += take_bytes; decoded += take; prior = .Some(piece.last)
+        if piece.to <= at { break }
+        at = piece.to
+        if piece.end == .Wrong { fail media_bad("cannot decode FLAC audio: ${piece.why}") }
+    }
+    if decoded == 0u64 { fail media_bad("FLAC audio contains no playable samples") }
+    resample.Wav {
+        f: resample.Format { kind: res_kind, channels: info.channels, rate: info.rate, mask: resample.usual_mask(info.channels) },
+        data_at: 0u64, frames: decoded,
+    }
+}
+
+priv fn decode_flac_chunk(
+    in_fd: std.os.Fd, at: u64, file_size: u64, prior: Option<flac.Mark>, task: flac.Task,
+    mut bench: flac.Bench, mut buf: std.bytes.Bytes, mut piece: flac.Piece,
+) needs { std.sys.Fs } fails { MediaCodecError } {
+    let stop = std.num.min(at + FLAC_CHUNK_BYTES, file_size)
+    let beyond: u64 = 65_536u64
+    loop {
+        let to = std.num.min(stop + beyond, file_size)
+        buf.clear()
+        while buf.len() < to - at {
+            let n = std.sys.Fs.read_at(in_fd, at + buf.len(), (to - at) - buf.len(), mut buf) catch {
+                e => fail media_bad("cannot read FLAC input: ${e.kind.message()}"),
+            }
+            if n == 0u64 { break }
+        }
+        let len = buf.len()
+        for _ in 0u64..flac.PAD { buf.push_byte(0u8) }
+        let all = at + len >= file_size || beyond >= 1_048_576u64 || at + len < to
+        let ok = try { flac.decode_run(buf.view_of(), len, at, at, stop, false, all, prior, task, mut bench, mut piece)?; true } catch { flac.Short {} => false }
+        if ok { break }
+        beyond *= 4u64
+    }
+    if piece.samples == 0u64 && piece.end == .Wrong { fail media_bad("cannot decode FLAC audio: ${piece.why}") }
+}
+
+priv fn cap_packet_span(first: u64, end: u64, need_made: u64, is_more: (u64) -> bool, piece_samples: (u64) -> u64) -> (u64, u64) {
+    let acc: u64 = 0u64
+    let new_end = first
+    for p_idx in first..end {
+        let fresh = p_idx == first || !is_more(p_idx - 1u64)
+        if fresh && acc >= need_made { break }
+        if fresh { acc += piece_samples(p_idx) }
+        new_end = p_idx + 1u64
+    }
+    (acc, new_end)
+}
+
+priv fn cap_opus_source(mut s: opus.Source, max_samples: u64) -> u64 {
+    if s.links.is_empty() { return 0u64 }
+    let ch0 = s.links[0u64].setup.channels
+    let (rem, total, keep_links) = (max_samples, 0u64, 0u64)
+    for i in 0u64..s.links.len() {
+        if rem == 0u64 || s.links[i].setup.channels != ch0 { break }
+        let l = s.links[i]
+        keep_links += 1u64
+        if l.heard <= rem { total += l.heard; rem -= l.heard; continue }
+        let (acc, new_end) = cap_packet_span(l.first, l.end, l.skip + rem, { j => s.pieces[j].more }, { j => s.pieces[j].samples.to_u64() })
+        s.links[i].heard = rem; s.links[i].made = acc; s.links[i].end = new_end; total += rem; break
+    }
+    s.links.truncate(keep_links)
+    total
+}
+
+priv fn decode_opus_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let src = opus.read_source(in_fd) catch {
+        opus.Bad { why } => fail media_bad("cannot decode Opus audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode Opus audio: ${kind.message()}"),
+    }
+    if src.links.is_empty() { fail media_bad("Opus audio contains no playable streams") }
+    let channels = src.links[0u64].setup.channels
+    let total = cap_opus_source(mut src, max_in_samples_for_rate(48_000u64, max_secs))
+    if total == 0u64 { fail media_bad("Opus audio contains no playable samples") }
+    let job = opus.Job.new(move src, channels, .S16, 0u64, .None)
+    let workers: Vec<opus.Worker> = [opus.Worker.new(channels)]
+    let _ = job.run(opus.Turns.new(), in_fd, raw_fd, mut workers) catch {
+        opus.Bad { why } => fail media_bad("cannot decode Opus audio: ${why}"),
+    }
+    resample.Wav {
+        f: resample.Format { kind: .S16, channels, rate: 48_000u64, mask: resample.usual_mask(channels) },
+        data_at: 0u64, frames: total,
+    }
+}
+
+priv fn cap_vorbis_source(mut s: vorbis.Source, max_samples: u64) -> u64 {
+    if s.links.is_empty() { return 0u64 }
+    let (rem, total, keep_links) = (max_samples, 0u64, 0u64)
+    for i in 0u64..s.links.len() {
+        if rem == 0u64 { break }
+        let l = s.links[i]
+        keep_links += 1u64
+        if l.heard <= rem { total += l.heard; rem -= l.heard; continue }
+        let (acc, new_end) = cap_packet_span(
+            l.first, l.end, l.skip + rem,
+            { j => s.pieces[j].more },
+            { j => let p = s.pieces[j]; if p.at == 0u64 { p.len.to_u64() } else { p.samples.to_u64() } },
+        )
+        s.links[i].heard = rem; s.links[i].made = acc; s.links[i].end = new_end; total += rem; break
+    }
+    s.links.truncate(keep_links)
+    total
+}
+
+priv fn decode_vorbis_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let src = vorbis.read_source(in_fd) catch {
+        vorbis.Bad { why } => fail media_bad("cannot decode Vorbis audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode Vorbis audio: ${kind.message()}"),
+    }
+    if src.links.is_empty() { fail media_bad("Vorbis audio contains no playable streams") }
+    try { src.choose(0u64)? } catch {
+        vorbis.Bad { .. } => {
+            src.choose(1u64) catch { vorbis.Bad { why } => fail media_bad("cannot decode Vorbis audio: ${why}") }
+        }
+    }
+    let head = src.links[0u64].head
+    let total = cap_vorbis_source(mut src, max_in_samples_for_rate(head.rate, max_secs))
+    if total == 0u64 { fail media_bad("Vorbis audio contains no playable samples") }
+    let job = vorbis.Job.new(move src, .S16, 0u64, vorbis.BLOCK)
+    let workers: Vec<vorbis.Worker> = [vorbis.Worker.new(head.channels)]
+    job.run(in_fd, raw_fd, mut workers) catch {
+        vorbis.Bad { why } => fail media_bad("cannot decode Vorbis audio: ${why}"),
+    }
+    resample.Wav {
+        f: resample.Format { kind: .S16, channels: head.channels, rate: head.rate, mask: resample.usual_mask(head.channels) },
+        data_at: 0u64, frames: total,
+    }
+}
+
+priv fn decode_ac3_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let src = ac3.read_source(in_fd) catch {
+        ac3.Bad { why } => fail media_bad("cannot decode AC-3 audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode AC-3 audio: ${kind.message()}"),
+    }
+    let rate = src.rate
+    let max_in = max_in_samples_for_rate(rate, max_secs)
+    let (heard, max_end) = cap_edit_pieces(mut src.pieces, max_in)
+    if heard == 0u64 { fail media_bad("AC-3 audio contains no playable samples") }
+    let acc: u64 = 0u64
+    let keep_units: u64 = 0u64
+    for i in 0u64..src.units.len() {
+        keep_units = i + 1u64
+        acc += src.units[i].blocks.to_u64() * 256u64
+        if acc >= max_end { break }
+    }
+    if keep_units < src.units.len() { src.units.truncate(keep_units) }
+    src.samples = acc
+    let keys = ac3.Keys.new()
+    let facts = ac3.look(src, in_fd, keys) catch {
+        ac3.Bad { why } => fail media_bad("cannot probe AC-3 audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot probe AC-3 audio: ${kind.message()}"),
+    }
+    let wish = ac3.Wish {}
+    let layout = ac3.layout_for(wish, facts.speakers)
+    let outs = layout.speakers.len()
+    let mask = layout.mask
+    let job = ac3.Job.new(move src, wish, move layout, .S16)
+    let workers: Vec<ac3.Worker> = [ac3.Worker.new(outs)]
+    job.run(keys, in_fd, raw_fd, mut workers) catch {
+        ac3.Bad { why } => fail media_bad("cannot decode AC-3 audio: ${why}"),
+    }
+    resample.Wav {
+        f: resample.Format { kind: .S16, channels: outs, rate, mask },
+        data_at: 0u64, frames: heard,
+    }
+}
+
+priv fn decode_dts_bounded(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let src = dts.read_source(in_fd) catch {
+        dts.Bad { why } => fail media_bad("cannot decode DTS audio: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot decode DTS audio: ${kind.message()}"),
+    }
+    src.choose(in_fd, true) catch {
+        dts.Bad { why } => fail media_bad("cannot select DTS layer: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot select DTS layer: ${kind.message()}"),
+    }
+    let rate = src.rate
+    let per = src.per
+    if rate == 0u64 || per == 0u64 { fail media_bad("DTS audio has invalid stream parameters") }
+    let all = src.steps * per
+    let skip = std.num.min(src.skip, all)
+    let avail = std.num.min(src.heard ?? all, all - skip)
+    let heard = std.num.min(avail, max_in_samples_for_rate(rate, max_secs))
+    if heard == 0u64 { fail media_bad("DTS audio contains no playable samples") }
+    let need_steps = (skip + heard + per - 1u64) / per + 2u64
+    let acc_steps: u64 = 0u64
+    let keep_frames: u64 = 0u64
+    for i in 0u64..src.frames.len() {
+        keep_frames = i + 1u64
+        acc_steps += src.frames[i].steps.to_u64()
+        if acc_steps >= need_steps { break }
+    }
+    if keep_frames < src.frames.len() { src.frames.truncate(keep_frames) }
+    src.steps = acc_steps
+    src.heard = .Some(heard)
+    let plain = src.plain.clone()
+    let out_fmt = resample.Format { kind: .S16, channels: plain.len(), rate, mask: src.mask }
+    let job = dts.Job.new(move src, out_fmt, [], plain, 0u64, .None)
+    let workers: Vec<dts.Worker> = [dts.Worker.new(job.source)]
+    let _ = job.run(dts.Tables.new(), in_fd, raw_fd, mut workers) catch {
+        dts.Bad { why } => fail media_bad("cannot decode DTS audio: ${why}"),
+    }
+    resample.Wav { f: out_fmt, data_at: 0u64, frames: heard }
+}
+
+priv fn decode_mp4_dispatch(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let movie = mp4.Movie.read(in_fd) catch {
+        mp4.Bad { why } => fail media_bad("cannot read MP4/M4A container: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot read MP4/M4A container: ${kind.message()}"),
+    }
+    let aac_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_aac_bounded(movie, in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if aac_res is .Ok(w) { return w }
+    let ac3_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_ac3_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if ac3_res is .Ok(w) { return w }
+    let dts_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_dts_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if dts_res is .Ok(w) { return w }
+    match aac_res { .Err(e) => fail e, .Ok(w) => w }
+}
+
+priv fn decode_mkv_dispatch(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let hdr = mkv.File.read_headers(in_fd) catch {
+        mp4.Bad { why } => fail media_bad("cannot read Matroska/WebM container: ${why}"),
+        std.sys.IoError { kind, .. } => fail media_bad("cannot read Matroska/WebM container: ${kind.message()}"),
+    }
+    for tr in hdr.tracks {
+        if tr.kind != MKV_AUDIO_KIND { continue }
+        if tr.codec == .Opus { return decode_opus_bounded(in_fd, raw_fd, max_secs)? }
+        if tr.codec == .Ac3 || tr.codec == .Eac3 { return decode_ac3_bounded(in_fd, raw_fd, max_secs)? }
+        if tr.codec_id == "A_VORBIS" { return decode_vorbis_bounded(in_fd, raw_fd, max_secs)? }
+        if tr.codec_id.starts_with("A_DTS") { return decode_dts_bounded(in_fd, raw_fd, max_secs)? }
+        fail media_bad("unsupported Matroska/WebM audio codec '${tr.codec_id}'")
+    }
+    fail media_bad("Matroska/WebM container has no audio track")
+}
+
+priv fn decode_ogg_dispatch(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let opus_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_opus_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if opus_res is .Ok(w) { return w }
+    decode_vorbis_bounded(in_fd, raw_fd, max_secs)?
+}
+
+priv fn decode_fallback_dispatch(in_fd: std.os.Fd, raw_fd: std.os.Fd, max_secs: u64) -> resample.Wav needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let mp3_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_mp3_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if mp3_res is .Ok(w) { return w }
+    let ac3_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_ac3_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if ac3_res is .Ok(w) { return w }
+    let dts_res: Result<resample.Wav, MediaCodecError> = try { .Ok(decode_dts_bounded(in_fd, raw_fd, max_secs)?) } catch { e => .Err(e) }
+    if dts_res is .Ok(w) { return w }
+    fail media_bad("unsupported audio format; WAV, MP4/M4A (AAC/AC-3/DTS), WebM/MKV (Opus/Vorbis/AC-3/DTS), Ogg (Opus/Vorbis), MP3, FLAC, AC-3 and DTS are supported")
+}
+
+priv fn decode_in_memfs(bytes: [u8], opts: DecodeAudioOptions) -> DecodedPcm16 needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    std.sys.Fs.write("/in", bytes.to_vec()) catch { e => fail media_bad("cannot stage audio input: ${e.kind.message()}") }
+    let in_fd = std.sys.Fs.open("/in", .Read) catch { e => fail media_bad("cannot open staged audio: ${e.kind.message()}") }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let raw_fd = std.sys.Fs.open("/raw", .ReadWriteCreateTrunc) catch { e => fail media_bad("cannot allocate decode buffer: ${e.kind.message()}") }
+    defer std.sys.Fs.close_quiet(move raw_fd)
+    let kind = sniff_container(bytes)
+    let use_in_fd = kind == .Wav
+    let wav = match kind {
+        .Wav => resample.read_wav(in_fd) catch {
+            resample.Bad { why } => fail media_bad("cannot decode WAV audio: ${why}"),
+            std.sys.IoError { kind: k, .. } => fail media_bad("cannot decode WAV audio: ${k.message()}"),
+        },
+        .Mp4 => decode_mp4_dispatch(in_fd, raw_fd, opts.max_secs)?,
+        .Matroska => decode_mkv_dispatch(in_fd, raw_fd, opts.max_secs)?,
+        .Ogg => decode_ogg_dispatch(in_fd, raw_fd, opts.max_secs)?,
+        .Flac => decode_flac_bounded(in_fd, raw_fd, opts.max_secs)?,
+        .Ac3Raw => decode_ac3_bounded(in_fd, raw_fd, opts.max_secs)?,
+        .DtsRaw => decode_dts_bounded(in_fd, raw_fd, opts.max_secs)?,
+        .Mp3OrFallback => decode_fallback_dispatch(in_fd, raw_fd, opts.max_secs)?,
+    }
+    if wav.frames == 0u64 { fail media_bad("Audio file contains no playable samples") }
+    if use_in_fd { finalize_pcm16(in_fd, wav, opts)? } else { finalize_pcm16(raw_fd, wav, opts)? }
+}
+
+priv fn finalize_pcm16(pcm_fd: std.os.Fd, wav: resample.Wav, opts: DecodeAudioOptions) -> DecodedPcm16 needs { std.sys.Fs, std.tasks.Tasks } fails { MediaCodecError } {
+    let target_ch = opts.target_channels.to_u64()
+    let target_rate = opts.target_rate.to_u64()
+    let to = resample.Format { kind: .S16, channels: target_ch, rate: target_rate, mask: resample.usual_mask(target_ch) }
+    let max_out_frames = opts.max_secs * target_rate
+    if wav.f.kind == to.kind && wav.f.channels == to.channels && wav.f.rate == to.rate {
+        let out_frames = std.num.min(wav.frames, max_out_frames)
+        let pcm = read_fd_exact(pcm_fd, wav.data_at, out_frames * to.frame())?
+        return DecodedPcm16 { pcm, sample_rate: opts.target_rate, channels: opts.target_channels, frame_count: out_frames }
+    }
+    let plan = resample.Plan.new(wav.f, to, false) catch {
+        resample.Bad { why } => fail media_bad("cannot resample audio: ${why}"),
+    }
+    let out_fd = std.sys.Fs.open("/out", .ReadWriteCreateTrunc) catch { e => fail media_bad("cannot allocate resample buffer: ${e.kind.message()}") }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let workers = resample.make_workers(plan, 1u64)
+    let out_frames = resample.convert_file(plan, pcm_fd, wav, out_fd, 0u64, mut workers, max_out_frames) catch {
+        resample.Bad { why } => fail media_bad("cannot resample audio: ${why}"),
+    }
+    if out_frames == 0u64 { fail media_bad("Audio produced zero resampled frames") }
+    let pcm = read_fd_exact(out_fd, 0u64, out_frames * to.frame())?
+    DecodedPcm16 { pcm, sample_rate: opts.target_rate, channels: opts.target_channels, frame_count: out_frames }
+}
+
+/// Decodes an audio file in memory to bounded interleaved signed 16-bit little-endian PCM
+/// at `options.target_rate` Hz and `options.target_channels` channels using `smear`.
+pub fn decode_audio_pcm16(bytes: [u8], options: DecodeAudioOptions) -> DecodedPcm16 needs { std.tasks.Tasks } fails { MediaCodecError } {
+    if bytes.is_empty() { fail media_bad("Audio input is empty") }
+    if options.max_input_bytes == 0u64 || bytes.len() > options.max_input_bytes {
+        fail media_bad("Audio input (${bytes.len()} bytes) exceeds limit (${options.max_input_bytes} bytes)")
+    }
+    if options.target_rate.to_u64() < resample.MIN_RATE || options.target_rate.to_u64() > resample.MAX_RATE {
+        fail media_bad("Target sample rate ${options.target_rate} Hz is outside ${resample.MIN_RATE}..${resample.MAX_RATE} Hz")
+    }
+    if options.target_channels == 0u16 || options.target_channels.to_u64() > resample.MAX_CHANNELS {
+        fail media_bad("Target channel count ${options.target_channels} is outside 1..${resample.MAX_CHANNELS}")
+    }
+    if options.max_secs == 0u64 { fail media_bad("Maximum decode duration must be positive") }
+    provide { std.sys.MemFs } { decode_in_memfs(bytes, options)? }
+}
