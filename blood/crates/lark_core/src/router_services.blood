@@ -58,9 +58,12 @@ pub fn Router.restore_timers(r: Router, now_ms_opt: Option<i64> = .None) -> u64 
 }
 
 /// 1-second daemon tick: fires due timers and expires timed `Custom` cards / `LED`s.
-pub fn Router.tick_clock_and_timers(r: Router, background: bool = true, now_ms_opt: Option<i64> = .None) -> Vec<Timer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
-    let now_ms = now_ms_opt ?? wall_now_ms(); let _ = background
-    let fired: Vec<Timer> = (try r.tick_timers(.Some(now_ms))).ok() ?? []
+pub fn Router.tick_clock_and_timers(r: Router, now_ms_opt: Option<i64> = .None) -> Vec<Timer> needs { std.Log, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let fired: Vec<Timer> = match (try r.tick_timers(.Some(now_ms))) {
+        .Ok(v) => v,
+        .Err(e) => { std.Log.warn("larkd: timer tick failed: ${e.msg}"); [] },
+    }
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         if st.closed { return }
@@ -391,6 +394,20 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
 
 /// Returns deduplicated parent directories for credential files tracked by `Router`'s `AuthStore`.
 pub fn Router.auth_watch_dirs(r: Router) -> Vec<str> { Shared.with_mutex(r.state) { st => match st.auth_store { .Some(a) => a.watch_dirs(), .None => [] } } }
+
+/// Returns exact credential file paths tracked by `Router`'s `AuthStore` (opencode.db, auth.json, auth-cache.json).
+pub fn Router.auth_watch_files(r: Router) -> Vec<str> {
+    Shared.with_mutex(r.state) { st => match st.auth_store {
+        .Some(a) => {
+            let out: Vec<str> = []
+            if a.opencode_db_path is .Some(p) && !p.trim().is_empty() { out.push(p.trim().clone()) }
+            if a.auth_json_path is .Some(p) && !p.trim().is_empty() { out.push(p.trim().clone()) }
+            if a.cache_path is .Some(p) && !p.trim().is_empty() { out.push(p.trim().clone()) }
+            out
+        },
+        .None => [],
+    } }
+}
 
 /// Enables or disables `pkg/watch` event-driven mode on `Router`'s `AuthStore` and `Brain`.
 pub fn Router.set_auth_watch_active(r: Router, active: bool) {

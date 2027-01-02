@@ -73,7 +73,7 @@ priv fn station_from_db_resp(status: u16, router: lark_core.Router, st: lark_db.
     HttpResponse.json(status, w.finish())
 }
 priv fn terminal_telemetry(remote_map: view Map<str, lark_core.RemoteTerminal>, id: str) -> (i64, Option<i8>, Option<bool>, Option<f64>) {
-    let .Some(rt) = remote_map.get_view(id) else { return (lark_db.DEFAULT_TERMINAL_VOLUME, .None, .None, .None) }
+    let .Some(rt) = remote_map.get_view(id) else { return (lark_db.default_terminal_volume_for(id), .None, .None, .None) }
     (rt.volume, rt.battery_pct, rt.charging, match rt.sensors { .Some(s) => s.temp_c, .None => .None })
 }
 priv fn collect_terminal_summaries(router: lark_core.Router) -> Vec<TerminalSummaryView> needs { std.sys.Fs, std.sys.Clock } {
@@ -103,7 +103,7 @@ priv fn terminal_entry_resp(router: lark_core.Router, tid: str, override_volume:
     for t in move collect_terminal_summaries(router) {
         if t.id == tid { return json_ok(match override_volume { .Some(v) => TerminalSummaryView { volume: v, ..t }, .None => t }) }
     }
-    json_ok(TerminalSummaryView { id: tid.clone(), station_id: "", kind: "terminal", online: false, ip: "", firmware: "", board: "terminal", volume: override_volume ?? lark_db.DEFAULT_TERMINAL_VOLUME })
+    json_ok(TerminalSummaryView { id: tid.clone(), station_id: "", kind: "terminal", online: false, ip: "", firmware: "", board: "terminal", volume: override_volume ?? lark_db.default_terminal_volume_for(tid) })
 }
 priv fn resolve_terminal_station(router: lark_core.Router, tid: str) -> Option<str> needs { std.sys.Fs } {
     for dt in router.diagnostics().terminals { if dt.id == tid && !dt.station_id.is_empty() { return .Some(dt.station_id.clone()) } }

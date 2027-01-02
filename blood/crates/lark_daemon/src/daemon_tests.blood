@@ -252,16 +252,51 @@ test "daemon: pkg/watch detects file writes and classifies Auth/Remote targets" 
         let w = watch.Watch.open(watch.Config { ignore: ["*.tmp"], coalesce_ms: 20u64, gitignore: false })?; defer watch.Watch.close(move w)
         let root_id_opt = w.attach(fw_dir); assert root_id_opt is .Some(_)
         let resolved_fw = resolve_abs_dir(fw_dir)
+        let auth_path = std.path.join(resolved_fw, "auth.json")
+        let auth_files: Vec<str> = [auth_path.clone()]
         let roots: Vec<WatchedRoot> = [WatchedRoot { root_id: root_id_opt ?? 0u32, dir: resolved_fw.clone(), cats: WATCH_CAT_AUTH }]
-        std.sys.Fs.write(std.path.join(resolved_fw, "lark.bin"), std.bytes.of_str("fw-bytes"))?
-        let batch: Vec<watch.Event> = []; let seen = false
+        std.sys.Fs.write(auth_path, std.bytes.of_str("{\"a\":1}"))?
+        let batch: Vec<watch.Event> = []; let over: Vec<watch.Overflow> = []; let seen = false
         for _ in 0u64..8u64 {
             if w.next_batch(mut batch, 150u64)? == 0u64 { continue }
-            for ev in batch { if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_AUTH) != 0u8 { seen = true } }
-            batch.clear(); if seen { break }
+            if (classify_watch_batch(roots.view_of(), auth_files.view_of(), batch.view_of(), over.view_of()) & WATCH_CAT_AUTH) != 0u8 { seen = true }
+            batch.clear(); over.clear(); if seen { break }
         }
         assert seen
     }
+}
+
+test "daemon: fs_watch classifies only exact auth credential paths and remote asset filenames" {
+    let auth_dir = "/tmp/lark-watch-auth"
+    let remote_dir = "/tmp/lark-watch-remote"
+    let auth_file = "/tmp/lark-watch-auth/auth.json"
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { root_id: 1u32, dir: auth_dir, cats: WATCH_CAT_AUTH },
+        WatchedRoot { root_id: 2u32, dir: remote_dir, cats: WATCH_CAT_REMOTE },
+    ]
+    let auth_files: Vec<str> = [auth_file.clone(), "/tmp/lark-watch-auth/opencode.db"]
+    let ignored: Vec<watch.Event> = [
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-wal", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-shm", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/other.json", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-remote/unrelated.txt", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/page.css", kind: .Update },
+    ]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), ignored.view_of(), []) == 0u8
+    let auth_hit: Vec<watch.Event> = [watch.Event { path: auth_file.clone(), kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), auth_hit.view_of(), []) == WATCH_CAT_AUTH
+    let db_hit: Vec<watch.Event> = [watch.Event { path: "/tmp/lark-watch-auth/opencode.db", kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), db_hit.view_of(), []) == WATCH_CAT_AUTH
+    let remote_hit: Vec<watch.Event> = [watch.Event { path: "/tmp/lark-watch-remote/page.css", kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), remote_hit.view_of(), []) == WATCH_CAT_REMOTE
+    let mixed: Vec<watch.Event> = [
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-wal", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-remote/vocat.wasm", kind: .Update },
+    ]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), mixed.view_of(), []) == WATCH_CAT_REMOTE
+    let over: Vec<watch.Overflow> = [watch.Overflow { root_id: 1u32 }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), [], over.view_of()) == WATCH_CAT_AUTH
 }
 
 test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch-mode zero-stat reload" {

@@ -364,7 +364,7 @@ test "verify: exhaustive VoCat UI mode space & transition_mode effect invariants
 
 // ---- 7. Timer restore, WAV resample, UI Speaking/follow-up ------------------
 test "timers: Router.restore_timers prunes expired one-shots, advances recurring, and metrics track live activity" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
         let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_795_651_200_000i64
         assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Tea"), in_seconds: .Some(60.0) } }, .Some(t0))?.id.is_empty()
@@ -372,7 +372,7 @@ test "timers: Router.restore_timers prunes expired one-shots, advances recurring
         let t_boot = t0 + 7_200_000i64; assert router.restore_timers(.Some(t_boot))? == 1u64
         let active = router.timer_list(.None, .Some(t_boot))?; assert active.len() == 1u64 && active[0u64].label == "Standup" && active[0u64].remaining_s > 0i64
         router.on_terminal_connected(make_test_terminal_info("vocat-met"), .Some(t_boot)); assert !router.timer_set(SetTimerInput { station_id: "kitchen", edit: TimerEdit { label: .Some("Eggs"), in_seconds: .Some(10.0) } }, .Some(t_boot))?.id.is_empty()
-        assert router.tick_clock_and_timers(false, .Some(t_boot + 15_000i64)).len() == 1u64; let summary = router.metrics_summary(); let prom = router.metrics_prometheus()
+        assert router.tick_clock_and_timers(.Some(t_boot + 15_000i64)).len() == 1u64; let summary = router.metrics_summary(); let prom = router.metrics_prometheus()
         assert summary.terminals_online == 1i64 && summary.timers_fired_total == 1u64 && prom.contains("lark_timers_fired_total 1") && prom.contains("lark_terminals_online 1"); router.on_terminal_disconnected("vocat-met", .Some(t_boot + 20_000i64)); assert router.metrics_summary().terminals_online == 0i64
     }
 }
@@ -385,7 +385,7 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
     }
 }
 test "ui: Speaking lifecycle, on_audio_level ticks, and non-takeover card banner expiry" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
         let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?; let t0: i64 = 1_795_651_200_000i64; router.on_terminal_connected(make_test_terminal_info("vocat-tk"), .Some(t0))
         let .Some(sid) = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0)) else { assert false; return }
@@ -394,7 +394,7 @@ test "ui: Speaking lifecycle, on_audio_level ticks, and non-takeover card banner
         router.on_audio_level("vocat-tk", AudioLevelSource.MicVoiced, [70u8, 85u8], .Some(t0 + 2500i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
         router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true }); let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0); assert resp.contains("\"ok\":true")
         let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms, _ => .None } }; let .Some(exp_ms) = exp_opt else { assert false; return }
-        let _ = router.tick_clock_and_timers(false, .Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
+        let _ = router.tick_clock_and_timers(.Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
     }
 }
 test "native UI speaking transition and follow-up cancel" {
@@ -1049,4 +1049,76 @@ priv fn playback_key_trial(mut t: std.Tape) -> bool {
 test "property: normalize_playback_key canonicalizes URLs and is idempotent" {
     verify.property(seed: 0x9ab_cdefu64, trials: 80u64) { mut t => playback_key_trial(mut t) }
 }
+
+// ---- Batch 1: timer atomicity, metrics gauge, retention, cast session detach ----
+
+test "timers: recurring tick_due reschedules atomically and rolls back claim on reschedule failure" {
+    provide { std.sys.Host } {
+        let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
+        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
+        let base = parse_timer_at("2026-11-27T07:30:00Z", .Some(0i32), .Some("UTC"))?
+        let rec = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(60.0), label: .Some("Daily"), r#recur: .Some("daily") } }, base)?
+        let due = base + 60_000i64
+        assert sched.tick_due(mut db, due)?.len() == 1u64
+        let rows = db.list_timers(.None)?
+        assert rows.len() == 1u64 && rows[0u64].id == rec.id && rows[0u64].r#recur == "daily"
+        let next_fire = parse_timer_at(rows[0u64].fire_at, .Some(0i32), .Some("UTC"))?; assert next_fire > due
+        let _ = db.query_raw("CREATE TRIGGER block_timer_insert BEFORE INSERT ON timers BEGIN SELECT RAISE(ABORT, 'blocked'); END")?
+        let rows_before = db.list_timers(.None)?
+        let failed = match (try sched.tick_due(mut db, next_fire)) { .Err(_) => true, .Ok(_) => false }
+        assert failed
+        let rows_after = db.list_timers(.None)?
+        assert rows_after.len() == rows_before.len() && rows_after[0u64].id == rec.id && rows_after[0u64].fire_at == rows_before[0u64].fire_at
+        let _ = db.query_raw("DROP TRIGGER block_timer_insert")?
+        assert sched.tick_due(mut db, next_fire)?.len() == 1u64
+    }
+}
+
+test "metrics: terminals_online gauge updates after delete_terminal and refreshes in summary/prometheus" {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let t0: i64 = 1_795_651_200_000i64
+        router.on_terminal_connected(make_test_terminal_info("vocat-g1"), .Some(t0))
+        router.on_terminal_connected(make_test_terminal_info("vocat-g2"), .Some(t0))
+        assert router.metrics_summary().terminals_online == 2i64
+        assert router.delete_terminal("vocat-g1")
+        assert router.metrics_summary().terminals_online == 1i64 && router.metrics_prometheus().contains("lark_terminals_online 1")
+        assert router.delete_terminal("vocat-g2")
+        assert router.metrics_summary().terminals_online == 0i64
+    }
+}
+
+test "messages: Router.prune_old_messages deletes messages older than 30 days" {
+    provide { std.sys.Host, std.Log.Null } {
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        let now: i64 = 1_800_000_000_000i64
+        Shared.with_mutex(router.state) { mut st =>
+            st.db.append_message(lark_db.Message { id: "old", station_id: "kitchen", role: "user", sender: "Sam", text: "old", source: "voice", channel: "in_person", ts_ms: now - lark_db.MESSAGE_RETENTION_MS - 1i64 })?
+            st.db.append_message(lark_db.Message { id: "new", station_id: "kitchen", role: "user", sender: "Sam", text: "new", source: "voice", channel: "in_person", ts_ms: now })?
+        }
+        assert router.prune_old_messages(.Some(now)) == 1u64
+        let left = Shared.with_mutex(router.state) { mut st => st.db.list_messages(lark_db.MessageQuery { limit: 10i64 })? }
+        assert left.messages.len() == 1u64 && left.messages[0u64].id == "new"
+        assert router.prune_old_messages(.Some(now)) == 0u64
+    }
+}
+
+test "media: checkpoint and keepalive handle empty and active cast sessions without holding the session lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let router = Router.new(RouterConfig {}, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
+        http.ClientStubCtrl.clear_requests()
+        assert router.checkpoint_media_playback(30_000i64, false) == 0u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+        router.keepalive_media_sessions()
+        assert http.ClientStubCtrl.request_count() == 0u64
+        seed_dlna_tv_config(router)?
+        register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
+        let pb = router.media_play(MediaPlayRequest { url: "https://cdn.pm.test/movie.mp4", title: "Movie", station_id: "kitchen" })?
+        assert pb.target_id == DLNA_TV_ID
+        router.keepalive_media_sessions()
+        assert router.checkpoint_media_playback(30_000i64, true) == 1u64
+        assert router.media_control(DLNA_TV_ID, "", "status", 0.0)?.target_id == DLNA_TV_ID
+    }
+}
+
 

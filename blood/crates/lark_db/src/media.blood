@@ -171,16 +171,18 @@ priv fn prune_playback_checkpoints(mut ldb: LarkDb, max_rows: u64) needs { std.s
 pub fn LarkDb.save_playback_checkpoint(mut ldb: LarkDb, cp: PlaybackCheckpoint) needs { std.sys.Fs } fails { DbError } {
     let key = cp.media_key.trim()
     if key.is_empty() { return }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO playback_checkpoints (${CHECKPOINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
-        [
-            val_text(key), val_text(cp.title.trim()), val_text(cp.kind.trim()), val_text(cp.imdb_id.trim()),
-            val_int(cp.season.to_i64()), val_int(cp.episode.to_i64()), val_text(cp.source_url.trim()),
-            val_real(cp.position_secs), val_real(cp.duration_secs), val_int(cp.updated_at_ms),
-        ],
-    )?
-    prune_playback_checkpoints(mut ldb, MAX_PLAYBACK_CHECKPOINTS)?
+    ldb.transaction { mut tx =>
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO playback_checkpoints (${CHECKPOINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
+            [
+                val_text(key), val_text(cp.title.trim()), val_text(cp.kind.trim()), val_text(cp.imdb_id.trim()),
+                val_int(cp.season.to_i64()), val_int(cp.episode.to_i64()), val_text(cp.source_url.trim()),
+                val_real(cp.position_secs), val_real(cp.duration_secs), val_int(cp.updated_at_ms),
+            ],
+        )?
+        prune_playback_checkpoints(mut tx, MAX_PLAYBACK_CHECKPOINTS)?
+    }?
 }
 
 /// Lists persisted checkpoints newest-first (capped at [[MAX_PLAYBACK_CHECKPOINTS]]).

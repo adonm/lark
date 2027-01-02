@@ -283,14 +283,16 @@ priv struct VoiceExchange { pub terminal_id: str, pub station_id: str, pub sende
 
 priv fn append_turn_exchange(r: Router, ex: VoiceExchange, source: str, card_title: str) needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
-        if (try st.db.append_message(lark_db.Message {
-            id: "turn:${ex.terminal_id}:${ex.now_ms}:user", station_id: ex.station_id.clone(), role: "user", sender: ex.sender.clone(),
-            text: ex.user_text.clone(), source: source.clone(), channel: "in_person", card_title: card_title.clone(), ts_ms: ex.now_ms,
-        })) is .Err(_) { () }
-        if (try st.db.append_message(lark_db.Message {
-            id: "turn:${ex.terminal_id}:${ex.now_ms + 1i64}:reply", station_id: ex.station_id.clone(), role: "assistant", sender: "Lark",
-            text: ex.reply_text.clone(), source: source.clone(), channel: "in_person", card_title: card_title.clone(), ts_ms: ex.now_ms + 1i64,
-        })) is .Err(_) { () }
+        match (try st.db.transaction { mut tx =>
+            tx.append_message(lark_db.Message {
+                id: "turn:${ex.terminal_id}:${ex.now_ms}:user", station_id: ex.station_id.clone(), role: "user", sender: ex.sender.clone(),
+                text: ex.user_text.clone(), source: source.clone(), channel: "in_person", card_title: card_title.clone(), ts_ms: ex.now_ms,
+            })?
+            tx.append_message(lark_db.Message {
+                id: "turn:${ex.terminal_id}:${ex.now_ms + 1i64}:reply", station_id: ex.station_id.clone(), role: "assistant", sender: "Lark",
+                text: ex.reply_text.clone(), source: source.clone(), channel: "in_person", card_title: card_title.clone(), ts_ms: ex.now_ms + 1i64,
+            })?
+        }) { .Ok(_) => (), .Err(_) => () }
     }
 }
 

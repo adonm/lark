@@ -14,12 +14,20 @@ pub fn LarkDb.delete_meta(mut ldb: LarkDb, key: str) needs { std.sys.Fs } fails 
     let _ = db_exec_params(mut ldb, "DELETE FROM meta WHERE key = ?", [val_text(key)])?
 }
 
-pub fn LarkDb.list_meta_keys(mut ldb: LarkDb, pattern: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
-    query_all(mut ldb, "SELECT key FROM meta WHERE key LIKE ? ORDER BY key", [val_text(pattern)], { r => col_str(r, 0u64) })?
+/// Reads multiple meta keys in one `SELECT key, value FROM meta WHERE key IN (...)` query.
+pub fn LarkDb.get_meta_many(mut ldb: LarkDb, keys: [str]) -> Map<str, str> needs { std.sys.Fs } fails { DbError } {
+    let out: Map<str, str> = Map.new()
+    if keys.len == 0u64 { return out }
+    let sql: str = "SELECT key, value FROM meta WHERE key IN "
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(keys.len)
+    append_in_clause(mut sql, mut params, keys)
+    let rows = db_query_params(mut ldb, sql, params.view_of())?
+    for row in rows.rows { out.insert(col_str(row, 0u64), col_str(row, 1u64)) }
+    out
 }
 
-priv fn get_meta_or(mut ldb: LarkDb, key: str, fallback: str) -> str needs { std.sys.Fs } fails { DbError } {
-    match ldb.get_meta(key)? { .Some(v) if !v.trim().is_empty() => v.trim(), _ => fallback }
+pub fn LarkDb.list_meta_keys(mut ldb: LarkDb, pattern: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
+    query_all(mut ldb, "SELECT key FROM meta WHERE key LIKE ? ORDER BY key", [val_text(pattern)], { r => col_str(r, 0u64) })?
 }
 
 priv fn set_meta_opt(mut ldb: LarkDb, key: str, val: Option<str>) needs { std.sys.Fs } fails { DbError } {
@@ -27,24 +35,28 @@ priv fn set_meta_opt(mut ldb: LarkDb, key: str, val: Option<str>) needs { std.sy
 }
 
 pub fn LarkDb.get_household_settings(mut ldb: LarkDb) -> HouseholdSettings needs { std.sys.Fs } fails { DbError } {
-    let dc_account_id: i64 = match ldb.get_meta("household_dc_account_id")? {
+    let meta = ldb.get_meta_many(["household_voice", "household_dc_account_id", "weather_location", "weather_lat", "weather_lon"])?
+    let dc_account_id: i64 = match meta.lookup("household_dc_account_id") {
         .Some(s) => try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
         .None => 0i64,
     }
     HouseholdSettings {
-        voice: get_meta_or(mut ldb, "household_voice", DEFAULT_VOICE)?, dc_account_id,
-        weather_location: get_meta_or(mut ldb, "weather_location", DEFAULT_WEATHER_LOCATION)?,
-        weather_lat: get_meta_or(mut ldb, "weather_lat", DEFAULT_WEATHER_LAT)?,
-        weather_lon: get_meta_or(mut ldb, "weather_lon", DEFAULT_WEATHER_LON)?,
+        voice: match meta.lookup("household_voice") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_VOICE },
+        dc_account_id,
+        weather_location: match meta.lookup("weather_location") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LOCATION },
+        weather_lat: match meta.lookup("weather_lat") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LAT },
+        weather_lon: match meta.lookup("weather_lon") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LON },
     }
 }
 
 pub fn LarkDb.patch_household_settings(mut ldb: LarkDb, patch: HouseholdPatch) -> HouseholdSettings needs { std.sys.Fs } fails { DbError } {
-    set_meta_opt(mut ldb, "household_voice", patch.voice)?
-    if patch.dc_account_id is .Some(id) { ldb.set_meta("household_dc_account_id", "${id}")? }
-    set_meta_opt(mut ldb, "weather_location", patch.weather_location)?
-    set_meta_opt(mut ldb, "weather_lat", patch.weather_lat)?
-    set_meta_opt(mut ldb, "weather_lon", patch.weather_lon)?
+    ldb.transaction { mut tx =>
+        set_meta_opt(mut tx, "household_voice", patch.voice)?
+        if patch.dc_account_id is .Some(id) { tx.set_meta("household_dc_account_id", "${id}")? }
+        set_meta_opt(mut tx, "weather_location", patch.weather_location)?
+        set_meta_opt(mut tx, "weather_lat", patch.weather_lat)?
+        set_meta_opt(mut tx, "weather_lon", patch.weather_lon)?
+    }?
     ldb.get_household_settings()?
 }
 
@@ -102,7 +114,8 @@ priv fn terminal_from_row(row: bsqlite.OutRow) -> Terminal {
 
 priv fn terminal_with_volume_from_row(row: bsqlite.OutRow) -> TerminalWithVolume {
     let Terminal { id, kind, station_id, ip, port, last_seen, created_at } = terminal_from_row(row)
-    TerminalWithVolume { id, kind, station_id, ip, port, last_seen, created_at, volume: col_i64(row, 7u64) }
+    let volume = col_opt_i64(row, 7u64) ?? default_terminal_volume_for(id)
+    TerminalWithVolume { id, kind, station_id, ip, port, last_seen, created_at, volume }
 }
 
 pub fn LarkDb.get_terminal(mut ldb: LarkDb, id: str) -> Option<Terminal> needs { std.sys.Fs } fails { DbError } {
@@ -121,8 +134,10 @@ pub fn LarkDb.upsert_terminal(mut ldb: LarkDb, input: Terminal) -> Terminal need
 }
 
 pub fn LarkDb.delete_terminal(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(mut ldb, "DELETE FROM terminals WHERE id = ?", [val_text(id)])?
-    let _ = db_exec_params(mut ldb, "DELETE FROM terminal_prefs WHERE terminal_id = ?", [val_text(id)])?
+    ldb.transaction { mut tx =>
+        let _ = db_exec_params(mut tx, "DELETE FROM terminals WHERE id = ?", [val_text(id)])?
+        let _ = db_exec_params(mut tx, "DELETE FROM terminal_prefs WHERE terminal_id = ?", [val_text(id)])?
+    }?
 }
 
 pub fn LarkDb.get_terminal_volume(mut ldb: LarkDb, terminal_id: str) -> i64 needs { std.sys.Fs } fails { DbError } {
@@ -134,7 +149,7 @@ pub fn LarkDb.set_terminal_volume(mut ldb: LarkDb, terminal_id: str, volume: i64
 }
 
 pub fn LarkDb.list_terminals_with_volume(mut ldb: LarkDb, station_id: str) -> Vec<TerminalWithVolume> needs { std.sys.Fs } fails { DbError } {
-    query_all(mut ldb, "SELECT t.id, t.kind, t.station_id, t.ip, t.port, t.last_seen, t.created_at, COALESCE(p.volume, 55) AS volume FROM terminals t LEFT JOIN terminal_prefs p ON p.terminal_id = t.id WHERE t.station_id = ? ORDER BY t.id", [val_text(std.text.lower(station_id))], terminal_with_volume_from_row)?
+    query_all(mut ldb, "SELECT t.id, t.kind, t.station_id, t.ip, t.port, t.last_seen, t.created_at, p.volume FROM terminals t LEFT JOIN terminal_prefs p ON p.terminal_id = t.id WHERE t.station_id = ? ORDER BY t.id", [val_text(std.text.lower(station_id))], terminal_with_volume_from_row)?
 }
 
 pub fn LarkDb.get_terminal_volumes(mut ldb: LarkDb, terminal_ids: [str]) -> Map<str, i64> needs { std.sys.Fs } fails { DbError } {
@@ -185,7 +200,13 @@ priv fn message_from_row(row: bsqlite.OutRow) -> Message {
 }
 
 pub fn LarkDb.append_message(mut ldb: LarkDb, message: Message) needs { std.sys.Fs } fails { DbError } {
-    let _ = db_exec_params(mut ldb, "INSERT INTO messages (${MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role = excluded.role, sender = excluded.sender, text = excluded.text, source = excluded.source, channel = excluded.channel, card_title = excluded.card_title, ts_ms = excluded.ts_ms, peer = excluded.peer", [val_text(message.id), val_text(std.text.lower(message.station_id)), val_text(message.role), val_text(message.sender), val_text(message.text), val_text(message.source), val_text(message.channel), val_text(message.card_title), val_int(message.ts_ms), val_text(message.peer)])?
+    let _ = db_exec_params(mut ldb, "INSERT INTO messages (${MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role = excluded.role, sender = excluded.sender, text = excluded.text, source = excluded.source, channel = excluded.channel, card_title = excluded.card_title, ts_ms = excluded.ts_ms, peer = excluded.peer", [val_text(message.id), val_text(std.text.lower(message.station_id)), val_text(message.role), val_text(message.sender), val_text(message.text), val_text(message.source), val_text(message.channel), val_text(message.card_title), val_int(message.ts_ms), val_text(std.text.lower(message.peer))])?
+}
+
+/// Deletes messages older than `cutoff_ms` and returns the deleted row count.
+pub fn LarkDb.prune_old_messages(mut ldb: LarkDb, cutoff_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let n = db_exec_params(mut ldb, "DELETE FROM messages WHERE ts_ms < ?", [val_int(cutoff_ms)])?
+    if n > 0i64 { n.to_u64() } else { 0u64 }
 }
 
 priv fn paginate_messages(mut ldb: LarkDb, base_sql: str, mut params: Vec<bsqlite.OwnedVal>, limit: i64, cursor: Option<MessageCursor>) -> MessagePage needs { std.sys.Fs } fails { DbError } {
@@ -231,8 +252,8 @@ pub fn LarkDb.list_remote_messages(mut ldb: LarkDb, query: RemoteHistoryQuery) -
     let contact = std.text.lower(query.contact)
     match query.channel {
         .InPerson => sql.push(" AND channel IN ('in_person', 'remote')"),
-        .DeltaChat => { sql.push(" AND channel = 'deltachat' AND LOWER(peer) = ?"); params.push(val_text(contact)) }
-        .All => { sql.push(" AND (channel IN ('in_person', 'remote') OR (channel = 'deltachat' AND LOWER(peer) = ?))"); params.push(val_text(contact)) }
+        .DeltaChat => { sql.push(" AND channel = 'deltachat' AND peer = ?"); params.push(val_text(contact)) }
+        .All => { sql.push(" AND (channel IN ('in_person', 'remote') OR (channel = 'deltachat' AND peer = ?))"); params.push(val_text(contact)) }
     }
     if !query.q.is_empty() {
         let pattern = "%${escape_like(std.text.lower(query.q))}%"
@@ -263,6 +284,20 @@ pub fn LarkDb.list_timers(mut ldb: LarkDb, station_id: Option<str>) -> Vec<Timer
         .None => query_all(mut ldb, "SELECT ${TIMER_COLS} FROM timers ORDER BY fire_at, id", [], timer_from_row)?,
         .Some(low) => query_all(mut ldb, "SELECT ${TIMER_COLS} FROM timers WHERE station_id = ? ORDER BY fire_at, id", [val_text(low)], timer_from_row)?,
     }
+}
+
+/// Lightweight schedule scan for the 1 Hz timer tick: selects only `(id, fire_at, recur)` from
+/// the `timers_fire_at` covering index and skips `notes_json` parsing; returns rows due at or before `now_ms`.
+pub fn LarkDb.list_due_timers(mut ldb: LarkDb, now_ms: i64) -> Vec<TimerDueRow> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(mut ldb, "SELECT id, fire_at, recur FROM timers ORDER BY fire_at, id", [])?
+    let due: Vec<TimerDueRow> = []
+    for row in rows.rows {
+        let id = col_str(row, 0u64); let fire_at = col_str(row, 1u64)
+        let fire_at_ms = match (try std.time.parse_rfc3339(fire_at.clone())) { .Ok(ts) => ts.ns / 1_000_000i64, .Err(_) => 0i64 }
+        if fire_at_ms <= now_ms { due.push(TimerDueRow { id, fire_at, fire_at_ms, r#recur: col_str(row, 2u64) }) }
+    }
+    due.sort_by { a, b => if a.fire_at_ms != b.fire_at_ms { a.fire_at_ms.cmp(b.fire_at_ms) } else { a.id.cmp(b.id) } }
+    due
 }
 
 pub fn LarkDb.count_timers(mut ldb: LarkDb, station_id: Option<str>) -> i64 needs { std.sys.Fs } fails { DbError } {

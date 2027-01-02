@@ -213,7 +213,7 @@ pub fn Brain.run_turn(mut brain: Brain, input: TurnInput, mut db: lark_db.LarkDb
     Vec.append_move(mut request_msgs, move prior)
     let new_msgs_start = request_msgs.len()
     request_msgs.push(llm.ChatMessage.User { text: input.text.clone() })
-    let placeholder = lark_db.LarkDb.open_memory() catch { e => fail db_err_to_llm(e) }
+    let placeholder = lark_db.LarkDb.open_empty_scratch() catch { e => fail db_err_to_llm(e) }
     let owned_db = std.mem.replace(mut db, move placeholder)
     let db_path = owned_db.path.clone()
     let db_slot: Shared<Mutex<Option<lark_db.LarkDb>>> = Shared.new_mutex(.Some(move owned_db))

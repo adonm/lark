@@ -219,7 +219,7 @@ priv fn playback_summary_str(playback: [lark_api.ActiveMediaPlayback]) -> Option
 /// Formats the terminal-specific segment of the `[state: ...]` footer.
 pub fn terminal_summary_parts(mut db: lark_db.LarkDb, state_opt: Option<view TerminalState>) -> Vec<str> needs { std.sys.Fs } {
     let .Some(state) = state_opt else { return ["terminal: offline"] }
-    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
     let parts: Vec<str> = ["volume: ${vol}%"]
     if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 { parts.push("battery: ${tel.battery_pct}%${if tel.charging { " charging" } else { "" }}") }
     if state.sensors is .Some(sens) {

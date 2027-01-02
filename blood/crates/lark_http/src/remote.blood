@@ -118,6 +118,8 @@ pub fn remote_asset_url_cached(cache: view Shared<Mutex<RemoteAssetCache>>, data
         .Some(tag) if !tag.is_empty() => "${REMOTE_PATH}/${filename}?v=${tag}", _ => "${REMOTE_PATH}/${filename}",
     }
 }
+/// Exact filenames served by the `/remote` PWA asset handler (watched by `lark_daemon`'s fs-watch).
+pub fn remote_asset_filenames() -> [str; 6] { ["page.css", "blood-dom.js", "blood-canvas2d.js", "remote-hook.js", "voice-worklet.js", "vocat.wasm"] }
 priv fn remote_asset_content_type(filename: str) -> Option<str> {
     match filename {
         "page.css" => .Some("text/css; charset=utf-8"),

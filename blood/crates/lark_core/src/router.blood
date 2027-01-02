@@ -153,6 +153,7 @@ pub fn Router.close(r: Router) {
         for tid in terminal_ids_locked(st) {
             if st.terminals.remove(tid) is .Some(t) { abort_terminal(mut t) }
         }
+        r.metrics.terminals_online.set(st.terminals.len().to_i64())
     }
     Shared.with_mutex(r.edge) { mut edge_opt => if edge_opt is .Some(e) { e.close() } }
     r.notifier.close()
@@ -178,10 +179,15 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Net } {
     LarkTracer.release(move tracer)
 }
 
+priv fn refresh_terminals_online_gauge(r: Router) {
+    let online = Shared.with_mutex(r.state) { st => st.terminals.len().to_i64() }
+    r.metrics.terminals_online.set(online)
+}
+
 /// Returns a JSON-serializable summary of live `pkg/metrics` counters, gauges, and latency histograms.
-pub fn Router.metrics_summary(r: Router) -> lark_api.MetricsSummary { r.metrics.summary() }
+pub fn Router.metrics_summary(r: Router) -> lark_api.MetricsSummary { refresh_terminals_online_gauge(r); r.metrics.summary() }
 /// Exports all live `pkg/metrics` instruments in Prometheus text exposition format.
-pub fn Router.metrics_prometheus(r: Router) -> str { r.metrics.export_prometheus() }
+pub fn Router.metrics_prometheus(r: Router) -> str { refresh_terminals_online_gauge(r); r.metrics.export_prometheus() }
 /// Records an observed endpointing silence wait (`ms`) into `LarkMetrics.endpoint_wait_ms`.
 pub fn Router.observe_endpoint_wait_ms(r: Router, wait_ms: u64) {
     if wait_ms > 0u64 && wait_ms <= 30_000u64 { r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64()) }
@@ -417,7 +423,7 @@ priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> 
             .Some(tel) => (.Some(tel.battery_pct), .Some(tel.charging)), .None => (.None, .None),
         }
         out.push(RemoteTerminal {
-            id: tid.clone(), station_id: t.station_id.clone(), online: true, volume: vol_map.lookup(tid) ?? lark_db.DEFAULT_TERMINAL_VOLUME,
+            id: tid.clone(), station_id: t.station_id.clone(), online: true, volume: vol_map.lookup(tid) ?? lark_db.default_terminal_volume_for(tid),
             battery_pct, charging, capabilities: .Some(t.capabilities), sensors: t.sensors.clone(),
         })
     }
@@ -425,7 +431,7 @@ priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> 
         if seen.contains(row.id) { continue }
         out.push(RemoteTerminal {
             id: row.id.clone(), station_id: match row.station_id { .Some(s) => s.clone(), .None => "" }, online: false,
-            volume: vol_map.lookup(row.id) ?? lark_db.DEFAULT_TERMINAL_VOLUME,
+            volume: vol_map.lookup(row.id) ?? lark_db.default_terminal_volume_for(row.id),
         })
     }
     out.sort_by { a, b => a.id.cmp(b.id) }; out
@@ -586,6 +592,17 @@ pub fn Router.get_household_settings(r: Router) -> lark_db.HouseholdSettings nee
     Shared.with_mutex(r.state) { mut st => st.db.get_household_settings()? }
 }
 
+/// Deletes messages older than the 30-day retention window and returns the removed count.
+pub fn Router.prune_old_messages(r: Router, now_ms_opt: Option<i64> = .None) -> u64 needs { std.Log, std.sys.Fs, std.sys.Clock } {
+    let cutoff_ms = (now_ms_opt ?? wall_now_ms()) - lark_db.MESSAGE_RETENTION_MS
+    Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.prune_old_messages(cutoff_ms)) {
+            .Ok(n) => n,
+            .Err(e) => { std.Log.warn("larkd: message retention prune failed: ${std.text.show(e)}"); 0u64 },
+        }
+    }
+}
+
 /// Patches shared household settings and notifies SSE listeners.
 pub fn Router.patch_household_settings(r: Router, patch: lark_db.HouseholdPatch) -> lark_db.HouseholdSettings needs { std.sys.Fs } fails { lark_db.DbError } {
     let hh = Shared.with_mutex(r.state) { mut st => st.db.patch_household_settings(patch)? }
@@ -662,7 +679,7 @@ pub fn Router.on_terminal_connected(r: Router, info: lark_edge.TerminalInfo, now
         let tstate = TerminalState { id: info.id.clone(), station_id: sid.clone(), info: info.clone(), capabilities: caps, mode: TerminalMode.Idle, previous_brightness: DEFAULT_BRIGHTNESS }
         let prev_term = (try st.db.get_terminal(info.id)).ok() ?? .None
         persist_terminal_record_locked(mut st, info.id, info, .Some(sid), prev_term, now_ms, "terminal")
-        let saved_vol = (try st.db.get_terminal_volume(info.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+        let saved_vol = (try st.db.get_terminal_volume(info.id)).ok() ?? lark_db.default_terminal_volume_for(info.id)
         if (try st.db.set_terminal_volume(info.id, saved_vol)) is .Err(_) { () }
         effects.push(UiEffect.Power { terminal_id: info.id.clone(), level: DEFAULT_BRIGHTNESS })
         effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamp_i64(saved_vol, 0i64, 100i64).to_u8() })
@@ -837,6 +854,7 @@ pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.s
         let was_online = if st.terminals.remove(terminal_id) is .Some(prev) { abort_terminal(mut prev); true } else { false }
         let was_in_db = ((try st.db.get_terminal(terminal_id)).ok() ?? .None).is_some()
         if was_in_db || was_online { if (try st.db.delete_terminal(terminal_id)) is .Err(_) { () } }
+        r.metrics.terminals_online.set(st.terminals.len().to_i64())
         was_online || was_in_db
     }
     let disconnected = Shared.with_mutex(r.edge) { mut opt => match opt { .Some(e) => e.disconnect_terminal(terminal_id), .None => false } }

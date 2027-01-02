@@ -18,16 +18,60 @@ priv fn add_watch_dir(mut targets: Vec<(str, u8)>, dir: str, cat: u8) needs { st
     targets.push((resolved, cat))
 }
 
-priv fn collect_watch_targets(cfg: RuntimeConfig, router: lark_core.Router) -> Vec<(str, u8)> needs { std.sys.Fs } {
-    let targets: Vec<(str, u8)> = []
-    for d in router.auth_watch_dirs() { add_watch_dir(mut targets, d, WATCH_CAT_AUTH) }
-    for d in lark_http.remote_asset_watch_dirs(cfg.data_dir) { add_watch_dir(mut targets, d, WATCH_CAT_REMOTE) }
-    targets
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let i: i64 = n.to_i64() - 1i64
+    while i >= 0i64 {
+        if path.byte(i.to_u64()) == '/' { return path[(i.to_u64() + 1u64)..n].clone() }
+        i -= 1i64
+    }
+    path.clone()
 }
 
-priv fn classify_watch_event_cats(roots: [WatchedRoot], path: str) -> u8 {
+priv fn resolve_abs_file(raw: str) -> str needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let base = path_basename(trimmed)
+    let parent = match (try std.path.parent(trimmed)) { .Ok(p) => p, .Err(_) => "." }
+    if parent.trim().is_empty() { return std.path.normalize(trimmed) }
+    std.path.join(resolve_abs_dir(parent), base)
+}
+
+priv fn collect_watch_targets(cfg: RuntimeConfig, router: lark_core.Router) -> (Vec<(str, u8)>, Vec<str>) needs { std.sys.Fs } {
+    let targets: Vec<(str, u8)> = []
+    let auth_files: Vec<str> = []
+    for d in router.auth_watch_dirs() { add_watch_dir(mut targets, d, WATCH_CAT_AUTH) }
+    for raw in router.auth_watch_files() {
+        let resolved = resolve_abs_file(raw)
+        if resolved.is_empty() { continue }
+        auth_files.push(resolved.clone())
+        if (try std.path.parent(resolved)) is .Ok(parent) && !parent.trim().is_empty() { add_watch_dir(mut targets, parent, WATCH_CAT_AUTH) }
+    }
+    for d in lark_http.remote_asset_watch_dirs(cfg.data_dir) { add_watch_dir(mut targets, d, WATCH_CAT_REMOTE) }
+    (move targets, move auth_files)
+}
+
+priv fn classify_watch_path(roots: [WatchedRoot], auth_files: [str], path: str) -> u8 {
+    let clean = path.trim()
+    if clean.is_empty() { return 0u8 }
     let cats: u8 = 0u8
-    for r in roots { if path == r.dir || path.starts_with("${r.dir}/") { cats = cats | r.cats } }
+    for af in auth_files { if clean == af { cats = cats | WATCH_CAT_AUTH; break } }
+    let base = path_basename(clean)
+    let is_remote_asset = for name in lark_http.remote_asset_filenames() { if base == name { break true } } else { false }
+    if is_remote_asset {
+        for r in roots {
+            if (r.cats & WATCH_CAT_REMOTE) != 0u8 && (clean == r.dir || clean.starts_with("${r.dir}/")) { cats = cats | WATCH_CAT_REMOTE; break }
+        }
+    }
+    cats
+}
+
+/// Pure event classifier: exact tracked auth credential paths and exact remote asset filenames only.
+priv fn classify_watch_batch(roots: [WatchedRoot], auth_files: [str], events: [watch.Event], overflows: [watch.Overflow]) -> u8 {
+    let cats: u8 = 0u8
+    for ev in events { cats = cats | classify_watch_path(roots, auth_files, ev.path) }
+    for ov in overflows { cats = cats | classify_watch_overflow_cats(roots, ov.root_id) }
     cats
 }
 priv fn classify_watch_overflow_cats(roots: [WatchedRoot], root_id: u32) -> u8 {
@@ -58,7 +102,7 @@ priv fn run_fs_watch_loop_libc(
 ) needs { std.Log, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     let .Some(h) = clone_handle_box(move ctx) else { return }
     defer DaemonHandle.release(move h)
-    let targets = collect_watch_targets(cfg, h.router)
+    let (targets, auth_files) = collect_watch_targets(cfg, h.router)
     if targets.is_empty() { return }
     let w_cfg = watch.Config { ignore: ["*.tmp", ".git"], coalesce_ms: 50u64, gitignore: false }
     let watcher = match (try watch.Watch.open(move w_cfg)) {
@@ -87,9 +131,7 @@ priv fn run_fs_watch_loop_libc(
         let n = (try watcher.next_batch(mut batch, FS_WATCH_BATCH_MS)).ok() ?? 0u64
         let n_over = watcher.take_overflow(mut over)
         if n == 0u64 && n_over == 0u64 { continue }
-        let hit_cats: u8 = 0u8
-        for ev in batch { hit_cats = hit_cats | classify_watch_event_cats(roots.view_of(), ev.path) }
-        for ov in over { hit_cats = hit_cats | classify_watch_overflow_cats(roots.view_of(), ov.root_id) }
+        let hit_cats = classify_watch_batch(roots.view_of(), auth_files.view_of(), batch.view_of(), over.view_of())
         batch.clear(); over.clear()
         if (hit_cats & WATCH_CAT_AUTH) != 0u8 && h.router.notify_auth_disk_changed() {
             log_daemon("fs-watch: reloaded LLM credentials from disk")

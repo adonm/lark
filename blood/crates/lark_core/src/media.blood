@@ -12,9 +12,9 @@ pub struct MediaPlayRequest {
     pub url: str = "", pub subtitle_url: str = "", pub target: str = "", pub station_id: str = "", pub protocol: str = "", pub restart: bool = false,
 }
 
-priv linear struct LiveCastSession { target_id: str, handle: bloodstream.CastHandle }
+priv linear struct LiveCastSession { target_id: str, epoch: u64, handle: bloodstream.CastHandle }
 
-priv linear struct LiveCastSessionTable { entries: Vec<LiveCastSession> }
+priv linear struct LiveCastSessionTable { entries: Vec<LiveCastSession>, epochs: Map<str, u64>, next_epoch: u64 }
 
 priv struct TrackedPlayback { media_key: str = "", source_url: str = "", last_checkpoint_ms: i64 = 0i64 }
 pub const PLAYBACK_CHECKPOINT_INTERVAL_MS: i64 = 30_000i64
@@ -26,29 +26,61 @@ priv linear struct MediaProxyState {
     registry: bs_proxy.ProxyRegistry, restored_entries: Map<str, bs_proxy.ProxyEntry>, port: u16, secret: str, target_tokens: Map<str, Vec<str>>, eviction_gen: u64, evicted_tokens: Vec<str>,
 }
 
-priv fn new_live_cast_session_table() -> LiveCastSessionTable { LiveCastSessionTable { entries: Vec.new_linear() } }
+priv fn new_live_cast_session_table() -> LiveCastSessionTable { LiveCastSessionTable { entries: Vec.new_linear(), epochs: Map.new(), next_epoch: 1u64 } }
+
+priv fn bump_live_cast_epoch(mut tbl: LiveCastSessionTable, target_id: str) -> u64 {
+    let epoch = tbl.next_epoch
+    tbl.next_epoch += 1u64
+    tbl.epochs.insert(target_id.clone(), epoch)
+    epoch
+}
 
 priv fn release_live_cast_session_table(move tbl: LiveCastSessionTable) needs { std.sys.Net } {
-    let LiveCastSessionTable { entries } = move tbl
+    let LiveCastSessionTable { entries, .. } = move tbl
     entries.drain_with { move entry => let LiveCastSession { handle, .. } = move entry; bloodstream.CastHandle.close(move handle) }
 }
 
 priv fn pop_live_cast_session(tbl_shared: view Shared<Mutex<LiveCastSessionTable>>, target_id: str) -> Option<bloodstream.CastHandle> needs { std.sys.Net } {
     Shared.with_mutex(tbl_shared) { mut tbl =>
+        let _ = bump_live_cast_epoch(mut tbl, target_id.clone())
         let old = std.mem.replace(mut tbl.entries, Vec.new_linear()); let found: Option<bloodstream.CastHandle> = .None
         old.drain_with { move entry =>
-            if entry.target_id == target_id && found.is_none() {
-                let LiveCastSession { handle, .. } = move entry
+            let LiveCastSession { target_id: etid, epoch, handle } = move entry
+            if etid == target_id && found.is_none() {
                 if move std.mem.replace(mut found, .Some(move handle)) is .Some(h) { bloodstream.CastHandle.close(move h) }
-            } else { tbl.entries.push_linear(move entry) }
+            } else { tbl.entries.push_linear(LiveCastSession { target_id: etid, epoch, handle: move handle }) }
         }
         move found
     }
 }
 
 priv fn put_live_cast_session(tbl_shared: view Shared<Mutex<LiveCastSessionTable>>, target_id: str, move handle: bloodstream.CastHandle) needs { std.sys.Net } {
-    if move pop_live_cast_session(tbl_shared, target_id) is .Some(old) { bloodstream.CastHandle.close(move old) }
-    Shared.with_mutex(tbl_shared) { mut tbl => tbl.entries.push_linear(LiveCastSession { target_id: target_id.clone(), handle: move handle }) }
+    let old: Option<bloodstream.CastHandle> = Shared.with_mutex(tbl_shared) { mut tbl =>
+        let old_opt: Option<bloodstream.CastHandle> = .None
+        let prior = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        prior.drain_with { move entry =>
+            let LiveCastSession { target_id: etid, epoch, handle: eh } = move entry
+            if etid == target_id {
+                if move std.mem.replace(mut old_opt, .Some(move eh)) is .Some(extra) { bloodstream.CastHandle.close(move extra) }
+            } else { tbl.entries.push_linear(LiveCastSession { target_id: etid, epoch, handle: move eh }) }
+        }
+        let ep = bump_live_cast_epoch(mut tbl, target_id.clone())
+        tbl.entries.push_linear(LiveCastSession { target_id: target_id.clone(), epoch: ep, handle: move handle })
+        move old_opt
+    }
+    if move old is .Some(h) { bloodstream.CastHandle.close(move h) }
+}
+
+priv fn reinsert_live_cast_session(tbl_shared: view Shared<Mutex<LiveCastSessionTable>>, move entry: LiveCastSession) needs { std.sys.Net } {
+    let LiveCastSession { target_id, epoch, handle } = move entry
+    let rejected: Option<bloodstream.CastHandle> = Shared.with_mutex(tbl_shared) { mut tbl =>
+        let cur = tbl.epochs.lookup(target_id) ?? 0u64
+        if cur == epoch {
+            tbl.entries.push_linear(LiveCastSession { target_id: target_id.clone(), epoch, handle: move handle })
+            .None
+        } else { .Some(move handle) }
+    }
+    if move rejected is .Some(h) { bloodstream.CastHandle.close(move h) }
 }
 
 priv fn new_media_proxy_state() -> MediaProxyState { MediaProxyState { registry: bs_proxy.ProxyRegistry.new(), restored_entries: Map.new(), port: 0u16, secret: "", target_tokens: Map.new(), eviction_gen: 0u64, evicted_tokens: [] } }
@@ -190,18 +222,32 @@ priv fn checkpoint_live_session(
 /// Queries active TV playback statuses and persists checkpoints every 30s (or immediately when `force` is true).
 pub fn Router.checkpoint_media_playback(r: Router, now_ms: i64, force: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } {
     let (changed, saved): (Vec<u64>, Vec<u64>) = ([], [])
-    Shared.with_mutex(r.media_sessions) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move entry =>
-            let LiveCastSession { target_id, handle } = move entry
-            let lq_opt = listening_queue_get(r, target_id); let (track_key, track_url, track_due) = checkpoint_track_meta(r, target_id, now_ms, force)
-            let listen_due = match lq_opt { .Some(q) => force || is_checkpoint_due(q.last_checkpoint_ms, now_ms), .None => false }
-            if track_due || listen_due {
-                let (did_change, wrote) = checkpoint_live_session(r, target_id, mut handle, lq_opt, track_key, track_url, now_ms)
-                if wrote { saved.push(1u64) }; if did_change { changed.push(1u64) }
+    let due: Vec<LiveCastSession> = Shared.with_mutex(r.media_sessions) { mut tbl =>
+        let out: Vec<LiveCastSession> = Vec.new_linear()
+        if !tbl.entries.is_empty() {
+            let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+            old.drain_with { move entry =>
+                let LiveCastSession { target_id, epoch, handle } = move entry
+                let lq_opt = listening_queue_get(r, target_id)
+                let (_tk, _tu, track_due) = checkpoint_track_meta(r, target_id, now_ms, force)
+                let listen_due = match lq_opt { .Some(q) => force || is_checkpoint_due(q.last_checkpoint_ms, now_ms), .None => false }
+                if track_due || listen_due {
+                    let ep = bump_live_cast_epoch(mut tbl, target_id.clone())
+                    out.push_linear(LiveCastSession { target_id, epoch: ep, handle: move handle })
+                } else {
+                    tbl.entries.push_linear(LiveCastSession { target_id, epoch, handle: move handle })
+                }
             }
-            tbl.entries.push_linear(LiveCastSession { target_id, handle: move handle })
         }
+        move out
+    }
+    due.drain_with { move entry =>
+        let LiveCastSession { target_id, epoch, handle } = move entry
+        let lq_opt = listening_queue_get(r, target_id)
+        let (track_key, track_url, _due) = checkpoint_track_meta(r, target_id, now_ms, force)
+        let (did_change, wrote) = checkpoint_live_session(r, target_id, mut handle, lq_opt, track_key, track_url, now_ms)
+        if wrote { saved.push(1u64) }; if did_change { changed.push(1u64) }
+        reinsert_live_cast_session(r.media_sessions, LiveCastSession { target_id, epoch, handle: move handle })
     }
     if !changed.is_empty() { let _ = r.notifier.notify() }; saved.len()
 }
@@ -237,12 +283,22 @@ pub fn Router.media_history_remove(r: Router, media_key: str) -> bool needs { st
 
 /// Sends a keepalive / event-channel drain tick to every open live cast session (AirPlay 2).
 priv fn keepalive_live_cast_sessions(tbl_shared: view Shared<Mutex<LiveCastSessionTable>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    Shared.with_mutex(tbl_shared) { mut tbl =>
-        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
-        old.drain_with { move entry =>
-            let LiveCastSession { target_id, handle } = move entry; let _ = (try handle.keepalive()).is_ok()
-            tbl.entries.push_linear(LiveCastSession { target_id, handle: move handle })
+    let detached: Vec<LiveCastSession> = Shared.with_mutex(tbl_shared) { mut tbl =>
+        let out: Vec<LiveCastSession> = Vec.new_linear()
+        if !tbl.entries.is_empty() {
+            let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+            old.drain_with { move entry =>
+                let LiveCastSession { target_id, epoch: _epoch, handle } = move entry
+                let ep = bump_live_cast_epoch(mut tbl, target_id.clone())
+                out.push_linear(LiveCastSession { target_id, epoch: ep, handle: move handle })
+            }
         }
+        move out
+    }
+    detached.drain_with { move entry =>
+        let LiveCastSession { target_id, epoch, handle } = move entry
+        let _ = (try handle.keepalive()).is_ok()
+        reinsert_live_cast_session(tbl_shared, LiveCastSession { target_id, epoch, handle: move handle })
     }
 }
 

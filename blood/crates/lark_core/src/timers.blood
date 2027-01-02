@@ -311,20 +311,26 @@ priv fn missing_timer_err(mut sched: TimerScheduler, id: str, now_ms: i64) -> Ti
     TimerError { status: 404u16, msg: "Timer \"${rec.label}\" already finished ${ago}s ago; set a new timer instead" }
 }
 
-/// Restores persisted timers on startup: deletes stale one-shot timers and advances missed recurring ones.
+/// Restores persisted timers on startup: deletes stale one-shot timers and advances missed recurring ones atomically.
 pub fn TimerScheduler.restore(sched: TimerScheduler, mut db: lark_db.LarkDb, now_ms: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
     let rows = db.list_timers(.None) catch { e => fail timer_db_err(e) }
+    let updates: Vec<Timer> = []
+    let deletes: Vec<str> = []
     let active: u64 = 0u64
     for row in rows {
         let timer = row_to_timer(row)
         if timer.fire_at_ms - now_ms < -TIMER_EXPIRY_MS {
             if !timer.r#recur.is_empty() {
                 let next_fire = next_recurring_fire_at(timer.fire_at_ms, timer.r#recur, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
-                db.update_timer(timer_to_row(Timer { fire_at_ms: next_fire, ..timer })) catch { e => fail timer_db_err(e) }
+                updates.push(Timer { fire_at_ms: next_fire, ..timer })
                 active += 1u64
-            } else { let _ = db.delete_timer(timer.id) catch { e => fail timer_db_err(e) } }
+            } else { deletes.push(timer.id.clone()) }
         } else { active += 1u64 }
     }
+    match (try db.transaction { mut tx =>
+        for t in updates { tx.update_timer(timer_to_row(t))? }
+        for id in deletes { tx.delete_timer(id)? }
+    }) { .Ok(_) => (), .Err(e) => fail timer_db_err(e) }
     active
 }
 
@@ -411,34 +417,45 @@ pub fn TimerScheduler.cancel(mut sched: TimerScheduler, mut db: lark_db.LarkDb, 
     if !all {
         let .Some(tid) = id else { fail TimerError { status: 400u16, msg: "Provide exactly one of id or all=true" } }
         let .Some(_) = sched.get(mut db, tid)? else { fail missing_timer_err(mut sched, tid, now_ms) }
-        let _ = db.delete_timer(tid) catch { e => fail timer_db_err(e) }
+        match (try db.transaction { mut tx => tx.delete_timer(tid)? }) { .Ok(_) => (), .Err(e) => fail timer_db_err(e) }
         return [tid.clone()]
     }
     let sid = std.text.lower(station_id.trim())
     let scope_filter: Option<str> = if sid.is_empty() || sid == lark_db.HOUSEHOLD_SCOPE { .None } else { .Some(sid) }
-    let rows = db.list_timers(scope_filter) catch { e => fail timer_db_err(e) }
-    let ids: Vec<str> = Vec.with_capacity(rows.len())
-    for row in rows { let _ = db.delete_timer(row.id) catch { e => fail timer_db_err(e) }; ids.push(row.id.clone()) }
-    ids
+    match (try db.transaction { mut tx =>
+        let rows = tx.list_timers(scope_filter)?
+        let ids: Vec<str> = Vec.with_capacity(rows.len())
+        for row in rows { tx.delete_timer(row.id)?; ids.push(row.id.clone()) }
+        ids
+    }) { .Ok(ids) => ids, .Err(e) => fail timer_db_err(e) }
 }
 
-/// Atomically claims all timers due at or before `now_ms`, rescheduling recurring timers immediately.
+/// Atomically claims all timers due at or before `now_ms`, rescheduling recurring timers in the same transaction.
 pub fn TimerScheduler.tick_due(mut sched: TimerScheduler, mut db: lark_db.LarkDb, now_ms: i64) -> Vec<Timer> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
     if sched.closed { return [] }
-    let candidates: Vec<Timer> = []
-    for row in db.list_timers(.None) catch { e => fail timer_db_err(e) } {
-        let t = row_to_timer(row); if t.fire_at_ms <= now_ms { candidates.push(t) }
-    }
-    candidates.sort_by { a, b => a.fire_at_ms.cmp(b.fire_at_ms) }
     let fired_list: Vec<Timer> = []
-    for cand in candidates {
-        let .Some(claimed_row) = db.claim_timer(cand.id) catch { e => fail timer_db_err(e) } else { continue }
-        let fired = row_to_timer(claimed_row); remember_fired(mut sched, fired, now_ms)
-        if !fired.r#recur.is_empty() && !sched.closed {
-            let next_fire = next_recurring_fire_at(fired.fire_at_ms, fired.r#recur, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
-            db.insert_timer(timer_to_row(Timer { fire_at_ms: next_fire, ..fired.clone() })) catch { e => fail timer_db_err(e) }
-        }
-        fired_list.push(fired)
+    let tz_offset_secs = sched.config.tz_offset_secs
+    let tz_name = sched.config.tz_name.clone()
+    let closed = sched.closed
+    let due = db.list_due_timers(now_ms) catch { e => fail timer_db_err(e) }
+    for cand in due {
+        let next_fire_opt: Option<i64> = if !cand.r#recur.is_empty() && !closed {
+            .Some(next_recurring_fire_at(cand.fire_at_ms, cand.r#recur, now_ms, tz_offset_secs, tz_name))
+        } else { .None }
+        let fired_opt: Option<Timer> = match (try db.transaction { mut tx =>
+            let inner: Option<Timer> = match tx.claim_timer(cand.id)? {
+                .None => .None,
+                .Some(claimed_row) => {
+                    let fired = row_to_timer(claimed_row)
+                    if next_fire_opt is .Some(nf) && !fired.r#recur.is_empty() {
+                        tx.insert_timer(timer_to_row(Timer { fire_at_ms: nf, ..fired.clone() }))?
+                    }
+                    .Some(fired)
+                },
+            }
+            inner
+        }) { .Ok(v) => v, .Err(e) => fail timer_db_err(e) }
+        if fired_opt is .Some(fired) { remember_fired(mut sched, fired, now_ms); fired_list.push(fired) }
     }
     fired_list
 }

@@ -7,6 +7,7 @@ priv const TURN_WORKER_COUNT: u64 = 6u64
 priv const TURN_POLL_NS: u64 = 50_000_000u64
 priv const TIMER_TICK_NS: u64 = 1_000_000_000u64
 priv const WAL_CHECKPOINT_INTERVAL_NS: u64 = 300_000_000_000u64
+priv const MESSAGE_PRUNE_INTERVAL_NS: u64 = 6u64 * 3_600u64 * 1_000_000_000u64
 priv const STOP_POLL_NS: u64 = 200_000_000u64
 priv const DC_POLL_TIMEOUT_NS: u64 = 250_000_000u64
 priv const DC_RESTART_BACKOFF_NS: u64 = 2_000_000_000u64
@@ -160,6 +161,8 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
         .Ok(active) if active > 0u64 => log_daemon("restored ${active} active timer(s)"),
         .Ok(_) => (), .Err(e) => log_daemon_warn("timer restore warning: ${e.msg}"),
     }
+    let pruned_startup = router.prune_old_messages(.None)
+    if pruned_startup > 0u64 { log_daemon("pruned ${pruned_startup} old message(s) older than ${lark_db.MESSAGE_RETENTION_DAYS}d") }
     let init_state = if cfg.skip_speech { "disabled" } else { "loading" }
     for name in ["stt", "tts", "silero", "smart_turn"] { router.set_model_status(name, init_state) }
     let http_srv = match (try lark_http.HttpServer.start(lark_http.HttpConfig {
@@ -361,14 +364,20 @@ priv fn run_speech_warmup(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
     }
 }
 priv fn run_timer_tick_loop(move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
     let last_ckpt_ns = std.sys.Clock.now()
+    let last_prune_ns = std.sys.Clock.now()
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !wait_stop_slice(h.flags, TIMER_TICK_NS) {
-            for t in h.router.tick_clock_and_timers(true) { if t.wake_agent && !flags_stopping(h.flags) { let _ = h.router.wake_timer(t) } }
+            for t in h.router.tick_clock_and_timers() { if t.wake_agent && !flags_stopping(h.flags) { let _ = h.router.wake_timer(t) } }
             let now_ns = std.sys.Clock.now()
             if now_ns >= last_ckpt_ns + WAL_CHECKPOINT_INTERVAL_NS { last_ckpt_ns = now_ns; let _ = h.router.checkpoint_db(false) }
+            if now_ns >= last_prune_ns + MESSAGE_PRUNE_INTERVAL_NS {
+                last_prune_ns = now_ns
+                let pruned = h.router.prune_old_messages(.None)
+                if pruned > 0u64 { log_daemon("pruned ${pruned} old message(s) older than ${lark_db.MESSAGE_RETENTION_DAYS}d") }
+            }
         }
     }
 }

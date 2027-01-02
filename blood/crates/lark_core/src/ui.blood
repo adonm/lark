@@ -215,7 +215,7 @@ pub fn build_stats_items(mut db: lark_db.LarkDb, state: TerminalState, weather_t
     if st_opt is .Some(s) && !s.owner_name.trim().is_empty() { items.push(lark_edge.StatItem { label: "User", value: s.owner_name.trim() }) }
     let voice_id = match st_opt { .Some(s) if !s.voice.trim().is_empty() => s.voice.trim(), _ => hh.voice.clone() }
     let voice_name = match phonon.voice_by_id(voice_id) { .Some(v) => v.name, .None => voice_id }
-    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
     let timer_cnt = (try db.count_timers(.None)).ok() ?? 0i64
     let auto_on = match st_opt { .Some(s) => s.auto_listen, .None => true }
     items.push(lark_edge.StatItem { label: "Voice", value: voice_name }); items.push(lark_edge.StatItem { label: "Volume", value: "${vol}%" })
@@ -251,7 +251,7 @@ priv fn terminal_battery_info(state: TerminalState) -> (i8, bool) {
 }
 
 priv fn emit_volume_drawer_screen(mut db: lark_db.LarkDb, state: TerminalState, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
-    let lvl = clamp_i64((try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME, 0i64, 100i64).to_u8()
+    let lvl = clamp_i64((try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id), 0i64, 100i64).to_u8()
     effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: lvl })
     effects.push(UiEffect.Render { terminal_id: state.id.clone(), screen: lark_edge.ScreenSpec.Volume { level: lvl } })
 }
@@ -334,7 +334,7 @@ priv fn handle_page(mut db: lark_db.LarkDb, mut state: TerminalState, delta: i64
 }
 
 priv fn handle_volume_step(mut db: lark_db.LarkDb, mut state: TerminalState, delta: i64, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
-    let cur = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let cur = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
     let clamped = clamp_i64(cur + delta, 0i64, 100i64); if (try db.set_terminal_volume(state.id, clamped)) is .Err(_) {}
     let lvl = clamped.to_u8()
     effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: lvl })
@@ -464,7 +464,7 @@ priv fn handle_mute_changed(mut db: lark_db.LarkDb, mut state: TerminalState, va
 priv fn handle_rotary_delta(mut db: lark_db.LarkDb, mut state: TerminalState, value: u8, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
     let delta_i = value.to_i8().to_i64(); if delta_i == 0i64 { return }
     wake_if_sleeping(state, mut effects)
-    let cur = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let cur = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
     let next_vol = clamp_i64(cur + delta_i * 5i64, 0i64, 100i64).to_u8()
     let _ = (try db.set_terminal_volume(state.id, next_vol.to_i64())).ok()
     effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: next_vol })
