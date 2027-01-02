@@ -32,7 +32,7 @@ Lock {
       name: "bloodstream"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:d4f3716bebea2b9f05d85823965841133eb52f5bf7a9dfc498aff6c6997232d4"
       path: "pkg/bloodstream"
       deps: ["bs_airplay", "bs_cast", "bs_core", "bs_debrid", "bs_discovery", "bs_dlna", "bs_proxy", "bs_search", "bs_youtube", "http"]
@@ -51,7 +51,7 @@ Lock {
       name: "bs_airplay"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:fe370b18f20f17069da1dd64dbce7bdbf67bcc5b861c8b393d773eb7d16d18db"
       path: "pkg/bs_airplay"
       deps: ["bs_core", "neotales.darwin.plist"]
@@ -61,8 +61,8 @@ Lock {
       name: "bs_cast"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
-      hash: "blake3:a38acfcb3307af967cbbfb33b42ac03af5b3a63601e3d5b9d8fcae9f7c21263e"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
+      hash: "blake3:4e03f8eed465fe98b2448ba78ae86f8fad701a8094a6557a5271a5e9e3f64bdf"
       path: "pkg/bs_cast"
       deps: ["bs_core", "proto", "tls", "tls12"]
       caps: [.Clock, .Fs, .Net, .Random]
@@ -71,7 +71,7 @@ Lock {
       name: "bs_core"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:267539e294fea28cc964ba7ad23ea43f194a10c61b24dc6ffc72604445162c92"
       path: "pkg/bs_core"
     }
@@ -79,7 +79,7 @@ Lock {
       name: "bs_debrid"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:91fbe0549e6947fa2e513d1c35240c619022341d67ff306e9beae32ce7deaf77"
       path: "pkg/bs_debrid"
       deps: ["bs_core", "http"]
@@ -89,7 +89,7 @@ Lock {
       name: "bs_discovery"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:8d7b18074cd57ebe2863ecba86ce3351a87ea20411876ec9aa84dd21e68cf129"
       path: "pkg/bs_discovery"
       deps: ["bs_core", "dns_wire"]
@@ -99,7 +99,7 @@ Lock {
       name: "bs_dlna"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:37bc0db1a079de3562002ba048f057451b062de7d11d5cbfbddebd03143f0e2d"
       path: "pkg/bs_dlna"
       deps: ["bs_core", "http", "xml"]
@@ -109,7 +109,7 @@ Lock {
       name: "bs_proxy"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:af8c50273c6f1fa0f2fa12da3f8614cc85bea1f0ab6b56cdebf8b99472fdc521"
       path: "pkg/bs_proxy"
       deps: ["bs_core", "bs_remux", "cache", "http"]
@@ -119,7 +119,7 @@ Lock {
       name: "bs_remux"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:9747c3839649599e93cdf759216e91cb9c4b03df02dde2876a6a3f3be01e3a6f"
       path: "pkg/bs_remux"
       deps: ["bs_core"]
@@ -128,7 +128,7 @@ Lock {
       name: "bs_search"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:800b764a74a206d277464892db1772511b344fb70f2e528e23879dca756e439d"
       path: "pkg/bs_search"
       deps: ["bs_core", "http", "xml"]
@@ -138,7 +138,7 @@ Lock {
       name: "bs_youtube"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "a2210588d6864c8ebf7c221957de2253971f6cf1"
+      commit: "854d49784ba258bad2c13ee78fd5590bc0bde001"
       hash: "blake3:5758620e43432ae75898ac977ad05648f56f6546101be9b766a4d1cc94625f3a"
       path: "pkg/bs_youtube"
       deps: ["bs_core", "http"]
