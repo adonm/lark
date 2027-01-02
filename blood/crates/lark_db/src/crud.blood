@@ -40,12 +40,13 @@ pub fn LarkDb.get_household_settings(mut ldb: LarkDb) -> HouseholdSettings needs
         .Some(s) => try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
         .None => 0i64,
     }
+    let defaults = HouseholdSettings {}
     HouseholdSettings {
-        voice: match meta.lookup("household_voice") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_VOICE },
+        voice: match meta.lookup("household_voice") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => defaults.voice },
         dc_account_id,
-        weather_location: match meta.lookup("weather_location") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LOCATION },
-        weather_lat: match meta.lookup("weather_lat") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LAT },
-        weather_lon: match meta.lookup("weather_lon") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => DEFAULT_WEATHER_LON },
+        weather_location: match meta.lookup("weather_location") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => defaults.weather_location },
+        weather_lat: match meta.lookup("weather_lat") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => defaults.weather_lat },
+        weather_lon: match meta.lookup("weather_lon") { .Some(v) if !v.trim().is_empty() => v.trim(), _ => defaults.weather_lon },
     }
 }
 
@@ -74,6 +75,52 @@ pub fn LarkDb.get_station(mut ldb: LarkDb, id: str) -> Option<Station> needs { s
 
 pub fn LarkDb.list_stations(mut ldb: LarkDb) -> Vec<Station> needs { std.sys.Fs } fails { DbError } {
     query_all(mut ldb, "SELECT ${STATION_COLS} FROM stations ORDER BY name COLLATE NOCASE, id", [], station_from_row)?
+}
+
+/// Normalizes a station query/name for case- and whitespace-insensitive matching.
+pub fn normalize_station_target(raw: str) -> str {
+    std.text.lower(std.text.join(std.text.split_whitespace(raw.replace("\u{2019}", "'").trim()), " "))
+}
+
+/// Case-insensitive membership check for a list of strings against a lowercase needle.
+pub fn list_contains_ci(haystack: [str], needle_lower: str) -> bool {
+    for i in 0u64..haystack.len() { if std.text.lower(haystack[i]) == needle_lower { return true } }; false
+}
+
+priv fn pick_best_station(matches: Vec<Station>, exclude_id: Option<str>, online_ids: [str]) -> Option<Station> {
+    if matches.is_empty() { return .None }
+    if matches.len() == 1u64 { return .Some(matches[0u64].clone()) }
+    let candidates = matches.clone()
+    if exclude_id is .Some(excl) {
+        let excl_low = std.text.lower(excl); let non_self: Vec<Station> = []
+        for s in candidates { if std.text.lower(s.id) != excl_low { non_self.push(s.clone()) } }
+        if non_self.len() == 1u64 { return .Some(non_self[0u64].clone()) }
+        if non_self.len() > 1u64 { candidates = non_self }
+    }
+    if !online_ids.is_empty() {
+        let online: Vec<Station> = []
+        for s in candidates { if list_contains_ci(online_ids, std.text.lower(s.id)) { online.push(s.clone()) } }
+        if online.len() == 1u64 { return .Some(online[0u64].clone()) }
+    }
+    .None
+}
+
+priv fn filter_pick_station(stations: [Station], exclude_id: Option<str>, online_ids: [str], pred: Station -> bool) -> Option<Station> {
+    let matches: Vec<Station> = []
+    for i in 0u64..stations.len() { if pred(stations[i]) { matches.push(stations[i].clone()) } }
+    pick_best_station(matches, exclude_id, online_ids)
+}
+
+/// Resolves a station by exact ID -> room name -> full owner name -> unambiguous owner first name.
+pub fn resolve_station_in_list(stations: [Station], query_raw: str, exclude_id: Option<str> = .None, online_ids: [str] = []) -> Option<Station> {
+    let query = normalize_station_target(query_raw); if query.is_empty() { return .None }
+    for i in 0u64..stations.len() { if std.text.lower(stations[i].id) == query { return .Some(stations[i].clone()) } }
+    if filter_pick_station(stations, exclude_id, online_ids, { s => normalize_station_target(s.name) == query }) is .Some(p) { return .Some(p) }
+    if filter_pick_station(stations, exclude_id, online_ids, { s => !s.owner_name.trim().is_empty() && normalize_station_target(s.owner_name) == query }) is .Some(p) { return .Some(p) }
+    filter_pick_station(stations, exclude_id, online_ids, { s =>
+        let parts = std.text.split_whitespace(normalize_station_target(s.owner_name))
+        !parts.is_empty() && parts[0u64] == query
+    })
 }
 
 pub fn LarkDb.upsert_station(mut ldb: LarkDb, input: StationUpsert) -> Station needs { std.sys.Fs, std.sys.Clock } fails { DbError } {

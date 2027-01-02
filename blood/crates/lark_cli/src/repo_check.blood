@@ -4,9 +4,7 @@ namespace lark_cli
 @derive(Copy, Eq, Show)
 pub enum RepoCheckMode { All, ShimsOnly }
 
-priv fn is_word_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
+priv fn is_word_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
 priv fn contains_word(hay: str, needle: str) -> bool {
     if needle.is_empty() || needle.len() > hay.len() { return false }
     let n = hay.len(); let m = needle.len(); let pos: u64 = 0u64
@@ -270,7 +268,7 @@ pub fn check_fw_export_proto_sync(repo_dir: str) -> str needs { std.sys.Fs } fai
     let pairs: [(str, str); 72] = [
         ("LARK_PROTO_MAGIC", "PROTO_MAGIC"), ("LARK_PROTO_VERSION", "PROTO_VERSION"),
         ("LARK_PROTO_HDR_SIZE", "PROTO_HDR_LEN"), ("LARK_PROTO_MAX_PAYLOAD", "PROTO_MAX_PAYLOAD"),
-        ("LARK_DEFAULT_DEVICE_PORT", "DEFAULT_DEVICE_PORT"),
+        ("LARK_DEFAULT_DEVICE_PORT", "DEVICE_PORT"),
         ("LARK_HELLO_BATTERY", "HELLO_FLAG_BATTERY"), ("LARK_HELLO_AUDIO", "HELLO_FLAG_AUDIO"),
         ("LARK_HELLO_LED", "HELLO_FLAG_LED"), ("LARK_HELLO_BUTTONS", "HELLO_FLAG_BUTTONS"),
         ("LARK_HELLO_IMU", "HELLO_FLAG_IMU"), ("LARK_HELLO_ENV_SENSOR", "HELLO_FLAG_ENV_SENSOR"),

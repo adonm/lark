@@ -100,14 +100,6 @@ pub fn EnergyGate.stay_threshold(g: EnergyGate) -> f64 {
 priv fn is_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '\'' || b == '-' || b >= 128
 }
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    out.to_str() ?? s.clone()
-}
 priv fn is_filler_word(w: str) -> bool {
     match w {
         "uh" | "um" | "umm" | "er" | "erm" | "ah" | "eh" | "oh" | "hm" | "hmm"
@@ -120,7 +112,7 @@ priv fn is_filler_word(w: str) -> bool {
 pub fn is_filler_transcript(text: str) -> bool {
     let trimmed = text.trim()
     if trimmed.is_empty() { return true }
-    let lower = ascii_lower_str(trimmed)
+    let lower = std.text.ascii_lower_str(trimmed)
     let toks: Vec<str> = []
     let i: u64 = 0
     while i < lower.len() {

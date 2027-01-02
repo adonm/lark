@@ -28,7 +28,7 @@ priv fn dispatch_inner(
     asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let id = req.route_id
     if id != http.NO_ROUTE {

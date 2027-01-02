@@ -290,7 +290,7 @@ test "property: arbitrary wire bytes never trap and every ok decode is canonical
                 wire[pos] = t.draw<u8>()
             }
             blob = move wire
-            if t.bool() && blob.len() > 4 { blob = copy_bytes(blob.view_of()[0..t.uint_span(0, blob.len())]) }
+            if t.bool() && blob.len() > 4 { blob = blob.view_of()[0..t.uint_span(0, blob.len())].to_vec() }
         } else if mode == 1 {
             let hdr: Vec<u8> = Vec.filled(8, 0)
             hdr[0] = PROTO_MAGIC

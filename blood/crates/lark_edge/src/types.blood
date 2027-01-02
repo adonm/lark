@@ -3,12 +3,12 @@ namespace lark_edge
 
 // ---- Protocol, audio, and local speech constants ---------------------------
 
-pub const DEFAULT_DEVICE_PORT: u16 = lark_proto.DEFAULT_DEVICE_PORT
+
 pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 pub const TTS_BUFFER_MS: u64 = 12000u64
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
-pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
-pub const DEFAULT_STT_LANG: str = "en"
+priv const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
+priv const DEFAULT_STT_LANG: str = "en"
 
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
@@ -132,7 +132,7 @@ pub struct ModelStatus { pub state: str = "disabled", pub error: str = "" }
 /// Configuration for the unified `Edge` runtime and its TCP terminal server.
 @derive(Eq, Show, std.Json)
 pub struct EdgeConfig {
-    pub host: str = "0.0.0.0", pub port: u16 = DEFAULT_DEVICE_PORT, pub device_token: str = "", pub data_dir: str = "",
+    pub host: str = "0.0.0.0", pub port: u16 = lark_proto.DEVICE_PORT, pub device_token: str = "", pub data_dir: str = "",
     pub stt_model: str = DEFAULT_STT_MODEL, pub stt_lang: str = DEFAULT_STT_LANG, pub tts_lang: str = "en",
     pub disable_models: bool = false, pub max_connections: u64 = 16, pub handshake_timeout_ms: u64 = 5000,
     pub read_idle_timeout_ms: u64 = 75000, pub ping_interval_ms: u64 = 12000,

@@ -27,10 +27,6 @@ pub fn LarkDb.get_listening_progress(mut ldb: LarkDb, media_key: str) -> Option<
     query_one(mut ldb, "SELECT ${LISTENING_COLS} FROM listening_progress WHERE media_key = ?", [val_text(key)], listening_progress_from_row)?
 }
 
-priv fn prune_listening_progress(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError } requires max_rows > 0u64 {
-    prune_media_table(mut ldb, "listening_progress", "finished DESC", max_rows)?
-}
-
 /// Saves or updates one listening progress row, then prunes overflow beyond [[MAX_LISTENING_PROGRESS]] (2000), evicting finished rows oldest-first before any in-progress entries.
 pub fn LarkDb.save_listening_progress(mut ldb: LarkDb, lp: ListeningProgress) needs { std.sys.Fs } fails { DbError } {
     let key = lp.media_key.trim()
@@ -42,7 +38,7 @@ pub fn LarkDb.save_listening_progress(mut ldb: LarkDb, lp: ListeningProgress) ne
             val_text(lp.release_key.trim()), val_text(lp.source_url.trim()), val_text(lp.files_json.trim()),
             val_int(lp.file_index), val_int(lp.file_count), val_real(lp.position_secs), val_real(lp.duration_secs), val_bool(lp.finished), val_int(lp.updated_at_ms),
         ])?
-        prune_listening_progress(mut tx, MAX_LISTENING_PROGRESS)?
+        prune_media_table(mut tx, "listening_progress", "finished DESC", MAX_LISTENING_PROGRESS)?
     }?
 }
 

@@ -23,7 +23,7 @@ priv fn open_seeded_db(db_path: str, seed_media: bool = false) -> lark_db.LarkDb
     }
     db
 }
-priv fn build_test_router(data_dir: str, seed_media: bool = false) -> (lark_core.Router, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { lark_db.DbError, lark_core.RemoteError } {
+priv fn build_test_router(data_dir: str, seed_media: bool = false) -> (lark_core.Router, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { lark_db.DbError, lark_core.CoreError } {
     let db = open_seeded_db(std.path.join(data_dir, "lark.db"), seed_media)?
     let router = lark_core.Router.new(lark_core.RouterConfig { data_dir: data_dir.clone(), http_port: 8765u16, tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, move db)
     errdefer lark_core.Router.release(move router)
@@ -70,7 +70,7 @@ priv fn do_call(client: TestClient, method: http.Method, target: str, headers: [
     .Ok(client.call(req))
 }
 priv fn run_inprocess_test(prefix: str, admin_rate: u64 = 30, admin_burst: u64 = 120, seed_media: bool = false, check: (TestClient, str, str) -> std.Result<(), HttpError>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, lark_db.DbError, lark_core.RemoteError, HttpError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, lark_db.DbError, lark_core.CoreError, HttpError } {
     let server = make_test_server()?; let tmp = std.test.TempDir.with_prefix(prefix)?; defer std.test.TempDir.close_quiet(move tmp)
     let (router, tok) = build_test_router(tmp.path(), seed_media)?
     let cfg = HttpConfig { host: "127.0.0.1", port: 0, admin_token: "admin-secret", data_dir: tmp.path().clone(), admin_rate_per_sec: admin_rate, admin_burst }

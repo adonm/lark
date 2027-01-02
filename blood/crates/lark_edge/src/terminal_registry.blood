@@ -89,7 +89,7 @@ priv struct TerminalState {
     pub ctrl_out: Vec<Vec<u8>> = [], pub pcm_out: Vec<Vec<u8>> = [], pub rec_seq: u16 = 0,
     pub active_capture: Option<CaptureSession> = .None, pub room_floor: f64 = 0.0,
     pub room_floor_ready: bool = false, pub last_tap_speech_rms: f64 = 0.0,
-    pub active_stream_id: u32 = 0, pub active_voice: str = lark_api.DEFAULT_VOICE,
+    pub active_stream_id: u32 = 0, pub active_voice: str = lark_api.HOUSEHOLD_VOICE_ID,
     pub await_ack_id: u32 = 0,
     pub last_telemetry: Option<TerminalTelemetry> = .None, pub last_sensors: Option<TerminalSensors> = .None,
 }
@@ -151,9 +151,9 @@ priv fn snapshot_capture_pcm(cap: CaptureSession) -> Vec<u8> {
         let total_frames = (raw.len() / audio_dsp.FRAME_10MS_BYTES).to_u32()
         let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }
         let cut_bytes = audio_dsp.find_quietest_cut_frame(raw, target, 50u32).to_u64() * audio_dsp.FRAME_10MS_BYTES
-        if cut_bytes > 0u64 && cut_bytes <= raw.len() { return lark_proto.copy_bytes(raw[0u64..cut_bytes]) }
+        if cut_bytes > 0u64 && cut_bytes <= raw.len() { return raw[0u64..cut_bytes].to_vec() }
     }
-    lark_proto.copy_bytes(raw)
+    raw.to_vec()
 }
 @derive(Copy)
 priv enum CaptureEndMode { DeviceEnded, StopAndTranscribe, StopAndDiscard }

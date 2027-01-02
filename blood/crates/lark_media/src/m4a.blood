@@ -7,11 +7,11 @@ priv struct M4aBox { pub payload_start: u64 = 0u64, pub end: u64 = 0u64, pub typ
 
 priv fn m4a_u32(d: [u8], at: u64) -> u32 {
     if at + 4u64 > d.len() { return 0u32 }
-    (d[at].to_u32() << 24u32) | (d[at + 1u64].to_u32() << 16u32) | (d[at + 2u64].to_u32() << 8u32) | d[at + 3u64].to_u32()
+    std.bytes.load_u32_be(d, at)
 }
 priv fn m4a_u64(d: [u8], at: u64) -> u64 {
     if at + 8u64 > d.len() { return 0u64 }
-    (m4a_u32(d, at).to_u64() << 32u32) | m4a_u32(d, at + 4u64).to_u64()
+    std.bytes.load_u64_be(d, at)
 }
 
 priv fn m4a_parse_box_header(d: [u8], p: u64, end: u64) -> Option<M4aBoxHeader> {

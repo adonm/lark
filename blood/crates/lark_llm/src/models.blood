@@ -2,11 +2,11 @@
 namespace lark_llm
 
 /// Built-in default primary model spec (fast interactive household companion).
-pub const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
+priv const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
 /// Built-in default fallback model spec (used automatically on stall/429/5xx failover).
-pub const DEFAULT_FALLBACK: str = "opencode-go/glm-5.3-fast"
+priv const DEFAULT_FALLBACK: str = "opencode-go/glm-5.3-fast"
 /// Built-in default deep/grounded model spec.
-pub const DEFAULT_DEEP: str = "opencode/gemini-4-neon#high"
+priv const DEFAULT_DEEP: str = "opencode/gemini-4-neon#high"
 
 priv const MODEL_META_KEYS: [str; 3] = ["model:primary", "model:fallback", "model:deep"]
 

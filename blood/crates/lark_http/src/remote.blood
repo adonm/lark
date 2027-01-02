@@ -275,7 +275,7 @@ priv fn handle_remote_calendar_mutation(router: lark_core.Router, req: HttpReque
 priv fn handle_remote_vocat_mutation(
     router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     if req.route_id == 90u32 {
         let b = decode_json_body<lark_api.VocatTapRequest>(req, true)?
@@ -307,9 +307,9 @@ priv fn remote_mutation_media_flows(
     router: lark_core.Router, req: HttpRequest,
 ) -> Option<HttpResponse> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { HttpError } {
     let id = req.route_id
-    if (id >= 128u32 && id <= 130u32) || (id >= 103u32 && id <= 105u32) { return .Some(handle_remote_media_mutation(router, req, "")?) }
-    if id >= 141u32 && id <= 146u32 { return .Some(handle_remote_listen_mutation(router, req, "")?) }
-    if id >= 172u32 && id <= 178u32 { return .Some(handle_remote_playback_mutation(router, req, "")?) }
+    if (id >= 128u32 && id <= 130u32) || (id >= 103u32 && id <= 105u32) { return .Some(handle_remote_media_mutation(router, req)?) }
+    if id >= 141u32 && id <= 146u32 { return .Some(handle_remote_listen_mutation(router, req)?) }
+    if id >= 172u32 && id <= 178u32 { return .Some(handle_remote_playback_mutation(router, req)?) }
     .None
 }
 priv fn remote_mut_intercom(router: lark_core.Router, scope: lark_core.RemoteTokenScope, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { HttpError } {
@@ -359,7 +359,7 @@ priv fn remote_mut_core(
         86u32 => .Some(remote_mut_timer_set(router, req)?),
         87u32 => {
             let tid = req.path_param(0, "Invalid timer ID")?
-            let _ = router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(tid), false) catch { e => fail map_timer_error(e) }
+            let _ = router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(tid), false) catch { e => fail map_core_error(e) }
             .Some(ok_state_response(router, "Timer cancelled."))
         }
         88u32 => {
@@ -368,7 +368,7 @@ priv fn remote_mut_core(
         }
         89u32 => { delete_memory_by_params(router, req.param(0) ?? "", req.param(1) ?? "")?; .Some(ok_state_response(router, "Note deleted.")) }
         92u32 => {
-            let _ = decode_json_body<EmptyReq>(req, true)?; let _ = router.remote_revoke(scope.contact) catch { e => fail map_remote_error(e) }
+            let _ = decode_json_body<EmptyReq>(req, true)?; let _ = router.remote_revoke(scope.contact) catch { e => fail map_core_error(e) }
             .Some(HttpResponse.json_with_headers(200u16, "{\"ok\":true,\"message\":\"Remote controls off.\"}", [
                 HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },
                 HttpHeader { name: "Clear-Site-Data", value: "\"cookies\", \"storage\", \"cache\"" },
@@ -380,7 +380,7 @@ priv fn remote_mut_core(
 priv fn handle_remote_api_mutation(
     router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let scope = enforce_remote_mutation(router, req)?
     if remote_mutation_media_flows(router, req)? is .Some(r) { return r }
@@ -394,7 +394,7 @@ priv fn handle_remote_api_mutation(
 pub fn handle_remote(
     config: HttpConfig, router: lark_core.Router, asset_cache: view Shared<Mutex<RemoteAssetCache>>, req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let id = req.route_id
     if id >= 70u32 && id <= 178u32 {

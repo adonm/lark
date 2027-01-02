@@ -9,9 +9,8 @@ priv const OTA_POLL_INTERVAL_NS: i64 = 1_500_000_000i64
 
 priv fn parse_hex_u32(s: str) -> Option<u32> {
     if s.is_empty() || s.len() > 8u64 { return .None }
-    let acc: u32 = 0u32; let bs: [u8] = s
-    for i in 0u64..bs.len() { acc = (acc << 4u32) | std.enc.hex_nibble(bs[i])?.to_u32() }
-    .Some(acc)
+    let v = std.num.parse_u64_radix(s, 16u8) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v.to_u32())
 }
 
 /// Parses Linux `/proc/net/tcp` and returns sorted unique remote IPv4 addresses connected to `local_port`.

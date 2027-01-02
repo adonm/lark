@@ -67,16 +67,18 @@ priv struct ConfirmCardSpec { title: str, heading: str, body: str, progress: Opt
 priv fn confirm_action_card(r: Router, terminal_id: str, card: ConfirmCardSpec, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        transition_mode(mut t, TerminalMode.Custom { title: card.title.clone() }, "", mut effects)
-        t.active_card = .Some(lark_edge.CustomCardParams { title: card.title.clone(), heading: card.heading.clone(), body: card.body.clone(), accent: lark_edge.CardAccent.Mint, progress: card.progress })
-        t.custom_expires_ms = .Some(now_ms + round_f64_i64(card.duration_s * 1000.0))
-        effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap })
-        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
-        effects.push(UiEffect.Notify)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            transition_mode(mut t, TerminalMode.Custom { title: card.title.clone() }, "", mut effects)
+            t.card_slot = CardSlot.Active {
+                card: lark_edge.CustomCardParams { title: card.title.clone(), heading: card.heading.clone(), body: card.body.clone(), accent: lark_edge.CardAccent.Mint, progress: card.progress },
+                expires_ms: .Some(now_ms + round_f64_i64(card.duration_s * 1000.0)),
+            }
+            effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap })
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+            effects.push(UiEffect.Notify)
+        }
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
 }
 
 @derive(Copy, Eq, Show)
@@ -137,40 +139,67 @@ priv struct StreamTtsOutcome { pub started: bool = false, pub stream_id: u32 = 0
 
 priv fn release_str_channel(move ch: Shared<std.sync.Channel<str>>) { Shared.release_with(move ch) { move c => std.sync.Channel.close(c); std.sync.Channel.release(move c) } }
 
+priv struct TtsTurnShared {
+    router_box: Shared<Mutex<Option<Router>>>, sent_ch: Shared<std.sync.Channel<str>>,
+    full_cap: Shared<Mutex<Option<str>>>,
+    speaking_gen: Shared<std.sync.Atomic<u64>>, speak_start_ns: Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn new_tts_turn_shared(r: Router) -> TtsTurnShared {
+    let sent_chan: std.sync.Channel<str> = std.sync.Channel.new(64u64)
+    TtsTurnShared {
+        router_box: r.tool_host_box(), sent_ch: Shared.new(move sent_chan),
+        full_cap: Shared.new_mutex(.None), speaking_gen: Shared.new_atomic(0u64), speak_start_ns: Shared.new_atomic(0u64),
+    }
+}
+
+priv fn share_tts_turn_shared(s: TtsTurnShared) -> TtsTurnShared {
+    TtsTurnShared {
+        router_box: s.router_box.share(), sent_ch: s.sent_ch.share(), full_cap: s.full_cap.share(),
+        speaking_gen: s.speaking_gen.share(), speak_start_ns: s.speak_start_ns.share(),
+    }
+}
+
+priv fn release_tts_turn_shared(move s: TtsTurnShared) needs { std.sys.Fs, std.sys.Net } {
+    let TtsTurnShared { router_box, sent_ch, full_cap, speaking_gen, speak_start_ns } = move s
+    release_router_box(move router_box); release_str_channel(move sent_ch); Shared.release_mutex(move full_cap)
+    Shared.release_atomic(move speaking_gen); Shared.release_atomic(move speak_start_ns)
+}
+
 priv fn update_speaking_caption(r: Router, terminal_id: str, expected_gen: u64, caption: str, elapsed_ms: u64) {
     let effs: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        if t.listen_gen == expected_gen {
-            let cur_mode = t.mode.clone()
-            if cur_mode is .Speaking { stream_id, audio, active_turn, follow_up_eligible, .. } {
-                t.mode = TerminalMode.Speaking { stream_id, audio, caption: caption.clone(), active_turn, follow_up_eligible }
+        let _ = with_terminal_locked(mut st, terminal_id) { _st, mut t =>
+            if t.listen_gen == expected_gen {
+                let cur_mode = t.mode.clone()
+                if cur_mode is .Speaking { stream_id, audio, active_turn, follow_up_eligible, .. } {
+                    t.mode = TerminalMode.Speaking { stream_id, audio, caption: caption.clone(), active_turn, follow_up_eligible }
+                }
+                if t.capabilities.local_anim && t.local_ticker_caption != caption {
+                    t.local_ticker_caption = caption.clone()
+                    effs.push(UiEffect.StartTicker { terminal_id: terminal_id.clone(), caption: caption.clone(), hold_ms: 0u16, elapsed_ms })
+                }
+                effs.push(UiEffect.Notify)
             }
-            if t.capabilities.local_anim && t.local_ticker_caption != caption {
-                t.local_ticker_caption = caption.clone()
-                effs.push(UiEffect.StartTicker { terminal_id: terminal_id.clone(), caption: caption.clone(), hold_ms: 0u16, elapsed_ms })
-            }
-            effs.push(UiEffect.Notify)
         }
-        st.terminals.insert(terminal_id.clone(), move t)
     }
-    if !effs.is_empty() { apply_ui_effects(r, effs) }
+    with_state_effects(r, effs, ())
 }
 
 priv fn settle_idle_locked(mut st: RouterState, mut t: TerminalState, now_ms: i64, reason: str, mut effects: Vec<UiEffect>) needs { std.sys.Fs, std.sys.Clock } {
     transition_mode(mut t, TerminalMode.Idle, reason, mut effects)
-    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+    emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
     effects.push(UiEffect.Notify)
 }
 
 priv fn settle_idle_if_gen(r: Router, terminal_id: str, expected_gen: u64, now_ms: i64, reason: str) needs { std.sys.Fs, std.sys.Clock } {
     let effs: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        if t.listen_gen == expected_gen { settle_idle_locked(mut st, mut t, now_ms, reason, mut effs) }
-        st.terminals.insert(terminal_id.clone(), move t)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if t.listen_gen == expected_gen { settle_idle_locked(mut st, mut t, now_ms, reason, mut effs) }
+        }
     }
-    if !effs.is_empty() { apply_ui_effects(r, effs) }
+    with_state_effects(r, effs, ())
 }
 
 priv fn prefetch_sentences_worker(
@@ -192,49 +221,43 @@ priv fn prefetch_sentences_worker(
 }
 
 priv fn stream_tts_turn_worker(
-    move router_box: Shared<Mutex<Option<Router>>>, move sent_ch: Shared<std.sync.Channel<str>>,
-    move full_cap_box: Shared<Mutex<Option<str>>>, move speaking_gen_out: Shared<std.sync.Atomic<u64>>,
-    move speak_start_ns_out: Shared<std.sync.Atomic<u64>>, terminal_id: str, turn_gen: u64, now_ms: i64, cancel: std.tasks.CancelToken,
+    move shared: TtsTurnShared, terminal_id: str, turn_gen: u64, now_ms: i64, cancel: std.tasks.CancelToken,
 ) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
-    defer release_str_channel(move sent_ch)
-    defer Shared.release_mutex(move full_cap_box)
-    defer Shared.release_atomic(move speaking_gen_out)
-    defer Shared.release_atomic(move speak_start_ns_out)
-    let router_opt = share_router_box(router_box)
-    release_router_box(move router_box)
+    defer release_tts_turn_shared(move shared)
+    let router_opt = share_router_box(shared.router_box)
     let .Some(r) = move router_opt else { return StreamTtsOutcome {} }
     defer Router.release(move r)
 
-    let first_res: std.Result<str, std.sync.ChannelClosed> = Shared.with(sent_ch) { c => try c.recv() }
+    let first_res: std.Result<str, std.sync.ChannelClosed> = Shared.with(shared.sent_ch) { c => try c.recv() }
     let .Ok(first_sent) = first_res else { return StreamTtsOutcome {} }
     if cancel.is_cancelled() { return StreamTtsOutcome {} }
     let .Some(e) = share_edge(r) else { return StreamTtsOutcome {} }
     defer lark_edge.Edge.release(move e)
 
-    let init_cap = Shared.with_mutex(full_cap_box) { mut opt =>
+    let init_cap = Shared.with_mutex(shared.full_cap) { mut opt =>
         match opt { .Some(fc) if !fc.is_empty() => fc.clone(), _ => truncate_chars(first_sent, 280u64) }
     }
     let effects: Vec<UiEffect> = []
     let plan: Option<(str, u32, u64)> = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
-        if t.listen_gen != turn_gen { st.terminals.insert(terminal_id.clone(), move t); return .None }
-        let voice_id = effective_voice_locked(mut st, t.station_id)
-        let sid = st.next_stream
-        st.next_stream += 1u32
-        transition_mode(mut t, TerminalMode.Speaking { stream_id: sid, audio: .None, caption: init_cap.clone(), active_turn: true, follow_up_eligible: false }, "", mut effects)
-        let sp_gen = t.listen_gen
-        emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(init_cap.clone()), build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
-        effects.push(UiEffect.Notify)
-        .Some((voice_id, sid, sp_gen))
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if t.listen_gen != turn_gen { return Option<(str, u32, u64)>.None }
+            let voice_id = effective_voice_locked(mut st, t.station_id)
+            let sid = st.next_stream
+            st.next_stream += 1u32
+            transition_mode(mut t, TerminalMode.Speaking { stream_id: sid, audio: .None, caption: init_cap.clone(), active_turn: true, follow_up_eligible: false }, "", mut effects)
+            let sp_gen = t.listen_gen
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Speaking, .Some(init_cap.clone()), build_ui_env(st, now_ms), mut effects)
+            effects.push(UiEffect.Notify)
+            Option<(str, u32, u64)>.Some((voice_id, sid, sp_gen))
+        } ?? Option<(str, u32, u64)>.None
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
     let .Some((voice_id, sid, sp_gen)) = plan else { return StreamTtsOutcome {} }
 
     let sp_t0_ns = std.perf.now_ns()
-    Shared.with(speak_start_ns_out) { a => a.store(sp_t0_ns, .Release) }
-    Shared.with(speaking_gen_out) { a => a.store(sp_gen, .Release) }
-    let late_cap_opt: Option<str> = Shared.with_mutex(full_cap_box) { mut opt =>
+    Shared.with(shared.speak_start_ns) { a => a.store(sp_t0_ns, .Release) }
+    Shared.with(shared.speaking_gen) { a => a.store(sp_gen, .Release) }
+    let late_cap_opt: Option<str> = Shared.with_mutex(shared.full_cap) { mut opt =>
         match opt { .Some(fc) if !fc.is_empty() && fc != init_cap => .Some(fc.clone()), _ => .None }
     }
     if late_cap_opt is .Some(late_cap) {
@@ -254,7 +277,7 @@ priv fn stream_tts_turn_worker(
     let pacer = lark_edge.TtsPacer.new(lark_edge.TTS_MAX_LEAD_MS)
     scope {
         let v_pf = voice_id.clone()
-        let pf_task = fork { prefetch_sentences_worker(sent_ch.share(), pcm_sink.share(), edge_box.share(), v_pf, cancel) }
+        let pf_task = fork { prefetch_sentences_worker(shared.sent_ch.share(), pcm_sink.share(), edge_box.share(), v_pf, cancel) }
         let ok = (try e.speak_chunk_paced(terminal_id, sid, first_sent, mut pacer)).is_ok()
         while ok && !cancel.is_cancelled() {
             match (try pcm_chan.recv()) {
@@ -338,24 +361,23 @@ priv fn finish_intercom_turn(r: Router, terminal_id: str, station: lark_db.Stati
 }
 
 priv fn try_activate_pending_custom_card(mut st: RouterState, mut t: TerminalState, now_ms: i64, reason: str, mut effects: Vec<UiEffect>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !t.has_pending_custom { return false }
-    let .Some(card) = std.mem.replace(mut t.pending_card, .None) else { return false }
-    let (p_title, p_dur) = (t.pending_custom_title.clone(), t.pending_custom_duration_s)
-    t.has_pending_custom = false
+    let slot = std.mem.replace(mut t.card_slot, CardSlot.Hidden)
+    let (card, p_title, p_dur) = match slot {
+        .Pending { card, title, duration_s } => (card, title, duration_s),
+        other => { t.card_slot = other; return false },
+    }
     transition_mode(mut t, TerminalMode.Custom { title: p_title }, reason, mut effects)
-    t.active_card = .Some(move card)
-    t.custom_expires_ms = if p_dur > 0.0 { .Some(now_ms + round_f64_i64(p_dur * 1000.0)) } else { .None }
-    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+    t.card_slot = CardSlot.Active { card, expires_ms: if p_dur > 0.0 { .Some(now_ms + round_f64_i64(p_dur * 1000.0)) } else { .None } }
+    emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
     effects.push(UiEffect.Notify)
     true
 }
 
-priv fn settle_aborted_playback_terminal(mut st: RouterState, move t: TerminalState, terminal_id: str, now_ms: i64, mut effects: Vec<UiEffect>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn settle_aborted_playback_terminal(mut st: RouterState, mut t: TerminalState, now_ms: i64, mut effects: Vec<UiEffect>) needs { std.sys.Fs, std.sys.Clock } {
     t.reply = .None
     if !try_activate_pending_custom_card(mut st, mut t, now_ms, "playback_done", mut effects) {
         settle_idle_locked(mut st, mut t, now_ms, "playback_done", mut effects)
     }
-    st.terminals.insert(terminal_id.clone(), move t)
 }
 
 priv fn can_follow_up_locked(mut st: RouterState, t: TerminalState) -> bool needs { std.sys.Fs } {
@@ -367,37 +389,33 @@ pub fn Router.on_playback_done_sched(r: Router, terminal_id: str, stream_id: u32
     let now_ms = now_ms_opt ?? wall_now_ms()
     let effects: Vec<UiEffect> = []
     let sched_gen: Option<u64> = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
-        if aborted && (t.mode is .Thinking { stream_id: .Some(sid) }) && sid == stream_id {
-            settle_aborted_playback_terminal(mut st, move t, terminal_id, now_ms, mut effects); return .None
-        }
-        let .Speaking { stream_id: cur_sid, active_turn, follow_up_eligible, .. } = t.mode else {
-            st.terminals.insert(terminal_id.clone(), move t); return .None
-        }
-        if cur_sid != stream_id { st.terminals.insert(terminal_id.clone(), move t); return .None }
-        if aborted { settle_aborted_playback_terminal(mut st, move t, terminal_id, now_ms, mut effects); return .None }
-        if move (std.mem.replace(mut t.reply, .None)) is .Some(rep) {
-            if rep.announce_stream_id is .Some(asid) && asid == stream_id {
-                t.reply = .Some(ReplyContext { armed_until: now_ms + REPLY_CONTEXT_MS, announce_stream_id: .None, ..rep })
-            } else if !(rep.announce_stream_id.is_none() && now_ms > rep.armed_until) {
-                t.reply = .Some(move rep)
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if aborted && (t.mode is .Thinking { stream_id: .Some(sid) }) && sid == stream_id {
+                settle_aborted_playback_terminal(mut st, mut t, now_ms, mut effects); return Option<u64>.None
             }
-        }
-        if active_turn {
-            transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "playback_done", mut effects)
-            st.terminals.insert(terminal_id.clone(), move t); effects.push(UiEffect.Notify); return .None
-        }
-        if try_activate_pending_custom_card(mut st, mut t, now_ms, "playback_done", mut effects) {
-            st.terminals.insert(terminal_id.clone(), move t); return .None
-        }
-        transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
-        let next_follow: Option<u64> = if follow_up_eligible && can_follow_up_locked(mut st, t) { .Some(t.listen_gen) } else { .None }
-        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(terminal_id.clone(), move t); effects.push(UiEffect.Notify)
-        next_follow
+            let .Speaking { stream_id: cur_sid, active_turn, follow_up_eligible, .. } = t.mode else { return Option<u64>.None }
+            if cur_sid != stream_id { return Option<u64>.None }
+            if aborted { settle_aborted_playback_terminal(mut st, mut t, now_ms, mut effects); return Option<u64>.None }
+            if move (std.mem.replace(mut t.reply, .None)) is .Some(rep) {
+                if rep.announce_stream_id is .Some(asid) && asid == stream_id {
+                    t.reply = .Some(ReplyContext { armed_until: now_ms + REPLY_CONTEXT_MS, announce_stream_id: .None, ..rep })
+                } else if !(rep.announce_stream_id.is_none() && now_ms > rep.armed_until) {
+                    t.reply = .Some(move rep)
+                }
+            }
+            if active_turn {
+                transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "playback_done", mut effects)
+                effects.push(UiEffect.Notify); return Option<u64>.None
+            }
+            if try_activate_pending_custom_card(mut st, mut t, now_ms, "playback_done", mut effects) { return Option<u64>.None }
+            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            let next_follow: Option<u64> = if follow_up_eligible && can_follow_up_locked(mut st, t) { .Some(t.listen_gen) } else { .None }
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+            effects.push(UiEffect.Notify)
+            next_follow
+        } ?? Option<u64>.None
     }
-    apply_ui_effects(r, effects)
-    sched_gen
+    with_state_effects(r, effects, move sched_gen)
 }
 
 /// Opens guarded hands-free follow-up listening if the terminal is still untouched and eligible.
@@ -406,23 +424,21 @@ pub fn Router.try_begin_follow_up(r: Router, terminal_id: str, expected_gen: u64
     let effects: Vec<UiEffect> = []
     let started = Shared.with_mutex(r.state) { mut st =>
         if st.closed { return false }
-        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        if t.listen_gen != expected_gen || !(t.mode is .Idle) || !can_follow_up_locked(mut st, t) {
-            st.terminals.insert(terminal_id.clone(), move t); return false
-        }
-        t.follow_up_streak += 1u32
-        transition_mode(mut t, TerminalMode.Recording { intercom_target: .None, follow_up: true }, "follow_up", mut effects)
-        emit_render_home(mut st.db, mut t, LiveStatus.Recording, .Some("LISTENING"), build_ui_env(st, now_ms), mut effects)
-        if t.capabilities.led {
-            t.follow_up_led_active = true
-            effects.push(UiEffect.Led { terminal_id: terminal_id.clone(), cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Pulse, r: 255u8, g: 90u8, b: 31u8, period_ms: 1400u16 } })
-        }
-        effects.push(UiEffect.StartRec { terminal_id: terminal_id.clone(), follow_up: true, tap_chime: false, listen_gen: t.listen_gen })
-        effects.push(UiEffect.Notify)
-        st.terminals.insert(terminal_id.clone(), move t)
-        true
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if t.listen_gen != expected_gen || !(t.mode is .Idle) || !can_follow_up_locked(mut st, t) { return false }
+            t.follow_up_streak += 1u32
+            transition_mode(mut t, TerminalMode.Recording { intercom_target: .None, follow_up: true }, "follow_up", mut effects)
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Recording, .Some("LISTENING"), build_ui_env(st, now_ms), mut effects)
+            if t.capabilities.led {
+                t.follow_up_led_active = true
+                effects.push(UiEffect.Led { terminal_id: terminal_id.clone(), cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Pulse, r: 255u8, g: 90u8, b: 31u8, period_ms: 1400u16 } })
+            }
+            effects.push(UiEffect.StartRec { terminal_id: terminal_id.clone(), follow_up: true, tap_chime: false, listen_gen: t.listen_gen })
+            effects.push(UiEffect.Notify)
+            true
+        } ?? false
     }
-    if started { apply_ui_effects(r, effects) }
+    if started { with_state_effects(r, effects, ()) }
     started
 }
 
@@ -444,33 +460,41 @@ priv fn fast_ui_work(r: Router, effects: Vec<UiEffect>) -> FastEventWork {
     FastEventWork { delayed_recs: apply_ui_effects_detailed(r, effects, true), follow_up: .None }
 }
 
-priv fn handle_fast_tap(r: Router, terminal_id: str, action: str, arg: str) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_fast_tap(r: Router, terminal_id: str, action: str, arg: str) -> FastEventWork needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        handle_pointer(mut st.db, mut t, action, arg, build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            let env = build_ui_env(st, now_ms)
+            let rm = load_ui_full(mut st.db, t, env)
+            let UiStep { effects: evs, writes } = handle_pointer(mut t, action, arg, env, rm)
+            apply_ui_writes(mut st.db, move writes)
+            for e in move evs { effects.push(e) }
+        }
     }
     fast_ui_work(r, effects)
 }
 
-priv fn handle_fast_input(r: Router, terminal_id: str, kind: lark_proto.InputKind, id: u8, value: u8) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_fast_input(r: Router, terminal_id: str, kind: lark_proto.InputKind, id: u8, value: u8) -> FastEventWork needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        handle_terminal_input(mut st.db, mut t, kind, id, value, build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            let env = build_ui_env(st, now_ms)
+            let rm = load_ui_full(mut st.db, t, env)
+            let UiStep { effects: evs, writes } = handle_terminal_input(mut t, kind, id, value, env, rm)
+            apply_ui_writes(mut st.db, move writes)
+            for e in move evs { effects.push(e) }
+        }
     }
     fast_ui_work(r, effects)
 }
 
 priv fn handle_fast_rec_start(r: Router, terminal_id: str, session: u16) {
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        if t.mode is .Recording { .. } { t.active_rec_session = .Some(session) }
-        st.terminals.insert(terminal_id.clone(), move t)
+        let _ = with_terminal_locked(mut st, terminal_id) { _st, mut t =>
+            if t.mode is .Recording { .. } { t.active_rec_session = .Some(session) }
+        }
     }
 }
 
@@ -479,18 +503,18 @@ priv fn handle_fast_rec_end(r: Router, terminal_id: str, session: u16, cancelled
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        if (t.mode is .Recording { .. }) && t.active_rec_session == .Some(session) {
-            t.reply = .None
-            settle_idle_locked(mut st, mut t, now_ms, "rec_ended", mut effects)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if (t.mode is .Recording { .. }) && t.active_rec_session == .Some(session) {
+                t.reply = .None
+                settle_idle_locked(mut st, mut t, now_ms, "rec_ended", mut effects)
+            }
         }
-        st.terminals.insert(terminal_id.clone(), move t)
     }
-    if !effects.is_empty() { apply_ui_effects(r, effects) }
+    with_state_effects(r, effects, ())
 }
 
 /// Handles fast (non-blocking) `EdgeEvent`s immediately on the event pump.
-pub fn Router.handle_fast_edge_event(r: Router, event: lark_edge.EdgeEvent) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.handle_fast_edge_event(r: Router, event: lark_edge.EdgeEvent) -> FastEventWork needs { std.Log, std.sys.Fs, std.sys.Clock } {
     match event {
         .Connected { info } => { r.on_terminal_connected(info); FastEventWork {} }
         .Disconnected { terminal_id, .. } => { r.on_terminal_disconnected(terminal_id); FastEventWork {} }

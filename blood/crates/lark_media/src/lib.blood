@@ -12,11 +12,7 @@ pub fn MediaCodecError.message(e: MediaCodecError) -> str {
 /// Bounded HTTP byte-range slice returned by `media_http_range`.
 pub struct MediaHttpRange { pub body: Vec<u8> = [], pub total: u64 = 0u64 }
 
-priv fn parse_u64_digits(s: str) -> u64 {
-    let t = s.trim()
-    if t.is_empty() || !std.text.is_ascii_digit(t.byte(0u64)) { return 0u64 }
-    (try std.num.parse_u64(t)).ok() ?? 0u64
-}
+priv fn parse_u64_digits(s: str) -> u64 { (try std.num.parse_u64(s.trim())).ok() ?? 0u64 }
 
 priv fn parse_content_range_total(raw: str) -> u64 {
     let t = raw.trim()

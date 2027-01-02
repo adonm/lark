@@ -107,19 +107,19 @@ priv fn make_test_env(home: str, cfg_home: str, data_dir: str, skip_extras: bool
 }
 
 test "config: parse_cli_flags supports long/short flags, equals syntax, and rejects invalid inputs" {
-    let f1 = parse_cli_flags(["--help"])?; assert f1.show_help && !f1.show_version
-    let f2 = parse_cli_flags(["-V"])?; assert f2.show_version && !f2.show_help
+    let f1 = parse_cli_flags(["--help"])?; assert f1.action is .Help; assert usage_text().contains("Options:") && version_text().contains("larkd")
+    let f2 = parse_cli_flags(["-V"])?; assert f2.action is .Version
     let f3 = parse_cli_flags([
         "--host", "127.0.0.1", "--port=9876", "--edge-host=127.0.0.1", "--edge-port", "9877",
         "--data-dir", "/tmp/lark-d", "--db-path=/tmp/lark-d/custom.db", "--skip-speech", "--skip-dc",
     ])?
     assert f3.host == .Some("127.0.0.1") && f3.port == .Some(9876u16) && f3.edge_host == .Some("127.0.0.1") && f3.edge_port == .Some(9877u16)
-    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db") && f3.skip_speech == .Some(true) && f3.skip_dc == .Some(true)
+    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db") && f3.skip_speech && f3.skip_dc
     for bad in [["--port", "99999"], ["--port", "abc"], ["--bogus", "1"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
     for bad in [["--edge-port"], ["stray"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
-    let updated = apply_cli_flags(RuntimeConfig { data_dir: "/var/lib/lark", db_path: "/var/lib/lark/lark.db", stt_models_dir: "/var/lib/lark/stt-models" },
+    let updated = apply_cli_flags(RuntimeConfig { data_dir: "/var/lib/lark" },
         CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) })
-    assert updated.data_dir == "/srv/lark" && updated.db_path == "/srv/lark/lark.db" && updated.stt_models_dir == "/srv/lark/stt-models" && updated.port == 8080u16
+    assert updated.data_dir == "/srv/lark" && updated.db_path() == "/srv/lark/lark.db" && updated.stt_models_dir() == "/srv/lark/stt-models" && updated.port == 8080u16
 }
 
 test "config: parse_env_file_value and token resolution priority" {
@@ -178,7 +178,7 @@ priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: st
         let _ = expect_http(.Get, "${base}/api/status", hdr_auth, .None, [200u16], ["\"id\":\"kitchen\"", "\"online\":true", "\"id\":\"vocat-kitchen-1\""])?
         let _ = expect_http(.Get, "${base}/api/memories?scope=shared", hdr_auth, .None, [200u16], ["groceries", "oat milk"])?
         // 7. Live /remote/events SSE snapshot & live push on memory mutation.
-        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) { .Ok(link) => link, .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.msg}" } }
+        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) { .Ok(link) => link, .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.message()}" } }
         let remote_tok = match (try std.text.split_once(remote_link, "token=")) { .Ok(p) => p.after, .Err(_) => fail DaemonError.Http { msg: "remote link missing token=: ${remote_link}" } }
         let sse_fd = connect_nonblock(http_port, "SSE")?; defer std.sys.Net.close_quiet(move sse_fd)
         let sse_req = "GET /remote/events?token=${lark_http.percent_encode(remote_tok)} HTTP/1.1\r\nHost: 127.0.0.1:${http_port}\r\nAccept: text/event-stream\r\n\r\n"
@@ -217,7 +217,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health,
             std.sys.write_text(agent_md, "---\nname: lark\ndescription: Lark household companion\n---\nYou are a warm, concise voice companion living in a home.\n")?
             let admin_tok = "daemon-e2e-admin-secret"; let device_tok = "daemon-e2e-device-secret"
             let daemon = start_daemon(RuntimeConfig {
-                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path: std.path.join(data_dir, "lark.db"), agent_file: agent_md, stt_models_dir: std.path.join(data_dir, "stt-models"),
+                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path_override: .Some(std.path.join(data_dir, "lark.db")), agent_file_override: .Some(agent_md), stt_models_dir_override: .Some(std.path.join(data_dir, "stt-models")),
                 admin_token: admin_tok.clone(), device_token: device_tok.clone(), host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16, skip_speech: true, skip_dc: true })?
             let http_port = daemon.http_port(); let edge_port = daemon.edge_port(); assert http_port > 0u16 && edge_port > 0u16
             let handle = daemon.handle(); defer DaemonHandle.release(move handle)

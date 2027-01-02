@@ -147,7 +147,7 @@ priv fn commit_cast_audio_playback(r: Router, target: ResolvedCastTarget, q: Lis
     let (volume, muted) = prev_target_volume_muted(r, target.target_id)
     let pb = lark_api.ActiveMediaPlayback {
         target_id: target.target_id.clone(), target_name: target.device.name.clone(), protocol: protocol_slug(target.device.protocol),
-        title: q.title.clone(), kind: q.kind.clone(), imdb_id: "", season: 0u32, episode: 0u32, state: "playing",
+        title: q.title.clone(), kind: q.kind.clone(), imdb_id: "", season: 0u32, episode: 0u32, state: PlaybackState.Playing.as_wire(),
         position_secs: pos, duration_secs: dur, volume, muted, source_label: q.source_label.clone(), quality_label: q.quality_label.clone(), updated_at_ms: now_ms,
     }
     media_playback_put(r, target.target_id, pb); let _ = r.notifier.notify(); pb
@@ -295,7 +295,7 @@ priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.
         listening_queue_remove(r, tid)
         if move pop_live_cast_session(r.media_sessions, tid) is .Some(old) { if (try old.stop()) is .Err(_) {}; tracked_playback_remove(r, tid); bloodstream.CastHandle.close(move old) }
         Shared.with_mutex(r.media_playback) { mut m =>
-            if m.lookup(tid.clone()) is .Some(prev) { m.insert(tid.clone(), lark_api.ActiveMediaPlayback { state: "stopped", updated_at_ms: now_ms, ..prev.clone() }) }
+            if m.lookup(tid.clone()) is .Some(prev) { m.insert(tid.clone(), lark_api.ActiveMediaPlayback { state: PlaybackState.Stopped.as_wire(), updated_at_ms: now_ms, ..prev.clone() }) }
         }
         let _ = r.notifier.notify()
     }

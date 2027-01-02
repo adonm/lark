@@ -51,7 +51,8 @@ priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs } {
     lark_db.LarkDb.close(move db); web_lookup.WebCache.release(move cache); Shared.release_mutex(move log)
 }
 priv fn ToolFixture.exec(mut f: ToolFixture, name: str, args: str) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    execute_tool(name, args, f.ctx, mut f.db, mut f.auth, f.deep, f.cache)?
+    let runtime = ToolRuntime { auth: f.auth.clone(), deep_model: f.deep.clone(), web_cache: f.cache.share() }
+    execute_tool(name, args, f.ctx, mut f.db, move runtime)?
 }
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let db = lark_db.LarkDb.open_memory()?; errdefer lark_db.LarkDb.close(move db)
@@ -229,7 +230,8 @@ priv fn run_mock_sse_server(max_requests: u64, move port_out: Shared<Atomic<u64>
     }
 }
 priv fn exec_web(mut db: lark_db.LarkDb, mut auth: llm_auth.AuthStore, deep: llm_auth.ModelRef, cache: web_lookup.WebCache, ctx: ToolContext, base: str, exa: str, tool: str, args: str) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    execute_tool(tool, args, ctx, mut db, mut auth, deep, cache, base, exa)?
+    let runtime = ToolRuntime { auth: auth.clone(), deep_model: deep.clone(), web_cache: cache.share(), wiki_base: base.clone(), exa_url: exa.clone() }
+    execute_tool(tool, args, ctx, mut db, move runtime)?
 }
 test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, step-gap, stall failover, strip_state, and OAuth refresh" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -380,7 +382,8 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
             assert f.exec("lark_patch", r#"{"timer":{"op":"update","label":"pasta","in_seconds":300}}"#)?.json.contains("tm-pasta")
             assert f.exec("lark_patch", r#"{"timer":{"op":"cancel","label":"pasta"}}"#)?.json.contains("tm-pasta")
             let priv_ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), is_private: true }
-            assert (try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut f.db, mut f.auth, f.deep, f.cache)).is_err()
+            let rt = ToolRuntime { auth: f.auth.clone(), deep_model: f.deep.clone(), web_cache: f.cache.share() }
+            assert (try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut f.db, move rt)).is_err()
             let stripped = strip_media_image_urls(r#"{"titles":[{"id":"tt1","title":"Dune","poster":"https://img/p.jpg","thumbnail_url":"https://img/t.jpg"}]}"#)
             assert stripped.contains(r#""title":"Dune""#) && !stripped.contains("poster") && !stripped.contains("thumbnail_url")
             match (try f.exec("lark_media", "{}")) { .Err(LlmError.ToolInput { msg }) => assert msg.contains("search|play|control|status|discover"), _ => assert false }

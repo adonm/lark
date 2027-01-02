@@ -2,8 +2,8 @@
 /// discovery, playback casting, and transport control.
 namespace lark_core
 
-priv fn is_active_playback_state(state: str) -> bool {
-    state == "playing" || state == "paused" || state == "buffering"
+priv fn is_active_playback_state(pb: lark_api.ActiveMediaPlayback) -> bool {
+    PlaybackState.is_active(PlaybackState.parse_wire(pb.state))
 }
 
 priv fn connect_cast_or_core(target: ResolvedCastTarget) -> bloodstream.CastHandle
@@ -109,7 +109,7 @@ pub fn Router.media_play(r: Router, req: MediaPlayRequest) -> lark_api.ActiveMed
     let now_ms = wall_now_ms()
     let final_pb = lark_api.ActiveMediaPlayback {
         target_id: target.target_id.clone(), target_name: target.device.name.clone(), protocol: protocol_slug(target.device.protocol), title: bundle.title.clone(),
-        kind: bundle.kind.clone(), imdb_id: bundle.imdb_id.clone(), season: bundle.season, episode: bundle.episode, state: "playing",
+        kind: bundle.kind.clone(), imdb_id: bundle.imdb_id.clone(), season: bundle.season, episode: bundle.episode, state: PlaybackState.Playing.as_wire(),
         position_secs: bundle.item.start_position_secs, duration_secs: bundle.item.duration_secs ?? 0.0, volume, muted,
         source_label: bundle.source_label.clone(), quality_label: bundle.quality_label.clone(), updated_at_ms: now_ms,
     }
@@ -135,11 +135,11 @@ priv fn pick_control_target(
     if !station_id.is_empty() {
         for t in cfg.cast_targets {
             if !t.enabled || t.station_id != station_id { continue }
-            for pb in active_list { if pb.target_id == t.id && is_active_playback_state(pb.state) { return cast_target_record_to_resolved(t) } }
+            for pb in active_list { if pb.target_id == t.id && is_active_playback_state(pb) { return cast_target_record_to_resolved(t) } }
         }
     }
     for pb in active_list {
-        if is_active_playback_state(pb.state) { if select_saved_target(cfg.cast_targets.view_of(), pb.target_id, "", "") is .Some(found) { return found } }
+        if is_active_playback_state(pb) { if select_saved_target(cfg.cast_targets.view_of(), pb.target_id, "", "") is .Some(found) { return found } }
     }
     resolve_cast_target(cfg, "", station_id, "")?
 }
@@ -152,7 +152,7 @@ priv fn persist_media_control_progress(
     next_pb: lark_api.ActiveMediaPlayback,
     now_ms: i64,
 ) needs { std.sys.Fs } {
-    let should_save = act != "stop" || is_active_playback_state(prev.state)
+    let should_save = act != "stop" || is_active_playback_state(prev)
     let pos = if act == "seek" || act == "seek_delta" || (act == "status" && next_pb.position_secs > 0.5) { next_pb.position_secs } else { estimate_playback_position(prev, now_ms) }
     let dur = if next_pb.duration_secs > 0.0 { next_pb.duration_secs } else { prev.duration_secs }
     if listening_queue_get(r, target_id) is .Some(q) {
@@ -163,7 +163,7 @@ priv fn persist_media_control_progress(
         if act == "stop" { listening_queue_remove(r, target_id) }
     } else {
         if should_save { let _ = save_control_checkpoint(r, next_pb, target_id, now_ms, pos, dur) }
-        if act == "stop" || next_pb.state == "stopped" { tracked_playback_remove(r, target_id) }
+        if act == "stop" || PlaybackState.parse_wire(next_pb.state) == .Stopped { tracked_playback_remove(r, target_id) }
     }
 }
 
@@ -177,7 +177,7 @@ pub fn Router.media_control(r: Router, target_query: str, station_id: str, actio
     let target = pick_control_target(r, cfg, target_query, station_id)?
     let prev = Shared.with_mutex(r.media_playback) { mut m =>
         m.lookup(target.target_id) ?? lark_api.ActiveMediaPlayback {
-            target_id: target.target_id.clone(), target_name: target.device.name.clone(), protocol: protocol_slug(target.device.protocol), state: "idle",
+            target_id: target.target_id.clone(), target_name: target.device.name.clone(), protocol: protocol_slug(target.device.protocol), state: PlaybackState.Idle.as_wire(),
         }
     }
     let cached_opt = pop_live_cast_session(r.media_sessions, target.target_id)
@@ -200,7 +200,7 @@ pub fn Router.media_control(r: Router, target_query: str, station_id: str, actio
         .Some(st) => apply_bs_status(prev, st, now_ms),
         .None => {
             let u = prev.clone(); u.target_id = target.target_id.clone(); u.target_name = target.device.name.clone(); u.protocol = protocol_slug(target.device.protocol)
-            if !action_res.state_label.is_empty() { u.state = action_res.state_label.clone() }
+            if action_res.state is .Some(st) { u.state = st.as_wire() }
             if action_res.position_secs is .Some(pos) { u.position_secs = pos }; if action_res.volume is .Some(vol) { u.volume = vol }; if action_res.muted is .Some(m) { u.muted = m }
             u.updated_at_ms = now_ms; u
         }
@@ -208,7 +208,7 @@ pub fn Router.media_control(r: Router, target_query: str, station_id: str, actio
     if act == "stop" {
         bloodstream.CastHandle.close(move live_handle)
         Shared.with_mutex(r.media_proxy) { mut pst => clear_target_proxy_tokens(mut pst, target.target_id) }
-        next_pb.state = "stopped"; next_pb.position_secs = 0.0
+        next_pb.state = PlaybackState.Stopped.as_wire(); next_pb.position_secs = 0.0
     } else { put_live_cast_session(r.media_sessions, target.target_id, move live_handle) }
     if act == "seek" || act == "seek_delta" || act == "status" || act == "pause" || act == "toggle" || act == "stop" { persist_media_control_progress(r, act, target.target_id, prev, next_pb, now_ms) }
     Shared.with_mutex(r.media_playback) { mut m => m.insert(target.target_id.clone(), next_pb.clone()) }

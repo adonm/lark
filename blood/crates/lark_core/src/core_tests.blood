@@ -12,6 +12,18 @@ priv fn make_test_terminal_info(id: str, board: str = "esp-vocat", round: bool =
         capabilities: lark_edge.TerminalCapabilities { battery: true, audio: true, led: true, buttons: true, imu: false, env_sensor: true, mute_switch: true },
     }
 }
+priv fn test_ui_pointer(mut db: lark_db.LarkDb, mut state: TerminalState, action: str, arg: str, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.Log, std.sys.Fs } {
+    let rm = load_ui_full(mut db, state, env)
+    let UiStep { effects: evs, writes } = handle_pointer(mut state, action, arg, env, rm)
+    apply_ui_writes(mut db, move writes)
+    for e in move evs { effects.push(e) }
+}
+priv fn test_ui_input(mut db: lark_db.LarkDb, mut state: TerminalState, kind: lark_proto.InputKind, btn_id: u8, value: u8, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.Log, std.sys.Fs } {
+    let rm = load_ui_full(mut db, state, env)
+    let UiStep { effects: evs, writes } = handle_terminal_input(mut state, kind, btn_id, value, env, rm)
+    apply_ui_writes(mut db, move writes)
+    for e in move evs { effects.push(e) }
+}
 priv fn has_stop_audio(effects: [UiEffect], tid: str = "") -> bool { for e in effects { if e is .StopAudio { terminal_id } && (tid.is_empty() || terminal_id == tid) { return true } }; false }
 priv fn has_start_rec(effects: [UiEffect], tid: str) -> bool { for e in effects { if e is .StartRec { terminal_id, .. } && terminal_id == tid { return true } }; false }
 priv fn has_cancel_rec(effects: [UiEffect]) -> bool { for e in effects { if e is .CancelRec { .. } { return true } }; false }
@@ -81,7 +93,7 @@ test "timers: set, 2-min household dedup collapse, 8-per-station cap, update, ca
         let t1 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(300.0), label: .Some("Tea"), say: .Some("Steep done") } }, base_ms)?; let t2 = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(360.0), label: .Some("  tea  "), say: .Some("Tea is ready") } }, base_ms)?
         assert t1.id == t2.id && t2.remaining_s == 360i64 && t2.say == "Tea is ready" && sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 1u64
         for i in 1i64..8i64 { let _ = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some((60i64 * (i + 1i64)).to_f64()), label: .Some("Timer ${i}") } }, base_ms)? }
-        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 8u64 && (try sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(900.0), label: .Some("Ninth") } }, base_ms)) is .Err(TimerError { status: 409u16, .. }); assert sched.update(mut db, t1.id, "office", TimerEdit { label: .Some("Green Tea") }, base_ms)?.label == "Green Tea"
+        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 8u64 && (try sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(900.0), label: .Some("Ninth") } }, base_ms)) is .Err(CoreError.Conflict { .. }); assert sched.update(mut db, t1.id, "office", TimerEdit { label: .Some("Green Tea") }, base_ms)?.label == "Green Tea"
         assert sched.cancel(mut db, "office", .Some(t1.id), false, base_ms)?.len() == 1u64 && sched.list(mut db, .None, base_ms)?.len() == 7u64; assert sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, base_ms)?.len() == 7u64 && sched.list(mut db, .None, base_ms)?.is_empty()
     }
 }
@@ -89,14 +101,14 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
         let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }); let fri_0730 = parse_timer_at("2026-11-27T07:30:00Z", .Some(0i32), .Some("UTC"))?
-        assert fri_0730 == parse_timer_at("2026-11-27 07:30", .Some(0i32), .Some("UTC"))? && (try parse_timer_at("2026-02-30T07:30", .Some(0i32), .Some("UTC"))) is .Err(TimerError { status: 400u16, .. }); assert next_recurring_fire_at(fri_0730, "daily", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 86_400_000i64 && next_recurring_fire_at(fri_0730, "weekdays", fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 3i64 * 86_400_000i64
-        let sun_0900 = parse_timer_at("2026-11-29T09:00:00Z", .Some(0i32), .Some("UTC"))?; assert next_recurring_fire_at(sun_0900, "weekends", sun_0900, .Some(0i32), .Some("UTC")) == sun_0900 + 6i64 * 86_400_000i64
+        assert fri_0730 == parse_timer_at("2026-11-27 07:30", .Some(0i32), .Some("UTC"))? && (try parse_timer_at("2026-02-30T07:30", .Some(0i32), .Some("UTC"))) is .Err(CoreError.BadRequest { .. }); assert next_recurring_fire_at(fri_0730, .Daily, fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 86_400_000i64 && next_recurring_fire_at(fri_0730, .Weekdays, fri_0730, .Some(0i32), .Some("UTC")) == fri_0730 + 3i64 * 86_400_000i64
+        let sun_0900 = parse_timer_at("2026-11-29T09:00:00Z", .Some(0i32), .Some("UTC"))?; assert next_recurring_fire_at(sun_0900, .Weekends, sun_0900, .Some(0i32), .Some("UTC")) == sun_0900 + 6i64 * 86_400_000i64
         let now_before = fri_0730 - 60_000i64
         let rec = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { at: .Some("2026-11-27T07:30:00Z"), label: .Some("School alarm"), say: .Some("Time for school"), r#recur: .Some("weekdays"), notes_raw: .Some("C5:150 E5:150 G5:300 R:100") } }, now_before)?
         let once = sched.set(mut db, SetTimerInput { station_id: "kitchen", edit: TimerEdit { in_seconds: .Some(60.0), label: .Some("Eggs") } }, now_before)?; assert sched.tick_due(mut db, fri_0730)?.len() == 2u64
         let rem = sched.list(mut db, .None, fri_0730)?
-        assert rem.len() == 1u64 && rem[0u64].id == rec.id && rem[0u64].fire_at_local == "2026-11-30T07:30:00" && rem[0u64].r#recur == .Some("weekdays")
-        assert (try sched.cancel(mut db, "kitchen", .Some(once.id), false, fri_0730 + 5_000i64)) is .Err(TimerError { status: 404u16, msg }) && msg.contains("already finished")
+        assert rem.len() == 1u64 && rem[0u64].id == rec.id && rem[0u64].fire_at_local == "2026-11-30T07:30:00" && rem[0u64].r#recur == .Some(Recurrence.Weekdays)
+        assert (try sched.cancel(mut db, "kitchen", .Some(once.id), false, fri_0730 + 5_000i64)) is .Err(CoreError.NotFound { msg }) && msg.contains("already finished")
     }
 }
 
@@ -111,14 +123,14 @@ test "intercom: resolve_station_in_list matches ID -> name -> owner_name with di
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
         let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo Chen" })?; let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya Chen" })?
-        let stations = db.list_stations()?; assert resolve_station_in_list(stations.view_of(), "OFFICE") is .Some(s1) && s1.id == "office" && resolve_station_in_list(stations.view_of(), "Kitchen") is .Some(s2) && s2.id == "kitchen"
-        assert resolve_station_in_list(stations.view_of(), "maya chen") is .Some(s3) && s3.id == "office" && resolve_station_in_list(stations.view_of(), "Leo") is .Some(s4) && s4.id == "kitchen"
+        let stations = db.list_stations()?; assert lark_db.resolve_station_in_list(stations.view_of(), "OFFICE") is .Some(s1) && s1.id == "office" && lark_db.resolve_station_in_list(stations.view_of(), "Kitchen") is .Some(s2) && s2.id == "kitchen"
+        assert lark_db.resolve_station_in_list(stations.view_of(), "maya chen") is .Some(s3) && s3.id == "office" && lark_db.resolve_station_in_list(stations.view_of(), "Leo") is .Some(s4) && s4.id == "kitchen"
     }
 }
 
 // ---- 3. Braun / TE on-device UI navigation & drawers ------------------------
 test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom, Volume, Stats & barge-in" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Log.Null } {
         let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
         let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "juniper" })?; let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "" })?
         let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }); let base_ms: i64 = 1_795_651_200_000i64
@@ -130,16 +142,16 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
         }
         let env = UiRenderEnv { now_ms: base_ms, clock_text: "23:18", date_text: "TUE 23 DEC", weather_text: "23° CLEAR", online_station_ids: ["office", "kitchen"] }; let menu = menu_drawer_items()
         assert menu.len() == 4u64 && menu[0u64].label == "Intercom" && menu[1u64].label == "Timers" && menu[2u64].label == "Volume" && menu[3u64].label == "Stats"; let effs: Vec<UiEffect> = []
-        handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
-        handle_pointer(mut db, mut tstate, "menu-timers", "timers", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Timers, return_to: .Some(.Menu), page: 0u32 }
-        let tm_items = build_timers_items(mut db, base_ms); assert tm_items.len() == 1u64 && tm_items[0u64].label == "Pasta"
-        handle_pointer(mut db, mut tstate, "timer-cancel-${tm.id}", tm.id, env, mut effs); assert (db.list_timers(.None)?).is_empty()
-        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
-        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Idle
+        test_ui_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        test_ui_pointer(mut db, mut tstate, "menu-timers", "timers", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Timers, return_to: .Some(.Menu), page: 0u32 }
+        let rm_base = load_ui_home(mut db, tstate, base_ms); let tm_items = build_timers_items_from(rm_base.timer_rows, base_ms); assert tm_items.len() == 1u64 && tm_items[0u64].label == "Pasta"
+        test_ui_pointer(mut db, mut tstate, "timer-cancel-${tm.id}", tm.id, env, mut effs); assert (db.list_timers(.None)?).is_empty()
+        test_ui_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        test_ui_pointer(mut db, mut tstate, "menu-back", "", env, mut effs); assert tstate.mode == TerminalMode.Idle
         tstate.mode = TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true }; effs.clear()
-        handle_pointer(mut db, mut tstate, "timer-dismiss", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_stop_audio(effs.view_of(), "vocat-2")
+        test_ui_pointer(mut db, mut tstate, "timer-dismiss", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_stop_audio(effs.view_of(), "vocat-2")
         let ic_items = build_intercom_items(mut db, "office", ["office", "kitchen"]); assert ic_items.len() == 2u64 && ic_items[0u64].label == "All Rooms" && ic_items[1u64].label == "Kitchen"; effs.clear()
-        handle_pointer(mut db, mut tstate, "intercom", "", env, mut effs); handle_pointer(mut db, mut tstate, "intercom-kitchen", "intercom-kitchen", env, mut effs)
+        test_ui_pointer(mut db, mut tstate, "intercom", "", env, mut effs); test_ui_pointer(mut db, mut tstate, "intercom-kitchen", "intercom-kitchen", env, mut effs)
         assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("kitchen"), follow_up: false } && has_start_rec(effs.view_of(), "vocat-2"); let (saw_st, saw_wx, saw_rm) = (false, false, false)
         for s in build_stats_items(mut db, tstate, "23° CLEAR") {
             if s.label == "Station" && s.value == "Office" { saw_st = true }
@@ -147,15 +159,15 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
             if s.label == "Room" && s.value == "21.5C · 45%" { saw_rm = true }
         }
         assert saw_st && saw_wx && saw_rm
-        db.set_terminal_volume("vocat-2", 95i64)?; handle_pointer(mut db, mut tstate, "vol-up", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 100i64
-        db.set_terminal_volume("vocat-2", 5i64)?; handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 0i64
+        db.set_terminal_volume("vocat-2", 95i64)?; test_ui_pointer(mut db, mut tstate, "vol-up", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 100i64
+        db.set_terminal_volume("vocat-2", 5i64)?; test_ui_pointer(mut db, mut tstate, "vol-down", "", env, mut effs); assert db.get_terminal_volume("vocat-2")? == 0i64
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
-        handle_terminal_input(mut db, mut tstate, .VoiceBargeIn, 0u8, 1u8, env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
+        test_ui_input(mut db, mut tstate, .VoiceBargeIn, 0u8, 1u8, env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Idle
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }; effs.clear()
-        handle_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && has_start_rec(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
-        effs.clear(); handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
+        test_ui_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_stop_audio(effs.view_of(), "vocat-2") && has_start_rec(effs.view_of(), "vocat-2") && tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
+        effs.clear(); test_ui_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs); assert tstate.mode == TerminalMode.Idle && has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
         tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true }); effs.clear()
-        handle_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel) && tstate.mode == TerminalMode.Idle
+        test_ui_pointer(mut db, mut tstate, "listen", "", env, mut effs); assert has_chime(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel) && tstate.mode == TerminalMode.Idle
     }
 }
 
@@ -252,12 +264,14 @@ test "router: household snapshot, intercom, weather, mic speech, TimerAlert, [co
         assert root.get_view("stations") is .Some(v1) && v1.len() == 2u64 && root.get_view("timers") is .Some(v2) && v2.len() == 1u64 && root.get_view("memories") is .Some(v3) && v3.len() == 1u64; assert parse_confirm_reply("[confirm] Pasta timer set for 8 minutes.") == .Some("Pasta timer set for 8 minutes.") && parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
         provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), RouterToolHost(router.tool_host_box()) } {
             let tool_db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move tool_db)
-            let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?; let auth = llm_auth.AuthStore.new(); let deep = llm_auth.parse_model_spec(lark_llm.DEFAULT_DEEP)?
+            let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?; let auth = llm_auth.AuthStore.new(); let deep = llm_auth.parse_model_spec(lark_llm.default_model_specs().deep)?
             let wc = web_lookup.WebCache.new(); defer web_lookup.WebCache.release(move wc)
             let tool_ctx = lark_llm.ToolContext { session_id: lark_db.HOUSEHOLD_SCOPE, station_id: .Some("kitchen"), now_ms: .Some(1_795_651_215_000i64), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }
             provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut auth, deep, wc)?; assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
-                let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut auth, deep, wc)?; assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
+                let rt1 = lark_llm.ToolRuntime { auth: auth.clone(), deep_model: deep.clone(), web_cache: wc.share() }
+                let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, move rt1)?; assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
+                let rt2 = lark_llm.ToolRuntime { auth: auth.clone(), deep_model: deep.clone(), web_cache: wc.share() }
+                let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, move rt2)?; assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
             }
         }
         assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64; assert llm_error_user_line(lark_llm.LlmError.Cancelled) is .None && (llm_error_user_line(lark_llm.LlmError.StallTimeout { ms: 8000u64 }) ?? "").contains("timed out") && (llm_error_user_line(lark_llm.LlmError.MissingCredential { provider: "opencode", msg: "x" }) ?? "").contains("Auth expired")
@@ -273,13 +287,13 @@ test "router: household snapshot, intercom, weather, mic speech, TimerAlert, [co
     }
 }
 test "esp-vocat ignores phantom capacitive shell buttons while hardware mute works" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Log.Null } {
         let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
         let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office" })?; let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }; let info = make_test_terminal_info("vocat-34c4")
         let vocat = TerminalState { id: info.id.clone(), station_id: "office", capabilities: info.capabilities, info }
         vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Hello", follow_up_eligible: true }
-        let effs: Vec<UiEffect> = []; handle_terminal_input(mut db, mut vocat, .ButtonClick, 0u8, 1u8, env, mut effs); handle_terminal_input(mut db, mut vocat, .ButtonClick, 1u8, 1u8, env, mut effs)
-        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }; handle_terminal_input(mut db, mut vocat, .MuteChanged, 0u8, 1u8, env, mut effs); assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
+        let effs: Vec<UiEffect> = []; test_ui_input(mut db, mut vocat, .ButtonClick, 0u8, 1u8, env, mut effs); test_ui_input(mut db, mut vocat, .ButtonClick, 1u8, 1u8, env, mut effs)
+        assert effs.is_empty() && vocat.mode is .Speaking { stream_id: 42u32, .. }; test_ui_input(mut db, mut vocat, .MuteChanged, 0u8, 1u8, env, mut effs); assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
     }
 }
 
@@ -391,13 +405,13 @@ test "ui: Speaking lifecycle, mic speech detection, and non-takeover card banner
         let .Some(sid) = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0)) else { assert false; return }
         let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64)); assert router.try_begin_follow_up("vocat-tk", term_listen_gen(router, "vocat-tk"), .Some(t0 + 2300i64))
         let _ = router.handle_fast_edge_event(.MicSpeechDetected { terminal_id: "vocat-tk" }); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => t.mode is .Recording { follow_up: true, speech_detected: true, .. }, .None => false } }
-        router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true }); let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0); assert resp.contains("\"ok\":true")
-        let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms, _ => .None } }; let .Some(exp_ms) = exp_opt else { assert false; return }
-        let _ = router.tick_clock_and_timers(.Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && t.active_card.is_none(), .None => false } }
+        router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true }); let resp = router.display_card("kitchen", lark_llm.DisplayCard { title: .Some("VOLUME"), heading: "🔊 75%", body: .Some("Kitchen"), accent: .Some("mint"), progress: .Some(75i64) }, 5.0); assert resp.ok() && resp.to_json().contains("\"ok\":true")
+        let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) if (t.mode is .Custom { .. }) && (t.card_slot is .Active { .. }) => match t.card_slot { .Active { expires_ms, .. } => expires_ms, _ => .None }, _ => .None } }; let .Some(exp_ms) = exp_opt else { assert false; return }
+        let _ = router.tick_clock_and_timers(.Some(exp_ms + 1_000i64)); assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-tk") { .Some(t) => (t.mode is .Idle) && (t.card_slot is .Hidden), .None => false } }
     }
 }
 test "native UI speaking transition and follow-up cancel" {
-    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, lark_db.LarkDb.open_memory()?); defer { router.close(); Router.release(move router) }
         let t0: i64 = 1_766_500_000_000i64; let flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM
         router.on_terminal_connected(lark_edge.TerminalInfo { id: "vocat-la", board: "esp-vocat", firmware: "0.38.0", width: 360u16, height: 360u16, round: true, flags, capabilities: lark_edge.capabilities_from_hello(flags, "0.38.0") }, .Some(t0)); let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS native UI!", .Some(t0 + 100i64)); assert sid_opt.is_some()
@@ -405,7 +419,7 @@ test "native UI speaking transition and follow-up cancel" {
         assert router.try_begin_follow_up("vocat-la", term_listen_gen(router, "vocat-la"), .Some(t0 + 2300i64)); let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 14u16 })
         let effs: Vec<UiEffect> = []
         Shared.with_mutex(router.state) { mut st =>
-            if st.terminals.remove("vocat-la") is .Some(t) { handle_pointer(mut st.db, mut t, "listen", "", build_ui_env(st, t0 + 2400i64), mut effs); st.terminals.insert("vocat-la", move t) }
+            if st.terminals.remove("vocat-la") is .Some(t) { test_ui_pointer(mut st.db, mut t, "listen", "", build_ui_env(st, t0 + 2400i64), mut effs); st.terminals.insert("vocat-la", move t) }
         }
         assert has_cancel_rec(effs.view_of()); let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 14u16, cancelled: true })
         assert Shared.with_mutex(router.state) { st => match st.terminals.get_view("vocat-la") { .Some(t) => t.mode is .Recording { follow_up: false, .. }, .None => false } }; let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 15u16 })
@@ -764,7 +778,7 @@ test "core: std.sys.Clock.Test advances virtual time deterministically with zero
 test "router: household settings cache persists across snapshots and invalidates on mutation" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, lark_db.LarkDb.open_memory()?); defer Router.release(move router)
-        let hh0 = router.get_household_settings()?; assert hh0.weather_location == lark_db.DEFAULT_WEATHER_LOCATION
+        let hh0 = router.get_household_settings()?; assert hh0.weather_location == lark_db.HouseholdSettings {}.weather_location
         let updated = router.patch_household_settings(lark_db.HouseholdPatch { weather_location: .Some("Fremantle") })?; assert updated.weather_location == "Fremantle"
         assert router.get_household_settings()?.weather_location == "Fremantle" && router.snapshot().household.weather_location == "Fremantle"
         let wrote = Shared.with_mutex(router.state) { mut st => (try st.db.set_meta("weather_location", "Perth")).is_ok() }; assert wrote
@@ -864,7 +878,7 @@ priv fn timer_list_ok(mut db: lark_db.LarkDb) -> bool needs { std.sys.Fs } {
     for row in rows { if row.station_id == "kitchen" { kitchen += 1u64 } else if row.station_id == "office" { office += 1u64 } }
     rows.len() <= 32u64 && kitchen <= 8u64 && office <= 8u64
 }
-priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { lark_db.DbError, TimerError } {
+priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { lark_db.DbError, CoreError } {
     let db = lark_db.LarkDb.open_memory()?; defer lark_db.LarkDb.close(move db)
     let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
     let now: i64 = 1_795_651_200_000i64
@@ -894,10 +908,10 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
                         .Some(mid) => if state.id != mid || after.len() != before_ids.len() { return false },
                         .None => if before_ids.contains(state.id) || after.len() != before_ids.len() + 1u64 { return false },
                     }
-                    if state.label != label.trim() || (!rk.is_empty() && state.r#recur != .Some(rk)) || state.remaining_s <= 0i64 { return false }
+                    if state.label != label.trim() || (!rk.is_empty() && state.r#recur != Recurrence.parse_wire(rk)) || state.remaining_s <= 0i64 { return false }
                 }
                 .Err(e) => {
-                    if e.status != 409u16 || matched_id is .Some { return false }
+                    if e.status() != 409u16 || matched_id is .Some { return false }
                     let rows = match (try db.list_timers(.None)) { .Ok(r) => r, .Err(_) => return false }
                     let station_count: u64 = 0u64
                     for row in rows { if row.station_id == station { station_count += 1u64 } }
@@ -927,7 +941,7 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
             let fired = sched.tick_due(mut db, now)?
             for f in fired {
                 let still = sched.get(mut db, f.id)?
-                if f.r#recur.is_empty() {
+                if f.r#recur is .Once {
                     if still is .Some { return false }
                 } else if still is .Some(t2) {
                     if !(t2.fire_at_ms > now && t2.fire_at_ms > f.fire_at_ms) { return false }
@@ -950,7 +964,7 @@ priv fn timer_scheduler_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs, 
                 let expired = tr.fire_at_ms - now < -TIMER_EXPIRY_MS
                 let cur = sched.get(mut db, tr.id)?
                 if expired {
-                    if tr.r#recur.is_empty() {
+                    if tr.r#recur is .Once {
                         if cur is .Some { return false }
                     } else if cur is .Some(t2) {
                         if !(t2.fire_at_ms > now && t2.fire_at_ms > tr.fire_at_ms) { return false }
@@ -977,7 +991,7 @@ priv fn timer_scheduler_trial(mut t: std.Tape) -> bool {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, CounterRandom(ctr) } {
         let ok: bool = try { timer_scheduler_trial_body(mut t)? } catch {
             lark_db.DbError.Sql { .. } | lark_db.DbError.VersionConflict { .. } | lark_db.DbError.SizeExceeded { .. } | lark_db.DbError.InvalidJson { .. } => false,
-            TimerError { .. } => false,
+            CoreError.BadRequest { .. } | CoreError.Forbidden { .. } | CoreError.NotFound { .. } | CoreError.Conflict { .. } | CoreError.BadGateway { .. } | CoreError.Unavailable { .. } | CoreError.Timeout { .. } | CoreError.Internal { .. } => false,
         }
         ok
     }
@@ -989,8 +1003,8 @@ priv fn next_recurring_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sy
     let day_ms: i64 = 86_400_000i64
     let base: i64 = 1_795_651_200_000i64 + t.uint_span(0u64, 365u64).to_i64() * day_ms
     let prev = base - t.uint_span(0u64, 300u64).to_i64() * 60_000i64; let now = base + t.uint_span(0u64, 200u64).to_i64() * 60_000i64
-    let rk = match t.pick(3u64) { 0u64 => "daily", 1u64 => "weekdays", _ => "weekends" }
-    let max_gap = match rk { "daily" => day_ms, "weekdays" => 3i64 * day_ms, _ => 6i64 * day_ms }
+    let rk: Recurrence = match t.pick(3u64) { 0u64 => .Daily, 1u64 => .Weekdays, _ => .Weekends }
+    let max_gap = match rk { .Daily => day_ms, .Weekdays => 3i64 * day_ms, _ => 6i64 * day_ms }
     let next = next_recurring_fire_at(prev, rk, now, .Some(0i32), .Some("UTC"))
     if next <= now || next <= prev || next - now > max_gap { return false }
     let next2 = next_recurring_fire_at(next, rk, next, .Some(0i32), .Some("UTC"))

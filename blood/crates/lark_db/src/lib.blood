@@ -1,12 +1,8 @@
 namespace lark_db
 
-pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
-pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
+priv const DEFAULT_TERMINAL_VOLUME: i64 = 55
+priv const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
-pub const DEFAULT_VOICE: str = lark_api.DEFAULT_VOICE
-pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
-pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
-pub const DEFAULT_WEATHER_LON: str = "115.8605"
 pub const SCHEMA_VERSION: i64 = 2i64
 pub const MESSAGE_RETENTION_DAYS: i64 = 30i64
 pub const MESSAGE_RETENTION_MS: i64 = 30i64 * 86_400_000i64
@@ -54,7 +50,7 @@ pub enum DbError {
     InvalidJson { msg: str },
 }
 
-@derive(std.Eq, std.Show, std.Json) pub struct HouseholdSettings { pub voice: str = DEFAULT_VOICE, pub dc_account_id: i64 = 0, pub weather_location: str = DEFAULT_WEATHER_LOCATION, pub weather_lat: str = DEFAULT_WEATHER_LAT, pub weather_lon: str = DEFAULT_WEATHER_LON }
+@derive(std.Eq, std.Show, std.Json) pub struct HouseholdSettings { pub voice: str = lark_api.HOUSEHOLD_VOICE_ID, pub dc_account_id: i64 = 0, pub weather_location: str = "Perth", pub weather_lat: str = "-31.9505", pub weather_lon: str = "115.8605" }
 @derive(std.Eq, std.Show) pub struct HouseholdPatch { pub voice: Option<str> = .None, pub dc_account_id: Option<i64> = .None, pub weather_location: Option<str> = .None, pub weather_lat: Option<str> = .None, pub weather_lon: Option<str> = .None }
 @derive(std.Eq, std.Show, std.Json) pub struct Station { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: i64 = 0 }
 @derive(std.Eq, std.Show) pub struct StationUpsert { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: Option<i64> = .None }

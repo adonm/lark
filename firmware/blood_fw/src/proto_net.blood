@@ -104,7 +104,7 @@ pub fn lark_fw_proto_parse_edge_url(url: [u8], mut host_out: [u8], mut port_out:
     let .Some((p, custom_port)) = strip_edge_scheme(url) else { return false }
     let .Some(auth_end) = find_authority_end(url, p) else { return false }
     let .Some((host_start, host_end, port_start, port_end)) = split_host_port(url, p, auth_end) else { return false }
-    let port: u16 = lark_proto.DEFAULT_DEVICE_PORT
+    let port: u16 = lark_proto.DEVICE_PORT
     if port_start != 0u64 || port_end != 0u64 {
         let .Some(parsed) = parse_port_slice(url, port_start, port_end) else { return false }
         if custom_port { port = parsed }

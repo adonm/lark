@@ -5,7 +5,7 @@ namespace lark_core
 pub const NOT_CAUGHT_LINE: str = "I didn't catch that."
 
 /// Default panel backlight brightness percentage when a terminal connects.
-pub const DEFAULT_BRIGHTNESS: u8 = 85u8
+priv const DEFAULT_BRIGHTNESS: u8 = 85u8
 
 /// HTTP path prefix for the scoped mobile remote web UI.
 pub const REMOTE_PATH: str = "/remote"
@@ -43,12 +43,9 @@ pub fn CoreError.message(err: CoreError) -> str {
 
 // ---- Shared formatting & time utilities -------------------------------------
 
-priv const EMPTY_STRS: [str; 0] = []
-
 priv fn wall_now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
-priv fn pad2_u64(n: u64) -> str { lark_llm.pad2_u64(n) }
-priv fn pad4_i32(y: i32) -> str { lark_llm.pad4_i32(y) }
 
+priv fn finish_json_obj(f: (mut std.json.Writer) -> ()) -> str { let w = std.json.Writer.new(); w.begin_object(); f(mut w); w.end_object(); w.finish() }
 priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
@@ -57,13 +54,8 @@ priv fn clamp_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     if v.is_nan() || v.is_infinite() { fallback } else if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-/// Resolves the active local `time.TimeZone` and human-readable zone name.
-pub fn resolve_local_timezone(ts: std.time.Timestamp, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
-    lark_llm.resolve_local_timezone(ts, tz_offset_secs, tz_name)
-}
-
 priv fn local_datetime_at(epoch_ms: i64, tz_offset_secs: Option<i32>, tz_name: Option<str>) -> std.time.DateTime needs { std.sys.Fs, std.sys.Clock } {
-    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }; let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name); tz.date_time_at(ts)
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }; let (tz, _) = lark_llm.resolve_local_timezone(ts, tz_offset_secs, tz_name); tz.date_time_at(ts)
 }
 
 /// Formats an epoch millisecond timestamp as RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ` or fractional).
@@ -72,20 +64,20 @@ pub fn format_rfc3339_ms(epoch_ms: i64) -> str { std.time.format_rfc3339(std.tim
 /// Formats an epoch millisecond timestamp as local wall-clock `YYYY-MM-DDTHH:MM:SS`.
 pub fn format_local_time(epoch_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock } {
     let dt = local_datetime_at(epoch_ms, tz_offset_secs, tz_name)
-    "${pad4_i32(dt.date.year)}-${pad2_u64(dt.date.month.to_u64())}-${pad2_u64(dt.date.day.to_u64())}T${pad2_u64(dt.time.hour.to_u64())}:${pad2_u64(dt.time.minute.to_u64())}:${pad2_u64(dt.time.second.to_u64())}"
+    "${lark_llm.pad4_i32(dt.date.year)}-${lark_llm.pad2_u64(dt.date.month.to_u64())}-${lark_llm.pad2_u64(dt.date.day.to_u64())}T${lark_llm.pad2_u64(dt.time.hour.to_u64())}:${lark_llm.pad2_u64(dt.time.minute.to_u64())}:${lark_llm.pad2_u64(dt.time.second.to_u64())}"
 }
 
 /// Resolves the effective local UTC offset in seconds (east of UTC) for `epoch_ms`.
 pub fn resolved_tz_offset_secs(epoch_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> i64 needs { std.sys.Fs, std.sys.Clock } {
     let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
-    let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    let (tz, _) = lark_llm.resolve_local_timezone(ts, tz_offset_secs, tz_name)
     tz.offset_at_timestamp(ts).offset_secs.to_i64()
 }
 
 /// Formats an epoch millisecond timestamp as local 24h clock `HH:MM` (e.g. `"23:25"`).
 pub fn format_clock_hhmm(epoch_ms: i64, tz_offset_secs: Option<i32> = .None, tz_name: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock } {
     let dt = local_datetime_at(epoch_ms, tz_offset_secs, tz_name)
-    "${pad2_u64(dt.time.hour.to_u64())}:${pad2_u64(dt.time.minute.to_u64())}"
+    "${lark_llm.pad2_u64(dt.time.hour.to_u64())}:${lark_llm.pad2_u64(dt.time.minute.to_u64())}"
 }
 
 /// Formats an epoch millisecond timestamp as terse Braun date `"TUE 23 DEC"`.
@@ -100,7 +92,7 @@ pub fn format_short_date(epoch_ms: i64, tz_offset_secs: Option<i32> = .None, tz_
 pub fn format_timer_mmss(ms: i64) -> str {
     let secs = if ms <= 0i64 { 0u64 } else { ((ms + 999i64) / 1000i64).to_u64() }
     let (h, m, s) = (secs / 3600u64, (secs % 3600u64) / 60u64, secs % 60u64)
-    if h > 0u64 { "${h}:${pad2_u64(m)}:${pad2_u64(s)}" } else { "${pad2_u64(m)}:${pad2_u64(s)}" }
+    if h > 0u64 { "${h}:${lark_llm.pad2_u64(m)}:${lark_llm.pad2_u64(s)}" } else { "${lark_llm.pad2_u64(m)}:${lark_llm.pad2_u64(s)}" }
 }
 
 /// Formats a remaining millisecond duration as compact `Ns`, `Nm`, `Nh`, or `Nh Mm`.
@@ -143,23 +135,7 @@ priv fn parse_i64_opt(s: str) -> Option<i64> {
     try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
-priv fn url_encode_component(s: str) -> str {
-    let hex = "0123456789ABCDEF"
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '~'
-        if ok {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte(((b >> 4) & 0x0fu8).to_u64()))
-            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
-        }
-    }
-    out.to_str() ?? ""
-}
+priv fn url_encode_component(s: str) -> str { let out: str = ""; std.url.encode_component(mut out, s); out }
 
 // ---- WaitFlag-backed ChangeNotifier for /remote/events SSE ------------------
 

@@ -7,7 +7,7 @@ namespace lark_core
 @derive(std.Eq, std.Show)
 pub struct RouterConfig {
     pub data_dir: str = "", pub http_port: u16 = 8765u16,
-    pub opentunnel_bin: Option<str> = .None, pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
+    pub opentunnel_bin: Option<str> = .None, pub dc_relay: str = CHATMAIL_RELAY,
     pub tz_offset_secs: Option<i32> = .None, pub tz_name: Option<str> = .None,
     pub timer_min_seconds: f64 = 1.0,
 }
@@ -81,7 +81,7 @@ priv struct BrainSlot {
 }
 
 priv struct RouterState {
-    db: lark_db.LarkDb, env_models: llm_auth.ModelPatch, auth_store: Option<llm_auth.AuthStore>,
+    db: lark_db.LarkDb, env_models: llm_auth.ModelPatch,
     timers: TimerScheduler, remote: RemoteManager, dc: Option<DcService>,
     terminals: Map<str, TerminalState>, virtual_terminals: Map<str, TerminalState>,
     last_screens: Map<str, lark_edge.ScreenSpec>, models: Map<str, str>,
@@ -114,13 +114,13 @@ pub fn Router.new(config: RouterConfig, move db: lark_db.LarkDb, move edge: Opti
     let dc: Option<DcService> = if !config.data_dir.is_empty() {
         .Some(DcService.new(std.path.join(config.data_dir, "deltachat"), config.dc_relay))
     } else { .None }
-    let (env_models, auth_store, brain_opt): (llm_auth.ModelPatch, Option<llm_auth.AuthStore>, Option<lark_llm.Brain>) =
+    let (env_models, brain_opt): (llm_auth.ModelPatch, Option<lark_llm.Brain>) =
         match move brain {
-            .Some(b) => { let em = b.config.env_models.clone(); let a = b.auth.clone(); (em, .Some(a), .Some(move b)) }
-            .None => (llm_auth.ModelPatch {}, .None, .None),
+            .Some(b) => { let em = b.config.env_models.clone(); (em, .Some(move b)) }
+            .None => (llm_auth.ModelPatch {}, .None),
         }
     let st = RouterState {
-        db: move db, env_models, auth_store, timers, remote, dc: move dc,
+        db: move db, env_models, timers, remote, dc: move dc,
         terminals: Map.new(), virtual_terminals: Map.new(), last_screens: Map.new(), models: Map.new(),
         weather: .None, next_stream: 1u32, tz_offset_secs: config.tz_offset_secs, tz_name: config.tz_name.clone(), closed: false,
         household_cache: .None,
@@ -275,6 +275,20 @@ priv fn apply_ui_effects_detailed(r: Router, effects: Vec<UiEffect>, defer_tap_c
 
 priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) { let _ = apply_ui_effects_detailed(r, effects, false) }
 
+/// Dispatches any collected `UiEffect`s after a locked state update and returns `out`.
+priv fn with_state_effects<T>(r: Router, effects: Vec<UiEffect>, move out: T) -> T {
+    if !effects.is_empty() { apply_ui_effects(r, effects) }
+    out
+}
+
+/// Removes `terminal_id` from `st.terminals`, runs `f` on it, and always reinserts it afterward.
+priv fn with_terminal_locked<T>(mut st: RouterState, terminal_id: str, f: |mut RouterState, mut TerminalState| -> T) -> Option<T> {
+    let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+    let out = f(mut st, mut t)
+    st.terminals.insert(terminal_id.clone(), move t)
+    .Some(out)
+}
+
 priv fn is_recording_gen(r: Router, terminal_id: str, expected_gen: u64) -> bool {
     Shared.with_mutex(r.state) { mut st =>
         if st.closed { return false }
@@ -336,7 +350,7 @@ priv fn effective_voice_locked(mut st: RouterState, station_id: str) -> str need
         }
     }
     let hh = cached_household_locked(mut st)
-    if !hh.voice.trim().is_empty() { hh.voice.trim() } else { lark_api.DEFAULT_VOICE }
+    if !hh.voice.trim().is_empty() { hh.voice.trim() } else { lark_api.HOUSEHOLD_VOICE_ID }
 }
 
 priv fn occupied_stations_locked(mut st: RouterState, exclude_terminal_id: str) -> Set<str> needs { std.sys.Fs } {
@@ -406,12 +420,13 @@ priv fn persist_terminal_record_locked(
 priv fn rebind_online_terminal_locked(
     mut st: RouterState, tid: str, new_sid: str, prev_opt: Option<lark_db.Terminal>, now_ms: i64, mut effects: Vec<UiEffect>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(t) = st.terminals.remove(tid) else { return false }
-    t.station_id = new_sid.clone(); t.reply = .None
-    if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) { transition_mode(mut t, TerminalMode.Idle, "", mut effects) }
-    persist_terminal_record_locked(mut st, tid, t.info, .Some(new_sid.clone()), prev_opt, now_ms, "terminal")
-    emit_render_home(mut st.db, mut t, status_of(t), .None, build_ui_env(st, now_ms), mut effects)
-    st.terminals.insert(tid.clone(), move t); true
+    with_terminal_locked(mut st, tid) { mut st, mut t =>
+        t.station_id = new_sid.clone(); t.reply = .None
+        if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) { transition_mode(mut t, TerminalMode.Idle, "", mut effects) }
+        persist_terminal_record_locked(mut st, tid, t.info, .Some(new_sid.clone()), prev_opt, now_ms, "terminal")
+        emit_render_home_db(mut st.db, mut t, status_of(t), .None, build_ui_env(st, now_ms), mut effects)
+        true
+    } ?? false
 }
 
 priv fn live_state_locked(st: RouterState, station_id: str) -> str {
@@ -423,33 +438,90 @@ priv fn live_state_locked(st: RouterState, station_id: str) -> str {
     found ?? "offline"
 }
 
-priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> needs { std.sys.Fs } {
+priv struct TerminalView {
+    pub id: str, pub station_id: str, pub kind: str, pub online: bool, pub ip: str, pub volume: i64,
+    pub board: str, pub firmware: str, pub reconnects: u64,
+    pub recording: bool, pub busy: bool, pub speaking: bool, pub drawer: str, pub custom: bool,
+    pub capabilities: Option<lark_edge.TerminalCapabilities>, pub sensors: Option<TerminalSensorsSnapshot>,
+    pub battery_pct: Option<i8>, pub charging: Option<bool>,
+}
+
+priv fn terminal_views_locked(mut st: RouterState) -> Vec<TerminalView> needs { std.sys.Fs } {
     let db_rows = (try st.db.list_terminals()).ok() ?? []
     let ids: Vec<str> = []
-    for row in db_rows { ids.push(row.id.clone()) }
-    st.terminals.for_each { tid, _t => if !ids.contains(tid) { ids.push(tid.clone()) } }
+    let db_map: Map<str, lark_db.Terminal> = Map.new()
+    for row in db_rows { ids.push(row.id.clone()); db_map.insert(row.id.clone(), row.clone()) }
+    st.terminals.for_each { tid, _t => if !db_map.contains(tid) { ids.push(tid.clone()) } }
     let vol_map = (try st.db.get_terminal_volumes(ids.view_of())).ok() ?? Map.new()
 
-    let seen: Set<str> = Set.new()
-    let out: Vec<RemoteTerminal> = []
+    let out: Vec<TerminalView> = []
     st.terminals.for_each { tid, t =>
-        let _ = seen.insert(tid.clone())
         let (battery_pct, charging): (Option<i8>, Option<bool>) = match t.telemetry {
             .Some(tel) => (.Some(tel.battery_pct), .Some(tel.charging)), .None => (.None, .None),
         }
-        out.push(RemoteTerminal {
-            id: tid.clone(), station_id: t.station_id.clone(), online: true, volume: vol_map.lookup(tid) ?? lark_db.default_terminal_volume_for(tid),
-            battery_pct, charging, capabilities: .Some(t.capabilities), sensors: t.sensors.clone(),
+        let row_opt = db_map.get_view(tid)
+        let kind = match row_opt {
+            .Some(r) => if r.kind.is_empty() { "terminal" } else { r.kind.clone() },
+            .None => if t.info.board.is_empty() { "terminal" } else { t.info.board.clone() },
+        }
+        let ip = match row_opt { .Some(r) => r.ip.clone(), .None => "" }
+        let drawer = match t.mode { .Drawer { drawer, .. } => drawer.as_str(), _ => "" }
+        out.push(TerminalView {
+            id: tid.clone(), station_id: t.station_id.clone(), kind, online: true, ip,
+            volume: vol_map.lookup(tid) ?? lark_db.default_terminal_volume_for(tid),
+            board: t.info.board.clone(), firmware: t.info.firmware.clone(), reconnects: t.info.reconnects,
+            recording: t.mode is .Recording { .. }, busy: (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }),
+            speaking: t.mode is .Speaking { .. }, drawer, custom: t.mode is .Custom { .. },
+            capabilities: .Some(t.capabilities), sensors: t.sensors.clone(), battery_pct, charging,
         })
     }
     for row in db_rows {
-        if seen.contains(row.id) { continue }
-        out.push(RemoteTerminal {
-            id: row.id.clone(), station_id: match row.station_id { .Some(s) => s.clone(), .None => "" }, online: false,
+        if st.terminals.contains(row.id) { continue }
+        out.push(TerminalView {
+            id: row.id.clone(), station_id: match row.station_id { .Some(s) => s.clone(), .None => "" },
+            kind: if row.kind.is_empty() { "terminal" } else { row.kind.clone() }, online: false, ip: row.ip.clone(),
             volume: vol_map.lookup(row.id) ?? lark_db.default_terminal_volume_for(row.id),
+            board: "", firmware: "", reconnects: 0u64, recording: false, busy: false, speaking: false, drawer: "", custom: false,
+            capabilities: .None, sensors: .None, battery_pct: .None, charging: .None,
         })
     }
     out.sort_by { a, b => a.id.cmp(b.id) }; out
+}
+
+priv fn remote_terminals_all_locked(mut st: RouterState) -> Vec<RemoteTerminal> needs { std.sys.Fs } {
+    let views = terminal_views_locked(mut st)
+    let out: Vec<RemoteTerminal> = Vec.with_capacity(views.len())
+    for v in move views {
+        out.push(RemoteTerminal {
+            id: v.id, station_id: v.station_id, online: v.online, volume: v.volume,
+            battery_pct: v.battery_pct, charging: v.charging, capabilities: v.capabilities, sensors: v.sensors,
+        })
+    }
+    out
+}
+
+/// Merged live + persisted terminal summaries (admin API and remote projections).
+pub fn Router.terminal_summaries(r: Router) -> Vec<TerminalSummary> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        let views = terminal_views_locked(mut st)
+        let out: Vec<TerminalSummary> = Vec.with_capacity(views.len())
+        for v in move views {
+            let kind = v.kind.clone()
+            let board = if v.online && !v.board.is_empty() { v.board.clone() } else { kind.clone() }
+            let temp_c: Option<f64> = match v.sensors { .Some(s) => s.temp_c, .None => .None }
+            out.push(TerminalSummary {
+                id: v.id, station_id: v.station_id, kind, online: v.online, ip: v.ip, firmware: v.firmware, board, volume: v.volume,
+                battery_pct: v.battery_pct, charging: v.charging, temp_c,
+            })
+        }
+        out
+    }
+}
+
+/// Single merged terminal summary for terminal_id, if persisted or online.
+pub fn Router.terminal_summary(r: Router, terminal_id: str) -> Option<TerminalSummary> needs { std.sys.Fs } {
+    for sum in move r.terminal_summaries() { if sum.id == terminal_id { return .Some(sum) } }
+    .None
 }
 
 priv fn build_remote_stations_locked(mut st: RouterState, all_terms: [RemoteTerminal], hh_voice: str) -> Vec<RemoteStation> needs { std.sys.Fs } {
@@ -495,7 +567,7 @@ pub fn Router.snapshot(r: Router, now_ms_opt: Option<i64> = .None) -> RemoteSnap
     Shared.with_mutex(r.state) { mut st =>
         let hh = cached_household_locked(mut st)
         let dc_live = match st.dc { .Some(d) => d.household_address(), .None => "" }
-        let dc_address = if !dc_live.is_empty() { dc_live } else { ((try st.db.get_meta("dc_address")).ok() ?? .None) ?? "" }
+        let dc_address = if !dc_live.is_empty() { dc_live } else { ((try st.db.get_meta(META_DC_ADDRESS)).ok() ?? .None) ?? "" }
         let terminals = remote_terminals_all_locked(mut st)
         let stations = build_remote_stations_locked(mut st, terminals.view_of(), hh.voice)
 
@@ -503,7 +575,8 @@ pub fn Router.snapshot(r: Router, now_ms_opt: Option<i64> = .None) -> RemoteSnap
         let timers: Vec<RemoteTimerEntry> = Vec.with_capacity(timer_rows.len())
         for row in timer_rows {
             let ts = timer_state_from_row(row, now_ms, st.tz_offset_secs, st.tz_name)
-            timers.push(RemoteTimerEntry { id: ts.id, station_id: ts.station_id, label: ts.label, say: ts.say, chime: ts.chime, fire_at: ts.fire_at, fire_at_local: ts.fire_at_local, remaining_s: ts.remaining_s, r#recur: ts.r#recur })
+            let recur_wire: Option<str> = match ts.r#recur { .Some(rc) => { let w = rc.as_wire(); if w.is_empty() { .None } else { .Some(w) } }, .None => .None }
+            timers.push(RemoteTimerEntry { id: ts.id, station_id: ts.station_id, label: ts.label, say: ts.say, chime: ts.chime.as_wire(), fire_at: ts.fire_at, fire_at_local: ts.fire_at_local, remaining_s: ts.remaining_s, r#recur: recur_wire })
         }
         let shared_mem = (try st.db.list_memory("shared")).ok() ?? []
         let memories: Vec<RemoteMemoryEntry> = Vec.with_capacity(shared_mem.len())
@@ -546,13 +619,15 @@ pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs }
     Shared.with_mutex(r.state) { mut st =>
         let stations = ((try st.db.list_stations()).ok() ?? []).len()
         let timers = ((try st.db.list_timers(.None)).ok() ?? []).len()
+        let views = terminal_views_locked(mut st)
         let terminals: Vec<TerminalDiagnostic> = []
-        st.terminals.for_each { _tid, t =>
-            let drawer = match t.mode { .Drawer { drawer, .. } => drawer.as_str(), _ => "" }
+        for v in move views {
+            if !v.online { continue }
+            let capabilities = match v.capabilities { .Some(c) => c, .None => default_capabilities("") }
             terminals.push(TerminalDiagnostic {
-                id: t.id.clone(), station_id: t.station_id.clone(), board: t.info.board.clone(), firmware: t.info.firmware.clone(), reconnects: t.info.reconnects, recording: t.mode is .Recording { .. },
-                busy: (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }), speaking: t.mode is .Speaking { .. }, drawer, custom: t.mode is .Custom { .. },
-                capabilities: t.capabilities, sensors: t.sensors.clone(),
+                id: v.id, station_id: v.station_id, board: v.board, firmware: v.firmware, reconnects: v.reconnects,
+                recording: v.recording, busy: v.busy, speaking: v.speaking, drawer: v.drawer, custom: v.custom,
+                capabilities, sensors: v.sensors,
             })
         }
         DiagnosticsSnapshot { stations, terminals, models: st.models.clone(), timers, weather: st.weather.clone() }
@@ -643,14 +718,13 @@ pub fn Router.set_weather(r: Router, weather: Option<open_meteo.WeatherSnapshot>
         st.weather = weather.clone()
         let env = build_ui_env(st, now_ms)
         for tid in terminal_ids_locked(st) {
-            if st.terminals.remove(tid) is .Some(t) {
-                if t.mode is .Idle { emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects) }
-                st.terminals.insert(tid.clone(), move t)
+            let _ = with_terminal_locked(mut st, tid) { mut st, mut t =>
+                if t.mode is .Idle { emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects) }
             }
         }
         effects.push(UiEffect.Notify)
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
 }
 
 /// Lists all persisted hardware terminals.
@@ -707,12 +781,12 @@ pub fn Router.on_terminal_connected(r: Router, info: lark_edge.TerminalInfo, now
         if (try st.db.set_terminal_volume(info.id, saved_vol)) is .Err(_) { () }
         effects.push(UiEffect.Power { terminal_id: info.id.clone(), level: DEFAULT_BRIGHTNESS })
         effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamp_i64(saved_vol, 0i64, 100i64).to_u8() })
-        emit_render_home(mut st.db, mut tstate, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+        emit_render_home_db(mut st.db, mut tstate, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
         st.terminals.insert(info.id.clone(), move tstate)
         r.metrics.terminals_online.set(st.terminals.len().to_i64())
         effects.push(UiEffect.Notify)
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
 }
 
 /// Handles terminal disconnection, persisting `last_seen` and resetting runtime state.
@@ -737,18 +811,18 @@ pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalT
     let effects: Vec<UiEffect> = []
     let now_ms = wall_now_ms()
     let updated = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        let (changed, refresh_badge) = match t.telemetry {
-            .Some(prev) => (prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || prev.sleeping != tel.sleeping,
-                prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping)),
-            .None => (true, tel.battery_pct >= 0i8),
-        }
-        t.telemetry = .Some(tel)
-        if refresh_badge && !tel.sleeping && t.capabilities.battery && (t.mode is .Idle) { emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects) }
-        st.terminals.insert(terminal_id.clone(), move t)
-        changed
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            let (changed, refresh_badge) = match t.telemetry {
+                .Some(prev) => (prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || prev.sleeping != tel.sleeping,
+                    prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping)),
+                .None => (true, tel.battery_pct >= 0i8),
+            }
+            t.telemetry = .Some(tel)
+            if refresh_badge && !tel.sleeping && t.capabilities.battery && (t.mode is .Idle) { emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects) }
+            changed
+        } ?? false
     }
-    if !effects.is_empty() { apply_ui_effects(r, effects) }
+    let updated = with_state_effects(r, effects, move updated)
     if updated { let _ = r.notifier.notify() }
 }
 
@@ -764,17 +838,17 @@ priv fn opt_f64_delta_ge(a: Option<f64>, b: Option<f64>, delta: f64) -> bool {
 pub fn Router.on_sensors(r: Router, terminal_id: str, sensors: lark_edge.TerminalSensors, now_ms_opt: Option<i64> = .None) needs { std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let should_notify = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        let prev_opt = t.sensors.clone()
-        let next = TerminalSensorsSnapshot { temp_c: sensors.temp_c, humidity_pct: sensors.humidity_pct, battery_mv: sensors.battery_mv, muted: sensors.muted, env_valid: sensors.env_valid, imu_valid: sensors.imu_valid, updated_at: format_rfc3339_ms(now_ms) }
-        t.sensors = .Some(next.clone())
-        st.terminals.insert(terminal_id.clone(), move t)
-        match prev_opt {
-            .None => true,
-            .Some(prev) => prev.muted != next.muted || prev.env_valid != next.env_valid || prev.imu_valid != next.imu_valid
-                || opt_f64_delta_ge(prev.temp_c, next.temp_c, SENSOR_TEMP_NOTIFY_DELTA)
-                || opt_f64_delta_ge(prev.humidity_pct, next.humidity_pct, SENSOR_HUMIDITY_NOTIFY_DELTA),
-        }
+        with_terminal_locked(mut st, terminal_id) { _st, mut t =>
+            let prev_opt = t.sensors.clone()
+            let next = TerminalSensorsSnapshot { temp_c: sensors.temp_c, humidity_pct: sensors.humidity_pct, battery_mv: sensors.battery_mv, muted: sensors.muted, env_valid: sensors.env_valid, imu_valid: sensors.imu_valid, updated_at: format_rfc3339_ms(now_ms) }
+            t.sensors = .Some(next.clone())
+            match prev_opt {
+                .None => true,
+                .Some(prev) => prev.muted != next.muted || prev.env_valid != next.env_valid || prev.imu_valid != next.imu_valid
+                    || opt_f64_delta_ge(prev.temp_c, next.temp_c, SENSOR_TEMP_NOTIFY_DELTA)
+                    || opt_f64_delta_ge(prev.humidity_pct, next.humidity_pct, SENSOR_HUMIDITY_NOTIFY_DELTA),
+            }
+        } ?? false
     }
     if should_notify { let _ = r.notifier.notify() }
 }
@@ -784,14 +858,14 @@ pub fn Router.on_mic_speech_detected(r: Router, terminal_id: str, now_ms_opt: Op
     let now_ms = now_ms_opt ?? wall_now_ms()
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
-            t.mode = TerminalMode.Recording { intercom_target: intercom_target.clone(), follow_up: true, speech_detected: true }
-            emit_render_home_cached(mut t, LiveStatus.Recording, build_ui_env(st, now_ms), mut effects)
+        let _ = with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
+                t.mode = TerminalMode.Recording { intercom_target: intercom_target.clone(), follow_up: true, speech_detected: true }
+                emit_render_home_cached(mut t, LiveStatus.Recording, build_ui_env(st, now_ms), mut effects)
+            }
         }
-        st.terminals.insert(terminal_id.clone(), move t)
     }
-    if !effects.is_empty() { apply_ui_effects(r, effects) }
+    with_state_effects(r, effects, ())
 }
 
 /// Updates the live tool execution phase indicator (`WIKI`, `TIMER`, `NOTE`, `INTERCOM`, `CARD`, etc.)
@@ -806,13 +880,12 @@ pub fn Router.on_tool_phase(r: Router, station_id: str, phase: str, now_ms_opt: 
         let tids: Vec<str> = []
         st.terminals.for_each { tid, t => if (sid.is_empty() || std.text.lower(t.station_id) == sid) && (t.mode is .Thinking { .. }) { tids.push(tid.clone()) } }
         for tid in tids {
-            if st.terminals.remove(tid) is .Some(t) {
-                if t.work_phase != clean_phase { t.work_phase = clean_phase.clone(); emit_render_home(mut st.db, mut t, LiveStatus.Thinking, .None, env, mut effects) }
-                st.terminals.insert(tid.clone(), move t)
+            let _ = with_terminal_locked(mut st, tid) { mut st, mut t =>
+                if t.work_phase != clean_phase { t.work_phase = clean_phase.clone(); emit_render_home_db(mut st.db, mut t, LiveStatus.Thinking, .None, env, mut effects) }
             }
         }
     }
-    if !effects.is_empty() { apply_ui_effects(r, effects) }
+    with_state_effects(r, effects, ())
 }
 
 priv fn prev_terminal_sid_locked(st: RouterState, terminal_id: str, prev_term: Option<lark_db.Terminal>) -> Option<str> {
@@ -862,7 +935,7 @@ pub fn Router.attach_terminal(r: Router, terminal_id: str, station_id: str, now_
         for other_tid in displaced_online { reassign_displaced_terminal(mut st, other_tid, prev_sid, sid, now_ms, mut effects) }
         effects.push(UiEffect.Notify)
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
 }
 
 /// Removes a terminal from SQLite (`terminals` and `terminal_prefs`), aborts any live turn, and
@@ -919,16 +992,15 @@ pub fn Router.refresh_station(r: Router, station_id: str, now_ms_opt: Option<i64
     Shared.with_mutex(r.state) { mut st =>
         let env = build_ui_env(st, now_ms)
         for tid in terminal_ids_locked(st) {
-            if st.terminals.remove(tid) is .Some(t) {
+            let _ = with_terminal_locked(mut st, tid) { mut st, mut t =>
                 if (sid.is_empty() || std.text.lower(t.station_id) == sid) && !(t.mode is .Drawer { .. }) && !(t.mode is .Custom { .. }) && !(t.mode is .TimerAlert { .. }) {
-                    emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
+                    emit_render_home_db(mut st.db, mut t, status_of(t), .None, env, mut effects)
                 }
-                st.terminals.insert(tid.clone(), move t)
             }
         }
         effects.push(UiEffect.Notify)
     }
-    apply_ui_effects(r, effects)
+    with_state_effects(r, effects, ())
 }
 
 /// Runs a SQLite WAL checkpoint on the router's database (`truncate = false` uses non-blocking

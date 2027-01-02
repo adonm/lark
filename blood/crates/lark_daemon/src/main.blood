@@ -109,9 +109,12 @@ pub fn main() -> u8 {
                 return 2u8
             },
         }
-        if flags.show_help { return write_stdout_and_exit(usage_text(), "help") }
-        if flags.show_version { return write_stdout_and_exit(version_text(), "version") }
-        if flags.print_openapi { return write_stdout_and_exit(lark_http.generate_openapi_json(), "openapi") }
+        match flags.action {
+            .Help => return write_stdout_and_exit(usage_text(), "help"),
+            .Version => return write_stdout_and_exit(version_text(), "version"),
+            .PrintOpenApi => return write_stdout_and_exit(lark_http.generate_openapi_json(), "openapi"),
+            .Run => (),
+        }
         // Open signal watcher BEFORE PoolTasks spawns workers so they inherit the blocked signal mask.
         let sig_watcher: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
         let reactor_cfg = http.ClientReactorConfig.default()

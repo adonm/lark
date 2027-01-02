@@ -122,7 +122,7 @@ priv fn step_rec_capture(deps: view ConnDeps, mut cap: CaptureSession, move leas
 priv fn capture_probe_tail(cap: CaptureSession) -> Vec<u8> {
     let raw = cap.pcm_bytes(); let total = raw.len()
     let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0u64 }
-    lark_proto.copy_bytes(raw[start..total])
+    raw[start..total].to_vec()
 }
 priv fn commit_rec_capture(
     reg: view Shared<Mutex<ServerRegistry>>, terminal_id: str, conn_id: u64, step: CaptureStep,

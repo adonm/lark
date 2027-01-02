@@ -21,7 +21,7 @@ test "schema exposes every station-first table with clean column shapes" { provi
 
 priv fn household_body(mut db: LarkDb) needs { std.sys.Fs } fails { DbError } {
     let d = db.get_household_settings()?
-    assert d.voice == DEFAULT_VOICE && d.dc_account_id == 0i64 && d.weather_location == DEFAULT_WEATHER_LOCATION && d.weather_lat == DEFAULT_WEATHER_LAT && d.weather_lon == DEFAULT_WEATHER_LON
+    let defaults = HouseholdSettings {}; assert d.voice == defaults.voice && d.dc_account_id == 0i64 && d.weather_location == defaults.weather_location && d.weather_lat == defaults.weather_lat && d.weather_lon == defaults.weather_lon
     let upd = db.patch_household_settings(HouseholdPatch { voice: .Some("sterling"), dc_account_id: .Some(42i64), weather_location: .Some("Fremantle"), weather_lat: .Some("-32.0569"), weather_lon: .Some("115.7439") })?
     assert upd.voice == "sterling" && upd.dc_account_id == 42i64 && upd.weather_location == "Fremantle" && upd.weather_lat == "-32.0569" && upd.weather_lon == "115.7439"
 }
@@ -263,9 +263,9 @@ priv fn playback_prune_body(mut db: LarkDb) needs { std.sys.Fs } fails { DbError
     let page = db.list_playback_checkpoints(50u64)?; assert page.len() == 50u64 && page[0u64].media_key == "k119" && page[49u64].media_key == "k70"
     db.save_playback_checkpoint(PlaybackCheckpoint { media_key: "k50", title: "Updated", kind: "url", source_url: "https://cdn.example/v50.mp4", position_secs: 450.0, duration_secs: 1000.0, updated_at_ms: 999_000i64 })?
     let after_update = db.list_playback_checkpoints()?; assert after_update.len() == 120u64 && after_update[0u64].media_key == "k50"
-    prune_playback_checkpoints(mut db, 62u64)?; assert db.list_playback_checkpoints()?.len() == 62u64
+    prune_media_table(mut db, "playback_checkpoints", "CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC", 62u64)?; assert db.list_playback_checkpoints()?.len() == 62u64
     assert db.get_playback_checkpoint("k0")?.is_none() && db.get_playback_checkpoint("k116")?.is_none(); assert db.get_playback_checkpoint("k118")?.is_some() && db.get_playback_checkpoint("k1")?.is_some()
-    prune_playback_checkpoints(mut db, 60u64)?; assert db.get_playback_checkpoint("k118")?.is_none() && db.get_playback_checkpoint("k1")?.is_none() && db.get_playback_checkpoint("k3")?.is_some()
+    prune_media_table(mut db, "playback_checkpoints", "CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC", 60u64)?; assert db.get_playback_checkpoint("k118")?.is_none() && db.get_playback_checkpoint("k1")?.is_none() && db.get_playback_checkpoint("k3")?.is_some()
 }
 test "playback checkpoints retain >100 rows and prune finished rows before in-progress ones" { provide { std.sys.MemFs } { mem_db(playback_prune_body)? } }
 
@@ -277,9 +277,9 @@ priv fn listening_body(mut db: LarkDb) needs { std.sys.Fs } fails { DbError } {
     db.save_listening_progress(ListeningProgress { media_key: "listen:50", kind: "audiobook", title: "Updated", author: "Author", work_id: "OL1W", release_key: "hash123", files_json: "[{\"url\":\"https://cdn.example/a.mp3\"},{\"url\":\"https://cdn.example/b.mp3\"}]", file_index: 1i64, file_count: 2i64, position_secs: 77.5, duration_secs: 1800.0, finished: false, updated_at_ms: 999_000i64 })?
     let newest = db.list_listening_progress()?; assert newest.len() == 120u64 && newest[0u64].media_key == "listen:50"
     assert newest[0u64].file_index == 1i64 && newest[0u64].file_count == 2i64 && newest[0u64].position_secs == 77.5
-    prune_listening_progress(mut db, 62u64)?; assert db.list_listening_progress()?.len() == 62u64
+    prune_media_table(mut db, "listening_progress", "finished DESC", 62u64)?; assert db.list_listening_progress()?.len() == 62u64
     assert db.get_listening_progress("listen:0")?.is_none() && db.get_listening_progress("listen:116")?.is_none(); assert db.get_listening_progress("listen:118")?.is_some() && db.get_listening_progress("listen:1")?.is_some()
-    prune_listening_progress(mut db, 60u64)?; assert db.get_listening_progress("listen:118")?.is_none() && db.get_listening_progress("listen:1")?.is_none() && db.get_listening_progress("listen:3")?.is_some()
+    prune_media_table(mut db, "listening_progress", "finished DESC", 60u64)?; assert db.get_listening_progress("listen:118")?.is_none() && db.get_listening_progress("listen:1")?.is_none() && db.get_listening_progress("listen:3")?.is_some()
     assert db.delete_listening_progress("listen:50")? && !db.delete_listening_progress("listen:50")? && db.get_listening_progress("listen:50")?.is_none()
 }
 test "listening progress persists, updates, deletes, retains >100 rows, and prunes finished first" { provide { std.sys.MemFs } { mem_db(listening_body)? } }
@@ -572,7 +572,7 @@ priv fn listen_model_trial_body(mut t: std.Tape) -> bool needs { std.sys.Fs } fa
         let real_ok = match action {
             .Save(k, upd, fin) => { db.save_listening_progress(ListeningProgress { media_key: "l${k}", kind: "podcast", title: "L${k}", updated_at_ms: upd.to_i64(), finished: fin })?; true }
             .Delete(k) => db.delete_listening_progress("l${k}")?
-            .Prune(max_rows) => { prune_listening_progress(mut db, max_rows.to_u64())?; true }
+            .Prune(max_rows) => { prune_media_table(mut db, "listening_progress", "finished DESC", max_rows.to_u64())?; true }
         }
         if real_ok != (next_opt is .Some) { return false }
         if next_opt is .Some(ns) { state = ns }
@@ -631,7 +631,7 @@ priv fn cut_db_verify_body() -> bool needs { std.sys.Fs } {
     let kitchen = match (try db.get_station("kitchen")) { .Ok(v) => v, .Err(_) => return false }
     let hh = match (try db.get_household_settings()) { .Ok(v) => v, .Err(_) => return false }
     let ok_name = match kitchen { .Some(k) => k.name == "Kitchen", .None => true }
-    let ok_voice = hh.voice == DEFAULT_VOICE || hh.voice == "zoey"
+    let ok_voice = hh.voice == lark_api.HOUSEHOLD_VOICE_ID || hh.voice == "zoey"
     seed is .Some && ok_name && ok_voice
 }
 
@@ -755,7 +755,7 @@ priv fn web_volume_body(mut db: LarkDb) needs { std.sys.Fs, std.sys.Clock } fail
     let rows = db.list_terminals_with_volume("kitchen")?
     assert rows.len() == 2u64
     for row in rows {
-        if row.id == "web-dial" { assert row.volume == DEFAULT_VIRTUAL_TERMINAL_VOLUME } else { assert row.volume == DEFAULT_TERMINAL_VOLUME }
+        if row.id == "web-dial" { assert row.volume == default_terminal_volume_for(row.id) } else { assert row.volume == default_terminal_volume_for(row.id) }
     }
 }
 test "list_terminals_with_volume applies ID-aware default volumes" { provide { std.sys.MemFs, std.sys.Clock.Live } { mem_db(web_volume_body)? } }

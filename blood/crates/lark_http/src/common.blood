@@ -30,7 +30,6 @@ pub struct HttpRequest {
     pub route_id: u32 = http.NO_ROUTE, pub params: Vec<str> = [],
     pub query_params: Vec<(str, str)> = [], pub query_parsed: bool = false,
 }
-pub fn HttpRequest.route_id(req: HttpRequest) -> u32 { req.route_id }
 pub fn HttpRequest.param(req: HttpRequest, idx: u64) -> Option<str> {
     if idx < req.params.len() { .Some(req.params[idx].clone()) } else { .None }
 }
@@ -147,12 +146,12 @@ priv fn parse_clamped_i64(raw: Option<str>, def: i64, lo: i64, hi: i64) -> i64 {
 priv fn encode_ui_b64(ui: lark_ui.UiState) -> str {
     std.enc.base64_str(lark_ui.encode_ui_state(ui).view_of(), std.enc.Base64.Standard)
 }
-priv fn is_ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
 
 pub fn validate_station_id(raw: str) -> str fails { HttpError } {
     let n = raw.len()
-    if n == 0u64 || n > 64u64 || !is_ascii_alnum(raw.byte(0u64)) { fail http_error(400u16, "Invalid station ID") }
-    for i in 1u64..n { let b = raw.byte(i); if !is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") } }
+    if n == 0u64 || n > 64u64 || !std.text.is_ascii_alnum(raw.byte(0u64)) { fail http_error(400u16, "Invalid station ID") }
+    for i in 1u64..n { let b = raw.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") } }
     std.text.ascii_lower_str(raw)
 }
 pub fn slugify_station_name(name: str, now_ms: i64) -> str {
@@ -183,8 +182,6 @@ pub fn map_db_error(err: lark_db.DbError) -> HttpError {
         .InvalidJson { msg } => http_error(400u16, msg), .Sql { msg } => http_error(500u16, msg),
     }
 }
-pub fn map_timer_error(err: lark_core.TimerError) -> HttpError { http_error(err.status, err.msg) }
-pub fn map_remote_error(err: lark_core.RemoteError) -> HttpError { http_error(err.status, err.msg) }
 pub fn map_core_error(err: lark_core.CoreError) -> HttpError { http_error(err.status(), err.message()) }
 pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
     match err {
@@ -314,7 +311,7 @@ priv fn create_timer(router: lark_core.Router, b: lark_api.TimerEditRequest) -> 
         .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?, _ => lark_db.HOUSEHOLD_SCOPE,
     }
     let edit = parse_timer_edit(b)?
-    router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_timer_error(e) }
+    router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_core_error(e) }
 }
 priv fn execute_memory_post(
     router: lark_core.Router, b: lark_api.MemoryPostRequest, move updated_by: str, include_remote_state: bool,

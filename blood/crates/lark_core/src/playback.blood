@@ -18,6 +18,26 @@ pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
     match k { .Movie => "movie", .Series => "series", .Podcast => "podcast" }
 }
 
+/// Playback lifecycle state shared across cast status and persisted session snapshots.
+@derive(Copy, std.Eq, std.Show)
+pub enum PlaybackState { Idle, Buffering, Playing, Paused, Stopped, Unknown }
+
+pub fn PlaybackState.parse_wire(raw: str) -> PlaybackState {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "idle" => .Idle, "buffering" => .Buffering, "playing" => .Playing,
+        "paused" => .Paused, "stopped" => .Stopped, _ => .Unknown,
+    }
+}
+pub fn PlaybackState.as_wire(s: PlaybackState) -> str {
+    match s { .Idle => "idle", .Buffering => "buffering", .Playing => "playing", .Paused => "paused", .Stopped => "stopped", .Unknown => "unknown" }
+}
+pub fn PlaybackState.is_active(s: PlaybackState) -> bool {
+    match s { .Playing | .Paused | .Buffering => true, _ => false }
+}
+pub fn PlaybackState.from_bs(s: bs_core.PlaybackState) -> PlaybackState {
+    match s { .Idle => .Idle, .Buffering => .Buffering, .Playing => .Playing, .Paused => .Paused, .Stopped => .Stopped, .Unknown => .Unknown }
+}
+
 /// Destination device for unified playback and cross-device handoff.
 @derive(std.Eq, std.Show)
 pub enum PlaybackTarget {
@@ -152,8 +172,8 @@ pub fn Router.playback_queue_clear(r: Router) -> u64 needs { std.sys.Fs } fails 
     if n > 0u64 { let _ = r.notifier.notify() }; n
 }
 
-priv fn tv_play_outcome(kind: str, pb: lark_api.ActiveMediaPlayback, media_key: str) -> lark_api.PlaybackPlayOutcome {
-    lark_api.PlaybackPlayOutcome { kind: kind.clone(), device: "tv", title: pb.title.clone(), target_name: pb.target_name.clone(), media_key: media_key.clone(), tv: .Some(pb.clone()), listen: .None }
+priv fn tv_play_outcome(kind: PlaybackKind, pb: lark_api.ActiveMediaPlayback, media_key: str) -> lark_api.PlaybackPlayOutcome {
+    lark_api.PlaybackPlayOutcome { kind: kind.as_str(), device: "tv", title: pb.title.clone(), target_name: pb.target_name.clone(), media_key: media_key.clone(), tv: .Some(pb.clone()), listen: .None }
 }
 
 /// Starts playback of any unified [[lark_api.PlaybackItem]] on the specified [[PlaybackTarget]].
@@ -167,7 +187,7 @@ pub fn Router.playback_play_item(r: Router, item: lark_api.PlaybackItem, target:
                 query: item.title.clone(), imdb_id: item.imdb_id.clone(), kind: kind.as_str(), title: item.title.clone(),
                 season: item.season, episode: item.episode, url: item.source_url.clone(), target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone(),
             })?
-            tv_play_outcome(kind.as_str(), pb, item.media_key)
+            tv_play_outcome(kind, pb, item.media_key)
         }
         .Podcast => {
             let q = if !item.feed_url.trim().is_empty() { item.feed_url.trim() } else { item.title.trim() }
@@ -178,7 +198,7 @@ pub fn Router.playback_play_item(r: Router, item: lark_api.PlaybackItem, target:
                 }
                 .Tv { target: tgt, station_id: sid, protocol: proto } => {
                     let pb = r.listen_play_podcast(PodcastPlayReq { query: q, target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone() })?
-                    tv_play_outcome("podcast", pb, item.media_key)
+                    tv_play_outcome(PlaybackKind.Podcast, pb, item.media_key)
                 }
             }
         }
@@ -196,8 +216,8 @@ pub fn Router.playback_play_next(r: Router, target: PlaybackTarget) -> lark_api.
 priv fn find_active_video_playback(r: Router, from_target_id: str) -> Option<lark_api.ActiveMediaPlayback> {
     let want = from_target_id.trim()
     for pb in r.media_playback_snapshot() {
-        let is_video = pb.kind == "movie" || pb.kind == "series"
-        let is_live = pb.state == "playing" || pb.state == "paused" || pb.state == "buffering"
+        let is_video = match PlaybackKind.parse(pb.kind) { .Some(.Movie) | .Some(.Series) => true, _ => false }
+        let is_live = PlaybackState.is_active(PlaybackState.parse_wire(pb.state))
         if is_video && ((!want.is_empty() && pb.target_id == want) || (want.is_empty() && is_live)) {
             return .Some(pb.clone())
         }

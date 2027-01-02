@@ -11,39 +11,38 @@ priv fn edge_end_tts_stream(r: Router, terminal_id: str, stream_id: u32) {
 priv fn commit_prepare(r: Router, terminal_id: str, follow_up: bool, _now_ms: i64) -> Option<CommitPrep> needs { std.sys.Fs } {
     Shared.with_mutex(r.state) { mut st =>
         if st.closed { return .None }
-        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
-        if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) { st.terminals.insert(terminal_id.clone(), move t); return .None }
-        let (ic_target, mfu): (Option<str>, bool) = match t.mode { .Recording { intercom_target, follow_up: f, .. } => (intercom_target.clone(), f), _ => (.None, false) }
-        let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
-        st.terminals.insert(terminal_id.clone(), move t)
-        let .Some(station) = st_opt else { return .None }
-        .Some(CommitPrep { station, ic_target, eff_follow_up: follow_up || mfu })
+        with_terminal_locked(mut st, terminal_id) { mut st, t =>
+            if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) { return Option<CommitPrep>.None }
+            let (ic_target, mfu): (Option<str>, bool) = match t.mode { .Recording { intercom_target, follow_up: f, .. } => (intercom_target.clone(), f), _ => (.None, false) }
+            let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
+            let .Some(station) = st_opt else { return Option<CommitPrep>.None }
+            Option<CommitPrep>.Some(CommitPrep { station, ic_target, eff_follow_up: follow_up || mfu })
+        } ?? Option<CommitPrep>.None
     }
 }
 
 priv fn commit_settle_idle(r: Router, terminal_id: str, now_ms: i64, reason: str, render_home: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let effects: Vec<UiEffect> = []
     let was_speaking = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        let sp = t.mode is .Speaking { .. }
-        transition_mode(mut t, TerminalMode.Idle, reason, mut effects)
-        if render_home { emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects) }
-        st.terminals.insert(terminal_id.clone(), move t); effects.push(UiEffect.Notify); sp
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            let sp = t.mode is .Speaking { .. }
+            transition_mode(mut t, TerminalMode.Idle, reason, mut effects)
+            if render_home { emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects) }
+            effects.push(UiEffect.Notify); sp
+        } ?? false
     }
-    apply_ui_effects(r, effects)
-    was_speaking
+    with_state_effects(r, effects, move was_speaking)
 }
 
 priv fn commit_publish_live_caption(
-    r: Router, terminal_id: str, full_reply: str, full_cap_box: Shared<Mutex<Option<str>>>,
-    speaking_gen_atomic: Shared<std.sync.Atomic<u64>>, speak_start_ns_atomic: Shared<std.sync.Atomic<u64>>,
+    r: Router, terminal_id: str, full_reply: str, shared: TtsTurnShared,
 ) {
     let live_cap = truncate_chars(audio_dsp.sanitize_caption(full_reply), 280u64)
     if live_cap.is_empty() { return }
-    Shared.with_mutex(full_cap_box) { mut slot => slot = .Some(live_cap.clone()) }
-    let sp_gen_live = Shared.with(speaking_gen_atomic) { a => a.load(.Acquire) }
+    Shared.with_mutex(shared.full_cap) { mut slot => slot = .Some(live_cap.clone()) }
+    let sp_gen_live = Shared.with(shared.speaking_gen) { a => a.load(.Acquire) }
     if sp_gen_live == 0u64 { return }
-    let sp_t0 = Shared.with(speak_start_ns_atomic) { a => a.load(.Acquire) }
+    let sp_t0 = Shared.with(shared.speak_start_ns) { a => a.load(.Acquire) }
     update_speaking_caption(r, terminal_id, sp_gen_live, live_cap, if sp_t0 != 0u64 { (std.perf.now_ns().saturating_sub(sp_t0)) / 1_000_000u64 } else { 0u64 })
 }
 
@@ -51,12 +50,11 @@ priv fn commit_handle_llm_error(r: Router, terminal_id: str, station_id: str, tu
     std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station_id}): ${std.text.show(err)}")
     if tts_out.started {
         Shared.with_mutex(r.state) { mut st =>
-            if st.terminals.remove(terminal_id) is .Some(t) {
+            let _ = with_terminal_locked(mut st, terminal_id) { _st, mut t =>
                 let cur_mode = t.mode.clone()
                 if cur_mode is .Speaking { stream_id, audio, caption, .. } && stream_id == tts_out.stream_id {
                     t.mode = TerminalMode.Speaking { stream_id, audio, caption, active_turn: false, follow_up_eligible: false }
                 }
-                st.terminals.insert(terminal_id.clone(), move t)
             }
         }
         edge_end_tts_stream(r, terminal_id, tts_out.stream_id); return .None
@@ -78,12 +76,11 @@ priv fn commit_handle_confirm_reply(
     }
     let pending_effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        if st.terminals.remove(tid) is .Some(t) {
+        let _ = with_terminal_locked(mut st, tid) { mut st, mut t =>
             let _ = try_activate_pending_custom_card(mut st, mut t, now_ms, "turn_complete", mut pending_effects)
-            st.terminals.insert(tid.clone(), move t)
         }
     }
-    apply_ui_effects(r, pending_effects); .Some(conf_text)
+    with_state_effects(r, pending_effects, .Some(conf_text))
 }
 
 priv fn commit_finish_streamed_tts(
@@ -91,21 +88,21 @@ priv fn commit_finish_streamed_tts(
 ) {
     let fin_effects: Vec<UiEffect> = []
     let should_end = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
-        let ok = t.listen_gen == expected_gen
-        let cur_mode = t.mode.clone()
-        if ok && (cur_mode is .Speaking { stream_id, audio, .. }) && stream_id == tts_out.stream_id {
-            t.mode = TerminalMode.Speaking { stream_id, audio, caption: display_cap.clone(), active_turn: false, follow_up_eligible }
-            if !display_cap.is_empty() && t.local_ticker_caption != display_cap && t.capabilities.local_anim {
-                t.local_ticker_caption = display_cap.clone()
-                fin_effects.push(UiEffect.StartTicker { terminal_id: terminal_id.clone(), caption: display_cap.clone(), hold_ms: 0u16 })
+        with_terminal_locked(mut st, terminal_id) { _st, mut t =>
+            let ok = t.listen_gen == expected_gen
+            let cur_mode = t.mode.clone()
+            if ok && (cur_mode is .Speaking { stream_id, audio, .. }) && stream_id == tts_out.stream_id {
+                t.mode = TerminalMode.Speaking { stream_id, audio, caption: display_cap.clone(), active_turn: false, follow_up_eligible }
+                if !display_cap.is_empty() && t.local_ticker_caption != display_cap && t.capabilities.local_anim {
+                    t.local_ticker_caption = display_cap.clone()
+                    fin_effects.push(UiEffect.StartTicker { terminal_id: terminal_id.clone(), caption: display_cap.clone(), hold_ms: 0u16 })
+                }
+                fin_effects.push(UiEffect.Notify)
             }
-            fin_effects.push(UiEffect.Notify)
-        }
-        st.terminals.insert(terminal_id.clone(), move t)
-        ok
+            ok
+        } ?? false
     }
-    if !fin_effects.is_empty() { apply_ui_effects(r, fin_effects) }
+    with_state_effects(r, fin_effects, ())
     if should_end { edge_end_tts_stream(r, terminal_id, tts_out.stream_id) }
     r.metrics.tts_turn_ms.observe(tts_out.tts_ms)
 }
@@ -124,17 +121,17 @@ priv fn commit_enter_thinking(
     }
     let think_effects: Vec<UiEffect> = []
     let turn_gen_opt: Option<u64> = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
-        transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "rec_ended", mut think_effects)
-        t.work_phase = "THINKING"
-        let my_gen = t.listen_gen
-        emit_render_home(mut st.db, mut t, LiveStatus.Thinking, .None, build_ui_env(st, now_ms), mut think_effects)
-        think_effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Think })
-        st.terminals.insert(terminal_id.clone(), move t)
-        think_effects.push(UiEffect.Notify)
-        .Some(my_gen)
+        with_terminal_locked(mut st, terminal_id) { mut st, mut t =>
+            transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "rec_ended", mut think_effects)
+            t.work_phase = "THINKING"
+            let my_gen = t.listen_gen
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Thinking, .None, build_ui_env(st, now_ms), mut think_effects)
+            think_effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Think })
+            think_effects.push(UiEffect.Notify)
+            Option<u64>.Some(my_gen)
+        } ?? Option<u64>.None
     }
-    apply_ui_effects(r, think_effects)
+    with_state_effects(r, think_effects, ())
     match turn_gen_opt { .Some(gen) => .Some((prompt, gen)), .None => .None }
 }
 
@@ -146,26 +143,15 @@ priv fn commit_run_llm_turn(
     defer std.tasks.CancelSource.close(move turn_cancel)
     let cancel_tok = turn_cancel.token()
 
-    let sent_chan: std.sync.Channel<str> = std.sync.Channel.new(64u64)
-    let sent_sink = sent_chan.sink()
-    let shared_sent_chan: Shared<std.sync.Channel<str>> = Shared.new(move sent_chan)
-    let full_cap_box: Shared<Mutex<Option<str>>> = Shared.new_mutex(.None)
-    defer Shared.release_mutex(move full_cap_box)
-    let speaking_gen_atomic: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
-    defer Shared.release_atomic(move speaking_gen_atomic)
-    let speak_start_ns_atomic: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
-    defer Shared.release_atomic(move speak_start_ns_atomic)
-    let router_box = r.tool_host_box()
-    defer release_router_box(move router_box)
+    let tts_shared = new_tts_turn_shared(r)
+    defer release_tts_turn_shared(move tts_shared)
+    let sent_sink = Shared.with(tts_shared.sent_ch) { c => c.sink() }
 
     let turn_t0 = std.perf.now_ns()
     let (reply_res, llm_ms, tts_out): (Result<lark_llm.TurnResult, lark_llm.LlmError>, f64, StreamTtsOutcome) = scope {
         let tid_w = terminal_id.clone()
         let tts_task = fork {
-            stream_tts_turn_worker(
-                router_box.share(), shared_sent_chan.share(), full_cap_box.share(),
-                speaking_gen_atomic.share(), speak_start_ns_atomic.share(), tid_w, turn_gen, now_ms, cancel_tok,
-            )
+            stream_tts_turn_worker(share_tts_turn_shared(tts_shared), tid_w, turn_gen, now_ms, cancel_tok)
         }
         let gate = StreamingSpeechGate.new()
         let res = try r.run_brain_prompt_streaming_result(prep.station.id, prompt, .Some(now_ms), .Some(cancel_tok)) { delta =>
@@ -173,20 +159,19 @@ priv fn commit_run_llm_turn(
         }
         let elapsed_llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
         if res is .Ok(turn_out) && !cancel_tok.is_cancelled() {
-            commit_publish_live_caption(r, terminal_id, turn_out.text, full_cap_box, speaking_gen_atomic, speak_start_ns_atomic)
+            commit_publish_live_caption(r, terminal_id, turn_out.text, tts_shared)
             if gate.finish() is .Some(tail) { let _ = sent_sink.try_send(tail) }
         }
         std.sync.Sink.close(sent_sink)
         (res, elapsed_llm_ms, std.tasks.Task.join_ok(move tts_task))
     }
     std.sync.Sink.release(move sent_sink)
-    release_str_channel(move shared_sent_chan)
     r.metrics.turns_total.inc()
     r.metrics.llm_turn_ms.observe(llm_ms)
 
     let expected_gen = if tts_out.started { tts_out.speaking_gen } else { turn_gen }
     let (still_active, has_pending_custom) = Shared.with_mutex(r.state) { mut st =>
-        match st.terminals.get_view(terminal_id) { .Some(t) => (t.listen_gen == expected_gen, t.has_pending_custom), .None => (false, false) }
+        match st.terminals.get_view(terminal_id) { .Some(t) => (t.listen_gen == expected_gen, t.card_slot is .Pending), .None => (false, false) }
     }
     if !still_active { return .None }
 

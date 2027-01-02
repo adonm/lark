@@ -290,7 +290,7 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
         if !push_tts_ctrl(mut st, true, PCM_QUEUE_CAP, lark_proto.TtsOp.Start, sid) {
             return .Err(.Io { msg: "failed to enqueue TTS_OP_START" })
         }
-        st.active_stream_id = sid; st.active_voice = if voice.trim().is_empty() { lark_api.DEFAULT_VOICE } else { voice.trim() }
+        st.active_stream_id = sid; st.active_voice = if voice.trim().is_empty() { lark_api.HOUSEHOLD_VOICE_ID } else { voice.trim() }
         .Ok(sid)
     }})?
 }

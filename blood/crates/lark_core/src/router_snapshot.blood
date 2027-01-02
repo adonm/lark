@@ -60,6 +60,14 @@ pub struct HistoryItem { pub id: str, pub role: str, pub speaker: str, pub stati
 @derive(std.Eq, std.Show)
 pub struct HistoryPage { pub items: Vec<HistoryItem>, pub has_more: bool, pub next_cursor: Option<str> = .None }
 
+/// Merged live + persisted terminal summary for admin listings and single-terminal lookups.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TerminalSummary {
+    pub id: str, pub station_id: str, pub kind: str, pub online: bool, pub ip: str, pub firmware: str, pub board: str, pub volume: i64,
+    @std.Json(omit_empty) pub battery_pct: Option<i8> = .None, @std.Json(omit_empty) pub charging: Option<bool> = .None,
+    @std.Json(omit_empty) pub temp_c: Option<f64> = .None,
+}
+
 @derive(std.Eq, std.Show)
 pub struct TerminalDiagnostic {
     pub id: str, pub station_id: str, pub board: str = "", pub firmware: str = "", pub reconnects: u64,

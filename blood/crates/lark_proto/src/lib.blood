@@ -6,7 +6,7 @@ pub const PROTO_MAGIC: u8 = 0x4c
 pub const PROTO_VERSION: u8 = 2
 pub const PROTO_HDR_LEN: u64 = 8
 pub const PROTO_MAX_PAYLOAD: u64 = 327680
-pub const DEFAULT_DEVICE_PORT: u16 = 8766
+pub const DEVICE_PORT: u16 = 8766
 pub const REC_PCM_BYTES: u64 = 640
 
 // Message types — Terminal -> Edge
@@ -223,5 +223,3 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
     out
 }
 
-/// Copies a borrowed byte slice into a freshly allocated `Vec<u8>`.
-pub fn copy_bytes(src: [u8]) -> Vec<u8> { src.to_vec() }

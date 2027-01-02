@@ -40,7 +40,7 @@ pub fn handle_remote_playback_queue_get(router: lark_core.Router) -> HttpRespons
 }
 
 pub fn handle_remote_playback_mutation(
-    router: lark_core.Router, req: HttpRequest, _subpath: str,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {

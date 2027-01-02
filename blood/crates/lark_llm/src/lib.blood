@@ -90,7 +90,8 @@ priv layer LarkToolExecutor(rt: LarkToolRuntime): llm.ToolExecutor needs { http.
             },
             _ => Shared.with_mutex(rt.db_slot) { mut opt => match std.mem.replace(mut opt, .None) {
                 .Some(db_owned) => {
-                    let out = try execute_tool(name, args_json, rt.ctx, mut db_owned, mut auth_local, rt.deep_model, rt.web_cache)
+                    let runtime = ToolRuntime { auth: auth_local, deep_model: rt.deep_model.clone(), web_cache: rt.web_cache.share() }
+                    let out = try execute_tool(name, args_json, rt.ctx, mut db_owned, move runtime)
                     if std.mem.replace(mut opt, .Some(move db_owned)) is .Some(extra) { lark_db.LarkDb.close(move extra) }
                     out
                 }

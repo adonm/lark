@@ -78,7 +78,7 @@ priv fn media_control_resp(router: lark_core.Router, req: HttpRequest) -> HttpRe
 }
 
 pub fn handle_remote_media_mutation(
-    router: lark_core.Router, req: HttpRequest, _subpath: str,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {

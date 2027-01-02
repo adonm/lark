@@ -39,9 +39,8 @@ priv fn dispatch_decoded_envelopes(
     mut envs: Vec<lark_proto.WireEnvelope>, fd: view std.os.Fd, conn_id: u64, now_ms: u64,
     deps: view ConnDeps, mut tx_buf: std.bytes.Bytes, mut terminal_id_opt: Option<str>,
 ) -> bool needs { std.Log, std.sys.Net, std.sys.Clock } {
-    envs.reverse()
-    while envs.len() > 0u64 {
-        let env = match (try envs.pop()) { .Ok(e) => move e, .Err(_) => break }
+    let batch = std.mem.replace(mut envs, Vec.new())
+    for env in move batch {
         if terminal_id_opt is .Some(tid) { handle_device_envelope(tid, conn_id, env, now_ms, deps) }
         else if handle_handshake_envelope(env, fd, conn_id, deps, mut tx_buf) is .Some(tid) { terminal_id_opt = .Some(tid) }
         else { return true }

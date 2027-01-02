@@ -114,7 +114,7 @@ test "lark_fw: wire protocol v2 framing, edge URL parser, and net watchdog/backo
     assert lark_fw_proto_parse_edge_url(b"lark://192.168.8.10:9001/ws", mut host, mut port)
     assert port[0u64] == 9001u16 && host[0u64] == '1' && host[12u64] == 0u8
     assert lark_fw_proto_parse_edge_url(b"http://lark.local:8765", mut host, mut port)
-    assert port[0u64] == lark_proto.DEFAULT_DEVICE_PORT
+    assert port[0u64] == lark_proto.DEVICE_PORT
     assert lark_fw_proto_parse_edge_url(b"lark://[::1]:7777", mut host, mut port)
     assert port[0u64] == 7777u16 && host[0u64] == ':' && host[3u64] == 0u8
     assert !lark_fw_proto_parse_edge_url(b"https://lark.local", mut host, mut port)
