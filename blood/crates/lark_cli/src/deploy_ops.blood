@@ -3,7 +3,6 @@ namespace lark_cli
 
 priv const DOWNLOAD_MAX_BYTES: u64 = 800u64 * 1024u64 * 1024u64
 priv const DOWNLOAD_MAX_REDIRECTS: u64 = 8u64
-priv const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
 priv const LARK_OAUTH_CONSOLE_DEFAULT: str = "https://opencode.ai/console"
 priv const LARK_OAUTH_CLIENT_ID: str = "opencode-cli"
 
@@ -96,7 +95,7 @@ pub fn write_env_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } fai
     }
     let entries = (try config.dotenv.parse(base, "lark.env")).ok() ?? []; let out = base.clone()
     if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
-    if !(entries.any { e => e.key == "LARK_CHATMAIL_RELAY" }) { out.push("LARK_CHATMAIL_RELAY=${DEFAULT_CHATMAIL_RELAY}\n") }
+    if !(entries.any { e => e.key == "LARK_CHATMAIL_RELAY" }) { out.push("LARK_CHATMAIL_RELAY=${lark_api.CHATMAIL_RELAY}\n") }
     ensure_parent_dir(path)?
     std.sys.Fs.write_atomic(path, std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write env file $path" } }
     out

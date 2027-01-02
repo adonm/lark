@@ -42,18 +42,19 @@ pub fn lark_fw_frame_copy_strip(
     if dst.len() < rows_u * width { return false }
     if x0_u == 0u64 && width == FRAME_WIDTH {
         let base = y_u * FRAME_WIDTH
-        for i in 0u64..(rows_u * FRAME_WIDTH) { dst[i] = fb[base + i] }
+        let n = rows_u * FRAME_WIDTH
+        let _ = std.slice.copy_from(mut dst[0u64..n], fb[base..base + n])
         return true
     }
     for r in 0u64..rows_u {
         let (src_row, dst_row) = ((y_u + r) * FRAME_WIDTH + x0_u, r * width)
-        for c in 0u64..width { dst[dst_row + c] = fb[src_row + c] }
+        let _ = std.slice.copy_from(mut dst[dst_row..dst_row + width], fb[src_row..src_row + width])
     }
     true
 }
 
 priv fn wire_color24(rgb: u32) -> u16 {
-    rgb565_to_fb((((rgb >> 8u32) & 0xf800u32) | ((rgb >> 5u32) & 0x07e0u32) | ((rgb >> 3u32) & 0x001fu32)).to_u16())
+    lark_ui.rgb565_word_to_fb((((rgb >> 8u32) & 0xf800u32) | ((rgb >> 5u32) & 0x07e0u32) | ((rgb >> 3u32) & 0x001fu32)).to_u16())
 }
 
 priv fn fill_rect_clamped(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, color: u16) {
@@ -84,7 +85,7 @@ pub fn lark_fw_gfx_offline(mut fb: [u16]) {
     let (bg, ink, accent, outline) = (
         wire_color24(0x1e1a2bu32), wire_color24(0xfaf0f6u32), wire_color24(0x9ae5c3u32), wire_color24(0x705f7cu32),
     )
-    for i in 0u64..FRAME_PIXELS { fb[i] = bg }
+    std.slice.fill(mut fb[0u64..FRAME_PIXELS], bg)
     let icon_rows: [str; 10] = [
         "....kkkk....", "..kkmmmmkk..", ".kmmmmmmmmk.", "kmmkmmmmkmmk", "kmmmmmmmmmmk",
         "kmmmmkkmmmmk", ".kmmmmmmmmk.", "..kkkkkkkk..", "....k..k....", "............",

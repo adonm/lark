@@ -9,6 +9,11 @@ priv fn clip_str8_len(s: str) -> u64 {
 
 priv fn clamp_pct(v: u8) -> u8 { if v > 100 { 100 } else { v } }
 
+priv fn enum_or_err<T: std.Copy>(move o: Option<T>, msg: str) -> T fails { ProtoError } {
+    let .Some(v) = o else { fail .BadField { msg: msg.clone() } }
+    v
+}
+
 @inline priv fn req<T>(move o: Option<T>) -> T fails { ProtoError } {
     let .Some(v) = o else { fail .Truncated }
     v
@@ -51,7 +56,7 @@ priv fn WireReader.rest(w: WireReader) -> Vec<u8> {
 
 @derive(Eq, Show)
 pub struct HelloMsg {
-    pub proto_version: u8, pub flags: u8, pub width: u16, pub height: u16, pub shape: u8,
+    pub proto_version: u8, pub flags: u8, pub width: u16, pub height: u16, pub shape: HelloShape,
     pub id: str, pub board: str, pub firmware: str, pub token: str,
 }
 
@@ -65,7 +70,7 @@ pub struct TelemetryMsg {
 @derive(Eq, Show) pub struct RecPcmMsg { pub session: u16, pub pcm: Vec<u8> }
 @derive(Copy, Eq, Show) pub struct RecEndMsg { pub session: u16, pub cancelled: bool }
 @derive(Copy, Eq, Show) pub struct TtsAckMsg { pub aborted: bool, pub audio_id: u32 }
-@derive(Copy, Eq, Show) pub struct InputMsg { pub kind: u8, pub id: u8, pub value: u8 }
+@derive(Copy, Eq, Show) pub struct InputMsg { pub kind: InputKind, pub id: u8, pub value: u8 }
 @derive(Copy, Eq, Show) pub struct SensorsMsg {
     pub temp_c_x100: i16, pub humidity_x100: u16, pub battery_mv: u16,
     pub flags: u8, pub reserved: u8 = 0,
@@ -74,13 +79,13 @@ pub struct TelemetryMsg {
 // ---- Edge -> Terminal message structs --------------------------------------
 
 @derive(Copy, Eq, Show) pub struct WelcomeMsg { pub proto_version: u8 = PROTO_VERSION }
-@derive(Eq, Show) pub struct RejectMsg { pub reason: u8, pub msg: str }
-@derive(Copy, Eq, Show) pub struct RecCtrlMsg { pub op: u8, pub session: u16 }
-@derive(Copy, Eq, Show) pub struct TtsCtrlMsg { pub op: u8, pub audio_id: u32 }
-@derive(Copy, Eq, Show) pub struct ChimeMsg { pub kind: u8 }
+@derive(Eq, Show) pub struct RejectMsg { pub reason: RejectReason, pub msg: str }
+@derive(Copy, Eq, Show) pub struct RecCtrlMsg { pub op: RecOp, pub session: u16 }
+@derive(Copy, Eq, Show) pub struct TtsCtrlMsg { pub op: TtsOp, pub audio_id: u32 }
+@derive(Copy, Eq, Show) pub struct ChimeMsg { pub kind: ChimeKind }
 @derive(Copy, Eq, Show) pub struct PowerMsg { pub level: u8 }
 @derive(Copy, Eq, Show) pub struct VolumeMsg { pub level: u8 }
-@derive(Copy, Eq, Show) pub struct LedMsg { pub mode: u8, pub r: u8, pub g: u8, pub b: u8, pub period_ms: u16 }
+@derive(Copy, Eq, Show) pub struct LedMsg { pub mode: LedMode, pub r: u8, pub g: u8, pub b: u8, pub period_ms: u16 }
 
 // ---- Terminal -> Edge codecs -----------------------------------------------
 
@@ -91,7 +96,7 @@ pub fn encode_hello(m: HelloMsg) -> Vec<u8> {
     let tk_n = clip_str8_len(m.token)
     WireWriter.new(11 + id_n + bd_n + fw_n + tk_n)
         .bytes([m.proto_version, m.flags]).u16s([m.width, m.height])
-        .bytes([m.shape, id_n.to_u8(), bd_n.to_u8(), fw_n.to_u8(), tk_n.to_u8()])
+        .bytes([m.shape.to_u8(), id_n.to_u8(), bd_n.to_u8(), fw_n.to_u8(), tk_n.to_u8()])
         .str_clip(m.id, id_n).str_clip(m.board, bd_n)
         .str_clip(m.firmware, fw_n).str_clip(m.token, tk_n).finish()
 }
@@ -101,7 +106,7 @@ pub fn decode_hello(buf: [u8]) -> HelloMsg fails { ProtoError } {
     let flags = r.u8()?
     let width = r.u16()?
     let height = r.u16()?
-    let shape = r.u8()?
+    let shape = enum_or_err(HelloShape.from_u8(r.u8()?), "invalid hello shape")?
     let lens: [u64; 4] = [r.u8()?.to_u64(), r.u8()?.to_u64(), r.u8()?.to_u64(), r.u8()?.to_u64()]
     if r.r.remaining() < lens[0] + lens[1] + lens[2] + lens[3] { fail .Truncated }
     HelloMsg {
@@ -154,10 +159,10 @@ pub fn decode_tts_ack(buf: [u8]) -> TtsAckMsg fails { ProtoError } {
     TtsAckMsg { aborted: r.flag()?, audio_id: r.u32()? }
 }
 
-pub fn encode_input(m: InputMsg) -> Vec<u8> { [m.kind, m.id, m.value] }
+pub fn encode_input(m: InputMsg) -> Vec<u8> { [m.kind.to_u8(), m.id, m.value] }
 pub fn decode_input(buf: [u8]) -> InputMsg fails { ProtoError } {
     let r = WireReader.new(buf)
-    InputMsg { kind: r.u8()?, id: r.u8()?, value: r.u8()? }
+    InputMsg { kind: enum_or_err(InputKind.from_u8(r.u8()?), "invalid input kind")?, id: r.u8()?, value: r.u8()? }
 }
 
 pub fn encode_sensors(m: SensorsMsg) -> Vec<u8> {
@@ -186,28 +191,30 @@ pub fn decode_welcome(buf: [u8]) -> WelcomeMsg fails { ProtoError } { WelcomeMsg
 
 pub fn encode_reject(m: RejectMsg) -> Vec<u8> {
     let n = clip_str8_len(m.msg)
-    WireWriter.new(2 + n).bytes([m.reason, n.to_u8()]).str_clip(m.msg, n).finish()
+    WireWriter.new(2 + n).bytes([m.reason.to_u8(), n.to_u8()]).str_clip(m.msg, n).finish()
 }
 pub fn decode_reject(buf: [u8]) -> RejectMsg fails { ProtoError } {
     let r = WireReader.new(buf)
-    let reason = r.u8()?
+    let reason = enum_or_err(RejectReason.from_u8(r.u8()?), "invalid reject reason")?
     RejectMsg { reason, msg: r.str_n(r.u8()?.to_u64())? }
 }
 
-pub fn encode_rec_ctrl(m: RecCtrlMsg) -> Vec<u8> { WireWriter.new(3).u8(m.op).u16(m.session).finish() }
+pub fn encode_rec_ctrl(m: RecCtrlMsg) -> Vec<u8> { WireWriter.new(3).u8(m.op.to_u8()).u16(m.session).finish() }
 pub fn decode_rec_ctrl(buf: [u8]) -> RecCtrlMsg fails { ProtoError } {
     let r = WireReader.new(buf)
-    RecCtrlMsg { op: r.u8()?, session: r.u16()? }
+    RecCtrlMsg { op: enum_or_err(RecOp.from_u8(r.u8()?), "invalid rec op")?, session: r.u16()? }
 }
 
-pub fn encode_tts_ctrl(m: TtsCtrlMsg) -> Vec<u8> { WireWriter.new(5).u8(m.op).u32(m.audio_id).finish() }
+pub fn encode_tts_ctrl(m: TtsCtrlMsg) -> Vec<u8> { WireWriter.new(5).u8(m.op.to_u8()).u32(m.audio_id).finish() }
 pub fn decode_tts_ctrl(buf: [u8]) -> TtsCtrlMsg fails { ProtoError } {
     let r = WireReader.new(buf)
-    TtsCtrlMsg { op: r.u8()?, audio_id: r.u32()? }
+    TtsCtrlMsg { op: enum_or_err(TtsOp.from_u8(r.u8()?), "invalid tts op")?, audio_id: r.u32()? }
 }
 
-pub fn encode_chime(m: ChimeMsg) -> Vec<u8> { [m.kind] }
-pub fn decode_chime(buf: [u8]) -> ChimeMsg fails { ProtoError } { ChimeMsg { kind: read_u8(buf)? } }
+pub fn encode_chime(m: ChimeMsg) -> Vec<u8> { [m.kind.to_u8()] }
+pub fn decode_chime(buf: [u8]) -> ChimeMsg fails { ProtoError } {
+    ChimeMsg { kind: enum_or_err(ChimeKind.from_u8(read_u8(buf)?), "invalid chime kind")? }
+}
 
 pub fn encode_power(m: PowerMsg) -> Vec<u8> { [clamp_pct(m.level)] }
 pub fn decode_power(buf: [u8]) -> PowerMsg fails { ProtoError } { PowerMsg { level: read_u8(buf)? } }
@@ -216,9 +223,9 @@ pub fn encode_volume(m: VolumeMsg) -> Vec<u8> { [clamp_pct(m.level)] }
 pub fn decode_volume(buf: [u8]) -> VolumeMsg fails { ProtoError } { VolumeMsg { level: read_u8(buf)? } }
 
 pub fn encode_led(m: LedMsg) -> Vec<u8> {
-    WireWriter.new(6).bytes([m.mode, m.r, m.g, m.b]).u16(m.period_ms).finish()
+    WireWriter.new(6).bytes([m.mode.to_u8(), m.r, m.g, m.b]).u16(m.period_ms).finish()
 }
 pub fn decode_led(buf: [u8]) -> LedMsg fails { ProtoError } {
     let r = WireReader.new(buf)
-    LedMsg { mode: r.u8()?, r: r.u8()?, g: r.u8()?, b: r.u8()?, period_ms: r.u16()? }
+    LedMsg { mode: enum_or_err(LedMode.from_u8(r.u8()?), "invalid led mode")?, r: r.u8()?, g: r.u8()?, b: r.u8()?, period_ms: r.u16()? }
 }

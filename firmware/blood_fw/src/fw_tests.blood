@@ -114,7 +114,7 @@ test "lark_fw: wire protocol v2 framing, edge URL parser, and net watchdog/backo
     assert lark_fw_proto_parse_edge_url(b"lark://192.168.8.10:9001/ws", mut host, mut port)
     assert port[0u64] == 9001u16 && host[0u64] == '1' && host[12u64] == 0u8
     assert lark_fw_proto_parse_edge_url(b"http://lark.local:8765", mut host, mut port)
-    assert port[0u64] == DEFAULT_DEVICE_PORT
+    assert port[0u64] == lark_proto.DEVICE_PORT
     assert lark_fw_proto_parse_edge_url(b"lark://[::1]:7777", mut host, mut port)
     assert port[0u64] == 7777u16 && host[0u64] == ':' && host[3u64] == 0u8
     assert !lark_fw_proto_parse_edge_url(b"https://lark.local", mut host, mut port)
@@ -129,16 +129,16 @@ test "lark_fw: peripherals IMU/sensors/LED, telemetry, low-battery, and debug JS
     let imu: [u32; 6] = [0u32; 6]
     let ev: [u8; 3] = [0u8; 3]
     assert lark_fw_peripherals_imu_update(mut imu, 2.5f32, 0.0f32, 0.0f32, 1000u32, mut ev)
-    assert ev[0u64] == INPUT_IMU_SHAKE && ev[2u64] > 0u8
+    assert ev[0u64] == lark_proto.INPUT_KIND_IMU_SHAKE && ev[2u64] > 0u8
     assert !lark_fw_peripherals_imu_update(mut imu, 2.5f32, 0.0f32, 0.0f32, 1500u32, mut ev)
 
     let sb: [u8; 8] = [0u8; 8]
     assert lark_fw_peripherals_pack_sensors(true, 23.45f32, 55.2f32, 4120u16, true, false, mut sb)
-    assert (sb[6u64] & SENSOR_ENV_VALID) != 0u8 && (sb[6u64] & SENSOR_MUTED) != 0u8
+    assert (sb[6u64] & lark_proto.SENSOR_FLAG_ENV_VALID) != 0u8 && (sb[6u64] & lark_proto.SENSOR_FLAG_MUTED) != 0u8
 
     let led_out: [u16; 2] = [0u16; 2]
-    lark_fw_peripherals_led_normalize(LED_BLINK_FAST, 0u16, mut led_out)
-    assert led_out[0u64] == LED_BLINK_FAST.to_u16() && led_out[1u64] == LED_DEFAULT_FAST_MS
+    lark_fw_peripherals_led_normalize(lark_proto.LED_MODE_BLINK_FAST, 0u16, mut led_out)
+    assert led_out[0u64] == lark_proto.LED_MODE_BLINK_FAST.to_u16() && led_out[1u64] == LED_DEFAULT_FAST_MS
 
     assert lark_fw_telemetry_cpu_pct(1000u64, 250u64) == 75u32 && lark_fw_telemetry_status_interval_ms(true) == 15000i32
     let strikes: [u32; 1] = [0u32]
@@ -351,10 +351,10 @@ test "lark_fw: power gauge bytes, LiPo curve, CPU telemetry, BSSID, and /status 
 
 test "lark_fw: KALLSUP seesaw crown FSM, mute switch debounce, and 12-LED SK6812RGBW halo" {
     let flags = lark_fw_peripherals_hello_flags(true, true, false, false, true)
-    assert flags == (HELLO_FLAG_LED | HELLO_FLAG_BUTTONS | HELLO_FLAG_MUTE_SWITCH)
+    assert flags == (lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_BUTTONS | lark_proto.HELLO_FLAG_MUTE_SWITCH)
     let eff: [i32; 3] = [0i32; 3]
-    assert lark_fw_peripherals_led_effect(LED_PULSE, 0u16, 0i32, mut eff) && eff[0u64] == 2i32 && eff[1u64] == LED_PULSE.to_i32() && eff[2u64] == 1200i32
-    assert !lark_fw_peripherals_led_effect(LED_BLINK_SLOW, 800u16, 2i32, mut eff)
+    assert lark_fw_peripherals_led_effect(lark_proto.LED_MODE_PULSE, 0u16, 0i32, mut eff) && eff[0u64] == 2i32 && eff[1u64] == lark_proto.LED_MODE_PULSE.to_i32() && eff[2u64] == 1200i32
+    assert !lark_fw_peripherals_led_effect(lark_proto.LED_MODE_BLINK_SLOW, 800u16, 2i32, mut eff)
 
     let pos_d: [u8; 4] = [0u8, 0u8, 0u8, 3u8]
     let neg_d: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xfcu8]
@@ -368,34 +368,34 @@ test "lark_fw: KALLSUP seesaw crown FSM, mute switch debounce, and 12-LED SK6812
     assert lark_fw_crown_update(mut cst, 0i32, true, 100u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 120u32, mut evs) == 0u8
     assert lark_fw_crown_update(mut cst, 0i32, true, 200u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 220u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 300u32, mut evs) == 0u8
     let n1 = lark_fw_crown_update(mut cst, -3i32, false, 320u32, mut evs)
-    assert n1 == 2u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[1u64] == 0u8 && evs[2u64].to_i8() == -3i8 && evs[3u64] == INPUT_BUTTON_CLICK && evs[4u64] == 0u8 && evs[5u64] == 1u8
+    assert n1 == 2u8 && evs[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA && evs[1u64] == 0u8 && evs[2u64].to_i8() == -3i8 && evs[3u64] == lark_proto.INPUT_KIND_BUTTON_CLICK && evs[4u64] == 0u8 && evs[5u64] == 1u8
     assert lark_fw_crown_update(mut cst, 0i32, true, 1000u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 1020u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, true, 1600u32, mut evs) == 0u8
     let n2 = lark_fw_crown_update(mut cst, 0i32, true, 1620u32, mut evs)
-    assert n2 == 1u8 && evs[0u64] == INPUT_BUTTON_LONG && evs[2u64] == 1u8
+    assert n2 == 1u8 && evs[0u64] == lark_proto.INPUT_KIND_BUTTON_LONG && evs[2u64] == 1u8
     assert lark_fw_crown_update(mut cst, 0i32, false, 1700u32, mut evs) == 0u8 && lark_fw_crown_update(mut cst, 0i32, false, 1720u32, mut evs) == 0u8
-    assert lark_fw_crown_update(mut cst, 200i32, false, 1800u32, mut evs) == 1u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 127i8
-    assert lark_fw_crown_update(mut cst, 0i32, false, 1820u32, mut evs) == 1u8 && evs[0u64] == INPUT_ROTARY_DELTA && evs[2u64].to_i8() == 73i8
+    assert lark_fw_crown_update(mut cst, 200i32, false, 1800u32, mut evs) == 1u8 && evs[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA && evs[2u64].to_i8() == 127i8
+    assert lark_fw_crown_update(mut cst, 0i32, false, 1820u32, mut evs) == 1u8 && evs[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA && evs[2u64].to_i8() == 73i8
 
     let mst: [u32; 4] = [0u32; 4]
     let mev: [u8; 3] = [0u8; 3]
     for _ in 0u64..3u64 { assert !lark_fw_mute_switch_update(mut mst, false, mut mev) }
     assert mst[0u64] == 1u32 && mst[1u64] == 0u32
     for st in [true, true, false, true, true] { assert !lark_fw_mute_switch_update(mut mst, st, mut mev) }
-    assert lark_fw_mute_switch_update(mut mst, true, mut mev) && mev[0u64] == INPUT_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == 1u8 && mst[1u64] == 1u32
+    assert lark_fw_mute_switch_update(mut mst, true, mut mev) && mev[0u64] == lark_proto.INPUT_KIND_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == 1u8 && mst[1u64] == 1u32
     let sraw: [u8; 8] = [0u8; 8]
-    assert lark_fw_peripherals_pack_sensors(false, 0.0f32, 0.0f32, 3900u16, mst[1u64] != 0u32, false, mut sraw) && (sraw[6u64] & SENSOR_MUTED) != 0u8
+    assert lark_fw_peripherals_pack_sensors(false, 0.0f32, 0.0f32, 3900u16, mst[1u64] != 0u32, false, mut sraw) && (sraw[6u64] & lark_proto.SENSOR_FLAG_MUTED) != 0u8
 
     let grbw: [u8; 48] = [0u8; 48]
-    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 255u8 && grbw[44u64] == 0u8 && grbw[45u64] == 0u8 && grbw[46u64] == 0u8 && grbw[47u64] == 255u8
-    assert lark_fw_halo_render_grbw(LED_ON, 255u8, 160u8, 40u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 120u8 && grbw[1u64] == 215u8 && grbw[2u64] == 0u8 && grbw[3u64] == 40u8
-    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 100u32, mut grbw) && grbw[0u64] == 68u8 && grbw[1u64] == 255u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
-    assert lark_fw_halo_render_grbw(LED_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 300u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
-    assert lark_fw_halo_render_grbw(LED_PULSE, 255u8, 255u8, 255u8, 1200u16, 0u32, mut grbw)
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_ON, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 255u8 && grbw[44u64] == 0u8 && grbw[45u64] == 0u8 && grbw[46u64] == 0u8 && grbw[47u64] == 255u8
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_ON, 255u8, 160u8, 40u8, 0u16, 0u32, mut grbw) && grbw[0u64] == 120u8 && grbw[1u64] == 215u8 && grbw[2u64] == 0u8 && grbw[3u64] == 40u8
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 100u32, mut grbw) && grbw[0u64] == 68u8 && grbw[1u64] == 255u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_BLINK_FAST, 255u8, 68u8, 0u8, 500u16, 300u32, mut grbw) && grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_PULSE, 255u8, 255u8, 255u8, 1200u16, 0u32, mut grbw)
     let w_low = grbw[3u64]
-    assert lark_fw_halo_render_grbw(LED_PULSE, 255u8, 255u8, 255u8, 1200u16, 600u32, mut grbw)
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_PULSE, 255u8, 255u8, 255u8, 1200u16, 600u32, mut grbw)
     let w_peak = grbw[3u64]
     assert w_low == 20u8 && w_peak == 255u8
-    assert lark_fw_halo_render_grbw(LED_OFF, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw)
+    assert lark_fw_halo_render_grbw(lark_proto.LED_MODE_OFF, 255u8, 255u8, 255u8, 0u16, 0u32, mut grbw)
     for i in 0u64..48u64 { assert grbw[i] == 0u8 }
 }
 

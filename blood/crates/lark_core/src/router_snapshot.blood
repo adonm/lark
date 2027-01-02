@@ -12,63 +12,67 @@ priv const SENSOR_HUMIDITY_NOTIFY_DELTA: f64 = 1.0
 @derive(std.Eq, std.Show, std.Json)
 pub struct VoiceOption { pub id: str, pub name: str }
 
-@derive(std.Eq, std.Show)
-pub struct RemoteHousehold {
-    pub voice: str, pub weather_location: str, pub weather_lat: str, pub weather_lon: str,
-    pub weather: Option<open_meteo.WeatherSnapshot> = .None, pub dc_account_id: i64 = 0i64, pub dc_address: str = "",
-}
-
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct RemoteStation {
-    pub id: str, pub name: str, pub owner_name: str, pub voice: str, pub effective_voice: str,
-    pub auto_listen: bool = true, pub online: bool = false, pub live_state: str = "offline",
-    pub terminal_id: Option<str> = .None, pub volume: Option<i64> = .None,
-    pub battery_pct: Option<i8> = .None, pub charging: Option<bool> = .None,
-    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None, pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    @std.Json(flatten) pub info: lark_api.StationInfo,
+    @std.Json(omit_empty) pub capabilities: Option<lark_edge.TerminalCapabilities> = .None,
+    @std.Json(omit_empty) pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct RemoteTerminal {
     pub id: str, pub station_id: str, pub online: bool, pub volume: i64,
-    pub battery_pct: Option<i8> = .None, pub charging: Option<bool> = .None,
-    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None, pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    @std.Json(omit_empty) pub battery_pct: Option<i8> = .None,
+    @std.Json(omit_empty) pub charging: Option<bool> = .None,
+    @std.Json(omit_empty) pub capabilities: Option<lark_edge.TerminalCapabilities> = .None,
+    @std.Json(omit_empty) pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct RemoteTimerEntry {
     pub id: str, pub station_id: str, pub label: str, pub say: str, pub chime: str,
-    pub fire_at: str, pub fire_at_local: str, pub remaining_s: i64, pub r#recur: Option<str> = .None,
+    pub fire_at: str, pub fire_at_local: str, pub remaining_s: i64,
+    @std.Json(omit_empty) pub r#recur: Option<str> = .None,
 }
 
-@derive(std.Eq, std.Show)
-pub struct RemoteMemoryEntry { pub scope: str, pub key: str, pub value_json: str, pub version: i64, pub updated_at: i64, pub updated_by: Option<str> = .None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemoteMemoryEntry {
+    pub scope: str, pub key: str, @std.Json(raw, rename: "value") pub value_json: str,
+    pub version: i64, pub updated_at: i64, @std.Json(omit_empty) pub updated_by: Option<str> = .None,
+}
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct RemoteModelsSnapshot { pub primary: str, pub fallback: str, pub deep: str, pub defaults: llm_auth.ModelSpecs }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct RemoteSnapshot {
-    pub household: RemoteHousehold, pub stations: Vec<RemoteStation>, pub terminals: Vec<RemoteTerminal>,
+    pub household: lark_api.HouseholdInfo, pub stations: Vec<RemoteStation>, pub terminals: Vec<RemoteTerminal>,
     pub timers: Vec<RemoteTimerEntry>, pub memories: Vec<RemoteMemoryEntry>, pub voices: Vec<VoiceOption>,
-    pub models: Option<RemoteModelsSnapshot> = .None, pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {},
+    @std.Json(omit_empty) pub models: Option<RemoteModelsSnapshot> = .None,
+    pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {},
     pub media_playback: Vec<lark_api.ActiveMediaPlayback> = [], pub media_history: Vec<lark_api.MediaHistoryEntry> = [],
 }
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct HistoryItem { pub id: str, pub role: str, pub speaker: str, pub station_id: str, pub channel: str, pub text: str, pub ts_ms: i64 }
 
-@derive(std.Eq, std.Show)
-pub struct HistoryPage { pub items: Vec<HistoryItem>, pub has_more: bool, pub next_cursor: Option<str> = .None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>, pub has_more: bool, @std.Json(omit_empty) pub next_cursor: Option<str> = .None,
+}
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct TerminalDiagnostic {
     pub id: str, pub station_id: str, pub board: str = "", pub firmware: str = "", pub reconnects: u64,
     pub recording: bool, pub busy: bool, pub speaking: bool, pub drawer: str, pub custom: bool,
-    pub capabilities: lark_edge.TerminalCapabilities, pub sensors: Option<TerminalSensorsSnapshot> = .None,
+    pub capabilities: lark_edge.TerminalCapabilities, @std.Json(omit_empty) pub sensors: Option<TerminalSensorsSnapshot> = .None,
 }
 
-@derive(std.Eq, std.Show)
-pub struct DiagnosticsSnapshot { pub stations: u64, pub terminals: Vec<TerminalDiagnostic>, pub models: Map<str, str>, pub timers: u64, pub weather: Option<open_meteo.WeatherSnapshot> = .None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiagnosticsSnapshot {
+    pub stations: u64, pub terminals: Vec<TerminalDiagnostic>, pub models: Map<str, str>, pub timers: u64,
+    @std.Json(omit_empty) pub weather: Option<open_meteo.WeatherSnapshot> = .None,
+}
 
 @derive(std.Eq, std.Show)
 pub struct IntercomRequest { pub from_label: str, pub from_station_id: Option<str> = .None, pub target: str, pub message: str }
@@ -87,64 +91,11 @@ pub struct TerminalHardwareInfo { pub online: bool, pub capabilities: lark_edge.
 
 // ---- Exact JSON serializers -------------------------------------------------
 
-priv fn write_sensors_json(mut w: std.json.Writer, s: TerminalSensorsSnapshot) {
-    w.begin_object()
-    if s.temp_c is .Some(v) { w.field_f64("temp_c", v) }; if s.humidity_pct is .Some(v) { w.field_f64("humidity_pct", v) }
-    if s.battery_mv is .Some(v) { w.field_u64("battery_mv", v.to_u64()) }
-    w.field_bool("muted", s.muted); w.field_bool("env_valid", s.env_valid); w.field_bool("imu_valid", s.imu_valid); w.field_str("updated_at", s.updated_at)
-    w.end_object()
-}
-
-priv fn write_opt_hw_json(mut w: std.json.Writer, battery_pct: Option<i8>, charging: Option<bool>, capabilities: Option<lark_edge.TerminalCapabilities>, sensors: Option<TerminalSensorsSnapshot>, include_hw: bool) {
-    if battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }; if charging is .Some(c) { w.field_bool("charging", c) }
-    if include_hw {
-        if capabilities is .Some(caps) { w.field("capabilities", caps) }
-        if sensors is .Some(sens) { w.key("sensors"); write_sensors_json(mut w, sens) }
-    }
-}
-
-/// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
-pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
-    if (try w.field_raw(key, raw_json)).is_err() { w.field_str(key, raw_json) }
-}
-
 /// Serializes `RemoteSnapshot` as clean Household + Stations JSON for `/remote` and SSE.
-pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
-    finish_json_obj() { mut w =>
-        w.key("household"); write_household_json(mut w, snap.household)
-        w.key("stations"); w.begin_array(); for s in snap.stations { write_station_json(mut w, s, true) }; w.end_array()
-        w.key("terminals"); w.begin_array()
-        for t in snap.terminals {
-            w.begin_object(); w.field_str("id", t.id); w.field_str("station_id", t.station_id); w.field_bool("online", t.online); w.field_i64("volume", t.volume)
-            write_opt_hw_json(mut w, t.battery_pct, t.charging, t.capabilities, t.sensors, true); w.end_object()
-        }
-        w.end_array()
-        w.key("timers"); w.begin_array()
-        for tm in snap.timers {
-            w.begin_object(); w.field_str("id", tm.id); w.field_str("station_id", tm.station_id); w.field_str("label", tm.label); w.field_str("say", tm.say); w.field_str("chime", tm.chime)
-            w.field_str("fire_at", tm.fire_at); w.field_str("fire_at_local", tm.fire_at_local); w.field_i64("remaining_s", tm.remaining_s)
-            if tm.r#recur is .Some(rc) && !rc.is_empty() { w.field_str("recur", rc) }; w.end_object()
-        }
-        w.end_array()
-        w.key("memories"); w.begin_array()
-        for m in snap.memories {
-            w.begin_object(); w.field_str("scope", m.scope); w.field_str("key", m.key); write_raw_json_field(mut w, "value", m.value_json)
-            w.field_i64("version", m.version); w.field_i64("updated_at", m.updated_at)
-            if m.updated_by is .Some(ub) && !ub.is_empty() { w.field_str("updated_by", ub) }; w.end_object()
-        }
-        w.end_array()
-        w.field("voices", snap.voices); if snap.models is .Some(ms) { w.field("models", ms) }
-        w.field("media", snap.media); w.field("media_playback", snap.media_playback); w.field("media_history", snap.media_history)
-    }
-}
+pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str { std.json.encode(snap) }
 
 /// Serializes `HistoryPage` matching `/remote/api/history`.
-pub fn HistoryPage.to_json(page: HistoryPage) -> str {
-    finish_json_obj() { mut w =>
-        w.field("items", page.items); w.field_bool("has_more", page.has_more)
-        if page.next_cursor is .Some(c) && !c.is_empty() { w.field_str("next_cursor", c) }
-    }
-}
+pub fn HistoryPage.to_json(page: HistoryPage) -> str { std.json.encode(page) }
 
 /// Encodes a `lark_db.MessageCursor` into the base64url `next_cursor` token.
 pub fn encode_history_cursor(cursor: lark_db.MessageCursor) -> str { std.enc.base64_str("${cursor.before_ts}:${cursor.before_id}", .UrlNoPad) }
@@ -162,19 +113,7 @@ pub fn decode_history_cursor(raw: str) -> Option<lark_db.MessageCursor> {
 }
 
 /// Serializes `DiagnosticsSnapshot` matching `/api/diagnostics`.
-pub fn DiagnosticsSnapshot.to_json(d: DiagnosticsSnapshot) -> str {
-    finish_json_obj() { mut w =>
-        w.field_u64("stations", d.stations); w.key("terminals"); w.begin_array()
-        for t in d.terminals {
-            w.begin_object(); w.field_str("id", t.id); w.field_str("station_id", t.station_id); w.field_str("board", t.board); w.field_str("firmware", t.firmware)
-            w.field_u64("reconnects", t.reconnects); w.field_bool("recording", t.recording); w.field_bool("busy", t.busy); w.field_bool("speaking", t.speaking)
-            w.field_str("drawer", t.drawer); w.field_bool("custom", t.custom); w.field("capabilities", t.capabilities)
-            if t.sensors is .Some(sens) { w.key("sensors"); write_sensors_json(mut w, sens) }; w.end_object()
-        }
-        w.end_array(); w.key("models"); w.begin_object(); d.models.for_each { k, v => w.field_str(k, v) }; w.end_object()
-        w.field_u64("timers", d.timers); if d.weather is .Some(wx) { w.field("weather", wx) }
-    }
-}
+pub fn DiagnosticsSnapshot.to_json(d: DiagnosticsSnapshot) -> str { std.json.encode(d) }
 
 // ---- Exact [state: ...] prompt footer & turn prompt builder -----------------
 
@@ -219,7 +158,7 @@ priv fn playback_summary_str(playback: [lark_api.ActiveMediaPlayback]) -> Option
 /// Formats the terminal-specific segment of the `[state: ...]` footer.
 pub fn terminal_summary_parts(mut db: lark_db.LarkDb, state_opt: Option<view TerminalState>) -> Vec<str> needs { std.sys.Fs } {
     let .Some(state) = state_opt else { return ["terminal: offline"] }
-    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
     let parts: Vec<str> = ["volume: ${vol}%"]
     if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 { parts.push("battery: ${tel.battery_pct}%${if tel.charging { " charging" } else { "" }}") }
     if state.sensors is .Some(sens) {
@@ -284,18 +223,5 @@ pub fn intercom_confirmation(target: str, target_label: str, count: u64) -> str 
     if count > 0u64 { "Sent to ${label}." } else if is_all { "No other rooms are online." } else { "${label} is offline." }
 }
 
-/// Writes the household section of a snapshot or admin payload as a JSON object.
-pub fn write_household_json(mut w: std.json.Writer, hh: RemoteHousehold) {
-    w.begin_object(); w.field_str("voice", hh.voice); w.field_str("weather_location", hh.weather_location)
-    w.field_str("weather_lat", hh.weather_lat); w.field_str("weather_lon", hh.weather_lon); w.field_i64("dc_account_id", hh.dc_account_id)
-    if !hh.dc_address.is_empty() { w.field_str("dc_address", hh.dc_address) }; if hh.weather is .Some(wx) { w.field("weather", wx) }; w.end_object()
-}
-
-/// Writes one station snapshot entry as a JSON object.
-pub fn write_station_json(mut w: std.json.Writer, s: RemoteStation, include_hw: bool) {
-    w.begin_object(); w.field_str("id", s.id); w.field_str("name", s.name); w.field_str("owner_name", s.owner_name)
-    w.field_str("voice", s.voice); w.field_str("effective_voice", s.effective_voice); w.field_bool("auto_listen", s.auto_listen)
-    w.field_bool("online", s.online); w.field_str("live_state", s.live_state)
-    if s.terminal_id is .Some(tid) { w.field_str("terminal_id", tid) }; if s.volume is .Some(v) { w.field_i64("volume", v) }
-    write_opt_hw_json(mut w, s.battery_pct, s.charging, s.capabilities, s.sensors, include_hw); w.end_object()
-}
+/// Projects a snapshot station into the admin API station response DTO (omits hardware capabilities/sensors).
+pub fn RemoteStation.to_admin_info(s: RemoteStation) -> lark_api.StationInfo { s.info.clone() }

@@ -18,11 +18,11 @@ priv layer RecordingToolHost(move log: Shared<Mutex<TestToolLog>>): ToolHost {
     fn playback_handoff(_target: str, _station_id: str) -> str fails { LlmError } { "Moved playback." }
     fn playback_play_next(_station_id: str) -> str fails { LlmError } { "Playing next item." }
     fn listen_history() -> str fails { LlmError } { r#"[{"media_key":"podcast:feed|ep1","kind":"podcast","title":"Hardcore History"}]"# }
-    fn listen_play_podcast(req: ListenPodcastPlayRequest) -> str fails { LlmError } { Shared.with_mutex(log) { mut st => st.media_calls.push("podcast:${req.query}:${req.mode}") }; "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\"${req.query}\",\"kind\":\"podcast\",\"state\":\"playing\"}" }
+    fn listen_play_podcast(req: lark_api.ListenPlayPodcastRequest) -> str fails { LlmError } { Shared.with_mutex(log) { mut st => st.media_calls.push("podcast:${req.query}:${req.mode}") }; "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\"${req.query}\",\"kind\":\"podcast\",\"state\":\"playing\"}" }
     fn listen_search(query: str, _limit: u64) -> str fails { LlmError } { Shared.with_mutex(log) { mut st => st.media_calls.push("listen_search:${query}") }; "{\"query\":\"${query}\",\"items\":[{\"media_type\":\"podcast\",\"title\":\"Hardcore History\"}]}" }
     fn media_control(target: str, _station_id: str, action: str, _value: f64) -> str fails { LlmError } { let tgt = if !target.is_empty() { target.clone() } else { "Living Room TV" }; let st = match action { "pause" => "paused", "stop" => "stopped", _ => "playing" }; "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"state\":\"${st}\"}" }
     fn media_discover() -> str fails { LlmError } { r#"[{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323}]"# }
-    fn media_play(req: MediaToolPlayRequest) -> str fails { LlmError } { let title = if !req.title.is_empty() { req.title.clone() } else { req.query.clone() }; let tgt = if !req.target.is_empty() { req.target.clone() } else { "Living Room TV" }; "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"title\":\"${title}\",\"state\":\"playing\"}" }
+    fn media_play(req: lark_api.MediaPlayRequest) -> str fails { LlmError } { let title = if !req.title.is_empty() { req.title.clone() } else { req.query.clone() }; let tgt = if !req.target.is_empty() { req.target.clone() } else { "Living Room TV" }; "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"title\":\"${title}\",\"state\":\"playing\"}" }
     fn media_playback_snapshot() -> str { r#"[{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing"}]"# }
     fn media_search(query: str, _limit: u64) -> str fails { LlmError } { "{\"query\":\"${query}\",\"titles\":[{\"id\":\"tt0903747\",\"kind\":\"series\",\"name\":\"Breaking Bad\",\"year\":2008}]}" }
     fn on_emit(event: EmitEvent) fails { LlmError } { Shared.with_mutex(log) { mut st => st.emits.push(event.clone()) } }
@@ -35,8 +35,8 @@ priv layer RecordingToolHost(move log: Shared<Mutex<TestToolLog>>): ToolHost {
     fn terminal_for_station(station_id: str) -> Option<str> { Shared.with_mutex(log) { mut st => st.terminal_map.lookup(station_id) } }
     fn timer_cancel(station_id: str, id: Option<str>, r#all: bool) -> Vec<str> fails { LlmError } { let target: str = match id { .Some(v) => v.clone(), .None => if r#all { "all" } else { "" } }; Shared.with_mutex(log) { mut st => st.timer_calls.push("cancel:${station_id}:${target}") }; if r#all { ["t-1", "t-2"] } else { [target] } }
     fn timer_list(_station_id: str) -> Option<str> fails { LlmError } { .None }
-    fn timer_set(station_id: str, edit: TimerEdit) -> str fails { LlmError } { let lbl = edit.label ?? "Timer"; Shared.with_mutex(log) { mut st => st.timer_calls.push("set:${station_id}:${lbl}") }; "{\"id\":\"t-1\",\"label\":\"${lbl}\"}" }
-    fn timer_update(id: str, station_id: str, edit: TimerEdit) -> str fails { LlmError } { let lbl = edit.label ?? ""; Shared.with_mutex(log) { mut st => st.timer_calls.push("update:${station_id}:${id}:${lbl}") }; "{\"id\":\"${id}\",\"label\":\"${lbl}\"}" }
+    fn timer_set(station_id: str, move edit: lark_api.TimerEdit) -> str fails { LlmError } { let lbl = edit.label ?? "Timer"; Shared.with_mutex(log) { mut st => st.timer_calls.push("set:${station_id}:${lbl}") }; "{\"id\":\"t-1\",\"label\":\"${lbl}\"}" }
+    fn timer_update(id: str, station_id: str, move edit: lark_api.TimerEdit) -> str fails { LlmError } { let lbl = edit.label ?? ""; Shared.with_mutex(log) { mut st => st.timer_calls.push("update:${station_id}:${id}:${lbl}") }; "{\"id\":\"${id}\",\"label\":\"${lbl}\"}" }
 }
 priv linear struct ToolFixture {
     db: lark_db.LarkDb, auth: llm_auth.AuthStore, deep: llm_auth.ModelRef, cache: web_lookup.WebCache,
@@ -51,7 +51,8 @@ priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs } {
     lark_db.LarkDb.close(move db); web_lookup.WebCache.release(move cache); Shared.release_mutex(move log)
 }
 priv fn ToolFixture.exec(mut f: ToolFixture, name: str, args: str) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    execute_tool(name, args, f.ctx, mut f.db, mut f.auth, f.deep, f.cache)?
+    let runtime = ToolRuntime { auth: f.auth.clone(), deep_model: f.deep.clone(), web_cache: f.cache.share() }
+    execute_tool(name, args, f.ctx, mut f.db, move runtime)?
 }
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let db = lark_db.LarkDb.open_memory()?; errdefer lark_db.LarkDb.close(move db)
@@ -159,6 +160,35 @@ test "lark_calc and calendar tools execute cleanly" {
     }
 }
 
+
+test "llm: patch validates all sections and rolls back transactions without emitting ToolHost effects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fixed_ms = std.time.parse_rfc3339("2026-11-28T16:35:00Z")?.ns / 1_000_000i64
+        let f = ToolFixture.new(seed_test_db()?, ToolContext { session_id: "sess-rb", station_id: .Some("kitchen"), now_ms: .Some(fixed_ms), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })?
+        defer ToolFixture.close(move f)
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(f.log.share()) } {
+            let bad_cal = r#"{"station":{"name":"Main Kitchen"},"household":{"weather_location":"Fremantle"},"memory":{"key":"groceries","value":["apples"]},"calendar":{"op":"bulk_add","events":[{"title":"Ok","start_date":"2026-05-02"},{"title":"Bad","start_date":"not-a-date"}]}}"#
+            assert (try f.exec("patch", bad_cal)).is_err()
+            let conflict = r#"{"station":{"name":"Main Kitchen"},"household":{"weather_location":"Fremantle"},"memory":{"key":"groceries","value":["apples"],"expected_version":99}}"#
+            assert (try f.exec("patch", conflict)).is_err()
+            let st = f.db.get_station("kitchen")?
+            assert match st { .Some(s) => s.name == "Kitchen", .None => false }
+            assert (f.db.get_household_settings()?).weather_location == lark_db.HouseholdSettings {}.weather_location
+            assert (try f.db.get_memory("shared", "groceries"))?.is_none()
+            let evs: Vec<str> = []
+            for i in 0..36 { evs.push("{\"title\":\"E${i}\",\"start_date\":\"2026-05-02\"}") }
+            evs.push("{\"title\":\"Bad\",\"start_date\":\"nope\"}")
+            let bad_bulk = "{\"calendar\":{\"op\":\"bulk_add\",\"events\":[${std.text.join(evs, ",")}]}}"
+            assert (try f.exec("patch", bad_bulk)).is_err()
+            assert (f.db.upcoming_calendar_occurrences("2026-05-01", 10i64)?).is_empty()
+        }
+        let effects = Shared.with_mutex(f.log) { mut st =>
+            st.memory_changes + st.household_updates.len() + st.station_updates.len() + st.volume_calls.len() + st.refreshes.len()
+        }
+        assert effects == 0u64
+    }
+}
+
 // ---- 3. Loopback SSE mock server & integration tests ------------------------
 priv fn read_http_request_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let rx = std.bytes.Bytes.new(); let header_end: Option<u64> = .None; let content_len: u64 = 0u64
@@ -229,7 +259,8 @@ priv fn run_mock_sse_server(max_requests: u64, move port_out: Shared<Atomic<u64>
     }
 }
 priv fn exec_web(mut db: lark_db.LarkDb, mut auth: llm_auth.AuthStore, deep: llm_auth.ModelRef, cache: web_lookup.WebCache, ctx: ToolContext, base: str, exa: str, tool: str, args: str) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    execute_tool(tool, args, ctx, mut db, mut auth, deep, cache, base, exa)?
+    let runtime = ToolRuntime { auth: auth.clone(), deep_model: deep.clone(), web_cache: cache.share(), wiki_base: base.clone(), exa_url: exa.clone() }
+    execute_tool(tool, args, ctx, mut db, move runtime)?
 }
 test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, step-gap, stall failover, strip_state, and OAuth refresh" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -380,7 +411,8 @@ test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by l
             assert f.exec("lark_patch", r#"{"timer":{"op":"update","label":"pasta","in_seconds":300}}"#)?.json.contains("tm-pasta")
             assert f.exec("lark_patch", r#"{"timer":{"op":"cancel","label":"pasta"}}"#)?.json.contains("tm-pasta")
             let priv_ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_795_777_200_000i64), is_private: true }
-            assert (try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut f.db, mut f.auth, f.deep, f.cache)).is_err()
+            let rt = ToolRuntime { auth: f.auth.clone(), deep_model: f.deep.clone(), web_cache: f.cache.share() }
+            assert (try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut f.db, move rt)).is_err()
             let stripped = strip_media_image_urls(r#"{"titles":[{"id":"tt1","title":"Dune","poster":"https://img/p.jpg","thumbnail_url":"https://img/t.jpg"}]}"#)
             assert stripped.contains(r#""title":"Dune""#) && !stripped.contains("poster") && !stripped.contains("thumbnail_url")
             match (try f.exec("lark_media", "{}")) { .Err(LlmError.ToolInput { msg }) => assert msg.contains("search|play|control|status|discover"), _ => assert false }

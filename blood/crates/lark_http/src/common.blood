@@ -1,13 +1,11 @@
 /// Shared HTTP primitives for Lark's admin (`/api/*`, `/health`, `/ota/*`) and scoped `/remote` routes.
 namespace lark_http
 
-pub const REMOTE_PATH: str = "/remote"
 pub const REMOTE_COOKIE: str = "lark_remote"
 pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; media-src 'self' blob: https: http:; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
 pub const VOICE_BODY_LIMIT: u64 = 2_097_152u64
 pub const VOICE_JSON_BODY_LIMIT: u64 = 3_145_728u64
-pub const MEMORY_MAX_BYTES: u64 = 16_384u64
 
 @derive(std.Eq, std.Show)
 pub struct HttpConfig {
@@ -28,8 +26,8 @@ pub struct HttpRequest {
     pub method: str, pub raw_target: str, pub path: str, pub query_raw: str,
     pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [],
     pub route_id: u32 = http.NO_ROUTE, pub params: Vec<str> = [],
+    pub query_params: Vec<(str, str)> = [], pub query_parsed: bool = false,
 }
-pub fn HttpRequest.route_id(req: HttpRequest) -> u32 { req.route_id }
 pub fn HttpRequest.param(req: HttpRequest, idx: u64) -> Option<str> {
     if idx < req.params.len() { .Some(req.params[idx].clone()) } else { .None }
 }
@@ -45,11 +43,16 @@ pub enum HttpResponse {
 }
 
 pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
-    let want = std.text.ascii_lower_str(name)
-    for h in req.headers { if std.text.ascii_lower_str(h.name) == want { return .Some(h.value.clone()) } }
+    for h in req.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) } }
     .None
 }
-pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> { lark_http.query_param(req.query_raw, name) }
+pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> {
+    if req.query_parsed {
+        for p in req.query_params { if p.0 == name { return .Some(p.1.clone()) } }
+        return .None
+    }
+    lark_http.query_param(req.query_raw, name)
+}
 pub fn HttpRequest.cookie(req: HttpRequest, name: str) -> Option<str> { parse_cookie_value(req.header("cookie")?, name) }
 pub fn HttpRequest.bearer_token(req: HttpRequest) -> Option<str> {
     let trimmed = req.header("authorization")?.trim(); if trimmed.len() <= 7u64 { return .None }
@@ -81,12 +84,11 @@ pub fn HttpResponse.sse(scope_id: str, raw_token: str) -> HttpResponse {
 }
 
 @derive(std.Json) priv struct ErrorResp { error: str }
-@derive(std.Json) priv struct OkMsgResp { ok: bool = true, message: str }
 @derive(Copy, std.Json) priv struct EmptyReq {}
 
 pub fn error_json(msg: str) -> str { std.json.encode(ErrorResp { error: msg.clone() }) }
 priv fn json_ok<T: std.Json>(val: T) -> HttpResponse { HttpResponse.json(200u16, std.json.encode(val)) }
-priv fn ok_msg(message: str) -> HttpResponse { json_ok(OkMsgResp { message: message.clone() }) }
+priv fn ok_msg(message: str) -> HttpResponse { json_ok(lark_api.ActionAck { message: message.clone() }) }
 
 /// Constant-time token comparison over SHA-256 digests (`std.crypto.ct_eq`).
 pub fn token_matches(got: str, expected: str) -> bool {
@@ -141,12 +143,12 @@ priv fn parse_clamped_i64(raw: Option<str>, def: i64, lo: i64, hi: i64) -> i64 {
 priv fn encode_ui_b64(ui: lark_ui.UiState) -> str {
     std.enc.base64_str(lark_ui.encode_ui_state(ui).view_of(), std.enc.Base64.Standard)
 }
-priv fn is_ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
 
 pub fn validate_station_id(raw: str) -> str fails { HttpError } {
     let n = raw.len()
-    if n == 0u64 || n > 64u64 || !is_ascii_alnum(raw.byte(0u64)) { fail http_error(400u16, "Invalid station ID") }
-    for i in 1u64..n { let b = raw.byte(i); if !is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") } }
+    if n == 0u64 || n > 64u64 || !std.text.is_ascii_alnum(raw.byte(0u64)) { fail http_error(400u16, "Invalid station ID") }
+    for i in 1u64..n { let b = raw.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail http_error(400u16, "Invalid station ID") } }
     std.text.ascii_lower_str(raw)
 }
 pub fn slugify_station_name(name: str, now_ms: i64) -> str {
@@ -162,13 +164,19 @@ pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
     }
     trimmed
 }
-pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
-    w.begin_object(); w.field_str("scope", row.scope); w.field_str("key", row.key)
-    lark_core.write_raw_json_field(mut w, "value", row.value_json)
-    w.field_i64("version", row.version); w.field_i64("updated_at", row.updated_at)
-    w.field_str("updated_by", row.updated_by); w.field_str("updatedBy", row.updated_by); w.end_object()
+pub fn weather_brief(wx: open_meteo.WeatherSnapshot) -> lark_api.WeatherBrief {
+    lark_api.WeatherBrief { location: wx.location.clone(), temp_c: wx.temp_c, code: wx.code, summary: wx.summary.clone(), updated_ms: wx.updated_ms }
 }
-pub fn write_timer_state_json(mut w: std.json.Writer, st: lark_core.TimerState) { lark_core.write_timer_state_json_fields(mut w, st, true) }
+pub fn auth_info_from_health(ah: llm_auth.AuthHealthSummary) -> lark_api.AuthInfo {
+    let providers: Vec<lark_api.AuthProviderInfo> = Vec.with_capacity(ah.providers.len())
+    for p in ah.providers {
+        providers.push(lark_api.AuthProviderInfo { provider: p.provider.clone(), state: p.state.clone(), kind: p.kind.clone(), ttl_minutes: p.ttl_minutes, can_refresh: p.can_refresh })
+    }
+    lark_api.AuthInfo { ok: ah.ok, providers }
+}
+pub fn model_specs_value(specs: llm_auth.ModelSpecs) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(specs)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
 
 pub fn map_db_error(err: lark_db.DbError) -> HttpError {
     match err {
@@ -177,8 +185,6 @@ pub fn map_db_error(err: lark_db.DbError) -> HttpError {
         .InvalidJson { msg } => http_error(400u16, msg), .Sql { msg } => http_error(500u16, msg),
     }
 }
-pub fn map_timer_error(err: lark_core.TimerError) -> HttpError { http_error(err.status, err.msg) }
-pub fn map_remote_error(err: lark_core.RemoteError) -> HttpError { http_error(err.status, err.msg) }
 pub fn map_core_error(err: lark_core.CoreError) -> HttpError { http_error(err.status(), err.message()) }
 pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
     match err {
@@ -192,19 +198,11 @@ pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
     }
 }
 
-@derive(std.Json)
-priv struct ModelOverridesView {
-    @std.Json(omit_empty) primary: Option<str> = .None,
-    @std.Json(omit_empty) fallback: Option<str> = .None,
-    @std.Json(omit_empty) deep: Option<str> = .None,
-}
-@derive(std.Json)
-priv struct ModelConfigResp { primary: str, fallback: str, deep: str, defaults: llm_auth.ModelSpecs, overrides: ModelOverridesView }
-
-priv fn model_config_resp(mv: llm_auth.ModelConfigView) -> ModelConfigResp {
-    ModelConfigResp {
-        primary: mv.primary.clone(), fallback: mv.fallback.clone(), deep: mv.deep.clone(), defaults: mv.defaults.clone(),
-        overrides: ModelOverridesView { primary: mv.overrides.primary.clone(), fallback: mv.overrides.fallback.clone(), deep: mv.overrides.deep.clone() },
+priv fn model_config_resp(mv: llm_auth.ModelConfigView) -> lark_api.ModelsInfo {
+    lark_api.ModelsInfo {
+        primary: mv.primary.clone(), fallback: mv.fallback.clone(), deep: mv.deep.clone(),
+        defaults: .Some(model_specs_value(mv.defaults)),
+        overrides: lark_api.ModelOverrides { primary: mv.overrides.primary.clone(), fallback: mv.overrides.fallback.clone(), deep: mv.overrides.deep.clone() },
     }
 }
 pub fn build_remote_snapshot(router: lark_core.Router) -> lark_core.RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
@@ -281,7 +279,7 @@ priv fn run_intercom(
     }
     (to, res)
 }
-priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_core.TimerEdit fails { HttpError } {
+priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_api.TimerEdit fails { HttpError } {
     let (notes, notes_raw): (Option<Vec<str>>, Option<str>) = (.None, .None)
     if b.notes is .Some(nv) {
         if nv.is_str() { notes_raw = nv.as_str() }
@@ -296,7 +294,7 @@ priv fn parse_timer_edit(b: lark_api.TimerEditRequest) -> lark_core.TimerEdit fa
             notes = .Some(move arr)
         } else { fail http_error(400u16, "notes must be a string or array of strings") }
     }
-    lark_core.TimerEdit {
+    lark_api.TimerEdit {
         in_seconds: b.in_seconds, at: opt_str(b.at, 64u64, "at")?, label: opt_str(b.label, 60u64, "label")?,
         say: opt_str(b.say, 600u64, "say")?, chime: opt_str(b.chime, 32u64, "chime")?,
         wake_agent: b.wake_agent, notes, notes_raw, r#recur: opt_str(b.r#recur, 16u64, "recur")?,
@@ -308,14 +306,14 @@ priv fn create_timer(router: lark_core.Router, b: lark_api.TimerEditRequest) -> 
         .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?, _ => lark_db.HOUSEHOLD_SCOPE,
     }
     let edit = parse_timer_edit(b)?
-    router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_timer_error(e) }
+    router.timer_set(lark_core.SetTimerInput { station_id: sid, edit }) catch { e => fail map_core_error(e) }
 }
 priv fn execute_memory_post(
     router: lark_core.Router, b: lark_api.MemoryPostRequest, move updated_by: str, include_remote_state: bool,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let resolved_scope = normalize_memory_scope((opt_str(b.scope, 64u64, "scope")? ?? "shared").trim(), "")
     let key = req_str(b.key, 128u64, "Key is required")?; let val_json = b.value.encode()
-    if val_json.len() > MEMORY_MAX_BYTES { fail http_error(400u16, "value is too large") }
+    if val_json.len() > lark_api.MEMORY_MAX_BYTES { fail http_error(400u16, "value is too large") }
     let op_raw = (opt_str(b.op, 16u64, "op")? ?? "set").trim()
     let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
     if op != "set" && op != "append" && op != "remove" { fail http_error(400u16, "Unknown memory op") }
@@ -325,16 +323,16 @@ priv fn execute_memory_post(
             scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by,
         }) catch { e => fail map_db_error(e) }
         w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." }); w.field_u64("removed", res.removed)
-        if res.row is .Some(row) { w.key("memory"); write_memory_row_json(mut w, row) }
+        if res.row is .Some(row) { w.key("memory"); w.value(row.admin_json_view()) }
     } else {
         let saved = if op == "append" {
-            router.append_memory(lark_db.MemoryAppend { scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by, max_bytes: .Some(MEMORY_MAX_BYTES) }) catch { e => fail map_db_error(e) }
+            router.append_memory(lark_db.MemoryAppend { scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by, max_bytes: .Some(lark_api.MEMORY_MAX_BYTES) }) catch { e => fail map_db_error(e) }
         } else {
             router.put_memory(lark_db.MemoryPut { scope: resolved_scope, key, value_json: val_json, expected_version: b.expected_version, updated_by }) catch { e => fail map_db_error(e) }
         }
-        w.field_str("message", "Note saved."); w.key("memory"); write_memory_row_json(mut w, saved)
+        w.field_str("message", "Note saved."); w.key("memory"); w.value(saved.admin_json_view())
     }
-    if include_remote_state { lark_core.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json()) }
+    if include_remote_state { lark_api.write_raw_json_field(mut w, "state", build_remote_snapshot(router).to_json()) }
     w.end_object(); HttpResponse.json(200u16, w.finish())
 }
 priv fn delete_memory_by_params(router: lark_core.Router, raw_scope: str, raw_key: str) needs { std.sys.Fs } fails { HttpError } {

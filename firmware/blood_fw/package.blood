@@ -2,6 +2,7 @@ Package {
     name: "lark_fw"
     deps: [
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
+        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
     ]
     ffi: Ffi {
         symbols: [
@@ -25,11 +26,6 @@ Package {
             "lark_fw_power_source_changed",
             "lark_fw_power_wake_pin_ok",
             "lark_fw_power_lipo_mv_to_pct",
-            "lark_fw_anim_ticker_cfg_valid",
-            "lark_fw_anim_vu_cfg_valid",
-            "lark_fw_anim_bounds_intersect",
-            "lark_fw_anim_ticker_scroll_px",
-            "lark_fw_anim_ticker_render",
             "lark_fw_anim_vu_update",
             "lark_fw_anim_vu_render",
             "lark_fw_ui_render",
@@ -37,11 +33,8 @@ Package {
             "lark_fw_ui_hit_test",
             "lark_fw_frame_union",
             "lark_fw_frame_copy_strip",
-            "lark_fw_frame_commit",
-            "lark_fw_lz4_decompress",
             "lark_fw_gfx_offline",
             "lark_fw_touch_update",
-            "lark_fw_display_validate_frame_hdr",
             "lark_fw_display_paint_wait_ms",
             "lark_fw_display_strip_rows",
             "lark_fw_display_level_is_sleeping",

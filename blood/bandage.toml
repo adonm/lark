@@ -1,7 +1,7 @@
 # Bandage static analysis & architecture rules for the Lark Blood workspace.
 
-# Packages consumed outside this workspace (`lark_ui` by ESP32-S3 firmware, `lark_wasm` by `/remote`).
-public_packages = ["lark_ui", "lark_wasm"]
+# Packages consumed outside this workspace (`lark_ui` + `lark_proto` by ESP32-S3 firmware, `lark_wasm` by `/remote`).
+public_packages = ["lark_ui", "lark_proto", "lark_wasm"]
 
 [rules]
 unused-file = "error"
@@ -140,6 +140,11 @@ reason = "QR encoding belongs in lark_edge (VoCat Pair screen) and lark_cli (lar
 from = "lark_ui"
 allow = ["std"]
 reason = "lark_ui is shared with Xtensa ESP32-S3 firmware and must stay std-only"
+
+[[boundary]]
+from = "lark_proto"
+allow = ["std"]
+reason = "lark_proto is shared with Xtensa ESP32-S3 firmware and must stay std-only"
 
 [[boundary]]
 from = "lark_cli"

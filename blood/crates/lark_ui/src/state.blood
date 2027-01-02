@@ -4,8 +4,6 @@ namespace lark_ui
 priv const UI_WIRE_MAGIC: u8 = 0x55u8
 priv const UI_WIRE_VERSION: u8 = 1u8
 priv const UI_WIRE_HEADER_LEN: u64 = 53u64
-priv const WDAYS: [str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
-priv const MONTHS: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 priv const WEATHER_ICON_RULES: [(str, str); 15] = [
     ("STORM", "storm"), ("THUNDER", "storm"), ("SNOW", "snow"), ("SLEET", "snow"), ("HAIL", "snow"),
     ("RAIN", "rain"), ("SHOWER", "rain"), ("DRIZZLE", "rain"), ("FOG", "fog"), ("MIST", "fog"),
@@ -16,6 +14,70 @@ priv const PHASE_ICON_RULES: [(str, str); 13] = [
     ("CLOCK", "bell"), ("WEATHER", "sun"), ("INTERCOM", "speaker"), ("CALL", "speaker"),
     ("MSG", "speaker"), ("NOTE", "note"), ("MEM", "note"), ("WIKI", "note"),
 ]
+
+/// Declarative screen kind carried on the `MSG_UI_STATE` wire as its canonical slug.
+@derive(Copy, Eq, Show)
+pub enum ScreenKind { Home, Menu, List, Volume, Stats, Card, Choice, Checklist, Canvas, Listening, Pair, TimerAlert }
+
+pub fn ScreenKind.from_str(s: str) -> Option<ScreenKind> {
+    match s {
+        "home" => .Some(.Home), "menu" => .Some(.Menu), "list" => .Some(.List),
+        "volume" => .Some(.Volume), "stats" => .Some(.Stats), "card" => .Some(.Card),
+        "choice" => .Some(.Choice), "checklist" => .Some(.Checklist), "canvas" => .Some(.Canvas),
+        "listening" => .Some(.Listening), "pair" => .Some(.Pair), "timer_alert" => .Some(.TimerAlert),
+        _ => .None,
+    }
+}
+pub fn ScreenKind.as_str(k: ScreenKind) -> str {
+    match k {
+        .Home => "home", .Menu => "menu", .List => "list", .Volume => "volume",
+        .Stats => "stats", .Card => "card", .Choice => "choice", .Checklist => "checklist",
+        .Canvas => "canvas", .Listening => "listening", .Pair => "pair", .TimerAlert => "timer_alert",
+    }
+}
+
+/// Live activity status carried on the wire as its canonical lowercase token.
+@derive(Copy, Eq, Show)
+pub enum UiStatus { Idle, Listening, Recording, Thinking, Speaking, Playing, Paused }
+
+pub fn UiStatus.from_str(s: str) -> Option<UiStatus> {
+    match s {
+        "idle" => .Some(.Idle), "listening" => .Some(.Listening), "recording" => .Some(.Recording),
+        "thinking" => .Some(.Thinking), "speaking" => .Some(.Speaking), "playing" => .Some(.Playing),
+        "paused" => .Some(.Paused), _ => .None,
+    }
+}
+pub fn UiStatus.as_str(st: UiStatus) -> str {
+    match st {
+        .Idle => "idle", .Listening => "listening", .Recording => "recording",
+        .Thinking => "thinking", .Speaking => "speaking", .Playing => "playing", .Paused => "paused",
+    }
+}
+
+/// Accent palette token for cards and banner highlights.
+@derive(Copy, Eq, Show)
+pub enum Accent { Orange, Mint, Sky, Warn, Danger }
+
+pub fn Accent.from_str(s: str) -> Option<Accent> {
+    match s {
+        "orange" => .Some(.Orange), "mint" => .Some(.Mint), "sky" => .Some(.Sky),
+        "warn" => .Some(.Warn), "danger" => .Some(.Danger), _ => .None,
+    }
+}
+pub fn Accent.as_str(a: Accent) -> str {
+    match a { .Orange => "orange", .Mint => "mint", .Sky => "sky", .Warn => "warn", .Danger => "danger" }
+}
+
+/// Local VU overlay mode carried as a single wire byte (`0=off, 1=mic, 2=speaker`).
+@derive(Copy, Eq, Show)
+pub enum VuMode { Off, Mic, Speaker }
+
+pub fn VuMode.from_u8(v: u8) -> Option<VuMode> {
+    match v { 0u8 => .Some(.Off), 1u8 => .Some(.Mic), 2u8 => .Some(.Speaker), _ => .None }
+}
+pub fn VuMode.to_u8(m: VuMode) -> u8 {
+    match m { .Off => 0u8, .Mic => 1u8, .Speaker => 2u8 }
+}
 
 /// Single menu tile or list row entry carried inside `UiState`.
 @derive(Eq, Show)
@@ -31,14 +93,14 @@ pub struct UiStatRow { pub label: str = "", pub value: str = "" }
 /// Complete declarative UI state pushed from `larkd` to a VoCat via `MSG_UI_STATE`.
 @derive(Eq, Show)
 pub struct UiState {
-    pub screen: str = "home", pub rev: u16 = 0u16, pub status: str = "idle",
+    pub screen: ScreenKind = ScreenKind.Home, pub rev: u16 = 0u16, pub status: UiStatus = UiStatus.Idle,
     pub station_name: str = "LARK", pub unix_ms: i64 = 0i64, pub tz_offset_secs: i64 = 0i64,
     pub weather_text: str = "", pub weather_icon: str = "", pub timer_label: str = "",
     pub timer_end_ms: i64 = 0i64, pub status_label: str = "", pub caption: str = "",
     pub ticker_speed_px_s: u16 = 175u16, pub ticker_hold_ms: u16 = 200u16,
-    pub ticker_elapsed_ms: u64 = 0u64, pub vu_mode: u8 = 0u8, pub subtle_listen: bool = false,
+    pub ticker_elapsed_ms: u64 = 0u64, pub vu_mode: VuMode = VuMode.Off, pub subtle_listen: bool = false,
     pub show_intercom: bool = true, pub auto_listen: bool = true, pub volume: u8 = 55u8,
-    pub title: str = "", pub heading: str = "", pub body: str = "", pub accent: str = "orange",
+    pub title: str = "", pub heading: str = "", pub body: str = "", pub accent: Accent = Accent.Orange,
     pub progress: i32 = -1i32, pub has_banner: bool = false, pub ringing: bool = false,
     pub page: u32 = 0u32, pub active_id: str = "", pub empty_text: str = "",
     pub items: Vec<UiItem> = [], pub stats: Vec<UiStatRow> = [],
@@ -67,7 +129,7 @@ priv fn flag_bit(cond: bool, mask: u8) -> u8 { if cond { mask } else { 0u8 } }
 pub fn encode_ui_state_into(state: UiState, mut out: std.bytes.Bytes) {
     out.clear()
     out.push_byte(UI_WIRE_MAGIC); out.push_byte(UI_WIRE_VERSION); out.push_u16_le(state.rev)
-    out.push_byte(state.vu_mode)
+    out.push_byte(state.vu_mode.to_u8())
     let flags: u8 = flag_bit(state.subtle_listen, 1u8) | flag_bit(state.show_intercom, 2u8)
         | flag_bit(state.auto_listen, 4u8) | flag_bit(state.has_banner, 8u8)
         | flag_bit(state.ringing, 16u8) | flag_bit(state.charging, 32u8)
@@ -77,10 +139,10 @@ pub fn encode_ui_state_into(state: UiState, mut out: std.bytes.Bytes) {
     out.push_u64_le(state.tz_offset_secs.to_u64()); out.push_u64_le(state.timer_end_ms.to_u64())
     out.push_u32_le(state.progress.to_u32()); out.push_u32_le(state.page)
     out.push_u16_le(state.qr_size)
-    put_str16_3(mut out, state.screen, state.status, state.station_name)
+    put_str16_3(mut out, state.screen.as_str(), state.status.as_str(), state.station_name)
     put_str16_3(mut out, state.weather_text, state.weather_icon, state.timer_label)
     put_str16_3(mut out, state.status_label, state.caption, state.title)
-    put_str16_3(mut out, state.heading, state.body, state.accent)
+    put_str16_3(mut out, state.heading, state.body, state.accent.as_str())
     put_str16_3(mut out, state.active_id, state.empty_text, state.qr_bits_hex)
     let n_items = if state.items.len() > 32u64 { 32u64 } else { state.items.len() }
     out.push_u16_le(n_items.to_u16())
@@ -107,16 +169,17 @@ pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
     if b.len() < UI_WIRE_HEADER_LEN { return .None }
     let r = std.bytes.Reader.new(b)
     if r.u8()? != UI_WIRE_MAGIC || r.u8()? != UI_WIRE_VERSION { return .None }
-    let rev = r.u16_le()?; let vu_mode = r.u8()?; let flags = r.u8()?; let volume = r.u8()?
+    let rev = r.u16_le()?; let vu_mode = VuMode.from_u8(r.u8()?)?; let flags = r.u8()?; let volume = r.u8()?
     let ticker_speed_px_s = r.u16_le()?; let ticker_hold_ms = r.u16_le()?
     let ticker_elapsed_ms = r.u64_le()?; let unix_ms = r.i64_le()?
     let tz_offset_secs = r.i64_le()?; let timer_end_ms = r.i64_le()?
     let progress = r.i32_le()?; let page = r.u32_le()?; let qr_size = r.u16_le()?
-    let (screen, status, station_name) = get_str16_3(mut r)?
+    let (screen_raw, status_raw, station_name) = get_str16_3(mut r)?
     let (weather_text, weather_icon, timer_label) = get_str16_3(mut r)?
     let (status_label, caption, title) = get_str16_3(mut r)?
-    let (heading, body, accent) = get_str16_3(mut r)?
+    let (heading, body, accent_raw) = get_str16_3(mut r)?
     let (active_id, empty_text, qr_bits_hex) = get_str16_3(mut r)?
+    let screen = ScreenKind.from_str(screen_raw)?; let status = UiStatus.from_str(status_raw)?; let accent = Accent.from_str(accent_raw)?
     let n_items = r.u16_le()?.to_u64()
     if n_items > 32u64 { return .None }
     let items: Vec<UiItem> = Vec.with_capacity(n_items)
@@ -161,7 +224,7 @@ pub fn wire_caption_span(b: [u8]) -> (u16, u16) {
 
 /// Computes ms until the next background clock/timer full redraw is needed.
 pub fn next_clock_redraw_ms(state: UiState, elapsed_ms: u64, linked: bool) -> u16 {
-    if (linked && state.screen != "home") || state.unix_ms <= 0i64 { return 0u16 }
+    if (linked && state.screen != .Home) || state.unix_ms <= 0i64 { return 0u16 }
     let now_ms = state.unix_ms + elapsed_ms.to_i64()
     if state.timer_end_ms > 0i64 && state.timer_end_ms > now_ms - 1000i64 { return 1000u16 }
     let rem = 60_000i64 - (now_ms % 60_000i64)
@@ -183,52 +246,42 @@ pub fn weather_icon_for_summary(summary: str) -> str { match_icon_rules(summary,
 /// Maps a thinking/tool work-phase label to a canonical icon id.
 pub fn phase_icon_for_label(label: str) -> str { match_icon_rules(label, PHASE_ICON_RULES, "spark") }
 
-priv fn push_two_digits(mut out: std.bytes.Bytes, v: i64) {
-    let n = if v < 0i64 { 0i64 } else { v % 100i64 }
-    let zero: u8 = '0'
-    out.push_byte((zero.to_i64() + (n / 10i64)).to_u8())
-    out.push_byte((zero.to_i64() + (n % 10i64)).to_u8())
-}
-
 /// Formats local `HH:MM` (24-hour) from UTC epoch ms + timezone offset seconds.
 pub fn format_clock_hhmm(unix_ms: i64, tz_offset_secs: i64) -> str {
     if unix_ms <= 0i64 { return "--:--" }
     let day_s = ((unix_ms / 1000i64) + tz_offset_secs) % 86400i64
     let pos_s = if day_s < 0i64 { day_s + 86400i64 } else { day_s }
-    let b = std.bytes.Bytes.with_capacity(5u64)
-    push_two_digits(mut b, pos_s / 3600i64)
-    b.push_byte(':'); push_two_digits(mut b, (pos_s % 3600i64) / 60i64)
-    b.to_str() ?? "--:--"
+    let out = ""
+    std.text.push_u64_pad_start(mut out, (pos_s / 3600i64).to_u64(), 2u64, std.text.Char(48u32))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, ((pos_s % 3600i64) / 60i64).to_u64(), 2u64, std.text.Char(48u32))
+    out
 }
 
-/// Formats short uppercase local date (`"THU 24 DEC"`) using civil-from-days.
+/// Formats short uppercase local date (`"THU 24 DEC"`) via `std.time.civil_from_days`.
 pub fn format_date_short(unix_ms: i64, tz_offset_secs: i64) -> str {
     if unix_ms <= 0i64 { return "" }
     let local_s = (unix_ms / 1000i64) + tz_offset_secs
     let days = if local_s >= 0i64 { local_s / 86400i64 } else { (local_s - 86399i64) / 86400i64 }
-    let dow_raw = (days + 4i64) % 7i64
-    let dow = if dow_raw < 0i64 { dow_raw + 7i64 } else { dow_raw }
-    let z = days + 719468i64
-    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
-    let doe = z - era * 146097i64
-    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
-    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
-    let mp = (5i64 * doy + 2i64) / 153i64
-    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
-    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
-    let b = std.bytes.Bytes.with_capacity(12u64)
-    b.push_str(WDAYS[dow.to_u64()]); b.push_byte(' '); b.push_i64(day); b.push_byte(' '); b.push_str(MONTHS[(month - 1i64).to_u64()])
-    b.to_str() ?? ""
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return "" }
+    let date = std.time.civil_from_days(days)
+    let wd = std.text.upper(std.time.weekday_short(std.time.weekday(date)))
+    let mon = std.text.upper(std.time.month_short(date.month))
+    let out = ""
+    out.push(wd); out.push(" ")
+    std.text.push_u64_pad_start(mut out, date.day.to_u64(), 1u64, std.text.Char(48u32))
+    out.push(" "); out.push(mon)
+    out
 }
 
 /// Formats remaining timer duration as `MM:SS` or `H:MM:SS` (clamped at `00:00`).
 pub fn format_countdown(rem_ms: i64) -> str {
     let total_s = if rem_ms <= 0i64 { 0i64 } else { (rem_ms + 999i64) / 1000i64 }
     let hrs = total_s / 3600i64
-    let b = std.bytes.Bytes.with_capacity(10u64)
-    if hrs > 0i64 { b.push_i64(hrs); b.push_byte(':') }
-    push_two_digits(mut b, (total_s % 3600i64) / 60i64)
-    b.push_byte(':')
-    push_two_digits(mut b, total_s % 60i64)
-    b.to_str() ?? "00:00"
+    let out = ""
+    if hrs > 0i64 { out.push_u64(hrs.to_u64()); out.push(":") }
+    std.text.push_u64_pad_start(mut out, ((total_s % 3600i64) / 60i64).to_u64(), 2u64, std.text.Char(48u32))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (total_s % 60i64).to_u64(), 2u64, std.text.Char(48u32))
+    out
 }

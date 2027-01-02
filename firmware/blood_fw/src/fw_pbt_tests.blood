@@ -11,7 +11,7 @@ priv fn fw_backoff_want(cur: i32) -> i32 {
 }
 
 priv fn crown_delta(evs: [u8], n: u8) -> i64 {
-    if n > 0u8 && evs[0u64] == INPUT_ROTARY_DELTA { evs[2u64].to_i8().to_i64() } else { 0i64 }
+    if n > 0u8 && evs[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA { evs[2u64].to_i8().to_i64() } else { 0i64 }
 }
 
 test "pbt: audio fade, saturation mixing, tone bounds, and audio_id filtering" (seed: u64, mut t: std.Tape) {
@@ -72,11 +72,11 @@ test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & sel
 test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edge URLs" (seed: u64, mut t: std.Tape) {
     let hdr: [u8; 8] = [0u8; 8]; let out: [u32; 3] = [0u32; 3]
     for _ in 0u64..32u64 {
-        let mtype = t.draw<u8>(); let seq = t.draw<u16>(); let len = t.uint_span(0u64, PROTO_MAX_PAYLOAD.to_u64()).to_u32()
+        let mtype = t.draw<u8>(); let seq = t.draw<u16>(); let len = t.uint_span(0u64, lark_proto.PROTO_MAX_PAYLOAD).to_u32()
         assert lark_fw_proto_pack_hdr(mut hdr, mtype, seq, len) && lark_fw_proto_unpack_hdr(hdr, mut out)
         assert out[0u64] == mtype.to_u32() && out[1u64] == seq.to_u32() && out[2u64] == len
     }
-    assert lark_fw_proto_pack_hdr(mut hdr, 1u8, 1u16, PROTO_MAX_PAYLOAD + 1u32) && !lark_fw_proto_unpack_hdr(hdr, mut out)
+    assert lark_fw_proto_pack_hdr(mut hdr, 1u8, 1u16, (lark_proto.PROTO_MAX_PAYLOAD + 1u64).to_u32()) && !lark_fw_proto_unpack_hdr(hdr, mut out)
 
     for _ in 0u64..8u64 {
         let id = t.bytes(t.uint_span(0u64, 32u64)); let board = t.bytes(t.uint_span(0u64, 32u64))
@@ -307,7 +307,7 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
         assert lark_fw_halo_render_grbw(mode, r, g, b, period, elapsed, mut grbw)
         assert grbw[0u64] == 0u8 || grbw[1u64] == 0u8 || grbw[2u64] == 0u8
         if r == 0u8 || g == 0u8 || b == 0u8 { assert grbw[3u64] == 0u8 }
-        if mode == LED_OFF || mode > LED_PULSE { assert grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8 }
+        if mode == lark_proto.LED_MODE_OFF || mode > lark_proto.LED_MODE_PULSE { assert grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8 }
         for led in 1u64..HALO_LED_COUNT {
             let base = led * 4u64
             assert grbw[base] == grbw[0u64] && grbw[base + 1u64] == grbw[1u64] && grbw[base + 2u64] == grbw[2u64] && grbw[base + 3u64] == grbw[3u64]
@@ -389,7 +389,7 @@ priv fn fw_crown_ref_apply(mut m: FwCrownRef, raw_delta: i32, pressed: bool, now
     let total_delta = m.detent.wrapping_add(raw_delta)
     let step = if total_delta > 127i32 { 127i32 } else if total_delta < -127i32 { -127i32 } else { total_delta }
     m.detent = total_delta - step
-    if step != 0i32 { out_events[0u64] = INPUT_ROTARY_DELTA; out_events[1u64] = 0u8; out_events[2u64] = step.to_i8().to_u8(); count = 1u8 }
+    if step != 0i32 { out_events[0u64] = lark_proto.INPUT_KIND_ROTARY_DELTA; out_events[1u64] = 0u8; out_events[2u64] = step.to_i8().to_u8(); count = 1u8 }
     let raw_b = if pressed { 1i32 } else { 0i32 }
     if m.cand_count == 0i32 || m.cand != raw_b { m.cand = raw_b; m.cand_count = 1i32 }
     else if m.cand_count < CROWN_DEBOUNCE_COUNT { m.cand_count += 1i32 }
@@ -398,12 +398,12 @@ priv fn fw_crown_ref_apply(mut m: FwCrownRef, raw_delta: i32, pressed: bool, now
         m.debounced = raw_b
         if raw_b == 1i32 { m.press_start_ms = now_ms; m.long_fired = 0i32 }
         else {
-            if m.long_fired == 0i32 { out_events[ev_off] = INPUT_BUTTON_CLICK; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8; count += 1u8 }
+            if m.long_fired == 0i32 { out_events[ev_off] = lark_proto.INPUT_KIND_BUTTON_CLICK; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8; count += 1u8 }
             m.long_fired = 0i32
         }
     } else if m.debounced == 1i32 && m.long_fired == 0i32 {
         let held = now_ms.wrapping_sub(m.press_start_ms)
-        if held >= CROWN_LONG_PRESS_MS { m.long_fired = 1i32; out_events[ev_off] = INPUT_BUTTON_LONG; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8; count += 1u8 }
+        if held >= CROWN_LONG_PRESS_MS { m.long_fired = 1i32; out_events[ev_off] = lark_proto.INPUT_KIND_BUTTON_LONG; out_events[ev_off + 1u64] = 0u8; out_events[ev_off + 2u64] = 1u8; count += 1u8 }
     }
     count
 }
@@ -418,7 +418,7 @@ priv fn fw_mute_ref_apply(mut m: FwMuteRef, gpio_low: bool, mut out_ev: [u8]) ->
         if !m.settled { m.settled = true; m.muted = gpio_low; return false }
         if m.muted != gpio_low {
             m.muted = gpio_low
-            out_ev[0u64] = INPUT_MUTE_CHANGED; out_ev[1u64] = 0u8; out_ev[2u64] = if gpio_low { 1u8 } else { 0u8 }
+            out_ev[0u64] = lark_proto.INPUT_KIND_MUTE_CHANGED; out_ev[1u64] = 0u8; out_ev[2u64] = if gpio_low { 1u8 } else { 0u8 }
             return true
         }
     }
@@ -481,12 +481,12 @@ test "pbt-model: OTA upload FSM chunk conservation, monotonic offset, reset, and
 test "pbt-model: KALLSUP crown click/long/rotary and mute debounce reference models" (seed: u64, mut t: std.Tape) {
     let cstate: [i32; 6] = [0i32; 6]; let cevt: [u8; 6] = [0u8; 6]
     assert lark_fw_crown_update(mut cstate, 200i32, false, 0u32, mut cevt) == 1u8
-    assert cevt[0u64] == INPUT_ROTARY_DELTA && cevt[2u64].to_i8() == 127i8 && cstate[5u64] == 73i32
+    assert cevt[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA && cevt[2u64].to_i8() == 127i8 && cstate[5u64] == 73i32
     for i in 0u64..6u64 { cevt[i] = 0u8 }
     assert lark_fw_crown_update(mut cstate, -73i32, false, 20u32, mut cevt) == 0u8
     assert cstate[5u64] == 0i32 && cevt[0u64] == 0u8
     assert lark_fw_crown_update(mut cstate, -200i32, false, 40u32, mut cevt) == 1u8
-    assert cevt[0u64] == INPUT_ROTARY_DELTA && cevt[2u64].to_i8() == -127i8 && cstate[5u64] == -73i32
+    assert cevt[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA && cevt[2u64].to_i8() == -127i8 && cstate[5u64] == -73i32
     for i in 0u64..6u64 { cevt[i] = 0u8 }
     assert lark_fw_crown_update(mut cstate, 73i32, false, 60u32, mut cevt) == 0u8
     assert cstate[5u64] == 0i32 && cevt[0u64] == 0u8
@@ -503,11 +503,11 @@ test "pbt-model: KALLSUP crown click/long/rotary and mute debounce reference mod
         assert state[0u64] == mref.debounced && state[1u64] == mref.cand && state[2u64] == mref.cand_count && state[3u64] == mref.press_start_ms.to_i32() && state[4u64] == mref.long_fired && state[5u64] == mref.detent
         for i in 0u64..6u64 { assert out[i] == ref_events[i] }
         sum_in += raw.to_i64()
-        if got > 0u8 && out[0u64] == INPUT_ROTARY_DELTA {
+        if got > 0u8 && out[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA {
             sum_out += out[2u64].to_i8().to_i64()
             assert state[5u64] != 0i32 || raw != 0i32
         }
-        if step < 2u64 && got > 0u8 && out[0u64] != INPUT_ROTARY_DELTA { assert false }
+        if step < 2u64 && got > 0u8 && out[0u64] != lark_proto.INPUT_KIND_ROTARY_DELTA { assert false }
     }
     let drain: u64 = 0u64
     while mref.detent != 0i32 && drain < 128u64 {
@@ -515,7 +515,7 @@ test "pbt-model: KALLSUP crown click/long/rotary and mute debounce reference mod
         for i in 0u64..6u64 { out[i] = 0u8; ref_events[i] = 0u8 }
         let got = lark_fw_crown_update(mut state, 0i32, false, now_ms, mut out)
         assert got == fw_crown_ref_apply(mut mref, 0i32, false, now_ms, mut ref_events)
-        if got > 0u8 && out[0u64] == INPUT_ROTARY_DELTA { sum_out += out[2u64].to_i8().to_i64() }
+        if got > 0u8 && out[0u64] == lark_proto.INPUT_KIND_ROTARY_DELTA { sum_out += out[2u64].to_i8().to_i64() }
         drain += 1u64
     }
     assert mref.detent == 0i32 && state[5u64] == 0i32 && sum_in == sum_out
@@ -530,7 +530,7 @@ test "pbt-model: KALLSUP crown click/long/rotary and mute debounce reference mod
         assert mst[0u64] == (if mref2.settled { 1u32 } else { 0u32 }) && mst[1u64] == (if mref2.muted { 1u32 } else { 0u32 })
         assert mst[2u64] == (if mref2.cand_muted { 1u32 } else { 0u32 }) && mst[3u64] == mref2.cand_count
         for i in 0u64..3u64 { assert mev[i] == ref_mev[i] }
-        if got { assert mev[0u64] == INPUT_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == (if low { 1u8 } else { 0u8 }) }
+        if got { assert mev[0u64] == lark_proto.INPUT_KIND_MUTE_CHANGED && mev[1u64] == 0u8 && mev[2u64] == (if low { 1u8 } else { 0u8 }) }
     }
 }
 

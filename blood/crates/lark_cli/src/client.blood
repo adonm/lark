@@ -3,54 +3,12 @@ namespace lark_cli
 
 // ---- Domain response structs ----------------------------------------------
 
-@derive(Eq, Show, std.Json) pub struct ModelState { pub state: str = "unknown" }
-@derive(Eq, Show, std.Json) pub struct WeatherBrief { pub temp_c: i64 = 0, pub summary: str = "" }
-@derive(Eq, Show, std.Json) pub struct PairInfo { pub ok: bool = false, pub qr: str = "", pub address: str = "" }
-@derive(Eq, Show, std.Json) pub struct ActionAck { pub ok: bool = true, pub message: str = "" }
 @derive(Eq, Show, std.Json) pub struct TimerItem { pub id: str = "", pub station_id: str = "", pub label: str = "", pub fire_at: str = "" }
-@derive(Eq, Show, std.Json) pub struct ModelOverrides { pub primary: Option<str> = .None, pub fallback: Option<str> = .None, pub deep: Option<str> = .None }
-@derive(Eq, Show, std.Json) pub struct ModelsInfo { pub primary: str = "", pub fallback: str = "", pub deep: str = "", pub overrides: ModelOverrides = ModelOverrides {} }
-@derive(Eq, Show, std.Json) pub struct AuthInfo { pub ok: bool = false, pub providers: Vec<AuthProviderInfo> = [] }
 @derive(Eq, Show, std.Json) pub struct MemoryPutRequest { pub scope: str, pub key: str, pub value: str, pub op: str = "set" }
-
-@derive(Eq, Show, std.Json)
-pub struct HealthInfo {
-    pub ok: bool = false, pub opencode: bool = false, pub stt: bool = false,
-    pub tts: bool = false, pub deltachat: bool = false, pub models: Map<str, ModelState> = Map.new(),
-}
-
-@derive(Eq, Show, std.Json)
-pub struct HouseholdInfo {
-    pub voice: str = "edwin", pub weather_location: str = "", pub weather_lat: str = "",
-    pub weather_lon: str = "", pub weather: Option<WeatherBrief> = .None, pub dc_address: str = "",
-}
-
-pub fn HouseholdInfo.weather_line(h: HouseholdInfo) -> str {
-    match h.weather { .Some(w) if !w.summary.is_empty() => "${w.temp_c}° ${w.summary}", _ => "" }
-}
-
-@derive(Eq, Show, std.Json)
-pub struct StationInfo {
-    pub id: str = "", pub name: str = "", pub owner_name: str = "", pub voice: str = "",
-    pub effective_voice: str = "", pub online: bool = false, pub live_state: str = "offline", pub terminal_id: str = "",
-}
-
-@derive(Eq, Show, std.Json)
-pub struct TerminalInfo {
-    pub id: str = "", pub station_id: str = "", pub online: bool = false,
-    pub ip: str = "", pub firmware: str = "", pub volume: i64 = 0,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct AuthProviderInfo {
-    pub provider: str = "", pub state: str = "missing", pub kind: str = "none",
-    pub ttl_minutes: Option<i64> = .None, pub can_refresh: bool = false,
-}
-
 @derive(Eq, Show)
 pub struct StatusSummary {
-    pub health: HealthInfo = HealthInfo {}, pub household: HouseholdInfo = HouseholdInfo {},
-    pub stations: Vec<StationInfo> = [], pub terminals: Vec<TerminalInfo> = [], pub auth: AuthInfo = AuthInfo {},
+    pub health: lark_api.HealthInfo = lark_api.HealthInfo {}, pub household: lark_api.HouseholdInfo = lark_api.HouseholdInfo {},
+    pub stations: Vec<lark_api.StationInfo> = [], pub terminals: Vec<lark_api.TerminalInfo> = [], pub auth: lark_api.AuthInfo = lark_api.AuthInfo {},
 }
 
 @derive(Eq, Show, std.Json)
@@ -79,8 +37,8 @@ pub fn MemoryItem.display_value(m: MemoryItem) -> str {
 
 // ---- Wire wrapper & request DTOs ------------------------------------------
 
-@derive(std.Json) priv struct StationsWrap { stations: Vec<StationInfo> = [] }
-@derive(std.Json) priv struct TerminalsWrap { terminals: Vec<TerminalInfo> = [] }
+@derive(std.Json) priv struct StationsWrap { stations: Vec<lark_api.StationInfo> = [] }
+@derive(std.Json) priv struct TerminalsWrap { terminals: Vec<lark_api.TerminalInfo> = [] }
 @derive(std.Json) priv struct MemoriesWrap { memories: Vec<MemoryItem> = [] }
 @derive(std.Json) priv struct TimersWrap { timers: Vec<TimerItem> = [] }
 @derive(std.Json) priv struct ErrorWrap { error: str = "" }
@@ -145,15 +103,15 @@ priv fn LarkClient.request_bytes(c: LarkClient, method: http.Method, path: str, 
     resp.body
 }
 
-priv fn LarkClient.get_json<T: std.Json>(c: LarkClient, path: str, move empty: T) -> T needs { http.Client } fails { CliError } {
+pub fn LarkClient.get_json<T: std.Json>(c: LarkClient, path: str, move empty: T) -> T needs { http.Client } fails { CliError } {
     decode_json_or<T>(c.request_bytes(.Get, path, .None)?.view_of(), move empty)?
 }
 priv fn LarkClient.send_json<Req: std.Json, Resp: std.Json>(c: LarkClient, method: http.Method, path: str, payload: Req, move empty: Resp) -> Resp needs { http.Client } fails { CliError } {
     decode_json_or<Resp>(c.request_bytes(method, path, .Some(std.json.encode(payload)))?.view_of(), move empty)?
 }
-priv fn finish_ack(bytes: [u8], fallback: str) -> ActionAck fails { CliError } {
-    let ack = decode_json_or<ActionAck>(bytes, move ActionAck { ok: true, message: fallback.clone() })?
-    if ack.message.is_empty() { ActionAck { ok: ack.ok, message: fallback.clone() } } else { ack }
+priv fn finish_ack(bytes: [u8], fallback: str) -> lark_api.ActionAck fails { CliError } {
+    let ack = decode_json_or<lark_api.ActionAck>(bytes, move lark_api.ActionAck { ok: true, message: fallback.clone() })?
+    if ack.message.is_empty() { lark_api.ActionAck { ok: ack.ok, message: fallback.clone() } } else { ack }
 }
 priv fn query_station(base: str, station: str) -> str {
     if station.is_empty() { base.clone() } else { "$base?station=${percent_encode(station)}" }
@@ -163,40 +121,40 @@ priv fn query_station(base: str, station: str) -> str {
 
 pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client } fails { CliError } {
     StatusSummary {
-        health: c.get_json<HealthInfo>("/health", move HealthInfo {})?,
-        household: (try c.get_json<HouseholdInfo>("/api/household", move HouseholdInfo {})).ok() ?? HouseholdInfo {},
+        health: c.get_json<lark_api.HealthInfo>("/health", move lark_api.HealthInfo {})?,
+        household: (try c.get_json<lark_api.HouseholdInfo>("/api/household", move lark_api.HouseholdInfo {})).ok() ?? lark_api.HouseholdInfo {},
         stations: c.list_stations()?, terminals: c.list_terminals()?,
-        auth: (try c.get_auth()).ok() ?? AuthInfo {},
+        auth: (try c.get_auth()).ok() ?? lark_api.AuthInfo {},
     }
 }
-pub fn LarkClient.get_auth(c: LarkClient) -> AuthInfo needs { http.Client } fails { CliError } {
-    decode_json_or<AuthInfo>(c.request_bytes(.Get, "/api/auth", .None)?.view_of(), move AuthInfo {})?
+pub fn LarkClient.get_auth(c: LarkClient) -> lark_api.AuthInfo needs { http.Client } fails { CliError } {
+    c.get_json<lark_api.AuthInfo>("/api/auth", move lark_api.AuthInfo {})?
 }
-pub fn LarkClient.get_household(c: LarkClient) -> HouseholdInfo needs { http.Client } fails { CliError } {
-    decode_json_or<HouseholdInfo>(c.request_bytes(.Get, "/api/household", .None)?.view_of(), move HouseholdInfo {})?
+pub fn LarkClient.get_household(c: LarkClient) -> lark_api.HouseholdInfo needs { http.Client } fails { CliError } {
+    c.get_json<lark_api.HouseholdInfo>("/api/household", move lark_api.HouseholdInfo {})?
 }
-pub fn LarkClient.set_household(c: LarkClient, voice: Option<str>, weather_location: Option<str>) -> HouseholdInfo needs { http.Client } fails { CliError } {
+pub fn LarkClient.set_household(c: LarkClient, voice: Option<str>, weather_location: Option<str>) -> lark_api.HouseholdInfo needs { http.Client } fails { CliError } {
     if voice is .None && weather_location is .None { fail CliError.Usage { msg: "provide voice or weather_location" } }
-    c.send_json<HouseholdPatchBody, HouseholdInfo>(.Patch, "/api/household",
-        HouseholdPatchBody { voice: voice.clone(), weather_location: weather_location.clone() }, move HouseholdInfo {})?
+    c.send_json<HouseholdPatchBody, lark_api.HouseholdInfo>(.Patch, "/api/household",
+        HouseholdPatchBody { voice: voice.clone(), weather_location: weather_location.clone() }, move lark_api.HouseholdInfo {})?
 }
-pub fn LarkClient.get_pair_qr(c: LarkClient) -> PairInfo needs { http.Client } fails { CliError } {
-    decode_json_or<PairInfo>(c.request_bytes(.Get, "/api/household/pair", .None)?.view_of(), move PairInfo {})?
+pub fn LarkClient.get_pair_qr(c: LarkClient) -> lark_api.PairInfo needs { http.Client } fails { CliError } {
+    c.get_json<lark_api.PairInfo>("/api/household/pair", move lark_api.PairInfo {})?
 }
-pub fn LarkClient.list_stations(c: LarkClient) -> Vec<StationInfo> needs { http.Client } fails { CliError } {
+pub fn LarkClient.list_stations(c: LarkClient) -> Vec<lark_api.StationInfo> needs { http.Client } fails { CliError } {
     c.get_json<StationsWrap>("/api/stations", move StationsWrap {})?.stations
 }
-pub fn LarkClient.list_terminals(c: LarkClient) -> Vec<TerminalInfo> needs { http.Client } fails { CliError } {
+pub fn LarkClient.list_terminals(c: LarkClient) -> Vec<lark_api.TerminalInfo> needs { http.Client } fails { CliError } {
     c.get_json<TerminalsWrap>("/api/terminals", move TerminalsWrap {})?.terminals
 }
-pub fn LarkClient.attach_terminal(c: LarkClient, terminal: str, station: str) -> TerminalInfo needs { http.Client } fails { CliError } {
-    c.send_json<AttachBody, TerminalInfo>(.Post, "/api/terminals/${percent_encode(terminal)}/attach",
-        AttachBody { station_id: station.clone() }, move TerminalInfo { id: terminal.clone(), station_id: station.clone() })?
+pub fn LarkClient.attach_terminal(c: LarkClient, terminal: str, station: str) -> lark_api.TerminalInfo needs { http.Client } fails { CliError } {
+    c.send_json<AttachBody, lark_api.TerminalInfo>(.Post, "/api/terminals/${percent_encode(terminal)}/attach",
+        AttachBody { station_id: station.clone() }, move lark_api.TerminalInfo { id: terminal.clone(), station_id: station.clone() })?
 }
-pub fn LarkClient.delete_terminal(c: LarkClient, terminal: str) -> ActionAck needs { http.Client } fails { CliError } {
+pub fn LarkClient.delete_terminal(c: LarkClient, terminal: str) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
     finish_ack(c.request_bytes(.Delete, "/api/terminals/${percent_encode(terminal)}", .None)?.view_of(), "Removed terminal $terminal.")?
 }
-pub fn LarkClient.say(c: LarkClient, station: str, text: str) -> ActionAck needs { http.Client } fails { CliError } {
+pub fn LarkClient.say(c: LarkClient, station: str, text: str) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
     finish_ack(c.request_bytes(.Post, "/api/stations/${percent_encode(station)}/say", .Some(std.json.encode(TextBody { text: text.clone() })))?.view_of(), "Said it.")?
 }
 pub fn LarkClient.intercom(c: LarkClient, to: str, text: str) -> IntercomResult needs { http.Client } fails { CliError } {
@@ -207,40 +165,40 @@ pub fn LarkClient.intercom(c: LarkClient, to: str, text: str) -> IntercomResult 
 pub fn LarkClient.ask(c: LarkClient, station: str, text: str) -> AskResult needs { http.Client } fails { CliError } {
     c.send_json<AskBody, AskResult>(.Post, "/api/household/ask", AskBody { text: text.clone(), station_id: station.clone() }, move AskResult {})?
 }
-pub fn LarkClient.set_volume(c: LarkClient, terminal: str, level: u64) -> TerminalInfo needs { http.Client } fails { CliError } {
+pub fn LarkClient.set_volume(c: LarkClient, terminal: str, level: u64) -> lark_api.TerminalInfo needs { http.Client } fails { CliError } {
     if level > 100 { fail CliError.Usage { msg: "volume must be between 0 and 100" } }
-    c.send_json<VolumeBody, TerminalInfo>(.Post, "/api/terminals/${percent_encode(terminal)}/volume",
-        VolumeBody { volume: level }, move TerminalInfo { id: terminal.clone(), volume: level.to_i64() })?
+    c.send_json<VolumeBody, lark_api.TerminalInfo>(.Post, "/api/terminals/${percent_encode(terminal)}/volume",
+        VolumeBody { volume: level }, move lark_api.TerminalInfo { id: terminal.clone(), volume: level.to_i64() })?
 }
-priv fn LarkClient.patch_station(c: LarkClient, station: str, patch: StationPatchBody, move fallback: StationInfo) -> StationInfo needs { http.Client } fails { CliError } {
-    c.send_json<StationPatchBody, StationInfo>(.Patch, "/api/stations/${percent_encode(station)}", patch, move fallback)?
+priv fn LarkClient.patch_station(c: LarkClient, station: str, patch: StationPatchBody, move fallback: lark_api.StationInfo) -> lark_api.StationInfo needs { http.Client } fails { CliError } {
+    c.send_json<StationPatchBody, lark_api.StationInfo>(.Patch, "/api/stations/${percent_encode(station)}", patch, move fallback)?
 }
-pub fn LarkClient.rename_station(c: LarkClient, station: str, name: str) -> StationInfo needs { http.Client } fails { CliError } {
-    c.patch_station(station, StationPatchBody { name: .Some(name.clone()) }, move StationInfo { id: station.clone(), name: name.clone() })?
+pub fn LarkClient.rename_station(c: LarkClient, station: str, name: str) -> lark_api.StationInfo needs { http.Client } fails { CliError } {
+    c.patch_station(station, StationPatchBody { name: .Some(name.clone()) }, move lark_api.StationInfo { id: station.clone(), name: name.clone() })?
 }
-pub fn LarkClient.set_station_voice(c: LarkClient, station: str, voice: str) -> StationInfo needs { http.Client } fails { CliError } {
-    c.patch_station(station, StationPatchBody { voice: .Some(voice.clone()) }, move StationInfo { id: station.clone(), voice: voice.clone() })?
+pub fn LarkClient.set_station_voice(c: LarkClient, station: str, voice: str) -> lark_api.StationInfo needs { http.Client } fails { CliError } {
+    c.patch_station(station, StationPatchBody { voice: .Some(voice.clone()) }, move lark_api.StationInfo { id: station.clone(), voice: voice.clone() })?
 }
-pub fn LarkClient.set_owner(c: LarkClient, station: str, owner_name: str) -> StationInfo needs { http.Client } fails { CliError } {
-    c.patch_station(station, StationPatchBody { owner_name: .Some(owner_name.clone()) }, move StationInfo { id: station.clone(), owner_name: owner_name.clone() })?
+pub fn LarkClient.set_owner(c: LarkClient, station: str, owner_name: str) -> lark_api.StationInfo needs { http.Client } fails { CliError } {
+    c.patch_station(station, StationPatchBody { owner_name: .Some(owner_name.clone()) }, move lark_api.StationInfo { id: station.clone(), owner_name: owner_name.clone() })?
 }
-pub fn LarkClient.get_models(c: LarkClient) -> ModelsInfo needs { http.Client } fails { CliError } {
-    decode_json_or<ModelsInfo>(c.request_bytes(.Get, "/api/models", .None)?.view_of(), move ModelsInfo {})?
+pub fn LarkClient.get_models(c: LarkClient) -> lark_api.ModelsInfo needs { http.Client } fails { CliError } {
+    c.get_json<lark_api.ModelsInfo>("/api/models", move lark_api.ModelsInfo {})?
 }
-pub fn LarkClient.set_models(c: LarkClient, primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool) -> ModelsInfo needs { http.Client } fails { CliError } {
-    if reset { return c.send_json<ResetModelsBody, ModelsInfo>(.Patch, "/api/models", ResetModelsBody { reset: true }, move ModelsInfo {})? }
+pub fn LarkClient.set_models(c: LarkClient, primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool) -> lark_api.ModelsInfo needs { http.Client } fails { CliError } {
+    if reset { return c.send_json<ResetModelsBody, lark_api.ModelsInfo>(.Patch, "/api/models", ResetModelsBody { reset: true }, move lark_api.ModelsInfo {})? }
     if primary is .None && fallback is .None && deep is .None { fail CliError.Usage { msg: "provide primary, fallback, deep, or reset" } }
-    c.send_json<ModelsPatchBody, ModelsInfo>(.Patch, "/api/models",
-        ModelsPatchBody { primary: primary.clone(), fallback: fallback.clone(), deep: deep.clone() }, move ModelsInfo {})?
+    c.send_json<ModelsPatchBody, lark_api.ModelsInfo>(.Patch, "/api/models",
+        ModelsPatchBody { primary: primary.clone(), fallback: fallback.clone(), deep: deep.clone() }, move lark_api.ModelsInfo {})?
 }
 pub fn LarkClient.list_memories(c: LarkClient, station: str) -> Vec<MemoryItem> needs { http.Client } fails { CliError } {
     c.get_json<MemoriesWrap>(query_station("/api/memories", station), move MemoriesWrap {})?.memories
 }
-pub fn LarkClient.put_memory(c: LarkClient, req: MemoryPutRequest) -> ActionAck needs { http.Client } fails { CliError } {
+pub fn LarkClient.put_memory(c: LarkClient, req: MemoryPutRequest) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
     let payload = MemoryPutRequest { op: if req.op.is_empty() { "set" } else { req.op.clone() }, ..req.clone() }
     finish_ack(c.request_bytes(.Post, "/api/memories", .Some(std.json.encode(payload)))?.view_of(), "Note saved.")?
 }
-pub fn LarkClient.delete_memory(c: LarkClient, scope: str, key: str) -> ActionAck needs { http.Client } fails { CliError } {
+pub fn LarkClient.delete_memory(c: LarkClient, scope: str, key: str) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
     finish_ack(c.request_bytes(.Delete, "/api/memories/${percent_encode(scope)}/${percent_encode(key)}", .None)?.view_of(), "Note deleted.")?
 }
 pub fn LarkClient.list_timers(c: LarkClient, station: str) -> Vec<TimerItem> needs { http.Client } fails { CliError } {
@@ -255,7 +213,7 @@ pub fn LarkClient.add_timer(c: LarkClient, station: str, seconds: u64, label: st
         .None => TimerItem { id: wrap.id, station_id: wrap.station_id, label: wrap.label, fire_at: wrap.fire_at },
     }
 }
-pub fn LarkClient.cancel_timer(c: LarkClient, id: str) -> ActionAck needs { http.Client } fails { CliError } {
+pub fn LarkClient.cancel_timer(c: LarkClient, id: str) -> lark_api.ActionAck needs { http.Client } fails { CliError } {
     finish_ack(c.request_bytes(.Delete, "/api/timers/${percent_encode(id)}", .None)?.view_of(), "Timer cancelled.")?
 }
 

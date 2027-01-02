@@ -16,9 +16,39 @@ priv fn find_host_cmd_text(cmds: web.Cmds<Msg>, kind: u8) -> Option<str> {
     for i in 0..cmds.host.len() { if cmds.host[i].kind == kind { return .Some(std.text.from_utf8_lossy(cmds.host[i].payload.view_of())) } }
     .None
 }
+priv fn c2d_var_at(payload: [u8], mut pos: [u64]) -> u32 {
+    let (v, shift): (u32, u32) = (0u32, 0u32)
+    while pos[0] < payload.len() {
+        let b = payload[pos[0]].to_u32(); pos[0] += 1u64
+        v |= (b & 127u32) << shift
+        if (b & 128u32) == 0u32 { break }
+        shift += 7u32
+    }
+    v
+}
+priv fn count_host_kind(cmds: web.Cmds<Msg>, kind: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..cmds.host.len() { if cmds.host[i].kind == kind { n += 1u64 } }
+    n
+}
+priv fn first_canvas_put_rect(cmds: web.Cmds<Msg>) -> Option<(u32, u32, u32, u32)> {
+    for i in 0..cmds.host.len() {
+        let h = cmds.host[i]
+        if h.kind == web.CMD_CANVAS2D {
+            let payload = h.payload.view_of()
+            if payload.len() < 19u64 || payload[16u64] != web.C2D_OP_SMOOTHING || payload[18u64] != web.C2D_OP_PUT_RGBA { return .None }
+            let pos: [u64; 1] = [19u64]
+            let x = c2d_var_at(payload, mut pos); let y = c2d_var_at(payload, mut pos)
+            let w = c2d_var_at(payload, mut pos); let hh = c2d_var_at(payload, mut pos)
+            return .Some((x, y, w, hh))
+        }
+    }
+    .None
+}
 test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
     let st = init_state(sample_init_json())
-    assert st.token == "tok-1" && st.active_tab == "plan" && st.flash_msg == "Timer set."
+    let .Some(fl) = st.flash else { assert false; return }
+    assert st.token == "tok-1" && st.active_tab == .Plan && fl.msg == "Timer set."
     assert st.snapshot.stations.len() == 1 && st.snapshot.stations[0].name == "Kitchen" && st.snapshot.stations[0].volume == .Some(60i64)
     assert st.calendar.tomorrow == "2026-05-04" && st.metrics.turns_total == 4 && st.ui_states.len() == 1 && st.assets.hook == "/remote/remote-hook.js?v=def"
     let out = render_static(st)
@@ -27,16 +57,16 @@ test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
 }
 test "lark_wasm: reducers switch tabs, switch plan subtabs, and add calendar events" {
     let st = init_state(sample_init_json()); let cmds = web.Cmds.new<Msg>()
-    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds) && st.active_tab == "listen"
-    assert on(mut st, .Tab(3u8), web.Event.empty(), mut cmds) && st.active_tab == "plan"
-    assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds) && st.plan_sub == "notes"
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds) && st.active_tab == .Listen
+    assert on(mut st, .Tab(3u8), web.Event.empty(), mut cmds) && st.active_tab == .Plan
+    assert on(mut st, .PlanSubTab(1u8), web.Event.empty(), mut cmds) && st.plan_sub == .Notes
     cmds.clear(); assert !on(mut st, .CalTitleInput, web.Event.text(web.EVENT_INPUT, "Dentist"), mut cmds)
     assert !on(mut st, .CalDateInput, web.Event.text(web.EVENT_INPUT, "2026-05-04"), mut cmds) && st.cal_title == "Dentist"
     cmds.clear(); assert on(mut st, .CalAddSubmit, web.Event.empty(), mut cmds)
     assert st.cal_title.is_empty() && cmds.host.len() == 1 && cmds.host[0].kind == web.CMD_FETCH_EX
 }
 test "lark_wasm: VoCat renders BWC2 Canvas2D frames, ticks, and routes hit boxes" {
-    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 3u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR", show_intercom: true, auto_listen: true, volume: 60u8 })
+    let st = make_vocat_state(lark_ui.UiState { screen: .Home, rev: 3u16, status: .Idle, station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR", show_intercom: true, auto_listen: true, volume: 60u8 })
     let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds)
     assert st.booted && st.vocat.hits.len() > 0 && st.vocat.ui.station_name == "Kitchen" && st.vocat.ui.volume == 60
     assert find_host_cmd_text(cmds, web.CMD_CANVAS2D).is_some() && vocat_hit_index(st.vocat, 180, 150) >= 0
@@ -48,20 +78,38 @@ test "lark_wasm: VoCat renders BWC2 Canvas2D frames, ticks, and routes hit boxes
     vocat_set_vu_text(mut st.vocat, "120,120,120,120,120,120,120,120,120,120,120,120")
     assert st.vocat.vu_dirty && st.vocat.vu_bars[0] == 120
 }
+test "lark_wasm: VoCat 60 FPS tick skips hold-phase uploads and emits only changed bands" {
+    let st = make_vocat_state(lark_ui.UiState {
+        screen: .Home, rev: 9u16, status: .Speaking, station_name: "Kitchen",
+        caption: "A long scrolling household announcement that never fits the ticker band",
+    })
+    let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds)
+    let cmds1 = web.Cmds.new<Msg>(); let flags1 = vocat_tick_cmd(mut st, mut cmds1, false, 16.0)
+    assert (flags1 & VOCAT_TICK_DIRTY) == 0 && (flags1 & VOCAT_TICK_NEEDS_ANIM) != 0 && cmds1.host.len() == 0
+    let cmds2 = web.Cmds.new<Msg>(); let flags2 = vocat_tick_cmd(mut st, mut cmds2, false, 250.0)
+    let .Some(tr) = first_canvas_put_rect(cmds2) else { assert false; return }
+    assert (flags2 & VOCAT_TICK_DIRTY) != 0 && count_host_kind(cmds2, web.CMD_CANVAS2D) == 1 && tr == (48u32, 200u32, 264u32, 26u32)
+    vocat_set_vu_text(mut st.vocat, "10,20,30,40,50,60,70,80,90,80,70,60")
+    let cmds3 = web.Cmds.new<Msg>(); let flags3 = vocat_tick_cmd(mut st, mut cmds3, false, 0.0)
+    let .Some(vr) = first_canvas_put_rect(cmds3) else { assert false; return }
+    assert (flags3 & VOCAT_TICK_DIRTY) != 0 && (flags3 & VOCAT_TICK_VU_SPEAKER) != 0 && count_host_kind(cmds3, web.CMD_CANVAS2D) == 1 && vr == (112u32, 234u32, 136u32, 20u32)
+    let cmds4 = web.Cmds.new<Msg>(); let flags4 = vocat_tick_cmd(mut st, mut cmds4, false, 0.0)
+    assert (flags4 & VOCAT_TICK_DIRTY) == 0 && cmds4.host.len() == 0
+}
 test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" {
     let st = init_state(sample_init_json())
     let snap = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen 2","online":false}],"timers":[],"memories":[]}"#
     assert send_port(mut st, "state", snap).0 && st.snapshot.stations[0].name == "Kitchen 2"
-    st.active_tab = "home"; let c2 = web.Cmds.new<Msg>(); init(mut st, mut c2)
+    st.active_tab = .Home; let c2 = web.Cmds.new<Msg>(); init(mut st, mut c2)
     assert !send_msg(mut st, .PointerDown, web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0")).0
-    assert send_msg(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0")).0 && st.phase == "recording"
-    assert send_port(mut st, "pcm", "AAAA").0 && st.phase == "thinking" && st.voice_req != 0 && st.caption.contains("Transcribing")
+    assert send_msg(mut st, .PointerUp, web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0")).0 && st.phase == .Recording
+    assert send_port(mut st, "pcm", "AAAA").0 && st.phase == .Thinking && st.reqs.get(.Voice) != 0 && st.caption.contains("Transcribing")
     assert !send_port(mut st, "pcm", "AAAA").0
     let body = r#"{"ok":true,"transcript":"hi","reply":"Hello","audio_wav_b64":"","audio_chunks_b64":[],"ui_state_b64":""}"#
-    assert send_ok(mut st, st.voice_req, body).0 && st.phase == "idle" && st.caption.contains("\"hi\" -> Hello")
+    assert send_ok(mut st, st.reqs.get(.Voice), body).0 && st.phase == .Idle && st.caption.contains("\"hi\" -> Hello")
 }
 test "lark_wasm: Cmds.clock anchors wall time without timeout drift and Canvas2d sets smoothing(false)" {
-    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 4u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR" }); st.dock_compact = false
+    let st = make_vocat_state(lark_ui.UiState { screen: .Home, rev: 4u16, status: .Idle, station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, weather_text: "22C CLEAR" }); st.dock_compact = false
     let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); assert st.clock_pending
     let saw_clock = false; let saw_smoothing_off = false
     for i in 0..cmds.host.len() {
@@ -90,8 +138,11 @@ test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calend
 }
 test "lark_wasm: Watch tab renders target selector bar and maps all tab indices" {
     let init_json = r#"{"token":"tok-media","active_tab":"watch","member_name":"Sam","snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"living","name":"Living Room","online":true}],"timers":[],"memories":[],"media":{"sources":[{"id":"pm-1","provider":"premiumize","label":"Home PM","has_api_key":true,"key_hint":"••••9876","endpoint_hint":"","enabled":true,"status":"ok","status_detail":"Premium active","checked_at_ms":1000}],"cast_targets":[{"id":"ap-1","name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"location_url":"","model":"AppleTV14,1","device_id":"","station_id":"living","enabled":true,"airplay_requires_pin":true,"airplay_paired":true}],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p"}}}"#
-    let st = init_state(init_json); assert st.active_tab == "watch"
-    for (idx, name) in [(0u8, "home"), (1u8, "listen"), (2u8, "watch"), (3u8, "plan"), (4u8, "system")] { assert tab_index(name) == idx && tab_name(idx) == name }
+    let st = init_state(init_json); assert st.active_tab == .Watch
+    for (idx, name) in [(0u8, "home"), (1u8, "listen"), (2u8, "watch"), (3u8, "plan"), (4u8, "system")] {
+        let tab = Tab.from_u8(idx)
+        assert tab.index() == idx && tab.as_str() == name && Tab.from_str(name) == tab
+    }
     let html0 = render_static(st); for needle in ["Active Target TV", "Apple TV (AirPlay 2)", "Watch &amp; Cast to TV", "role=\"status\""] { assert html0.contains(needle) }
     assert !html0.contains("Stream &amp; Debrid Sources") && !html0.contains("Sign in to YouTube")
     assert send_msg(mut st, .MediaWatchTarget, web.Event.text(web.EVENT_CHANGE, "ap-1")).0 && st.watch_target == "ap-1"
@@ -103,25 +154,25 @@ test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispa
     let cmds = web.Cmds.new<Msg>()
     assert on(mut st, .MediaWatchQuery, web.Event.text(web.EVENT_INPUT, "Breaking Bad s5ep3"), mut cmds) && on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds) && st.watch_in_flight
     let s_body = r#"{"ok":true,"query":"Breaking Bad s5ep3","parsed_title":"Breaking Bad","season":5,"episode":3,"titles":[{"id":"tt0903747","kind":"series","name":"Breaking Bad","year":2008}]}"#
-    assert send_ok(mut st, st.search_req, s_body).0 && !st.watch_in_flight && st.watch_results.len() == 1 && st.watch_season == "5" && st.watch_episode == "3"
+    assert send_ok(mut st, st.reqs.get(.MediaSearch), s_body).0 && !st.watch_in_flight && st.watch_results.len() == 1 && st.watch_season == "5" && st.watch_episode == "3"
     assert render_static(st).contains("Cast S5E3")
-    assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds) && st.watch_in_flight && st.play_req != 0
+    assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds) && st.watch_in_flight && st.reqs.is_active(.MediaPlay)
 }
 test "media tab renders Recent Playback history and dispatches resume, restart, and remove" {
     let init_json = r#"{"token":"tok-hist","active_tab":"watch","snapshot":{"media":{"sources":[],"cast_targets":[{"id":"tv-1","name":"Living Room TV","protocol":"dlna","enabled":true}],"protocol_priority":["dlna"],"prefer_cached_only":true,"max_quality":"2160p"},"media_playback":[],"media_history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":90.0,"duration_secs":2832.0,"updated_at_ms":1000},{"media_key":"imdb:tt1254207","title":"Big Buck Bunny","kind":"movie","imdb_id":"tt1254207","season":0,"episode":0,"position_secs":0.0,"duration_secs":0.0,"updated_at_ms":900}]}}"#
     let st = init_state(init_json); assert st.snapshot.media_history.len() == 2
     let html0 = render_static(st); for needle in ["Recent Playback", "2 saved", "Breaking Bad S05E03", "S5E3", "1:30 / 47:12", "Resume", "Restart", "Remove", "Big Buck Bunny"] { assert html0.contains(needle) }
-    assert send_msg(mut st, .MediaHistoryResume(0u32), web.Event.empty()).0 && st.watch_in_flight && st.play_req != 0 && st.watch_status.contains("Resuming")
+    assert send_msg(mut st, .MediaHistoryResume(0u32), web.Event.empty()).0 && st.watch_in_flight && st.reqs.is_active(.MediaPlay) && st.watch_status.contains("Resuming")
     let r1 = r#"{"ok":true,"message":"Resuming 'Breaking Bad S05E03'.","playback":{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing","position_secs":90.0,"duration_secs":2832.0},"playbacks":[],"history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":90.0,"duration_secs":2832.0,"updated_at_ms":2000}]}"#
-    assert send_ok(mut st, st.play_req, r1).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].updated_at_ms == 2000
-    assert send_msg(mut st, .MediaHistoryRestart(0u32), web.Event.empty()).0 && st.watch_in_flight && st.play_req != 0 && st.watch_status.contains("Restarting")
+    assert send_ok(mut st, st.reqs.get(.MediaPlay), r1).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].updated_at_ms == 2000
+    assert send_msg(mut st, .MediaHistoryRestart(0u32), web.Event.empty()).0 && st.watch_in_flight && st.reqs.is_active(.MediaPlay) && st.watch_status.contains("Restarting")
     let r2 = r#"{"ok":true,"message":"Restarting.","history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":0.0,"duration_secs":2832.0,"updated_at_ms":3000}]}"#
-    assert send_ok(mut st, st.play_req, r2).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].position_secs == 0.0
-    assert send_msg(mut st, .MediaHistoryRemove(0u32), web.Event.empty()).0 && st.media_busy && st.media_req != 0 && st.media_notice.contains("Removing")
-    assert send_ok(mut st, st.media_req, r#"{"ok":true,"message":"Removed from playback history.","history":[]}"#).0 && !st.media_busy && st.snapshot.media_history.is_empty()
+    assert send_ok(mut st, st.reqs.get(.MediaPlay), r2).0 && !st.watch_in_flight && st.snapshot.media_history.len() == 1 && st.snapshot.media_history[0].position_secs == 0.0
+    assert send_msg(mut st, .MediaHistoryRemove(0u32), web.Event.empty()).0 && st.media_busy && st.reqs.is_active(.MediaAction) && st.media_notice.contains("Removing")
+    assert send_ok(mut st, st.reqs.get(.MediaAction), r#"{"ok":true,"message":"Removed from playback history.","history":[]}"#).0 && !st.media_busy && st.snapshot.media_history.is_empty()
 }
 test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses when compact or hidden" {
-    let st = make_vocat_state(lark_ui.UiState { screen: "home", rev: 5u16, status: "idle", station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, timer_label: "Pasta", timer_end_ms: 1_766_700_060_000i64 })
+    let st = make_vocat_state(lark_ui.UiState { screen: .Home, rev: 5u16, status: .Idle, station_name: "Kitchen", unix_ms: 1_766_700_000_000i64, tz_offset_secs: 28_800i64, timer_label: "Pasta", timer_end_ms: 1_766_700_060_000i64 })
     assert st.dock_compact; st.dock_compact = false
     let cmds = web.Cmds.new<Msg>(); init(mut st, mut cmds); assert !st.raf_pending && st.timeout_ms_pending == TIMER_POLL_MS.to_u64()
     st.timeout_ms_pending = 0; let (d2, cmds2) = send_msg(mut st, .ToggleDock, web.Event.empty()); assert d2 && st.dock_compact
@@ -131,43 +182,43 @@ test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses
     vocat_schedule(mut st, mut cmds3, VOCAT_TICK_NEEDS_ANIM); assert !st.raf_pending
 }
 test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media state isolation" {
-    let st = init_state(sample_init_json()); let cmds = web.Cmds.new<Msg>(); assert !st.flash_msg.is_empty()
-    assert on(mut st, .Tab(0u8), web.Event.empty(), mut cmds) && st.active_tab == "home" && st.flash_msg.is_empty()
-    assert notify(mut st, .PopState("/remote?tab=plan"), mut cmds) && st.active_tab == "plan" && st.plan_sub == "calendar"
-    assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds) && st.ui_action_req != 0 && st.ui_busy
-    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id == "e1" && st.cal_mut_req == 0
-    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id.is_empty() && st.cal_mut_req != 0
+    let st = init_state(sample_init_json()); let cmds = web.Cmds.new<Msg>(); assert st.flash.is_some()
+    assert on(mut st, .Tab(0u8), web.Event.empty(), mut cmds) && st.active_tab == .Home && st.flash.is_none()
+    assert notify(mut st, .PopState("/remote?tab=plan"), mut cmds) && st.active_tab == .Plan && st.plan_sub == .Calendar
+    assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds) && st.reqs.is_active(.UiAction) && st.ui_busy
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id == "e1" && !st.reqs.is_active(.CalMutate)
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds) && st.confirm_del_cal_id.is_empty() && st.reqs.is_active(.CalMutate)
     assert on(mut st, .NoteEdit(0u32), web.Event.empty(), mut cmds) && st.note_key == "groceries"
-    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.confirm_revoke && st.revoke_req == 0
-    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.revoke_req != 0
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.confirm_revoke && !st.reqs.is_active(.Revoke)
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds) && st.reqs.is_active(.Revoke)
     let sse = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true}}"#
     assert send_port(mut st, "state", sse).0 && st.snapshot.media.max_quality == "2160p"
 }
 test "lark_wasm: Listen tab SSR IDs, podcast search, RSS direct play, and TV device casting" {
     let st = init_state(sample_init_json()); let html0 = render_static(st)
     assert html0.contains("id=\"panel-listen\"") && html0.contains("id=\"listen-mini-player\"") && html0.contains("id=\"listen-audio\"") && !html0.contains("id=\"listen-player-dialog\"") && !html0.contains("id=\"media-listen-card\"")
-    assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0 && st.active_tab == "listen" && st.listen.hist_req != 0
-    assert send_msg(mut st, .ListenSearchSubmit, web.Event.empty()).0 && st.listen.status == "Enter a podcast name or RSS feed URL." && st.listen.search_req == 0
+    assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0 && st.active_tab == .Listen && st.reqs.is_active(.ListenHistory)
+    assert send_msg(mut st, .ListenSearchSubmit, web.Event.empty()).0 && st.listen.status == "Enter a podcast name or RSS feed URL." && !st.reqs.is_active(.ListenSearch)
     assert !send_msg(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "Dune")).0
-    let (d_s, c_s) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty()); assert d_s && st.listen.search_req != 0
+    let (d_s, c_s) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty()); assert d_s && st.reqs.is_active(.ListenSearch)
     let sf = find_host_cmd_text(c_s, web.CMD_FETCH_EX) ?? ""; assert sf.contains("/remote/api/listen/search") && sf.contains("Dune")
     let s_body = r#"{"ok":true,"result":{"query":"Dune","items":[{"media_type":"podcast","id":"p1","title":"Dune Cast","author":"Host","feed_url":"https://feeds.example/dune.xml","source":"apple_podcasts"}]}}"#
-    assert send_ok(mut st, st.listen.search_req, s_body).0 && st.listen.results.len() == 1
+    assert send_ok(mut st, st.reqs.get(.ListenSearch), s_body).0 && st.listen.results.len() == 1
     let html_res = render_static(st); assert html_res.contains("Dune Cast") && html_res.contains("Play Latest") && html_res.contains("Episodes")
     let _ = send_msg(mut st, .ListenQueryInput, web.Event.text(web.EVENT_INPUT, "https://example.org/show/feed.xml"))
     let (d_rss, c_rss) = send_msg(mut st, .ListenSearchSubmit, web.Event.empty()); assert d_rss && (find_host_cmd_text(c_rss, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
     assert send_msg(mut st, .ListenDeviceChange, web.Event.text(web.EVENT_CHANGE, "tv")).0 && st.listen.device == "tv"
-    let (d_cast, c_cast) = send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()); assert d_cast && st.listen.play_req != 0 && st.listen.status == "Casting to TV…"
+    let (d_cast, c_cast) = send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()); assert d_cast && st.reqs.is_active(.ListenPlay) && st.listen.status == "Casting to TV…"
     assert (find_host_cmd_text(c_cast, web.CMD_FETCH_EX) ?? "").contains("\"device\":\"tv\"")
     let tv_body = r#"{"ok":true,"browser":false,"tv":{"title":"Dune Cast Ep 1","target_name":"Living Room TV"},"listen_history":[]}"#
-    assert send_ok(mut st, st.listen.play_req, tv_body).0 && st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
+    assert send_ok(mut st, st.reqs.get(.ListenPlay), tv_body).0 && st.listen.status == "Playing 'Dune Cast Ep 1' on Living Room TV."
 }
 test "lark_wasm: Listen browser podcast playback port commands, checkpoints, speed/sleep, and history" {
     let st = init_state(sample_init_json())
     st.listen.results = [lark_api.ListenSearchItem { media_type: "podcast", id: "p1", title: "Lark Radio", author: "Ada", feed_url: "https://feeds.example/lark.xml" }]
-    assert send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()).0 && st.listen.play_req != 0
+    assert send_msg(mut st, .ListenResultPodcastLatest(0u32), web.Event.empty()).0 && st.reqs.is_active(.ListenPlay)
     let pb_body = r#"{"ok":true,"browser":true,"playback":{"media_key":"podcast:https://feeds.example/lark.xml|ep1","kind":"podcast","title":"Episode 1","author":"Lark Radio","feed_url":"https://feeds.example/lark.xml","episode_guid":"ep1","files":[{"url":"https://cdn.example/ep1.mp3","title":"Episode 1","duration_secs":600.0}],"index":0,"position_secs":95.0,"duration_secs":600.0,"source_label":"Podcast RSS"},"listen_history":[]}"#
-    let (d_pb, c_pb) = send_ok(mut st, st.listen.play_req, pb_body)
+    let (d_pb, c_pb) = send_ok(mut st, st.reqs.get(.ListenPlay), pb_body)
     assert d_pb && st.listen.now_title == "Episode 1" && st.listen.status.contains("01:35") && (find_host_cmd_text(c_pb, web.CMD_PORT) ?? "").contains("remote-hook\nlisten-load\nhttps://cdn.example/ep1.mp3\n95")
     assert send_port(mut st, "listen-time", "125\t600").0 && listen_now_time_text(st.listen) == "02:05 / 10:00"
     let (d_chk, c_chk) = send_port(mut st, "listen-checkpoint", "130\t600"); let chk_f = find_host_cmd_text(c_chk, web.CMD_FETCH_EX) ?? ""
@@ -179,15 +230,15 @@ test "lark_wasm: Listen browser podcast playback port commands, checkpoints, spe
     cmds.clear(); assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds) && st.listen.sleep_mins == 0 && !st.listen.playing
     assert send_msg(mut st, .Tab(1u8), web.Event.empty()).0
     let hist_body = r#"{"ok":true,"history":[{"media_key":"pod:1","kind":"podcast","title":"Hardcore History","author":"Dan Carlin","feed_url":"https://feeds.example/hh.xml","position_secs":310.0,"duration_secs":3600.0,"file_index":0,"file_count":1,"finished":false}]}"#
-    assert send_ok(mut st, st.listen.hist_req, hist_body).0 && st.listen.history.len() == 1
+    assert send_ok(mut st, st.reqs.get(.ListenHistory), hist_body).0 && st.listen.history.len() == 1
     let (d_res, c_res) = send_msg(mut st, .ListenHistoryResume(0u32), web.Event.empty()); assert d_res && (find_host_cmd_text(c_res, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/handoff")
     let (d_rst, c_rst) = send_msg(mut st, .ListenHistoryRestart(0u32), web.Event.empty()); assert d_rst && (find_host_cmd_text(c_rst, web.CMD_FETCH_EX) ?? "").contains("/remote/api/listen/play_podcast")
-    assert send_msg(mut st, .ListenHistoryRemove(0u32), web.Event.empty()).0 && send_ok(mut st, st.listen.remove_req, r#"{"ok":true,"removed":true,"listen_history":[]}"#).0 && st.listen.history.is_empty()
+    assert send_msg(mut st, .ListenHistoryRemove(0u32), web.Event.empty()).0 && send_ok(mut st, st.reqs.get(.ListenRemove), r#"{"ok":true,"removed":true,"listen_history":[]}"#).0 && st.listen.history.is_empty()
 }
 @budget(max_heap_allocs: 0)
 priv fn hot_path_vocat_hit_lookup(v: VocatState, x: i32, y: i32) -> i32 { vocat_hit_index(v, x, y) }
 test "lark_wasm: typed HitId Arena hit lookup allocates 0 heap bytes and QueueIndex Arena enforces bounds" {
-    let st = State {}; st.vocat.ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen" }
+    let st = State {}; st.vocat.ui = lark_ui.UiState { screen: .Home, status: .Idle, station_name: "Kitchen" }
     let cmds: web.Cmds<Msg> = web.Cmds.new(); let _ = vocat_tick_cmd(mut st, mut cmds, true, 0.0)
     assert st.vocat.hits.len() > 0
     let idx = hot_path_vocat_hit_lookup(st.vocat, 180, 140); assert idx >= 0 && st.vocat.hits.get_view(lark_ui.HitId { raw: idx.to_u32() }).is_some()
@@ -200,8 +251,8 @@ priv fn fuzz_str(mut t: std.Tape) -> str { t.utf8(16u64) }
 priv fn fuzz_opt_str(mut t: std.Tape) -> Option<str> { if t.bool() { .Some(t.utf8(16u64)) } else { .None } }
 priv fn fuzz_snapshot(mut t: std.Tape) -> SnapshotView {
     SnapshotView {
-        household: HouseholdView { voice: fuzz_str(mut t), weather_location: fuzz_str(mut t), weather_lat: fuzz_str(mut t), weather_lon: fuzz_str(mut t), dc_account_id: t.int_span(-1000, 1000), dc_address: fuzz_str(mut t), weather: if t.bool() { .Some(WeatherView { location: fuzz_str(mut t), temp_c: t.int_span(-40, 60).to_i32(), code: t.draw<i32>(), summary: fuzz_str(mut t), updated_ms: t.int_span(-1000, 100000) }) } else { .None } },
-        stations: t.vec(2u64, |mut tt: std.Tape| -> StationView { StationView { id: fuzz_str(mut tt), name: fuzz_str(mut tt), owner_name: fuzz_str(mut tt), voice: fuzz_str(mut tt), effective_voice: fuzz_str(mut tt), auto_listen: tt.bool(), online: tt.bool(), live_state: fuzz_str(mut tt), terminal_id: fuzz_opt_str(mut tt), volume: if tt.bool() { .Some(tt.int_span(0, 100)) } else { .None }, battery_pct: if tt.bool() { .Some(tt.int_span(-10, 120)) } else { .None }, charging: if tt.bool() { .Some(tt.bool()) } else { .None } } }),
+        household: lark_api.HouseholdInfo { voice: fuzz_str(mut t), weather_location: fuzz_str(mut t), weather_lat: fuzz_str(mut t), weather_lon: fuzz_str(mut t), dc_account_id: t.int_span(-1000, 1000), dc_address: fuzz_str(mut t), weather: if t.bool() { .Some(lark_api.WeatherBrief { location: fuzz_str(mut t), temp_c: t.int_span(-40, 60).to_i32(), code: t.draw<i32>(), summary: fuzz_str(mut t), updated_ms: t.int_span(-1000, 100000) }) } else { .None } },
+        stations: t.vec(2u64, |mut tt: std.Tape| -> lark_api.StationInfo { lark_api.StationInfo { id: fuzz_str(mut tt), name: fuzz_str(mut tt), owner_name: fuzz_str(mut tt), voice: fuzz_str(mut tt), effective_voice: fuzz_str(mut tt), auto_listen: tt.bool(), online: tt.bool(), live_state: fuzz_str(mut tt), terminal_id: fuzz_opt_str(mut tt), volume: if tt.bool() { .Some(tt.int_span(0, 100)) } else { .None }, battery_pct: if tt.bool() { .Some(tt.int_span(-10, 120).to_i8()) } else { .None }, charging: if tt.bool() { .Some(tt.bool()) } else { .None } } }),
         timers: t.vec(2u64, |mut tt: std.Tape| -> TimerView { TimerView { id: fuzz_str(mut tt), station_id: fuzz_str(mut tt), label: fuzz_str(mut tt), say: fuzz_str(mut tt), chime: fuzz_str(mut tt), fire_at: fuzz_str(mut tt), fire_at_local: fuzz_str(mut tt), remaining_s: tt.int_span(-100, 100000), r#recur: fuzz_opt_str(mut tt) } }),
         memories: t.vec(2u64, |mut tt: std.Tape| -> MemoryView { MemoryView { scope: fuzz_str(mut tt), key: fuzz_str(mut tt), value: if tt.bool() { std.json.Value.Str { value: fuzz_str(mut tt) } } else { std.json.Value.Null }, version: tt.int_span(-10, 100), updated_at: tt.int_span(-1000, 100000), updated_by: fuzz_opt_str(mut tt) } }),
         media: lark_api.MediaConfigPublic {}, media_playback: [], media_history: [],
@@ -266,7 +317,7 @@ priv fn arena_bounds_ok(st: State, mut t: std.Tape) -> bool {
     st.playback_queue.get_view(QueueIndex { raw: qraw }).is_some() == (qraw.to_u64() < st.playback_queue.len()) && st.vocat.hits.get_view(lark_ui.HitId { raw: hraw }).is_some() == (hraw.to_u64() < st.vocat.hits.len())
 }
 priv fn seeded_fuzz_state() -> State {
-    let st = init_state(sample_init_json()); let ui = lark_ui.UiState { screen: "home", status: "idle", station_name: "Kitchen", volume: 60u8 }
+    let st = init_state(sample_init_json()); let ui = lark_ui.UiState { screen: .Home, status: .Idle, station_name: "Kitchen", volume: 60u8 }
     let wire = lark_ui.encode_ui_state(ui); set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard)); st.target = "virtual"; st
 }
 priv fn run_reducer_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
@@ -302,8 +353,8 @@ test "property: View.memo revisions stay aligned and monotonic across state upda
             let op = t.pick(5)
             if op == 0 { let _ = on(mut host.state, .Tab(t.pick(8).to_u8()), web.Event.empty(), mut cmds) }
             else if op == 1 { let _ = apply_fuzz_snapshot(mut host.state, mut t, mut cmds) }
-            else if op == 2 { host.state.cal_req = 777u32; let body = r#"{"today":"2026-01-01","tomorrow":"2026-01-02","upcoming":[]}"#; let _ = notify(mut host.state, .FetchOk(777u32, web.FetchReply { status: 200u32, body }), mut cmds) }
-            else if op == 3 { host.state.hist_req = 778u32; let body = r#"{"items":[],"has_more":false}"#; let _ = notify(mut host.state, .FetchOk(778u32, web.FetchReply { status: 200u32, body }), mut cmds) }
+            else if op == 2 { host.state.reqs.set(.CalRefresh, 777u32); let body = r#"{"today":"2026-01-01","tomorrow":"2026-01-02","upcoming":[]}"#; let _ = notify(mut host.state, .FetchOk(777u32, web.FetchReply { status: 200u32, body }), mut cmds) }
+            else if op == 3 { host.state.reqs.set(.HistRefresh, 778u32); let body = r#"{"items":[],"has_more":false}"#; let _ = notify(mut host.state, .FetchOk(778u32, web.FetchReply { status: 200u32, body }), mut cmds) }
             else { let _ = on(mut host.state, .PlanSubTab(1u8), web.Event.empty(), mut cmds) }
             cmds.clear(); let cur = snapshot_revs(host.state)
             if !revs_monotonic(prev, cur) { return false }

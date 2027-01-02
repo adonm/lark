@@ -2,7 +2,7 @@
 namespace lark_wasm
 
 priv fn refresh_playback_queue(mut s: State, mut cmds: web.Cmds<Msg>) {
-    get_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue")
+    get_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE}")
 }
 
 priv fn playback_err_msg(err: str, msg: str, fallback: str) -> str {
@@ -27,10 +27,10 @@ priv fn handle_playback_handoff_reply(mut s: State, reply: web.FetchReply) -> bo
     s.ctrl_busy = false
     let rep = decode_reply<lark_api.PlaybackHandoffReply>(reply) ?? lark_api.PlaybackHandoffReply {}
     if reply.status < 200u32 || reply.status >= 300u32 || !rep.ok {
-        return set_media_msg(mut s, playback_err_msg(rep.error, rep.message, "Transfer failed"), .WatchStatus, "")
+        return set_media_msg(mut s, playback_err_msg(rep.error, rep.message, "Transfer failed"), .WatchStatus, .Some(.Error))
     }
     if !rep.playbacks.is_empty() { s.snapshot.media_playback = rep.playbacks }
-    if rep.outcome is .Some(out) { let _ = set_media_msg(mut s, "Moved '${out.title}' to ${out.target_name}", .WatchStatus, "") }
+    if rep.outcome is .Some(out) { let _ = set_media_msg(mut s, "Moved '${out.title}' to ${out.target_name}", .WatchStatus, .None) }
     true
 }
 

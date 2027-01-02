@@ -45,9 +45,16 @@ priv fn playback_queue_from_row(row: bsqlite.OutRow) -> PlaybackQueueRow {
 
 priv fn renumber_playback_queue(mut ldb: LarkDb) needs { std.sys.Fs } fails { DbError } {
     let ids = query_all(mut ldb, "SELECT id FROM playback_queue ${QUEUE_ORDER}", [], { r => col_str(r, 0u64) })?
+    if ids.is_empty() { return }
+    let sql: str = "UPDATE playback_queue SET position = CASE id"
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ids.len() * 2u64)
     for i in 0u64..ids.len() {
-        let _ = db_exec_params(mut ldb, "UPDATE playback_queue SET position = ? WHERE id = ?", [val_int(i.to_i64()), val_text(ids[i])])?
+        sql.push(" WHEN ? THEN ?")
+        params.push(val_text(ids[i].clone()))
+        params.push(val_int(i.to_i64()))
     }
+    sql.push(" END")
+    let _ = db_exec_params(mut ldb, sql, params.view_of())?
 }
 
 /// Lists all persisted Up Next queue rows in playback order.
@@ -55,66 +62,84 @@ pub fn LarkDb.list_playback_queue(mut ldb: LarkDb) -> Vec<PlaybackQueueRow> need
     query_all(mut ldb, "SELECT ${QUEUE_COLS} FROM playback_queue ${QUEUE_ORDER}", [], playback_queue_from_row)?
 }
 
-/// Adds an item to the persistent Up Next queue (either at the front for `.Next`, or appended at the end for `.Back`) and enforces [[MAX_PLAYBACK_QUEUE]].
+/// Adds an item to the persistent Up Next queue (either at the front for `.Next`, or appended at the end for `.Back`).
+/// `.Next` evicts the tail past [[MAX_PLAYBACK_QUEUE]]; adding a new item with `.Back` when full fails cleanly.
 pub fn LarkDb.enqueue_playback_item(mut ldb: LarkDb, item: PlaybackQueueRow, placement: QueueInsert = .Back) -> PlaybackQueueRow needs { std.sys.Fs } fails { DbError } {
     let id = item.id.trim()
     if id.is_empty() { fail DbError.Sql { msg: "playback queue item id cannot be empty" } }
-    let pos: i64 = match placement {
-        .Next => { db_exec(mut ldb, "UPDATE playback_queue SET position = position + 1")?; 0i64 }
-        .Back => query_i64(mut ldb, "SELECT COUNT(*) FROM playback_queue", [])?,
-    }
     let saved = item.clone()
-    saved.id = id
-    saved.position = pos
-    let _ = db_exec_params(mut ldb, "INSERT INTO playback_queue (${QUEUE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET position = excluded.position, kind = excluded.kind, media_key = excluded.media_key, title = excluded.title, subtitle = excluded.subtitle, source_url = excluded.source_url, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, video_id = excluded.video_id, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, book_id = excluded.book_id, artwork_url = excluded.artwork_url, duration_secs = excluded.duration_secs, target_hint = excluded.target_hint, added_by = excluded.added_by, added_at_ms = excluded.added_at_ms", [
-        val_text(saved.id), val_int(saved.position), val_text(saved.kind.trim()), val_text(saved.media_key.trim()),
-        val_text(saved.title.trim()), val_text(saved.subtitle.trim()), val_text(saved.source_url.trim()),
-        val_text(saved.imdb_id.trim()), val_int(saved.season), val_int(saved.episode),
-        val_text(saved.video_id.trim()), val_text(saved.feed_url.trim()), val_text(saved.episode_guid.trim()),
-        val_text(saved.book_id.trim()), val_text(saved.artwork_url.trim()), val_real(saved.duration_secs),
-        val_text(saved.target_hint.trim()), val_text(saved.added_by.trim()), val_int(saved.added_at_ms),
-    ])?
-    renumber_playback_queue(mut ldb)?
-    let after = ldb.list_playback_queue()?
-    for i in MAX_PLAYBACK_QUEUE..after.len() {
-        let _ = db_exec_params(mut ldb, "DELETE FROM playback_queue WHERE id = ?", [val_text(after[i].id)])?
-    }
+    saved.id = id.clone()
+    ldb.transaction { mut tx =>
+        let exists = query_i64(mut tx, "SELECT COUNT(*) FROM playback_queue WHERE id = ?", [val_text(id.clone())])? > 0i64
+        let count = query_i64(mut tx, "SELECT COUNT(*) FROM playback_queue", [])?
+        let pos: i64 = match placement {
+            .Next => { db_exec(mut tx, "UPDATE playback_queue SET position = position + 1")?; 0i64 },
+            .Back => {
+                if !exists && count >= MAX_PLAYBACK_QUEUE.to_i64() {
+                    fail DbError.Sql { msg: "playback queue is full (max ${MAX_PLAYBACK_QUEUE})" }
+                }
+                count
+            },
+        }
+        saved.position = pos
+        let _ = db_exec_params(mut tx, "INSERT INTO playback_queue (${QUEUE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET position = excluded.position, kind = excluded.kind, media_key = excluded.media_key, title = excluded.title, subtitle = excluded.subtitle, source_url = excluded.source_url, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, video_id = excluded.video_id, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, book_id = excluded.book_id, artwork_url = excluded.artwork_url, duration_secs = excluded.duration_secs, target_hint = excluded.target_hint, added_by = excluded.added_by, added_at_ms = excluded.added_at_ms", [
+            val_text(saved.id), val_int(saved.position), val_text(saved.kind.trim()), val_text(saved.media_key.trim()),
+            val_text(saved.title.trim()), val_text(saved.subtitle.trim()), val_text(saved.source_url.trim()),
+            val_text(saved.imdb_id.trim()), val_int(saved.season), val_int(saved.episode),
+            val_text(saved.video_id.trim()), val_text(saved.feed_url.trim()), val_text(saved.episode_guid.trim()),
+            val_text(saved.book_id.trim()), val_text(saved.artwork_url.trim()), val_real(saved.duration_secs),
+            val_text(saved.target_hint.trim()), val_text(saved.added_by.trim()), val_int(saved.added_at_ms),
+        ])?
+        renumber_playback_queue(mut tx)?
+        if placement is .Next {
+            let _ = db_exec_params(mut tx, "DELETE FROM playback_queue WHERE position >= ?", [val_int(MAX_PLAYBACK_QUEUE.to_i64())])?
+        }
+        saved.position = query_i64(mut tx, "SELECT position FROM playback_queue WHERE id = ?", [val_text(saved.id)])?
+    }?
     saved
 }
 
 /// Pops and returns the head item from the Up Next queue.
 pub fn LarkDb.pop_next_playback_item(mut ldb: LarkDb) -> Option<PlaybackQueueRow> needs { std.sys.Fs } fails { DbError } {
-    let .Some(head) = query_one(mut ldb, "SELECT ${QUEUE_COLS} FROM playback_queue ${QUEUE_ORDER} LIMIT 1", [], playback_queue_from_row)? else { return .None }
-    let _ = db_exec_params(mut ldb, "DELETE FROM playback_queue WHERE id = ?", [val_text(head.id)])?
-    renumber_playback_queue(mut ldb)?
-    .Some(head)
+    ldb.transaction { mut tx =>
+        let .Some(head) = query_one(mut tx, "SELECT ${QUEUE_COLS} FROM playback_queue ${QUEUE_ORDER} LIMIT 1", [], playback_queue_from_row)? else { return .None }
+        let _ = db_exec_params(mut tx, "DELETE FROM playback_queue WHERE id = ?", [val_text(head.id)])?
+        renumber_playback_queue(mut tx)?
+        .Some(head)
+    }?
 }
 
 /// Removes one item from the Up Next queue by id.
 pub fn LarkDb.remove_playback_queue_item(mut ldb: LarkDb, id: str) -> bool needs { std.sys.Fs } fails { DbError } {
-    if !db_delete_by_key(mut ldb, "DELETE FROM playback_queue WHERE id = ?", id)? { return false }
-    renumber_playback_queue(mut ldb)?
-    true
+    ldb.transaction { mut tx =>
+        if !db_delete_by_key(mut tx, "DELETE FROM playback_queue WHERE id = ?", id)? { return false }
+        renumber_playback_queue(mut tx)?
+        true
+    }?
 }
 
 /// Moves one item up (`delta < 0`) or down (`delta > 0`) within the Up Next queue.
 pub fn LarkDb.move_playback_queue_item(mut ldb: LarkDb, id: str, delta: i64) -> bool needs { std.sys.Fs } fails { DbError } {
     let key = id.trim()
     if key.is_empty() || delta == 0i64 { return false }
-    let items = ldb.list_playback_queue()?
-    let found: i64 = -1i64
-    for i in 0u64..items.len() {
-        if items[i].id == key { found = i.to_i64(); break }
-    }
-    let target = found + delta
-    if found < 0i64 || target < 0i64 || target >= items.len().to_i64() { return false }
-    let _ = db_exec_params(mut ldb, "UPDATE playback_queue SET position = ? WHERE id = ?", [val_int(target), val_text(items[found.to_u64()].id)])?
-    let _ = db_exec_params(mut ldb, "UPDATE playback_queue SET position = ? WHERE id = ?", [val_int(found), val_text(items[target.to_u64()].id)])?
-    true
+    ldb.transaction { mut tx =>
+        let items = tx.list_playback_queue()?
+        let found: i64 = -1i64
+        for i in 0u64..items.len() {
+            if items[i].id == key { found = i.to_i64(); break }
+        }
+        let target = found + delta
+        if found < 0i64 || target < 0i64 || target >= items.len().to_i64() { return false }
+        let _ = db_exec_params(mut tx, "UPDATE playback_queue SET position = ? WHERE id = ?", [val_int(target), val_text(items[found.to_u64()].id)])?
+        let _ = db_exec_params(mut tx, "UPDATE playback_queue SET position = ? WHERE id = ?", [val_int(found), val_text(items[target.to_u64()].id)])?
+        true
+    }?
 }
 
 /// Clears all items from the Up Next queue and returns the deleted count.
 pub fn LarkDb.clear_playback_queue(mut ldb: LarkDb) -> u64 needs { std.sys.Fs } fails { DbError } {
-    let n = db_exec_params(mut ldb, "DELETE FROM playback_queue", [])?
-    if n > 0i64 { n.to_u64() } else { 0u64 }
+    ldb.transaction { mut tx =>
+        let n = db_exec_params(mut tx, "DELETE FROM playback_queue", [])?
+        if n > 0i64 { n.to_u64() } else { 0u64 }
+    }?
 }

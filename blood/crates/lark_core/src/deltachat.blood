@@ -5,9 +5,9 @@ namespace lark_core
 pub struct DcService { pub accounts_dir: str, pub relay: str }
 
 /// Constructs a `DcService` pointing at `accounts_dir/blood_dc.db`.
-pub fn DcService.new(accounts_dir: str, relay: str = DEFAULT_CHATMAIL_RELAY) -> DcService {
+pub fn DcService.new(accounts_dir: str, relay: str = lark_api.CHATMAIL_RELAY) -> DcService {
     let r = relay.trim()
-    DcService { accounts_dir: accounts_dir.clone(), relay: if r.is_empty() { DEFAULT_CHATMAIL_RELAY } else { r } }
+    DcService { accounts_dir: accounts_dir.clone(), relay: if r.is_empty() { lark_api.CHATMAIL_RELAY } else { r } }
 }
 
 priv fn dc_store_path(accounts_dir: str) -> str { std.path.join(accounts_dir, "blood_dc.db") }

@@ -2,24 +2,23 @@
 namespace lark_wasm
 
 priv fn fetch_history(mut s: State, mut cmds: web.Cmds<Msg>, cursor_opt: Option<str>) {
-    let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
+    let url = "${lark_api.REMOTE_API_HISTORY}?channel=${s.history_channel}&limit=30"
     if !s.history_q.trim().is_empty() { url.push("&q=${web.percent_encode(s.history_q.trim())}") }
     if cursor_opt is .Some(cur) && !cur.is_empty() {
         url.push("&cursor=${web.percent_encode(cur)}"); get_json(mut s, mut cmds, .HistMore, url)
-    } else if s.hist_req == 0u32 {
+    } else if !s.reqs.is_active(.HistRefresh) {
         get_json(mut s, mut cmds, .HistRefresh, url)
     }
 }
 
 priv fn refresh_history(mut s: State, mut cmds: web.Cmds<Msg>) { fetch_history(mut s, mut cmds, .None) }
 
-priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
-    handled = true
+priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
         .SysSubTab(idx) => {
-            let next = if idx == 1u8 { "log" } else { "settings" }
+            let next = SystemSub.from_u8(idx)
             if s.sys_sub == next { return false }
-            s.sys_sub = next.clone(); if next == "log" { refresh_history(mut s, mut cmds) }
+            s.sys_sub = next; if next == .Log { refresh_history(mut s, mut cmds) }
             true
         }
         .LogQueryInput => { s.history_q = ev.value.clone(); false }
@@ -31,7 +30,7 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         }
         .LogFilterSubmit => { cmds.prevent_default(); refresh_history(mut s, mut cmds); true }
         .LogLoadMore => {
-            cmds.prevent_default(); if !s.history.has_more || s.hist_more_req != 0u32 { return false }
+            cmds.prevent_default(); if !s.history.has_more || s.reqs.is_active(.HistMore) { return false }
             if s.history.next_cursor is .Some(cur) && !cur.is_empty() {
                 fetch_history(mut s, mut cmds, .Some(cur.clone())); return true
             }
@@ -39,16 +38,16 @@ priv fn on_system(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>
         }
         .WeatherInput => { s.weather_draft = ev.value.clone(); false }
         .WeatherSubmit => {
-            cmds.prevent_default(); let loc = s.weather_draft.trim(); if loc.is_empty() { return set_flash(mut s, "error", "Enter a city or coordinates.") }
+            cmds.prevent_default(); let loc = s.weather_draft.trim(); if loc.is_empty() { return set_flash(mut s, .Error, "Enter a city or coordinates.") }
             s.ui_busy = true
-            post_json(mut s, mut cmds, .UiAction, "/remote/api/household", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
+            post_json(mut s, mut cmds, .UiAction, "${lark_api.REMOTE_API_HOUSEHOLD}", lark_api.HouseholdPatchRequest { weather_location: .Some(loc) }); true
         }
         .RevokeClick => {
             cmds.prevent_default(); if !s.confirm_revoke { s.confirm_revoke = true; return true }
             s.ui_busy = true
-            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}"); true
+            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "${lark_api.REMOTE_API_REVOKE}", "{}"); true
         }
-        _ => { handled = false; false }
+        _ => false,
     }
 }
 
@@ -69,20 +68,20 @@ priv fn handle_hist_reply(mut s: State, reply: web.FetchReply, append: bool) -> 
 priv fn handle_ui_action_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
     s.ui_busy = false
     let .Some(res) = decode_reply<ActionStateReplyView>(reply) else {
-        return set_flash(mut s, "error", "Request failed (HTTP ${reply.status}).")
+        return set_flash(mut s, .Error, "Request failed (HTTP ${reply.status}).")
     }
     if res.state is .Some(snap) { apply_snapshot(mut s, move snap, mut cmds, true) }
     if reply.status != 200u32 || !res.ok {
-        return set_flash(mut s, "error", if !res.error.is_empty() { res.error } else { "Action failed." })
+        return set_flash(mut s, .Error, if !res.error.is_empty() { res.error } else { "Action failed." })
     }
-    set_flash(mut s, "ok", if !res.message.is_empty() { res.message } else { "Done." })
+    set_flash(mut s, .Ok, if !res.message.is_empty() { res.message } else { "Done." })
 }
 
 priv fn handle_revoke_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.ui_busy = false
     s.confirm_revoke = false
-    if reply.status == 200u32 { s.revoked = true; return set_flash(mut s, "ok", "Remote controls off.") }
-    set_flash(mut s, "error", "Could not revoke link (HTTP ${reply.status}).")
+    if reply.status == 200u32 { s.revoked = true; return set_flash(mut s, .Ok, "Remote controls off.") }
+    set_flash(mut s, .Error, "Could not revoke link (HTTP ${reply.status}).")
 }
 
 priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
@@ -98,21 +97,21 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
                     set_ui_state(mut s, p.before.trim(), p.after.trim())
                 }
             }
-            if s.phase == "idle" && !ui_state_for(s, s.target).is_empty() {
+            if s.phase == .Idle && !ui_state_for(s, s.target).is_empty() {
                 apply_current_ui(mut s); let _ = redraw_vocat(mut s, mut cmds, true)
             }
             false
         }
         "pcm" => {
-            if s.phase != "recording" { return false }
-            s.phase = "thinking"
+            if s.phase != .Recording { return false }
+            s.phase = .Thinking
             s.caption = "Transcribing..."
             vocat_set_local_status(mut s.vocat, 2u8, ""); let _ = redraw_vocat(mut s, mut cmds, true); send_voice(mut s, mut cmds, pe.data)
             true
         }
         "speak-done" => {
-            if s.phase != "speaking" { return false }
-            s.phase = "idle"
+            if s.phase != .Speaking { return false }
+            s.phase = .Idle
             vocat_set_local_status(mut s.vocat, 0u8, ""); let _ = redraw_vocat(mut s, mut cmds, true); true
         }
         "vu" => { vocat_set_vu_text(mut s.vocat, pe.data); false }
@@ -122,17 +121,17 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
 }
 
 priv fn notify_system_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
-    if take_req(mut s.hist_req, id) { return .Some(handle_hist_reply(mut s, reply, false)) }
-    if take_req(mut s.hist_more_req, id) { return .Some(handle_hist_reply(mut s, reply, true)) }
-    if take_req(mut s.ui_action_req, id) { return .Some(handle_ui_action_reply(mut s, reply, mut cmds)) }
-    if take_req(mut s.revoke_req, id) { return .Some(handle_revoke_reply(mut s, reply)) }
+    if s.reqs.take(.HistRefresh, id) { return .Some(handle_hist_reply(mut s, reply, false)) }
+    if s.reqs.take(.HistMore, id) { return .Some(handle_hist_reply(mut s, reply, true)) }
+    if s.reqs.take(.UiAction, id) { return .Some(handle_ui_action_reply(mut s, reply, mut cmds)) }
+    if s.reqs.take(.Revoke, id) { return .Some(handle_revoke_reply(mut s, reply)) }
     .None
 }
 
 priv fn notify_system_fetch_err(mut s: State, id: u32, why: str) -> Option<bool> {
-    if take_req(mut s.ui_action_req, id) || take_req(mut s.revoke_req, id) {
+    if s.reqs.take(.UiAction, id) || s.reqs.take(.Revoke, id) {
         s.ui_busy = false
-        return .Some(set_flash(mut s, "error", "Network error: ${why}"))
+        return .Some(set_flash(mut s, .Error, "Network error: ${why}"))
     }
     .None
 }

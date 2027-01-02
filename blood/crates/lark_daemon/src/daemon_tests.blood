@@ -31,7 +31,7 @@ priv fn pop_front_env(mut pending: Vec<lark_proto.WireEnvelope>) -> Option<lark_
     first
 }
 
-priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload: [u8])
+priv fn send_board_envelope(fd: view std.os.Fd, msg_type: lark_proto.MsgType, seq: u16, payload: [u8])
     needs { std.sys.Net } fails { DaemonError } {
     let wire = lark_proto.encode_envelope(msg_type, seq, payload) catch { e => fail DaemonError.Edge { msg: "encode envelope: ${std.text.show(e)}" } }
     std.sys.Net.send(fd, wire.view_of()) catch { std.sys.IoError { kind, .. } => fail DaemonError.Edge { msg: "board send: ${kind.message()}" } }
@@ -79,23 +79,23 @@ priv fn read_sse_until(fd: view std.os.Fd, mut buf: std.bytes.Bytes, needle: str
     }
 }
 
-priv fn handshake_board(fd: view std.os.Fd, id: str, flags: u8, firmware: str, token: str, expected_reply: u8)
+priv fn handshake_board(fd: view std.os.Fd, id: str, flags: u8, firmware: str, token: str, expected_reply: lark_proto.MsgType)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
     let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
         proto_version: lark_proto.PROTO_VERSION, flags, width: 360u16, height: 360u16,
-        shape: lark_proto.SHAPE_ROUND, id: id.clone(), board: "esp-vocat", firmware: firmware.clone(), token: token.clone(),
+        shape: .Round, id: id.clone(), board: "esp-vocat", firmware: firmware.clone(), token: token.clone(),
     })
-    send_board_envelope(fd, lark_proto.MSG_HELLO, 1u16, hello.view_of())?
+    send_board_envelope(fd, .Hello, 1u16, hello.view_of())?
     let dec = lark_proto.EnvelopeDecoder.new(); let pending: Vec<lark_proto.WireEnvelope> = []
-    let .Some(reply) = recv_board_envelope_timeout(fd, mut dec, mut pending, 5_000_000_000u64) else { fail DaemonError.Edge { msg: "${id} timed out waiting for msg_type ${expected_reply}" } }
-    if reply.msg_type != expected_reply { fail DaemonError.Edge { msg: "${id} expected msg_type ${expected_reply}, got ${reply.msg_type}" } }
-    if expected_reply != lark_proto.MSG_WELCOME { return }
+    let .Some(reply) = recv_board_envelope_timeout(fd, mut dec, mut pending, 5_000_000_000u64) else { fail DaemonError.Edge { msg: "${id} timed out waiting for msg_type ${expected_reply.to_u8()}" } }
+    if reply.msg_type != expected_reply { fail DaemonError.Edge { msg: "${id} expected msg_type ${expected_reply.to_u8()}, got ${reply.msg_type.to_u8()}" } }
+    if !(expected_reply is .Welcome) { return }
     let saw_power = false; let saw_volume = false
     for _ in 0u64..32u64 {
         let .Some(env) = recv_board_envelope_timeout(fd, mut dec, mut pending, 3_000_000_000u64) else { break }
-        if env.msg_type == lark_proto.MSG_UI_STATE { return }
-        if env.msg_type == lark_proto.MSG_POWER { saw_power = true }
-        if env.msg_type == lark_proto.MSG_VOLUME { saw_volume = true }
+        if env.msg_type is .UiState { return }
+        if env.msg_type is .Power { saw_power = true }
+        if env.msg_type is .Volume { saw_volume = true }
     }
     fail DaemonError.Edge { msg: "${id} never received MSG_UI_STATE (saw_power=${saw_power}, saw_volume=${saw_volume})" }
 }
@@ -107,19 +107,19 @@ priv fn make_test_env(home: str, cfg_home: str, data_dir: str, skip_extras: bool
 }
 
 test "config: parse_cli_flags supports long/short flags, equals syntax, and rejects invalid inputs" {
-    let f1 = parse_cli_flags(["--help"])?; assert f1.show_help && !f1.show_version
-    let f2 = parse_cli_flags(["-V"])?; assert f2.show_version && !f2.show_help
+    let f1 = parse_cli_flags(["--help"])?; assert f1.action is .Help; assert usage_text().contains("Options:") && version_text().contains("larkd")
+    let f2 = parse_cli_flags(["-V"])?; assert f2.action is .Version
     let f3 = parse_cli_flags([
         "--host", "127.0.0.1", "--port=9876", "--edge-host=127.0.0.1", "--edge-port", "9877",
         "--data-dir", "/tmp/lark-d", "--db-path=/tmp/lark-d/custom.db", "--skip-speech", "--skip-dc",
     ])?
     assert f3.host == .Some("127.0.0.1") && f3.port == .Some(9876u16) && f3.edge_host == .Some("127.0.0.1") && f3.edge_port == .Some(9877u16)
-    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db") && f3.skip_speech == .Some(true) && f3.skip_dc == .Some(true)
+    assert f3.data_dir == .Some("/tmp/lark-d") && f3.db_path == .Some("/tmp/lark-d/custom.db") && f3.skip_speech && f3.skip_dc
     for bad in [["--port", "99999"], ["--port", "abc"], ["--bogus", "1"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
     for bad in [["--edge-port"], ["stray"]] { assert (try parse_cli_flags(bad)) is .Err(ConfigError { .. }) }
-    let updated = apply_cli_flags(RuntimeConfig { data_dir: "/var/lib/lark", db_path: "/var/lib/lark/lark.db", stt_models_dir: "/var/lib/lark/stt-models" },
+    let updated = apply_cli_flags(RuntimeConfig { data_dir: "/var/lib/lark" },
         CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) })
-    assert updated.data_dir == "/srv/lark" && updated.db_path == "/srv/lark/lark.db" && updated.stt_models_dir == "/srv/lark/stt-models" && updated.port == 8080u16
+    assert updated.data_dir == "/srv/lark" && updated.db_path() == "/srv/lark/lark.db" && updated.stt_models_dir() == "/srv/lark/stt-models" && updated.port == 8080u16
 }
 
 test "config: parse_env_file_value and token resolution priority" {
@@ -158,14 +158,14 @@ priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: st
         let _ = expect_http(.Post, "${base}/api/stations", hdr_json, .Some("{\"id\":\"kitchen\",\"name\":\"Kitchen\",\"owner_name\":\"Sam\",\"voice\":\"juniper\"}"), [200u16, 201u16], [])?
         {
             let bad_fd = connect_nonblock(edge_port, "rogue-board")?; defer std.sys.Net.close_quiet(move bad_fd)
-            let _ = handshake_board(bad_fd, "rogue-board", lark_proto.HELLO_FLAG_AUDIO, "2.4.0", "wrong-device-token", lark_proto.MSG_REJECT)?
+            let _ = handshake_board(bad_fd, "rogue-board", lark_proto.HELLO_FLAG_AUDIO, "2.4.0", "wrong-device-token", .Reject)?
         }
         // 3. Simulated ESP32-S3 VoCat board -> Welcome -> initial MSG_UI_STATE + telemetry.
         let board_fd = connect_nonblock(edge_port, "vocat-kitchen-1")?; defer std.sys.Net.close_quiet(move board_fd)
         let board_flags = lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_ENV_SENSOR
-        handshake_board(board_fd, "vocat-kitchen-1", board_flags, "2.4.0", device_token, lark_proto.MSG_WELCOME)?
+        handshake_board(board_fd, "vocat-kitchen-1", board_flags, "2.4.0", device_token, .Welcome)?
         let tel_bytes = lark_proto.encode_telemetry(lark_proto.TelemetryMsg { wifi_rssi: -52i8, battery_pct: 87i8, flags: lark_proto.TELEMETRY_FLAG_CHARGING, cpu_pct: 18u8, free_heap: 262_144u32, uptime_s: 120u32 })
-        send_board_envelope(board_fd, lark_proto.MSG_TELEMETRY, 2u16, tel_bytes.view_of())?
+        send_board_envelope(board_fd, .Telemetry, 2u16, tel_bytes.view_of())?
         // 4. GET /health -> ok: true, terminals == 1, stations == 1.
         let health_body = expect_http(.Get, "${base}/health", [], .None, [200u16], [])?
         let hj = std.json.Value.parse_bytes(std.bytes.of_str(health_body).view_of()) catch { e => fail DaemonError.Http { msg: "health JSON parse error: ${std.text.show(e)}" } }
@@ -178,7 +178,7 @@ priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: st
         let _ = expect_http(.Get, "${base}/api/status", hdr_auth, .None, [200u16], ["\"id\":\"kitchen\"", "\"online\":true", "\"id\":\"vocat-kitchen-1\""])?
         let _ = expect_http(.Get, "${base}/api/memories?scope=shared", hdr_auth, .None, [200u16], ["groceries", "oat milk"])?
         // 7. Live /remote/events SSE snapshot & live push on memory mutation.
-        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) { .Ok(link) => link, .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.msg}" } }
+        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) { .Ok(link) => link, .Err(e) => fail DaemonError.Http { msg: "remote_issue_local failed: ${e.message()}" } }
         let remote_tok = match (try std.text.split_once(remote_link, "token=")) { .Ok(p) => p.after, .Err(_) => fail DaemonError.Http { msg: "remote link missing token=: ${remote_link}" } }
         let sse_fd = connect_nonblock(http_port, "SSE")?; defer std.sys.Net.close_quiet(move sse_fd)
         let sse_req = "GET /remote/events?token=${lark_http.percent_encode(remote_tok)} HTTP/1.1\r\nHost: 127.0.0.1:${http_port}\r\nAccept: text/event-stream\r\n\r\n"
@@ -198,7 +198,7 @@ priv fn verify_end_to_end_daemon(http_port: u16, edge_port: u16, admin_token: st
         if !live_push.contains("event: state\ndata:") || !live_push.contains("groceries") { fail DaemonError.Http { msg: "live SSE update frame malformed: ${live_push}" } }
         // 8. Fresh VoCat auto-registration -> rename -> Braun/TE /remote HTML.
         let fresh_fd = connect_nonblock(edge_port, "vocat-99ab")?; defer std.sys.Net.close_quiet(move fresh_fd)
-        handshake_board(fresh_fd, "vocat-99ab", lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LED, "0.29.0", device_token, lark_proto.MSG_WELCOME)?
+        handshake_board(fresh_fd, "vocat-99ab", lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LED, "0.29.0", device_token, .Welcome)?
         let _ = expect_http(.Patch, "${base}/api/stations/station-99ab", hdr_json, .Some("{\"name\":\"Living Room\"}"), [200u16], ["\"name\":\"Living Room\""])?
         let _ = expect_http(.Get, "${base}/remote?token=${lark_http.percent_encode(remote_tok)}", [], .None, [200u16], ["Living Room", "color-scheme", "Stations"])?
         .None
@@ -217,7 +217,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health,
             std.sys.write_text(agent_md, "---\nname: lark\ndescription: Lark household companion\n---\nYou are a warm, concise voice companion living in a home.\n")?
             let admin_tok = "daemon-e2e-admin-secret"; let device_tok = "daemon-e2e-device-secret"
             let daemon = start_daemon(RuntimeConfig {
-                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path: std.path.join(data_dir, "lark.db"), agent_file: agent_md, stt_models_dir: std.path.join(data_dir, "stt-models"),
+                repo_dir: tmp.path().clone(), data_dir: data_dir.clone(), db_path_override: .Some(std.path.join(data_dir, "lark.db")), agent_file_override: .Some(agent_md), stt_models_dir_override: .Some(std.path.join(data_dir, "stt-models")),
                 admin_token: admin_tok.clone(), device_token: device_tok.clone(), host: "127.0.0.1", port: 0u16, edge_host: "127.0.0.1", edge_port: 0u16, skip_speech: true, skip_dc: true })?
             let http_port = daemon.http_port(); let edge_port = daemon.edge_port(); assert http_port > 0u16 && edge_port > 0u16
             let handle = daemon.handle(); defer DaemonHandle.release(move handle)
@@ -252,16 +252,51 @@ test "daemon: pkg/watch detects file writes and classifies Auth/Remote targets" 
         let w = watch.Watch.open(watch.Config { ignore: ["*.tmp"], coalesce_ms: 20u64, gitignore: false })?; defer watch.Watch.close(move w)
         let root_id_opt = w.attach(fw_dir); assert root_id_opt is .Some(_)
         let resolved_fw = resolve_abs_dir(fw_dir)
+        let auth_path = std.path.join(resolved_fw, "auth.json")
+        let auth_files: Vec<str> = [auth_path.clone()]
         let roots: Vec<WatchedRoot> = [WatchedRoot { root_id: root_id_opt ?? 0u32, dir: resolved_fw.clone(), cats: WATCH_CAT_AUTH }]
-        std.sys.Fs.write(std.path.join(resolved_fw, "lark.bin"), std.bytes.of_str("fw-bytes"))?
-        let batch: Vec<watch.Event> = []; let seen = false
+        std.sys.Fs.write(auth_path, std.bytes.of_str("{\"a\":1}"))?
+        let batch: Vec<watch.Event> = []; let over: Vec<watch.Overflow> = []; let seen = false
         for _ in 0u64..8u64 {
             if w.next_batch(mut batch, 150u64)? == 0u64 { continue }
-            for ev in batch { if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_AUTH) != 0u8 { seen = true } }
-            batch.clear(); if seen { break }
+            if (classify_watch_batch(roots.view_of(), auth_files.view_of(), batch.view_of(), over.view_of()) & WATCH_CAT_AUTH) != 0u8 { seen = true }
+            batch.clear(); over.clear(); if seen { break }
         }
         assert seen
     }
+}
+
+test "daemon: fs_watch classifies only exact auth credential paths and remote asset filenames" {
+    let auth_dir = "/tmp/lark-watch-auth"
+    let remote_dir = "/tmp/lark-watch-remote"
+    let auth_file = "/tmp/lark-watch-auth/auth.json"
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { root_id: 1u32, dir: auth_dir, cats: WATCH_CAT_AUTH },
+        WatchedRoot { root_id: 2u32, dir: remote_dir, cats: WATCH_CAT_REMOTE },
+    ]
+    let auth_files: Vec<str> = [auth_file.clone(), "/tmp/lark-watch-auth/opencode.db"]
+    let ignored: Vec<watch.Event> = [
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-wal", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-shm", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/other.json", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-remote/unrelated.txt", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-auth/page.css", kind: .Update },
+    ]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), ignored.view_of(), []) == 0u8
+    let auth_hit: Vec<watch.Event> = [watch.Event { path: auth_file.clone(), kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), auth_hit.view_of(), []) == WATCH_CAT_AUTH
+    let db_hit: Vec<watch.Event> = [watch.Event { path: "/tmp/lark-watch-auth/opencode.db", kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), db_hit.view_of(), []) == WATCH_CAT_AUTH
+    let remote_hit: Vec<watch.Event> = [watch.Event { path: "/tmp/lark-watch-remote/page.css", kind: .Update }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), remote_hit.view_of(), []) == WATCH_CAT_REMOTE
+    let mixed: Vec<watch.Event> = [
+        watch.Event { path: "/tmp/lark-watch-auth/opencode.db-wal", kind: .Update },
+        watch.Event { path: "/tmp/lark-watch-remote/vocat.wasm", kind: .Update },
+    ]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), mixed.view_of(), []) == WATCH_CAT_REMOTE
+    let over: Vec<watch.Overflow> = [watch.Overflow { root_id: 1u32 }]
+    assert classify_watch_batch(roots.view_of(), auth_files.view_of(), [], over.view_of()) == WATCH_CAT_AUTH
 }
 
 test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch-mode zero-stat reload" {

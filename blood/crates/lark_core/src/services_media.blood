@@ -1,7 +1,51 @@
 /// Router service facades: procedural audio, custom display cards, brightness, and RGB LED.
 namespace lark_core
 
-priv const OFFLINE_JSON: str = "{\"ok\":false,\"error\":\"terminal is offline\"}"
+/// Typed outcome of a terminal control command with exact wire JSON serialization.
+@derive(std.Eq, std.Show)
+pub enum TerminalControlOutcome {
+    Stopped { terminal_id: str, stopped: bool },
+    Card { ok: bool, terminal_id: str = "", duration_s: f64 = 0.0, error: str = "" },
+    Clear { ok: bool, terminal_id: str = "", cleared: bool = false, error: str = "" },
+    Brightness { ok: bool, terminal_id: str = "", level: i64 = 0i64, error: str = "" },
+    Led { ok: bool, terminal_id: str = "", mode: str = "", duration_s: Option<f64> = .None, error: str = "" },
+}
+
+/// Returns whether the terminal control command succeeded.
+pub fn TerminalControlOutcome.ok(o: TerminalControlOutcome) -> bool {
+    match o { .Stopped { .. } => true, .Card { ok, .. } | .Clear { ok, .. } | .Brightness { ok, .. } | .Led { ok, .. } => ok }
+}
+
+/// Serializes the outcome with the exact historical JSON keys and field ordering.
+pub fn TerminalControlOutcome.to_json(o: TerminalControlOutcome) -> str {
+    let w = std.json.Writer.new(); w.begin_object()
+    match o {
+        .Stopped { terminal_id, stopped } => { w.field_str("terminal_id", terminal_id); w.field_bool("stopped", stopped) },
+        .Card { ok, terminal_id, duration_s, error } => {
+            w.field_bool("ok", ok)
+            if ok { w.field_str("terminal_id", terminal_id); w.field_f64("duration_s", duration_s) } else { w.field_str("error", error) }
+        },
+        .Clear { ok, terminal_id, cleared, error } => {
+            w.field_bool("ok", ok); w.field_bool("cleared", cleared)
+            if ok { w.field_str("terminal_id", terminal_id) } else { w.field_str("error", error) }
+        },
+        .Brightness { ok, terminal_id, level, error } => {
+            w.field_bool("ok", ok)
+            if ok { w.field_str("terminal_id", terminal_id); w.field_i64("level", level) } else { w.field_str("error", error) }
+        },
+        .Led { ok, terminal_id, mode, duration_s, error } => {
+            w.field_bool("ok", ok)
+            if ok {
+                w.field_str("terminal_id", terminal_id); w.field_str("mode", mode)
+                if duration_s is .Some(d) { w.field_f64("duration_s", d) }
+            } else {
+                if !terminal_id.is_empty() { w.field_str("terminal_id", terminal_id) }
+                w.field_str("error", error)
+            }
+        },
+    }
+    w.end_object(); w.finish()
+}
 
 priv fn parse_accent(raw: Option<str>) -> lark_edge.CardAccent {
     match raw {
@@ -18,33 +62,32 @@ priv fn parse_led_mode(raw: str) -> lark_edge.LedMode {
     match raw { "on" => lark_edge.LedMode.On, "blink_slow" => lark_edge.LedMode.BlinkSlow, "blink_fast" => lark_edge.LedMode.BlinkFast, "pulse" => lark_edge.LedMode.Pulse, _ => lark_edge.LedMode.Off }
 }
 
-priv fn finish_json_obj(f: (mut std.json.Writer) -> ()) -> str { let w = std.json.Writer.new(); w.begin_object(); f(mut w); w.end_object(); w.finish() }
-
 /// Plays a hardware/edge chime (`tap`, `think`, `intercom`, `celebrate`) on `terminal_id`.
 pub fn Router.play_chime(r: Router, terminal_id: str, kind_str: str) {
     let kind = match kind_str { "celebrate" => lark_edge.ChimeKind.Celebrate, "intercom" => lark_edge.ChimeKind.Intercom, "think" => lark_edge.ChimeKind.Think, _ => lark_edge.ChimeKind.Tap }
-    apply_ui_effects(r, [UiEffect.Chime { terminal_id: terminal_id.clone(), kind }])
+    with_state_effects(r, [UiEffect.Chime { terminal_id: terminal_id.clone(), kind }], ())
 }
 
 /// Stops any active procedural/TTS audio on `station_id`'s online terminal.
-pub fn Router.audio_stop(r: Router, station_id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+pub fn Router.audio_stop(r: Router, station_id: str) -> TerminalControlOutcome needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let .Some(tid) = r.terminal_for_station(station_id) else { fail CoreError.Conflict { msg: "terminal is offline" } }
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     let stopped = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(tid) else { return false }
-        let (was_sp, had_audio) = (t.mode is .Speaking { .. }, t.mode is .Speaking { audio: .Some(_), .. })
-        transition_mode(mut t, TerminalMode.Idle, "stopped", mut effects)
-        if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
-        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .Some(""), build_ui_env(st, now_ms), mut effects)
-        st.terminals.insert(tid.clone(), move t); effects.push(UiEffect.Notify); had_audio
+        with_terminal_locked(mut st, tid) { mut st, mut t =>
+            let (was_sp, had_audio) = (t.mode is .Speaking { .. }, t.mode is .Speaking { audio: .Some(_), .. })
+            transition_mode(mut t, TerminalMode.Idle, "stopped", mut effects)
+            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+            emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .Some(""), build_ui_env(st, now_ms), mut effects)
+            effects.push(UiEffect.Notify); had_audio
+        } ?? false
     }
-    apply_ui_effects(r, effects)
-    finish_json_obj() { mut w => w.field_str("terminal_id", tid); w.field_bool("stopped", stopped) }
+    let outcome = TerminalControlOutcome.Stopped { terminal_id: tid, stopped }
+    with_state_effects(r, effects, move outcome)
 }
 
 /// Renders a structured non-takeover Braun / TE lower-face card banner on `station_id`'s online terminal.
-pub fn Router.display_card(r: Router, station_id: str, card: lark_llm.DisplayCard, duration_s: f64 = 30.0) -> str needs { std.sys.Fs, std.sys.Clock } {
+pub fn Router.display_card(r: Router, station_id: str, card: lark_llm.DisplayCard, duration_s: f64 = 30.0) -> TerminalControlOutcome needs { std.sys.Fs, std.sys.Clock } {
     let clamped = clamp_f64(duration_s, 0.0, MAX_CUSTOM_DURATION_S, 30.0)
     let title = card.title ?? card.heading.clone()
     let prog_opt: Option<u8> = match card.progress { .Some(p) => .Some(clamp_i64(p, 0i64, 100i64).to_u8()), .None => .None }
@@ -53,78 +96,79 @@ pub fn Router.display_card(r: Router, station_id: str, card: lark_llm.DisplayCar
     show_custom_banner_inner(r, station_id, title, move params, clamped)
 }
 
-priv fn show_custom_banner_inner(r: Router, station_id: str, title: str, move params: lark_edge.CustomCardParams, duration_s: f64) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(tid) = r.terminal_for_station(station_id) else { return OFFLINE_JSON }
+priv fn show_custom_banner_inner(r: Router, station_id: str, title: str, move params: lark_edge.CustomCardParams, duration_s: f64) -> TerminalControlOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return TerminalControlOutcome.Card { ok: false, error: "terminal is offline" } }
     let now_ms = wall_now_ms()
-    let effects: Vec<UiEffect> = []
     let card_slot: Option<lark_edge.CustomCardParams> = .Some(move params)
+    let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        if st.terminals.remove(tid) is .Some(t) {
-            if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) {
-                t.has_pending_custom = true; t.pending_custom_title = title.clone(); t.pending_custom_duration_s = duration_s
-                t.pending_card = std.mem.replace(mut card_slot, .None)
-            } else {
-                transition_mode(mut t, TerminalMode.Custom { title: title.clone() }, "", mut effects)
-                t.active_card = std.mem.replace(mut card_slot, .None)
-                t.custom_expires_ms = if duration_s > 0.0 { .Some(now_ms + round_f64_i64(duration_s * 1000.0)) } else { .None }
-                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+        let _ = with_terminal_locked(mut st, tid) { mut st, mut t =>
+            if std.mem.replace(mut card_slot, .None) is .Some(card) {
+                if (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. }) {
+                    t.card_slot = CardSlot.Pending { card, title: title.clone(), duration_s }
+                } else {
+                    transition_mode(mut t, TerminalMode.Custom { title: title.clone() }, "", mut effects)
+                    t.card_slot = CardSlot.Active { card, expires_ms: if duration_s > 0.0 { .Some(now_ms + round_f64_i64(duration_s * 1000.0)) } else { .None } }
+                    emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+                }
+                effects.push(UiEffect.Notify)
             }
-            st.terminals.insert(tid.clone(), move t); effects.push(UiEffect.Notify)
         }
     }
-    apply_ui_effects(r, effects)
-    finish_json_obj() { mut w => w.field_bool("ok", true); w.field_str("terminal_id", tid); w.field_f64("duration_s", duration_s) }
+    let outcome = TerminalControlOutcome.Card { ok: true, terminal_id: tid, duration_s, error: "" }
+    with_state_effects(r, effects, move outcome)
 }
 
 /// Clears any active or pending custom display card on `station_id`'s online terminal.
-pub fn Router.display_clear(r: Router, station_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(tid) = r.terminal_for_station(station_id) else { return "{\"ok\":false,\"cleared\":false,\"error\":\"terminal is offline\"}" }
+pub fn Router.display_clear(r: Router, station_id: str) -> TerminalControlOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return TerminalControlOutcome.Clear { ok: false, error: "terminal is offline" } }
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
     let cleared = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(tid) else { return false }
-        let had_pending = t.has_pending_custom; t.has_pending_custom = false; t.pending_card = .None
-        let did_clear = if t.mode is .Custom { .. } {
-            transition_mode(mut t, TerminalMode.Idle, "", mut effects)
-            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
-            effects.push(UiEffect.Notify); true
-        } else if had_pending {
-            emit_render_home(mut st.db, mut t, status_of(t), .None, build_ui_env(st, now_ms), mut effects)
-            effects.push(UiEffect.Notify); true
-        } else { false }
-        st.terminals.insert(tid.clone(), move t); did_clear
+        with_terminal_locked(mut st, tid) { mut st, mut t =>
+            let had_pending = t.card_slot is .Pending; if had_pending { t.card_slot = CardSlot.Hidden }
+            let did_clear = if t.mode is .Custom { .. } {
+                transition_mode(mut t, TerminalMode.Idle, "", mut effects)
+                emit_render_home_db(mut st.db, mut t, LiveStatus.Idle, .None, build_ui_env(st, now_ms), mut effects)
+                effects.push(UiEffect.Notify); true
+            } else if had_pending {
+                emit_render_home_db(mut st.db, mut t, status_of(t), .None, build_ui_env(st, now_ms), mut effects)
+                effects.push(UiEffect.Notify); true
+            } else { false }
+            did_clear
+        } ?? false
     }
-    apply_ui_effects(r, effects)
-    finish_json_obj() { mut w => w.field_bool("ok", true); w.field_bool("cleared", cleared); w.field_str("terminal_id", tid) }
+    let outcome = TerminalControlOutcome.Clear { ok: true, terminal_id: tid, cleared, error: "" }
+    with_state_effects(r, effects, move outcome)
 }
 
 /// Sets backlight brightness (`0..=100`) on `station_id`'s online terminal.
-pub fn Router.display_brightness(r: Router, station_id: str, level: i64) -> str {
-    let .Some(tid) = r.terminal_for_station(station_id) else { return OFFLINE_JSON }
+pub fn Router.display_brightness(r: Router, station_id: str, level: i64) -> TerminalControlOutcome {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return TerminalControlOutcome.Brightness { ok: false, error: "terminal is offline" } }
     let clamped = clamp_i64(level, 0i64, 100i64)
     let lvl = clamped.to_u8()
+    let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        if st.terminals.remove(tid) is .Some(t) {
-            if lvl > 0u8 { t.previous_brightness = lvl }
-            st.terminals.insert(tid.clone(), move t)
-        }
+        let _ = with_terminal_locked(mut st, tid) { _st, mut t => if lvl > 0u8 { t.previous_brightness = lvl } }
     }
-    apply_ui_effects(r, [UiEffect.Power { terminal_id: tid.clone(), level: lvl }, UiEffect.Notify])
-    finish_json_obj() { mut w => w.field_bool("ok", true); w.field_str("terminal_id", tid); w.field_i64("level", clamped) }
+    effects.push(UiEffect.Power { terminal_id: tid.clone(), level: lvl }); effects.push(UiEffect.Notify)
+    let outcome = TerminalControlOutcome.Brightness { ok: true, terminal_id: tid, level: clamped, error: "" }
+    with_state_effects(r, effects, move outcome)
 }
 
 /// Controls the RGB status LED on `station_id`'s online terminal.
-pub fn Router.led_set(r: Router, station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64> = .None) -> str needs { std.sys.Clock } {
-    let .Some(tid) = r.terminal_for_station(station_id) else { return OFFLINE_JSON }
+pub fn Router.led_set(r: Router, station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64> = .None) -> TerminalControlOutcome needs { std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return TerminalControlOutcome.Led { ok: false, error: "terminal is offline" } }
     let now_ms = wall_now_ms()
     let clamped_dur = match duration_s { .Some(d) => clamp_f64(d, 0.0, MAX_LED_DURATION_S, 0.0), .None => 0.0 }
     let has_led = Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(tid) else { return false }
-        let ok = t.capabilities.led
-        if ok { t.led_expires_ms = if cmd.mode != "off" && clamped_dur > 0.0 { .Some(now_ms + round_f64_i64(clamped_dur * 1000.0)) } else { .None } }
-        st.terminals.insert(tid.clone(), move t); ok
+        with_terminal_locked(mut st, tid) { _st, mut t =>
+            let ok = t.capabilities.led
+            if ok { t.led_expires_ms = if cmd.mode != "off" && clamped_dur > 0.0 { .Some(now_ms + round_f64_i64(clamped_dur * 1000.0)) } else { .None } }
+            ok
+        } ?? false
     }
-    if !has_led { return "{\"ok\":false,\"terminal_id\":\"${tid}\",\"error\":\"This station hardware does not have a controllable LED.\"}" }
+    if !has_led { return TerminalControlOutcome.Led { ok: false, terminal_id: tid, error: "This station hardware does not have a controllable LED." } }
     let edge_cmd = lark_edge.LedCommand {
         mode: parse_led_mode(cmd.mode), r: clamp_opt_u8(cmd.r), g: clamp_opt_u8(cmd.g), b: clamp_opt_u8(cmd.b),
         period_ms: match cmd.period_ms { .Some(p) => clamp_i64(p, 100i64, 10000i64).to_u16(), .None => 0u16 },
@@ -132,8 +176,6 @@ pub fn Router.led_set(r: Router, station_id: str, cmd: lark_llm.LedCommand, dura
     Shared.with_mutex(r.edge) { mut edge_opt =>
         if edge_opt is .Some(e) { if (try e.led(tid, edge_cmd)) is .Err(_) { () } }
     }
-    finish_json_obj() { mut w =>
-        w.field_bool("ok", true); w.field_str("terminal_id", tid); w.field_str("mode", cmd.mode)
-        if clamped_dur > 0.0 && cmd.mode != "off" { w.field_f64("duration_s", clamped_dur) }
-    }
+    let dur_opt: Option<f64> = if clamped_dur > 0.0 && cmd.mode != "off" { .Some(clamped_dur) } else { .None }
+    TerminalControlOutcome.Led { ok: true, terminal_id: tid, mode: cmd.mode.clone(), duration_s: dur_opt, error: "" }
 }

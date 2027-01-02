@@ -7,18 +7,27 @@ namespace lark_db
 pub const MEDIA_CONFIG_META_KEY: str = "media_config"
 pub const MAX_PLAYBACK_CHECKPOINTS: u64 = 2000u64
 
-/// Normalizes a casting protocol name to its canonical slug (`dlna`, `airplay`, `cast`).
-pub fn normalize_cast_protocol(raw: str) -> Option<str> {
-    let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "dlna" || lower == "upnp" { return .Some("dlna") }
-    if lower == "airplay" || lower == "airplay2" || lower == "airplay-2" { return .Some("airplay") }
-    if lower == "cast" || lower == "chromecast" || lower == "googlecast" || lower == "google-cast" { return .Some("cast") }
-    .None
+/// Casting protocol normalized from configured/discovered protocol names.
+@derive(Copy, std.Eq, std.Show)
+pub enum CastProtocol { Dlna, AirPlay, GoogleCast, YouTubeLounge }
+
+/// Parses a casting protocol name into its typed canonical variant.
+pub fn CastProtocol.parse(raw: str) -> Option<CastProtocol> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "dlna" | "upnp" => .Some(.Dlna), "airplay" | "airplay2" | "airplay-2" => .Some(.AirPlay),
+        "cast" | "chromecast" | "googlecast" | "google-cast" => .Some(.GoogleCast),
+        "youtube" | "youtube-lounge" | "youtubelounge" => .Some(.YouTubeLounge), _ => .None,
+    }
 }
 
-/// Returns the standard default port for a canonical cast protocol.
-pub fn default_port_for_protocol(protocol: str) -> u16 {
-    if protocol == "airplay" { 7000u16 } else if protocol == "cast" { 8009u16 } else { 52323u16 }
+/// Canonical slug serialized into config JSON and target metadata (`dlna`, `airplay`, `cast`, `youtube`).
+pub fn CastProtocol.as_slug(p: CastProtocol) -> str {
+    match p { .Dlna => "dlna", .AirPlay => "airplay", .GoogleCast => "cast", .YouTubeLounge => "youtube" }
+}
+
+/// Standard default TCP port for this casting protocol.
+pub fn CastProtocol.default_port(p: CastProtocol) -> u16 {
+    match p { .AirPlay => 7000u16, .GoogleCast => 8009u16, .YouTubeLounge => 0u16, .Dlna => 52323u16 }
 }
 
 /// Normalizes the preferred max video quality cap (`2160p`, `1080p`, `720p`).
@@ -30,11 +39,15 @@ pub fn normalize_max_quality(raw: str) -> str {
 priv fn normalize_protocol_priority(order: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for raw in order {
-        if normalize_cast_protocol(raw) is .Some(p) && !out.contains(p) { out.push(p) }
+        if CastProtocol.parse(raw) is .Some(cp) {
+            let p = cp.as_slug()
+            if !out.contains(p) { out.push(p) }
+        }
     }
-    let defaults: [str; 3] = ["dlna", "airplay", "cast"]
+    let defaults: [CastProtocol; 3] = [.Dlna, .AirPlay, .GoogleCast]
     for d in defaults {
-        if !out.contains(d) { out.push(d.clone()) }
+        let slug = d.as_slug()
+        if !out.contains(slug) { out.push(slug) }
     }
     out
 }
@@ -160,27 +173,24 @@ pub fn LarkDb.get_playback_checkpoint(mut ldb: LarkDb, media_key: str) -> Option
     query_one(mut ldb, "SELECT ${CHECKPOINT_COLS} FROM playback_checkpoints WHERE media_key = ?", [val_text(key)], playback_checkpoint_from_row)?
 }
 
-priv fn prune_playback_checkpoints(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError }
-    requires max_rows > 0u64 {
-    prune_media_table(mut ldb, "playback_checkpoints", "CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC", max_rows)?
-}
-
 /// Saves or updates one playback checkpoint, then prunes overflow beyond
 /// [[MAX_PLAYBACK_CHECKPOINTS]] (2000), evicting finished/reset rows oldest-first
 /// before any in-progress checkpoints.
 pub fn LarkDb.save_playback_checkpoint(mut ldb: LarkDb, cp: PlaybackCheckpoint) needs { std.sys.Fs } fails { DbError } {
     let key = cp.media_key.trim()
     if key.is_empty() { return }
-    let _ = db_exec_params(
-        mut ldb,
-        "INSERT INTO playback_checkpoints (${CHECKPOINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
-        [
-            val_text(key), val_text(cp.title.trim()), val_text(cp.kind.trim()), val_text(cp.imdb_id.trim()),
-            val_int(cp.season.to_i64()), val_int(cp.episode.to_i64()), val_text(cp.source_url.trim()),
-            val_real(cp.position_secs), val_real(cp.duration_secs), val_int(cp.updated_at_ms),
-        ],
-    )?
-    prune_playback_checkpoints(mut ldb, MAX_PLAYBACK_CHECKPOINTS)?
+    ldb.transaction { mut tx =>
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO playback_checkpoints (${CHECKPOINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
+            [
+                val_text(key), val_text(cp.title.trim()), val_text(cp.kind.trim()), val_text(cp.imdb_id.trim()),
+                val_int(cp.season.to_i64()), val_int(cp.episode.to_i64()), val_text(cp.source_url.trim()),
+                val_real(cp.position_secs), val_real(cp.duration_secs), val_int(cp.updated_at_ms),
+            ],
+        )?
+        prune_media_table(mut tx, "playback_checkpoints", "CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC", MAX_PLAYBACK_CHECKPOINTS)?
+    }?
 }
 
 /// Lists persisted checkpoints newest-first (capped at [[MAX_PLAYBACK_CHECKPOINTS]]).

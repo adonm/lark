@@ -122,6 +122,7 @@ priv const DSP_IDX_M1_ENV: u64 = 2u64
 priv const DSP_IDX_M2_ENV: u64 = 3u64
 priv const DSP_IDX_BARGE_HITS: u64 = 4u64
 priv const DSP_IDX_BARGE_AGE: u64 = 5u64
+priv const DSP_IDX_X_POS: u64 = 6u64
 priv const DSP_IDX_W: u64 = 8u64
 priv const DSP_IDX_X: u64 = 72u64
 
@@ -151,19 +152,24 @@ priv fn dsp_sample_step(m1_s: i16, m2_s: i16, ref_s: i16, mut state: [f32], aec_
     state[DSP_IDX_HPF_X] = raw; state[DSP_IDX_HPF_Y] = y
     if !aec_active { return y }
 
-    let k = AUDIO_AEC_TAPS - 1u64
-    while k > 0u64 { state[DSP_IDX_X + k] = state[DSP_IDX_X + k - 1u64]; k -= 1u64 }
-    state[DSP_IDX_X] = ref_s.to_f32() * (1.0f32 / 32768.0f32)
+    let p = (state[DSP_IDX_X_POS].to_u64() + 1u64) & 63u64
+    state[DSP_IDX_X_POS] = p.to_f32()
+    state[DSP_IDX_X + p] = ref_s.to_f32() * (1.0f32 / 32768.0f32)
     let (y_hat, norm) = (0.0f32, 0.01f32)
+    let slot = p
     for t in 0u64..AUDIO_AEC_TAPS {
-        let xv = state[DSP_IDX_X + t]
+        let xv = state[DSP_IDX_X + slot]
         y_hat += state[DSP_IDX_W + t] * xv
         norm += xv * xv
+        slot = (slot + 63u64) & 63u64
     }
     let err = y * (1.0f32 / 32768.0f32) - y_hat
     let step = (0.18f32 * err) / norm
+    let wslot = p
     for t in 0u64..AUDIO_AEC_TAPS {
-        state[DSP_IDX_W + t] = clamp_f32(state[DSP_IDX_W + t] * 0.9999f32 + step * state[DSP_IDX_X + t], -2.0f32, 2.0f32)
+        let xv = state[DSP_IDX_X + wslot]
+        state[DSP_IDX_W + t] = clamp_f32(state[DSP_IDX_W + t] * 0.9999f32 + step * xv, -2.0f32, 2.0f32)
+        wslot = (wslot + 63u64) & 63u64
     }
     err * 32768.0f32
 }

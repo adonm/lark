@@ -6,68 +6,79 @@ priv fn sample_vu() -> Vec<u8> { [20u8, 35u8, 50u8, 65u8, 80u8, 92u8, 90u8, 75u8
 priv fn render_fb(st: UiState, opts: RenderOptions, vu: [u8], mut fb: Vec<u16>) -> RenderResult { render_ui(st, opts, vu, mut fb.items.slice_mut(0, SCREEN_PIXELS)) }
 priv fn hit_at(st: UiState, x: u16, y: u16) -> Option<(HitId, HitBox)> { hit_test_ui(st, 0, true, x, y) }
 priv fn mk_item(id: str, label: str, action: str, arg: str, tag: str) -> UiItem { UiItem { id: id.clone(), label: label.clone(), action: action.clone(), arg: arg.clone(), tag: tag.clone() } }
-priv fn mk_home(status: str, unix_ms: i64) -> UiState { UiState { screen: "home", status: status.clone(), station_name: "Kitchen", unix_ms, tz_offset_secs: PERTH_TZ_SECS } }
+priv fn mk_home(status: UiStatus, unix_ms: i64) -> UiState { UiState { screen: .Home, status, station_name: "Kitchen", unix_ms, tz_offset_secs: PERTH_TZ_SECS } }
+test "lark_ui: palette constants match rgb565_fb byte order" {
+    assert COL_BG == rgb565_fb(14u8, 15u8, 18u8) && COL_SURFACE == rgb565_fb(24u8, 26u8, 32u8)
+    assert COL_SURFACE_HI == rgb565_fb(38u8, 42u8, 52u8) && COL_BORDER == rgb565_fb(52u8, 56u8, 68u8)
+    assert COL_RULE == rgb565_fb(34u8, 37u8, 46u8) && COL_BAR_DIM == rgb565_fb(44u8, 48u8, 60u8)
+    assert COL_INK == rgb565_fb(242u8, 239u8, 233u8) && COL_MUTED == rgb565_fb(139u8, 144u8, 156u8)
+    assert COL_SIGNAL == rgb565_fb(255u8, 90u8, 31u8) && COL_MINT == rgb565_fb(78u8, 224u8, 168u8)
+    assert COL_WARN == rgb565_fb(245u8, 183u8, 79u8) && COL_DANGER == rgb565_fb(242u8, 78u8, 78u8)
+    assert COL_SKY == rgb565_fb(104u8, 168u8, 245u8) && COL_WHITE == rgb565_fb(255u8, 255u8, 255u8) && COL_BLACK == rgb565_fb(0u8, 0u8, 0u8)
+    assert rgb565_word_to_fb(0x1234u16) == 0x3412u16
+}
 test "lark_ui: clock, civil date, countdown, and UiState binary wire round-trip" {
     assert format_clock_hhmm(SAMPLE_UTC_MS, PERTH_TZ_SECS) == "14:55" && format_date_short(SAMPLE_UTC_MS, PERTH_TZ_SECS) == "THU 24 DEC" && format_clock_hhmm(0, 0) == "--:--"
     assert format_countdown(272_000) == "04:32" && format_countdown(3_661_000) == "1:01:01" && format_countdown(0) == "00:00"
-    let st = UiState { screen: "home", rev: 7u16, status: "speaking", station_name: "Kitchen", unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS, weather_text: "35° CLEAR", weather_icon: "sun", caption: "It is 35 degrees and clear in Perth right now.", vu_mode: 2u8 }
+    let st = UiState { screen: .Home, rev: 7u16, status: .Speaking, station_name: "Kitchen", unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS, weather_text: "35° CLEAR", weather_icon: "sun", caption: "It is 35 degrees and clear in Perth right now.", vu_mode: .Speaker }
     let raw = encode_ui_state(st); assert raw.len() < 350 && (decode_ui_state(raw) is .Some(d) && d == st)
 }
 test "lark_ui: renders all 8 Braun/TE screens, 60 FPS partial ticker/VU, and exact hit-testing" {
-    let (fb, vu) = (blank_fb(), sample_vu()); let idle = mk_home("idle", SAMPLE_UTC_MS); idle.weather_text = "35° CLEAR"; idle.weather_icon = "sun"
+    let (fb, vu) = (blank_fb(), sample_vu()); let idle = mk_home(.Idle, SAMPLE_UTC_MS); idle.weather_text = "35° CLEAR"; idle.weather_icon = "sun"
     let r_idle = render_fb(idle, RenderOptions {}, vu, mut fb)
-    assert r_idle.dirty.x1 == 360 && r_idle.dirty.y1 == 360 && !r_idle.needs_anim && r_idle.vu_mode == 0
+    assert r_idle.dirty.x1 == 360 && r_idle.dirty.y1 == 360 && !r_idle.needs_anim && r_idle.vu_mode == .Off
     assert hit_at(idle, 180, 140) is .Some((_, h1)) && h1.action == "listen"; assert hit_at(idle, 110, 284) is .Some((_, h2)) && h2.arg == "intercom"; assert hit_at(idle, 230, 284) is .Some((_, h3)) && h3.arg == "menu"
-    let speak = mk_home("speaking", SAMPLE_UTC_MS); speak.caption = "The quick brown fox jumps over the lazy dog across Perth."; speak.vu_mode = 2
-    let r_sp_full = render_fb(speak, RenderOptions {}, vu, mut fb); assert r_sp_full.needs_anim && r_sp_full.vu_mode == 2
+    let speak = mk_home(.Speaking, SAMPLE_UTC_MS); speak.caption = "The quick brown fox jumps over the lazy dog across Perth."; speak.vu_mode = .Speaker
+    let r_sp_full = render_fb(speak, RenderOptions {}, vu, mut fb); assert r_sp_full.needs_anim && r_sp_full.vu_mode == .Speaker
     let r_sp_fast = render_fb(speak, RenderOptions { elapsed_ms: 500, full_redraw: false }, vu, mut fb)
     assert r_sp_fast.dirty.y0 == HOME_TICKER_Y.to_u16() && r_sp_fast.dirty.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
     assert hit_test_ui(speak, 500, true, 180, 286) is .Some((_, hs)) && hs.action == "stop"
-    let menu = UiState { screen: "menu", title: "Menu", items: [mk_item("intercom", "Intercom", "menu-open", "intercom", "01"), mk_item("timers", "Timers", "menu-open", "timers", "02"), mk_item("volume", "Volume", "menu-open", "volume", "03"), mk_item("stats", "Stats", "menu-open", "stats", "04")] }
+    let menu = UiState { screen: .Menu, title: "Menu", items: [mk_item("intercom", "Intercom", "menu-open", "intercom", "01"), mk_item("timers", "Timers", "menu-open", "timers", "02"), mk_item("volume", "Volume", "menu-open", "volume", "03"), mk_item("stats", "Stats", "menu-open", "stats", "04")] }
     let _ = render_fb(menu, RenderOptions { pressed_idx: 2 }, vu, mut fb); assert hit_at(menu, 180, 180) is .Some((hid, hm)) && hid == HitId { raw: 2u32 } && hm.arg == "volume"
-    let vol = UiState { screen: "volume", volume: 70 }; let _ = render_fb(vol, RenderOptions {}, vu, mut fb)
+    let vol = UiState { screen: .Volume, volume: 70 }; let _ = render_fb(vol, RenderOptions {}, vu, mut fb)
     assert hit_at(vol, 100, 210) is .Some((_, hv1)) && hv1.arg == "-10" && (hit_at(vol, 240, 210) is .Some((_, hv2)) && hv2.arg == "10")
-    let alert = UiState { screen: "timer_alert", heading: "00:00", timer_label: "PASTA", ringing: true }; let _ = render_fb(alert, RenderOptions {}, vu, mut fb)
+    let alert = UiState { screen: .TimerAlert, heading: "00:00", timer_label: "PASTA", ringing: true }; let _ = render_fb(alert, RenderOptions {}, vu, mut fb)
     assert hit_at(alert, 10, 10) is .Some((_, ha)) && ha.action == "stop"
-    let _ = render_fb(UiState { screen: "card", title: "TIMER", heading: "PASTA", body: "8 minutes remaining", accent: "mint", progress: 45 }, RenderOptions {}, vu, mut fb)
-    let _ = render_fb(UiState { screen: "pair", title: "PAIR LARK", qr_size: 8, qr_bits_hex: "aa55aa55aa55aa55" }, RenderOptions {}, vu, mut fb)
-    let _ = render_fb(UiState { screen: "stats", stats: [UiStatRow { label: "Station", value: "Kitchen" }] }, RenderOptions {}, vu, mut fb)
+    let _ = render_fb(UiState { screen: .Card, title: "TIMER", heading: "PASTA", body: "8 minutes remaining", accent: .Mint, progress: 45 }, RenderOptions {}, vu, mut fb)
+    let _ = render_fb(UiState { screen: .Pair, title: "PAIR LARK", qr_size: 8, qr_bits_hex: "aa55aa55aa55aa55" }, RenderOptions {}, vu, mut fb)
+    let _ = render_fb(UiState { screen: .Stats, stats: [UiStatRow { label: "Station", value: "Kitchen" }] }, RenderOptions {}, vu, mut fb)
     assert !render_fb(idle, RenderOptions { elapsed_ms: 60_000, linked: false }, vu, mut fb).needs_anim
 }
 test "lark_ui: monochrome NotoEmoji atlas renders inline emojis cleanly without duplication" {
     assert emoji_atlas_index(0x2600u32).is_some() && emoji_atlas_index(0x1F50Au32).is_some() && emoji_atlas_index(0x1F389u32).is_some() && starts_with_emoji("☀️ 35° CLEAR") && !starts_with_emoji("35° CLEAR")
+    assert emoji_atlas_index('A') is .None && emoji_atlas_index(0xFFFFu32) is .None
     let w_plain = measure_text("☀", 2); assert w_plain == EMOJI_ADVANCE_PX * 2 && measure_text("☀️", 2) == w_plain
-    let fb = blank_fb(); draw_text(mut fb.items.slice_mut(0, SCREEN_PIXELS), 60, 100, "🔊 75% 🎉", 2, col_ink())
+    let fb = blank_fb(); draw_text(mut fb.items.slice_mut(0, SCREEN_PIXELS), 60, 100, "🔊 75% 🎉", 2, COL_INK)
     let lit_emoji: u64 = 0
-    for yy in 100u64..122u64 { for xx in 60u64..82u64 { if fb[yy * SCREEN_W.to_u64() + xx] == col_ink() { lit_emoji += 1 } } }
+    for yy in 100u64..122u64 { for xx in 60u64..82u64 { if fb[yy * SCREEN_W.to_u64() + xx] == COL_INK { lit_emoji += 1 } } }
     assert lit_emoji > 20
 }
 @budget(max_heap_allocs: 0)
 priv fn run_zero_alloc_anim_tick(caption: [u8], vu: [u8], mut fb: [u16]) -> DirtyRect { render_ui_anim_zero_alloc(ANIM_KIND_SPEAKING, caption, 0, 175, 200, 650, vu, mut fb) }
 test "lark_ui: 60 FPS anim tick allocates 0 heap bytes and smart clock redraw schedules minute/timer ticks" {
-    let ts: i64 = 1_798_095_315_000; let speak = mk_home("speaking", ts); speak.caption = "☀️ Sunny 34° in Perth right now! 🎉"; speak.vu_mode = 2
+    let ts: i64 = 1_798_095_315_000; let speak = mk_home(.Speaking, ts); speak.caption = "☀️ Sunny 34° in Perth right now! 🎉"; speak.vu_mode = .Speaker
     let raw = encode_ui_state(speak); let (off, len) = wire_caption_span(raw)
     assert len > 0 && off.to_u64() + len.to_u64() <= raw.len()
     assert ui_anim_kind(speak, true) == ANIM_KIND_SPEAKING && next_clock_redraw_ms(speak, 0, true) == 45_000
-    assert next_clock_redraw_ms(UiState { screen: "home", status: "idle", unix_ms: ts, timer_end_ms: ts + 60_000 }, 0, true) == 1000 && next_clock_redraw_ms(UiState { screen: "menu", unix_ms: ts }, 0, true) == 0
+    assert next_clock_redraw_ms(UiState { screen: .Home, status: .Idle, unix_ms: ts, timer_end_ms: ts + 60_000 }, 0, true) == 1000 && next_clock_redraw_ms(UiState { screen: .Menu, unix_ms: ts }, 0, true) == 0
     let (fb, vu) = (blank_fb(), sample_vu()); let d = run_zero_alloc_anim_tick(raw.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], vu, mut fb.items.slice_mut(0, SCREEN_PIXELS))
     assert d.y0 == HOME_TICKER_Y.to_u16() && d.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
 }
 test "lark_ui: choice, checklist, and canvas screens render and hit-test cleanly" {
     let fb = blank_fb(); let vu: Vec<u8> = Vec.filled(12, 0u8)
-    let choice = UiState { screen: "choice", title: "TIMER", heading: "How long?", items: [mk_item("c0", "10 min", "choice-pick", "10 min", "A"), mk_item("c1", "15 min", "choice-pick", "15 min", "B")] }
+    let choice = UiState { screen: .Choice, title: "TIMER", heading: "How long?", items: [mk_item("c0", "10 min", "choice-pick", "10 min", "A"), mk_item("c1", "15 min", "choice-pick", "15 min", "B")] }
     let _ = render_fb(choice, RenderOptions {}, vu, mut fb); assert hit_at(choice, 180, 110) is .Some((_, hc)) && hc.action == "choice-pick" && hc.arg == "10 min"
-    let chk = UiState { screen: "checklist", title: "SHOPPING", items: [mk_item("0", "Milk", "checklist-toggle", "shared|shopping|0", ""), mk_item("1", "Eggs", "checklist-toggle", "shared|shopping|1", "x")] }
+    let chk = UiState { screen: .Checklist, title: "SHOPPING", items: [mk_item("0", "Milk", "checklist-toggle", "shared|shopping|0", ""), mk_item("1", "Eggs", "checklist-toggle", "shared|shopping|1", "x")] }
     let _ = render_fb(chk, RenderOptions {}, vu, mut fb); assert hit_at(chk, 180, 140) is .Some((_, hk)) && hk.action == "checklist-toggle" && hk.arg == "shared|shopping|1"
-    let canvas = UiState { screen: "canvas", title: "SCORE", body: "rect 60 80 240 160 surface\nbar 70 100 220 20 75 mint\nspark 70 140 220 70 orange 10,35,60,90,45\nline 60 220 300 220 sky\ntext 70 226 2 ink LYRA 3 : 2" }
+    let canvas = UiState { screen: .Canvas, title: "SCORE", body: "rect 60 80 240 160 surface\nbar 70 100 220 20 75 mint\nspark 70 140 220 70 orange 10,35,60,90,45\nline 60 220 300 220 sky\ntext 70 226 2 ink LYRA 3 : 2" }
     let _ = render_fb(canvas, RenderOptions {}, vu, mut fb); assert hit_at(canvas, 180, 286) is .Some((_, hcv)) && hcv.action == "menu-back"
 }
 test "lark_ui: battery badge wire round-trip, legacy decode, and Home rendering" {
-    let st = UiState { screen: "home", station_name: "KITCHEN", status: "idle", battery_pct: 78, charging: true }; let raw = encode_ui_state(st)
+    let st = UiState { screen: .Home, station_name: "KITCHEN", status: .Idle, battery_pct: 78, charging: true }; let raw = encode_ui_state(st)
     let .Some(dec) = decode_ui_state(raw) else { assert false; return }; assert dec.battery_pct == 78 && dec.charging
     let .Some(legacy) = decode_ui_state(raw.view_of()[0..(raw.len() - 1)]) else { assert false; return }; assert legacy.battery_pct == -1 && legacy.charging
     let (fb_with, fb_without) = (blank_fb(), blank_fb()); let vu: Vec<u8> = Vec.filled(12, 0u8)
-    let _ = render_fb(st, RenderOptions {}, vu, mut fb_with); let _ = render_fb(UiState { screen: "home", station_name: "KITCHEN", status: "idle", battery_pct: -1i8, charging: false }, RenderOptions {}, vu, mut fb_without)
+    let _ = render_fb(st, RenderOptions {}, vu, mut fb_with); let _ = render_fb(UiState { screen: .Home, station_name: "KITCHEN", status: .Idle, battery_pct: -1i8, charging: false }, RenderOptions {}, vu, mut fb_without)
     let diff_px: u64 = 0
     for y in 316u64..332u64 { for x in 120u64..240u64 { let idx = y * SCREEN_W.to_u64() + x; if fb_with[idx] != fb_without[idx] { diff_px += 1 } } }
     assert diff_px >= 60
@@ -77,12 +88,12 @@ priv fn hot_path_encode_ui_state_into(state: UiState, mut buf: std.bytes.Bytes) 
     encode_ui_state_into(state, mut buf); let (cap_off, cap_len) = wire_caption_span(buf.view_of()); (buf.len(), cap_off, cap_len, next_clock_redraw_ms(state, 1500, true))
 }
 test "lark_ui: hot-path UI_STATE encoding performs zero heap allocations into reused buffer" {
-    let state = UiState { rev: 42u16, screen: "home", status: "listening", station_name: "Kitchen", weather_text: "22C Sunny", weather_icon: "sun", caption: "Setting a ten minute pasta timer.", unix_ms: 1_767_225_600_000, tz_offset_secs: PERTH_TZ_SECS, volume: 65, battery_pct: 84, charging: true }
+    let state = UiState { rev: 42u16, screen: .Home, status: .Listening, station_name: "Kitchen", weather_text: "22C Sunny", weather_icon: "sun", caption: "Setting a ten minute pasta timer.", unix_ms: 1_767_225_600_000, tz_offset_secs: PERTH_TZ_SECS, volume: 65, battery_pct: 84, charging: true }
     let buf = std.bytes.Bytes.with_capacity(1024); let (n, cap_off, cap_len, redraw_ms) = hot_path_encode_ui_state_into(state, mut buf)
     assert n > 53 && cap_off > 50 && cap_len == 33 && redraw_ms > 0 && buf.view_of().eq(encode_ui_state(state).view_of())
 }
 test "lark_ui: listening Now Playing screen renders progress and exposes all 4 touch controls" {
-    let st = UiState { screen: "listening", status: "playing", title: "NOW PLAYING", heading: "Dune — Chapter 4", body: "12:34 / 45:00", progress: 28, volume: 65 }
+    let st = UiState { screen: .Listening, status: .Playing, title: "NOW PLAYING", heading: "Dune — Chapter 4", body: "12:34 / 45:00", progress: 28, volume: 65 }
     let fb = blank_fb(); let vu: Vec<u8> = []; let res = render_fb(st, RenderOptions {}, vu, mut fb); assert res.hits.len() == 4
     assert hit_at(st, 80, 225) is .Some((_, b)) && b.action == "listen-back"; assert hit_at(st, 180, 225) is .Some((_, t)) && t.action == "listen-toggle"
     assert hit_at(st, 260, 225) is .Some((_, f)) && f.action == "listen-fwd"; assert hit_at(st, 180, 280) is .Some((_, s)) && s.action == "listen-stop"
@@ -103,27 +114,33 @@ priv fn gen_ui_state(mut t: std.Tape) -> UiState {
     for _i in 0..t.uint_span(0, 4) { items.push(UiItem { id: t.ascii(20), label: t.utf8(32), detail: t.ascii(24), action: t.ascii(24), arg: t.ascii(24), tag: t.ascii(8) }) }
     let stats: Vec<UiStatRow> = []
     for _i in 0..t.uint_span(0, 4) { stats.push(UiStatRow { label: t.utf8(24), value: t.utf8(24) }) }
+    let screens: [ScreenKind; 12] = [.Home, .Menu, .List, .Volume, .Stats, .Card, .Choice, .Checklist, .Canvas, .Listening, .Pair, .TimerAlert]
+    let statuses: [UiStatus; 7] = [.Idle, .Listening, .Recording, .Thinking, .Speaking, .Playing, .Paused]
+    let accents: [Accent; 5] = [.Orange, .Mint, .Sky, .Warn, .Danger]
+    let vu_modes: [VuMode; 3] = [.Off, .Mic, .Speaker]
     UiState {
-        screen: t.utf8(24), rev: t.draw<u16>(), status: t.utf8(16), station_name: t.utf8(32),
+        screen: screens[t.pick(12)], rev: t.draw<u16>(), status: statuses[t.pick(7)], station_name: t.utf8(32),
         unix_ms: t.draw<i64>(), tz_offset_secs: t.draw<i64>(), weather_text: t.utf8(32), weather_icon: t.ascii(12),
         timer_label: t.utf8(32), timer_end_ms: t.draw<i64>(), status_label: t.utf8(24), caption: t.utf8(64),
         ticker_speed_px_s: t.draw<u16>(), ticker_hold_ms: t.draw<u16>(), ticker_elapsed_ms: t.draw<u64>(),
-        vu_mode: t.draw<u8>(), subtle_listen: t.bool(), show_intercom: t.bool(), auto_listen: t.bool(), volume: t.draw<u8>(),
-        title: t.utf8(32), heading: t.utf8(32), body: t.utf8(64), accent: t.ascii(12), progress: t.draw<i32>(), has_banner: t.bool(), ringing: t.bool(), page: t.draw<u32>(),
+        vu_mode: vu_modes[t.pick(3)], subtle_listen: t.bool(), show_intercom: t.bool(), auto_listen: t.bool(), volume: t.draw<u8>(),
+        title: t.utf8(32), heading: t.utf8(32), body: t.utf8(64), accent: accents[t.pick(5)], progress: t.draw<i32>(), has_banner: t.bool(), ringing: t.bool(), page: t.draw<u32>(),
         active_id: t.ascii(20), empty_text: t.utf8(24), items, stats, qr_size: t.draw<u16>(), qr_bits_hex: t.ascii(24), battery_pct: t.draw<i8>(), charging: t.bool(),
     }
 }
 priv fn gen_render_state(mut t: std.Tape, elapsed_ms: u64) -> UiState {
-    let screens: [str; 11] = ["home", "menu", "volume", "timer_alert", "card", "pair", "stats", "choice", "checklist", "canvas", "listening"]; let statuses: [str; 4] = ["idle", "listening", "speaking", "recording"]
+    let screens: [ScreenKind; 11] = [.Home, .Menu, .Volume, .TimerAlert, .Card, .Pair, .Stats, .Choice, .Checklist, .Canvas, .Listening]
+    let statuses: [UiStatus; 4] = [.Idle, .Listening, .Speaking, .Recording]
     let items: Vec<UiItem> = []
     for i in 0..t.uint_span(1, 4) { items.push(UiItem { id: "it-${i}", label: t.ascii(16), detail: t.ascii(12), action: "act-${i}", arg: t.ascii(12), tag: t.ascii(4) }) }
     let stats: Vec<UiStatRow> = [UiStatRow { label: "Station", value: t.ascii(12) }]
+    let vu_modes: [VuMode; 4] = [.Off, .Off, .Mic, .Speaker]
     UiState {
-        screen: screens[t.pick(11)].clone(), rev: t.draw<u16>(), status: statuses[t.pick(4)].clone(), station_name: "Kitchen", unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS,
+        screen: screens[t.pick(11)], rev: t.draw<u16>(), status: statuses[t.pick(4)], station_name: "Kitchen", unix_ms: SAMPLE_UTC_MS, tz_offset_secs: PERTH_TZ_SECS,
         weather_text: t.ascii(16), weather_icon: t.ascii(8), timer_label: t.ascii(12), timer_end_ms: if t.bool() { SAMPLE_UTC_MS + 60_000 } else { 0 },
         status_label: t.ascii(12), caption: t.utf8(48), ticker_speed_px_s: t.draw<u16>(), ticker_hold_ms: t.draw<u16>(), ticker_elapsed_ms: t.uint_span(0, std.u64.MAX - elapsed_ms),
-        vu_mode: t.uint_span(0, 3).to_u8(), subtle_listen: t.bool(), show_intercom: t.bool(), auto_listen: t.bool(), volume: t.uint_span(0, 101).to_u8(),
-        title: t.ascii(16), heading: t.ascii(16), body: t.ascii(32), accent: "mint", progress: (t.uint_span(0, 101).to_i32()) - 1, has_banner: t.bool(), ringing: t.bool(),
+        vu_mode: vu_modes[t.pick(4)], subtle_listen: t.bool(), show_intercom: t.bool(), auto_listen: t.bool(), volume: t.uint_span(0, 101).to_u8(),
+        title: t.ascii(16), heading: t.ascii(16), body: t.ascii(32), accent: .Mint, progress: (t.uint_span(0, 101).to_i32()) - 1, has_banner: t.bool(), ringing: t.bool(),
         page: t.uint_span(0, 3).to_u32(), active_id: t.ascii(16), empty_text: t.ascii(16), items, stats, qr_size: t.uint_span(0, 16).to_u16(), qr_bits_hex: t.ascii(16), battery_pct: t.draw<i8>(), charging: t.bool(),
     }
 }

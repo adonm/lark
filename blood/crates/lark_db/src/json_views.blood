@@ -1,0 +1,75 @@
+/// Canonical `@derive(std.Json)` row projections shared across `lark_core`, `lark_http`, and `lark_llm`.
+namespace lark_db
+
+/// Sanitizes a stored raw JSON value, falling back to a JSON string literal when malformed.
+pub fn normalize_raw_json_value(raw: str) -> str {
+    match (try std.json.Value.parse(raw)) {
+        .Ok(_) => raw.clone(),
+        .Err(_) => std.json.encode(raw),
+    }
+}
+
+/// Wire view of a memory row (`value` embedded as raw JSON).
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryRowJson {
+    pub scope: str,
+    pub key: str,
+    @std.Json(raw, rename: "value") pub value_json: str,
+    pub version: i64,
+    pub updated_at: i64,
+    pub updated_by: str,
+}
+
+/// Wire view of a memory row for the admin API (includes legacy `updatedBy` alias).
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryRowAdminJson {
+    pub scope: str,
+    pub key: str,
+    @std.Json(raw, rename: "value") pub value_json: str,
+    pub version: i64,
+    pub updated_at: i64,
+    pub updated_by: str,
+    pub updatedBy: str,
+}
+
+pub fn MemoryRow.json_view(row: MemoryRow) -> MemoryRowJson {
+    MemoryRowJson {
+        scope: row.scope.clone(), key: row.key.clone(), value_json: normalize_raw_json_value(row.value_json),
+        version: row.version, updated_at: row.updated_at, updated_by: row.updated_by.clone(),
+    }
+}
+
+pub fn MemoryRow.admin_json_view(row: MemoryRow) -> MemoryRowAdminJson {
+    let ub = row.updated_by.clone()
+    MemoryRowAdminJson {
+        scope: row.scope.clone(), key: row.key.clone(), value_json: normalize_raw_json_value(row.value_json),
+        version: row.version, updated_at: row.updated_at, updated_by: ub.clone(), updatedBy: ub,
+    }
+}
+
+/// Wire view of a timer state (matches `TimerState.to_json` and `/api/timers`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimerJson {
+    pub id: str,
+    pub station_id: str,
+    pub label: str,
+    pub say: str,
+    pub notes: Vec<str>,
+    @std.Json(omit_empty) pub r#recur: str,
+    pub wake_agent: bool,
+    pub created_at: str,
+    pub chime: str,
+    pub fire_at: str,
+    pub fire_at_local: str,
+    pub remaining_s: i64,
+    @std.Json(omit_empty) pub remaining_seconds: Option<i64>,
+}
+
+pub fn TimerRow.json_view(row: TimerRow, fire_at_local: str, remaining_s: i64) -> TimerJson {
+    TimerJson {
+        id: row.id.clone(), station_id: row.station_id.clone(), label: row.label.clone(), say: row.say.clone(),
+        notes: row.notes.clone(), r#recur: row.r#recur.clone(), wake_agent: row.wake_agent,
+        created_at: row.created_at.clone(), chime: row.chime.clone(), fire_at: row.fire_at.clone(),
+        fire_at_local: fire_at_local.clone(), remaining_s, remaining_seconds: .None,
+    }
+}

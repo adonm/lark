@@ -1,10 +1,6 @@
 /// Pure-Blood zero-heap Wire Protocol v2 framing, edge URL parser, reconnect/watchdog policy, and mDNS codec.
 namespace lark_fw
 
-pub const PROTO_MAGIC: u8 = 0x4cu8
-pub const PROTO_MAX_PAYLOAD: u32 = 327680u32
-pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
-
 pub const NET_BACKOFF_MIN_MS: i32 = 1000i32
 pub const NET_BACKOFF_MAX_MS: i32 = 30000i32
 pub const NET_BACKOFF_STEP_AT_MS: i32 = 16000i32
@@ -22,7 +18,7 @@ pub const NET_OFFLINE_REBOOT: u8 = 2u8
 @export("lark_fw_proto_pack_hdr")
 pub fn lark_fw_proto_pack_hdr(mut dst: [u8], msg_type: u8, seq: u16, length: u32) -> bool {
     if dst.len() < 8u64 { return false }
-    dst[0u64] = PROTO_MAGIC; dst[1u64] = msg_type
+    dst[0u64] = lark_proto.PROTO_MAGIC; dst[1u64] = msg_type
     put_u16_le(mut dst, 2u64, seq)
     put_u32_le(mut dst, 4u64, length)
     true
@@ -31,9 +27,9 @@ pub fn lark_fw_proto_pack_hdr(mut dst: [u8], msg_type: u8, seq: u16, length: u32
 /// Validates and unpacks an 8-byte Wire Protocol v2 header into `out_fields[0..3]` = `[type, seq, length]`.
 @export("lark_fw_proto_unpack_hdr")
 pub fn lark_fw_proto_unpack_hdr(src: [u8], mut out_fields: [u32]) -> bool {
-    if src.len() < 8u64 || out_fields.len() < 3u64 || src[0u64] != PROTO_MAGIC { return false }
+    if src.len() < 8u64 || out_fields.len() < 3u64 || src[0u64] != lark_proto.PROTO_MAGIC { return false }
     let length = read_u32_le(src, 4u64)
-    if length > PROTO_MAX_PAYLOAD { return false }
+    if length.to_u64() > lark_proto.PROTO_MAX_PAYLOAD { return false }
     out_fields[0u64] = src[1u64].to_u32()
     out_fields[1u64] = read_u16_le(src, 2u64).to_u32()
     out_fields[2u64] = length
@@ -108,7 +104,7 @@ pub fn lark_fw_proto_parse_edge_url(url: [u8], mut host_out: [u8], mut port_out:
     let .Some((p, custom_port)) = strip_edge_scheme(url) else { return false }
     let .Some(auth_end) = find_authority_end(url, p) else { return false }
     let .Some((host_start, host_end, port_start, port_end)) = split_host_port(url, p, auth_end) else { return false }
-    let port: u16 = DEFAULT_DEVICE_PORT
+    let port: u16 = lark_proto.DEVICE_PORT
     if port_start != 0u64 || port_end != 0u64 {
         let .Some(parsed) = parse_port_slice(url, port_start, port_end) else { return false }
         if custom_port { port = parsed }

@@ -23,7 +23,7 @@ priv fn open_seeded_db(db_path: str, seed_media: bool = false) -> lark_db.LarkDb
     }
     db
 }
-priv fn build_test_router(data_dir: str, seed_media: bool = false) -> (lark_core.Router, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { lark_db.DbError, lark_core.RemoteError } {
+priv fn build_test_router(data_dir: str, seed_media: bool = false) -> (lark_core.Router, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { lark_db.DbError, lark_core.CoreError } {
     let db = open_seeded_db(std.path.join(data_dir, "lark.db"), seed_media)?
     let router = lark_core.Router.new(lark_core.RouterConfig { data_dir: data_dir.clone(), http_port: 8765u16, tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, move db)
     errdefer lark_core.Router.release(move router)
@@ -38,14 +38,14 @@ priv fn test_remote_asset_tag(data_dir: str, filename: str) -> str needs { std.s
 }
 priv struct TestClient {
     priv config: HttpConfig, priv server: http.TestServer, priv router_box: Shared<Mutex<lark_core.Router>>,
-    priv limiters: Shared<ApiLimiters>, priv streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    priv limiters: Shared<ApiLimiters>, priv streams: Shared<Mutex<SseStreamTable>>,
     priv asset_cache: Shared<Mutex<RemoteAssetCache>>, priv sse_cache: Shared<Mutex<SseRenderCache>>,
 }
-priv layer TestLarkExchange(config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>, streams: Shared<Mutex<Map<u64, SseStreamState>>>, asset_cache: Shared<Mutex<RemoteAssetCache>>): http.Exchange
+priv layer TestLarkExchange(config: HttpConfig, router_box: Shared<Mutex<lark_core.Router>>, limiters: Shared<ApiLimiters>, streams: Shared<Mutex<SseStreamTable>>, asset_cache: Shared<Mutex<RemoteAssetCache>>): http.Exchange
     needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { exchange_handle_request(config, router_box, limiters, streams, asset_cache, meta, req) }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { let _ = Shared.with_mutex(streams) { mut m => m.remove(meta.conn_id.raw()) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { let _ = Shared.with_mutex(streams) { mut tbl => tbl.remove(meta.conn_id.raw()) } }
 }
 priv layer TestRoutesExchange: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_lark_routes(mut b)? }
@@ -70,13 +70,13 @@ priv fn do_call(client: TestClient, method: http.Method, target: str, headers: [
     .Ok(client.call(req))
 }
 priv fn run_inprocess_test(prefix: str, admin_rate: u64 = 30, admin_burst: u64 = 120, seed_media: bool = false, check: (TestClient, str, str) -> std.Result<(), HttpError>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, lark_db.DbError, lark_core.RemoteError, HttpError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, lark_db.DbError, lark_core.CoreError, HttpError } {
     let server = make_test_server()?; let tmp = std.test.TempDir.with_prefix(prefix)?; defer std.test.TempDir.close_quiet(move tmp)
     let (router, tok) = build_test_router(tmp.path(), seed_media)?
     let cfg = HttpConfig { host: "127.0.0.1", port: 0, admin_token: "admin-secret", data_dir: tmp.path().clone(), admin_rate_per_sec: admin_rate, admin_burst }
     let router_box = Shared.new_mutex(router)
     let limiters = Shared.new(ApiLimiters { admin: make_limiter(cfg.admin_rate_per_sec, cfg.admin_burst), remote: make_limiter(cfg.remote_rate_per_sec, cfg.remote_burst) })
-    let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new()); let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
+    let streams: Shared<Mutex<SseStreamTable>> = Shared.new_mutex(new_sse_stream_table()); let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
     let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0, state_json: "", ui_states_json: "" })
     let client = TestClient { config: cfg, server, router_box, limiters, streams, asset_cache, sse_cache }; defer TestClient.close(move client)
     match check(client, tok, tmp.path().clone()) { .Ok(()) => (), .Err(e) => fail e }
@@ -85,6 +85,54 @@ test "common: constant-time token compare, query, cookie, percent codec, and JSO
     assert token_matches("secret-123", "secret-123") && !token_matches("secret-124", "secret-123") && !token_matches("", "")
     assert is_json_content_type("application/json") && is_json_content_type("Application/JSON; charset=utf-8") && !is_json_content_type("text/plain")
     assert percent_decode("hello%20world%2F1")? == "hello world/1" && query_param("a=1&q=mars+rovers", "q") == .Some("mars rovers") && parse_cookie_value("foo=bar; lark_remote=tok%2B123", REMOTE_COOKIE) == .Some("tok+123")
+}
+
+test "http: cached query params, case-insensitive headers, and SseStreamTable in-place mutation" {
+    let raw = "a=1&q=mars+rovers&n=42"
+    let req = HttpRequest {
+        method: "GET", raw_target: "/x?${raw}", path: "/x", query_raw: raw,
+        headers: [HttpHeader { name: "Content-Type", value: "application/json" }, HttpHeader { name: "X-Test", value: "ok" }],
+        query_params: parse_query_params(raw), query_parsed: true,
+    }
+    assert req.query_param("q") == .Some("mars rovers") && req.query_param("n") == .Some("42") && req.query_param("missing") == .None
+    assert req.header("content-type") == .Some("application/json") && req.header("X-TEST") == .Some("ok") && req.header("absent") == .None
+    let legacy = HttpRequest { method: "GET", raw_target: "/x?a=1", path: "/x", query_raw: "a=1" }
+    assert legacy.query_param("a") == .Some("1")
+    let tbl = new_sse_stream_table()
+    tbl.insert(7u64, SseStreamState { scope_id: "household", raw_token: "tok", sent_init: false, init_since: .None,
+        last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 })
+    let mutated = tbl.with_mut(7u64) { mut s => s.last_version = 9u64; s.sent_init = true }
+    assert mutated.is_some()
+    let got = tbl.with_mut(7u64) { mut s => (s.last_version, s.sent_init) }
+    assert match got { .Some((9u64, true)) => true, _ => false }
+    assert tbl.with_mut(99u64) { mut s => s.last_version = 1u64 }.is_none()
+    assert tbl.remove(7u64) is .Some(_) && tbl.remove(7u64).is_none()
+    tbl.insert(8u64, SseStreamState { scope_id: "household", raw_token: "tok", sent_init: false, init_since: .None,
+        last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 })
+    assert tbl.remove(8u64) is .Some(_)
+}
+
+test "http: SSE step coalesces rapid version bumps and rejects revoked tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-sse-step")?; defer std.test.TempDir.close_quiet(move tmp)
+        let (router, tok) = build_test_router(tmp.path())?; defer lark_core.Router.release(move router)
+        let cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache { version: 0u64, state_json: "", ui_states_json: "" }); defer Shared.release_mutex(move cache)
+        let st = SseStreamState { scope_id: "household", raw_token: tok, sent_init: false, init_since: .None,
+            last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 0u64, last_render_ms: 0u64 }
+        let base_ver = router.subscribe_version()
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let step1 = step_sse_stream(mut st, router, cache, 1000u64, mut out)
+        assert step1 is http.PullStep.More && st.sent_init && st.last_render_ms == 1000u64 && st.last_version == base_ver && out.len() > 0u64
+        let ver = router.notify(); assert ver == base_ver + 1u64
+        out.clear()
+        let step2 = step_sse_stream(mut st, router, cache, 1050u64, mut out)
+        assert step2 is http.PullStep.Wait && out.len() == 0u64 && st.last_version == base_ver
+        let step3 = step_sse_stream(mut st, router, cache, 1100u64, mut out)
+        assert step3 is http.PullStep.Wait && st.last_version == ver && st.last_render_ms == 1100u64
+        let bad = SseStreamState { scope_id: "household", raw_token: "revoked", sent_init: true, init_since: .None,
+            last_version: 0u64, last_state: "", last_ui_states: "", last_activity_ms: 1000u64, last_render_ms: 1000u64 }
+        assert step_sse_stream(mut bad, router, cache, 1100u64, mut out) is http.PullStep.Done
+    }
 }
 @tag("slow")
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
@@ -181,10 +229,10 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
         ensure(match decode_b64_ui(virt_b64) { .Some(ui) => ui.volume == 100u8, .None => false }, "virtual volume 100")?
         let tap_menu = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-open","arg":"menu"}"#))?
         let menu_b64 = match parse_json_body(tap_menu)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
-        ensure(tap_menu.status == 200u16 && match decode_b64_ui(menu_b64) { .Some(ui) => ui.screen == "menu" && !ui.items.is_empty(), .None => false }, "tap menu")?
+        ensure(tap_menu.status == 200u16 && match decode_b64_ui(menu_b64) { .Some(ui) => ui.screen == .Menu && !ui.items.is_empty(), .None => false }, "tap menu")?
         let tap_back = do_call(client, .Post, "/remote/api/vocat/tap", hdr_json, .Some(r#"{"station":"virtual","action":"menu-back","arg":""}"#))?
         let back_b64 = match parse_json_body(tap_back)?.get_view("ui_state_b64") { .Some(v) => v.as_str() ?? "", .None => "" }
-        ensure(tap_back.status == 200u16 && match decode_b64_ui(back_b64) { .Some(ui) => ui.screen == "home", .None => false }, "tap back")?
+        ensure(tap_back.status == 200u16 && match decode_b64_ui(back_b64) { .Some(ui) => ui.screen == .Home, .None => false }, "tap back")?
         ensure(do_call(client, .Post, "/remote/api/vocat/voice", [("Content-Type", "application/json")], .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 401u16, "voice 401")?
         ensure(do_call(client, .Post, "/remote/api/vocat/voice", hdr_json, .Some(r#"{"station":"virtual","pcm16_b64":"AAAA"}"#))?.status == 400u16, "voice 400")?
     } }? }
@@ -270,7 +318,8 @@ test "http: RouterBuilder canonical route table & OpenAPI 3.1 generation stay in
     assert (match parsed.get_view("openapi") { .Some(v) => v.as_str() ?? "", .None => "" }) == "3.1.0" && parsed.get_view("paths").is_some()
     provide { std.sys.Host } {
         let disk_opt: Option<str> = try std.sys.Fs.read_text("../docs/public/openapi.json")
-        if disk_opt is .Some(disk_doc) { for spec in lark_http_route_specs() { if spec.documented { assert disk_doc.contains("\"${spec.path}\"") } } }
+        assert disk_opt.is_some()
+        if disk_opt is .Some(disk_doc) { assert generate_openapi_json() == disk_doc.trim() }
     }
 }
 priv layer HttpCaptureLog(items: Shared<Mutex<Vec<str>>>): std.Log {
@@ -439,5 +488,48 @@ test "http: live TCP /remote/events SSE re-verifies token and honors per-client 
                 ensure(live_wait_closed(fd, 5_000_000_000u64), "revoked SSE stream closes")?
             }
         }
+    }
+}
+
+priv fn batch5_seed_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let db = lark_db.LarkDb.open_memory()?; errdefer lark_db.LarkDb.close(move db)
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "zoey", auto_listen: true, updated_at: .Some(1_795_651_200_000i64) })?
+    let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "", auto_listen: true, updated_at: .Some(1_795_651_200_000i64) })?
+    let _ = db.upsert_terminal(lark_db.Terminal { id: "term-kitchen", kind: "esp-vocat", station_id: .Some("kitchen"), ip: "192.168.1.42", port: 0i64, last_seen: 1_795_651_200_000i64, created_at: "2026-11-26T00:00:00Z" })?
+    let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: "dinner", value_json: "\"Tacos at 6\"", updated_by: "Dad", updated_at: .Some(1_795_651_202_000i64) })?
+    let _ = db.insert_timer(lark_db.TimerRow { id: "t-pasta", station_id: "kitchen", label: "Pasta", say: "Steep done", chime: "celebrate", wake_agent: false, created_at: "2026-11-26T00:00:00Z", fire_at: "2026-11-26T00:10:00Z", notes: ["C5:150"], r#recur: "daily" })?
+    db
+}
+priv fn do_get(cfg: HttpConfig, router: lark_core.Router, cache: view Shared<Mutex<RemoteAssetCache>>, path: str, rid: u32, headers: Vec<HttpHeader>, expected: str) -> bool
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, lark_core.TunnelRunner, std.tasks.Tasks, onnx.GpuAccel } {
+    let req = HttpRequest { method: "GET", raw_target: path.clone(), path: path.clone(), query_raw: "", headers: headers.clone(), route_id: rid }
+    let resp = dispatch_request(cfg, router, cache, req)
+    match resp { .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()) == expected, .Sse { .. } => false }
+}
+test "golden: admin and /remote HTTP JSON endpoints preserve exact wire bytes" {
+    let health_golden = r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":false,"smart_turn":false,"models_ready":false,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"},"smart_turn":{"state":"loading"}},"stations":2,"terminals":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}"#
+    let household_golden = r#"{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}"#
+    let stations_golden = r#"{"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}]}"#
+    let terminals_golden = r#"{"terminals":[{"id":"term-kitchen","station_id":"kitchen","kind":"esp-vocat","online":false,"ip":"192.168.1.42","firmware":"","board":"esp-vocat","volume":55}]}"#
+    let memories_golden = r#"{"memories":[{"scope":"shared","key":"dinner","value":"Tacos at 6","version":1,"updated_at":1795651202000,"updated_by":"Dad","updatedBy":"Dad"}]}"#
+    let diagnostics_golden = r#"{"stations":2,"terminals":[],"models":{"stt":"ready","tts":"ready","smart_turn":"loading"},"timers":1,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000},"deltachat":{"ready":false}}"#
+    let status_golden = r#"{"ok":true,"health":{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":false,"smart_turn":false,"models_ready":false,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"},"smart_turn":{"state":"loading"}},"stations":2,"terminals":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}],"terminals":[{"id":"term-kitchen","station_id":"kitchen","kind":"esp-vocat","online":false,"ip":"192.168.1.42","firmware":"","board":"esp-vocat","volume":55}],"models":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"},"overrides":{}},"diagnostics":{"stations":2,"terminals":[],"models":{"stt":"ready","tts":"ready","smart_turn":"loading"},"timers":1,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}}}"#
+    let auth_golden = r#"{"ok":true,"providers":[]}"#
+    let models_golden = r#"{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"},"overrides":{}}"#
+    let timers_golden = r#"{"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","notes":["C5:150"],"recur":"daily","wake_agent":false,"created_at":"2026-11-26T00:00:00Z","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"remaining_seconds":1795651800}]}"#
+    let remote_state_golden = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"-31.9505","weather_lon":"115.8605","dc_account_id":0,"weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1795651200000}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Leo","voice":"zoey","effective_voice":"zoey","auto_listen":true,"online":false,"live_state":"offline","terminal_id":"term-kitchen","volume":55},{"id":"office","name":"Office","owner_name":"Maya","voice":"","effective_voice":"edwin","auto_listen":true,"online":false,"live_state":"offline"}],"terminals":[{"id":"term-kitchen","station_id":"kitchen","online":false,"volume":55}],"timers":[{"id":"t-pasta","station_id":"kitchen","label":"Pasta","say":"Steep done","chime":"celebrate","fire_at":"2026-11-26T00:10:00Z","fire_at_local":"2026-11-26T00:10:00","remaining_s":1795651800,"recur":"daily"}],"memories":[{"scope":"shared","key":"dinner","value":"Tacos at 6","version":1,"updated_at":1795651202000,"updated_by":"Dad"}],"voices":[{"id":"edwin","name":"Edwin"},{"id":"maeve","name":"Maeve"},{"id":"bryony","name":"Bryony"},{"id":"tilly","name":"Tilly"},{"id":"imogen","name":"Imogen"},{"id":"pippa","name":"Pippa"},{"id":"toby","name":"Toby"},{"id":"hugh","name":"Hugh"},{"id":"reuben","name":"Reuben"},{"id":"juniper","name":"Juniper"},{"id":"sterling","name":"Sterling"},{"id":"zoey","name":"Zoey"},{"id":"marlowe","name":"Marlowe"},{"id":"hadley","name":"Hadley"},{"id":"miles","name":"Miles"},{"id":"everly","name":"Everly"}],"models":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high","defaults":{"primary":"opencode-go/deepseek-v4.1-flash-fast#max","fallback":"opencode-go/glm-5.3-fast","deep":"opencode/gemini-4-neon#high"}},"media":{"sources":[],"cast_targets":[],"protocol_priority":["dlna","airplay","cast"],"prefer_cached_only":true,"max_quality":"2160p"},"media_playback":[],"media_history":[]}"#
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
+        let router = lark_core.Router.new(lark_core.RouterConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") }, batch5_seed_db()?); defer lark_core.Router.release(move router)
+        router.set_weather(.Some(open_meteo.WeatherSnapshot { location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64 }), .Some(1_795_651_200_000i64))
+        router.set_model_status("stt", "ready"); router.set_model_status("tts", "ready"); router.set_model_status("smart_turn", "loading")
+        let link = router.remote_issue_local("sam@example.org", "Sam")?
+        let tok = match (try std.text.split_once(link, "token=")) { .Ok(p) => p.after, .Err(_) => "" }
+        let cfg = HttpConfig { admin_token: "admin-secret", data_dir: "/tmp" }
+        let cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new()); defer Shared.release_mutex(move cache)
+        let hdr_admin: Vec<HttpHeader> = [HttpHeader { name: "Authorization", value: "Bearer admin-secret" }]
+        let hdr_remote: Vec<HttpHeader> = [HttpHeader { name: "X-Lark-Remote-Token", value: tok.clone() }]
+        let hdr_none: Vec<HttpHeader> = []
+        let ok = do_get(cfg, router, cache, "/health", 1u32, hdr_none, health_golden) && do_get(cfg, router, cache, "/api/household", 20u32, hdr_admin, household_golden) && do_get(cfg, router, cache, "/api/stations", 30u32, hdr_admin, stations_golden) && do_get(cfg, router, cache, "/api/terminals", 38u32, hdr_admin, terminals_golden) && do_get(cfg, router, cache, "/api/timers", 51u32, hdr_admin, timers_golden) && do_get(cfg, router, cache, "/api/memories", 48u32, hdr_admin, memories_golden) && do_get(cfg, router, cache, "/api/diagnostics", 6u32, hdr_admin, diagnostics_golden) && do_get(cfg, router, cache, "/api/status", 5u32, hdr_admin, status_golden) && do_get(cfg, router, cache, "/api/auth", 3u32, hdr_admin, auth_golden) && do_get(cfg, router, cache, "/api/models", 9u32, hdr_admin, models_golden) && do_get(cfg, router, cache, "/remote/api/state", 70u32, hdr_remote, remote_state_golden)
+        assert ok
     }
 }

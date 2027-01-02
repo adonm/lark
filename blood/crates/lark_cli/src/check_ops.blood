@@ -82,6 +82,7 @@ pub fn run_check_fw(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     let stage_ws = std.path.join(resolve_cache_home(), "lark-check-fw-ws")
     stage_fw_blood_workspace(FwWorkspaceStage {
         stage_ws: stage_ws.clone(), ui_crate: std.path.join(repo, "blood/crates/lark_ui"),
+        proto_crate: std.path.join(repo, "blood/crates/lark_proto"),
         fw_crate: std.path.join(repo, "firmware/blood_fw"), err_prefix: "unable to stage firmware check workspace",
     })?
     let (lib_out, hdr_out) = (std.path.join(stage_ws, "liblark_fw_host.a"), std.path.join(stage_ws, "lark_fw_blood.h"))

@@ -214,13 +214,18 @@ pub fn parse_podcast_rss(body: [u8], feed_url: str) -> PodcastFeed fails { Parse
             .NeedMore | .Eof => break,
             .Token { token } => {
                 let buf = scanner.buffer()
-                let local = std.text.from_utf8_lossy(token.local(buf))
                 match token.kind {
-                    .StartTag | .EmptyTag => rss_handle_start(mut st, token, buf, local, token.kind == .EmptyTag, feed_url)?,
+                    .StartTag | .EmptyTag => {
+                        let local = std.text.from_utf8_lossy(token.local(buf))
+                        rss_handle_start(mut st, token, buf, local, token.kind == .EmptyTag, feed_url)?
+                    }
                     .Text | .Cdata => if !st.field.is_empty() && (st.in_item || st.in_channel) {
                         st.val.push(if token.kind == .Text { xml.decode(token.content(buf)) } else { std.text.from_utf8_lossy(token.content(buf)).clone() })
-                    },
-                    .EndTag => rss_handle_end(mut st, local),
+                    }
+                    .EndTag => {
+                        let local = std.text.from_utf8_lossy(token.local(buf))
+                        rss_handle_end(mut st, local)
+                    }
                     .Comment | .Pi | .Declaration => (),
                 }
             }

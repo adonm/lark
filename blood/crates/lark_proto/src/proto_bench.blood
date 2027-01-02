@@ -23,7 +23,7 @@ pub fn bench_proto_envelope_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     let seq: u16 = 1u16
     while b.step() {
-        if (try encode_envelope(MSG_TAP, seq, payload.view_of())) is .Ok(frame) {
+        if (try encode_envelope(.Tap, seq, payload.view_of())) is .Ok(frame) {
             if (try dec.push(frame.view_of())) is .Ok(envs) {
                 acc = acc.wrapping_add(envs.len())
             }

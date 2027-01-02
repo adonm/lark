@@ -7,14 +7,6 @@ priv const MEDIA_TOOL_KEYS: [str; 13] = ["action", "query", "imdb_id", "kind", "
 priv const MEDIA_ACTIONS: [str; 5] = ["search", "play", "control", "status", "discover"]
 priv const PLAYBACK_CONTROLS: [str; 10] = ["pause", "resume", "toggle", "stop", "seek", "seek_delta", "volume", "volume_delta", "mute", "unmute"]
 
-/// Typed payload passed from `lark_media` to `ToolHost.media_play`.
-@derive(std.Eq, std.Show)
-pub struct MediaToolPlayRequest {
-    pub query: str = "", pub imdb_id: str = "", pub kind: str = "", pub title: str = "",
-    pub season: u32 = 0u32, pub episode: u32 = 0u32, pub url: str = "", pub subtitle_url: str = "",
-    pub target: str = "", pub station_id: str = "", pub protocol: str = "",
-}
-
 priv struct PlaybackCall { obj: std.json.Value, action: str, tool: str, target: str, station_id: str }
 
 priv fn write_stripped_media_value(mut w: std.json.Writer, val: std.json.Value) {
@@ -76,13 +68,13 @@ priv fn run_media_tool(args_json: str, ctx: ToolContext) -> ToolResult needs { T
         let query = req_str_field(call.obj, "query", "media", 1u64, 240u64, "media.query is required for action=search")?
         ToolHost.media_search(query, 8u64)?
     } else if call.action == "play" {
-        let req = MediaToolPlayRequest {
+        let req = lark_api.MediaPlayRequest {
             query: opt_str_field(call.obj, "query", "media", 0u64, 240u64)? ?? "",
             imdb_id: opt_str_field(call.obj, "imdb_id", "media", 0u64, 32u64)? ?? "",
             kind: opt_str_field(call.obj, "kind", "media", 0u64, 16u64)? ?? "",
             title: opt_str_field(call.obj, "title", "media", 0u64, 240u64)? ?? "",
-            season: (opt_int_field(call.obj, "season", "media", .Some(0i64), .Some(999i64))? ?? 0i64).to_u32(),
-            episode: (opt_int_field(call.obj, "episode", "media", .Some(0i64), .Some(9999i64))? ?? 0i64).to_u32(),
+            season: opt_int_field(call.obj, "season", "media", .Some(0i64), .Some(999i64))? ?? 0i64,
+            episode: opt_int_field(call.obj, "episode", "media", .Some(0i64), .Some(9999i64))? ?? 0i64,
             url: opt_str_field(call.obj, "url", "media", 0u64, 2048u64)? ?? "",
             subtitle_url: opt_str_field(call.obj, "subtitle_url", "media", 0u64, 2048u64)? ?? "",
             target: call.target, station_id: call.station_id,

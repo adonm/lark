@@ -26,7 +26,7 @@ pub fn clip_dirty_rect(x0: u16, y0: u16, x1: u16, y1: u16) -> DirtyRect
 pub struct RenderOptions { pub elapsed_ms: u64 = 0u64, pub linked: bool = true, pub pressed_idx: i32 = -1i32, pub full_redraw: bool = true }
 
 /// Output of one render pass (dirty bounds, hit targets, animation flag, active VU mode).
-pub struct RenderResult { pub dirty: DirtyRect, pub hits: std.arena.Arena<HitId, HitBox>, pub needs_anim: bool = false, pub vu_mode: u8 = 0u8 }
+pub struct RenderResult { pub dirty: DirtyRect, pub hits: std.arena.Arena<HitId, HitBox>, pub needs_anim: bool = false, pub vu_mode: VuMode = VuMode.Off }
 
 // Fixed geometry constants for Home ticker & VU bands.
 pub const HOME_TICKER_X: i32 = 48i32
@@ -51,8 +51,6 @@ priv const BOLT_ROWS: [u16; 9] = [0x06u16, 0x0cu16, 0x18u16, 0x1fu16, 0x1fu16, 0
 @derive(Copy, Eq)
 priv struct FrameContext { elapsed_ms: u64 = 0u64, linked: bool = true, pressed_idx: i32 = -1i32, paint: bool = true }
 @derive(Copy, Eq)
-priv struct Rect { x: i32, y: i32, w: i32, h: i32 }
-@derive(Copy, Eq)
 priv struct BtnCols { bg: u16, p_bg: u16, border: u16, p_border: u16, fg: u16, p_fg: u16 }
 @derive(Copy, Eq)
 priv enum TaggedKind { Menu, Choice }
@@ -65,7 +63,7 @@ priv fn upper_or(s: str, fallback: str) -> str { let t = s.trim(); if t.is_empty
 priv fn trim_or(s: str, fallback: str) -> str { let t = s.trim(); if t.is_empty() { fallback.clone() } else { t } }
 priv fn begin_screen(mut fb: [u16], paint: bool, title: str, fallback: str, y: i32, col: u16) {
     if !paint { return }
-    fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+    fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), COL_BG)
     let hdr = upper_or(title, fallback)
     if !hdr.is_empty() { draw_text_centered(mut fb, 52i32, 256i32, y, hdr, 2u32, col) }
 }
@@ -75,21 +73,21 @@ priv fn paginate(count: u32, per_page: u32, req_page: u32) -> (u32, u32, u32) {
     (page, total, page * per_page)
 }
 priv fn draw_progress_bar(mut fb: [u16], r: Rect, inset: i32, pct: i32, bg: u16, bw: i32, fill_col: u16) {
-    fill_panel(mut fb, r.x, r.y, r.w, r.h, bg, col_border(), bw)
+    fill_panel(mut fb, r.x, r.y, r.w, r.h, bg, COL_BORDER, bw)
     let pw = ((r.w - inset * 2i32) * clamp_i32(pct, 0i32, 100i32)) / 100i32
     if pw > 0i32 { fill_rect(mut fb, r.x + inset, r.y + inset, pw, r.h - inset * 2i32, fill_col) }
 }
 priv fn draw_icon_label_centered(mut fb: [u16], y: i32, icon: str, label: str, scale: u32, icon_col: u16, text_col: u16) {
-    let tw = measure_utf8_bytes(label, scale).to_i32()
+    let tw = measure_text(label, scale).to_i32()
     let iw = if icon.is_empty() { 0i32 } else if scale == 1u32 { 16i32 } else { (11u32 * scale + 4u32).to_i32() }
     let sx = (SCREEN_W.to_i32() - (iw + tw)) / 2i32
     if !icon.is_empty() { draw_icon_11(mut fb, sx, y, icon, scale, icon_col) }
     if scale == 1u32 { draw_text(mut fb, sx + iw, y, label, 1u32, text_col) }
-    else { draw_utf8_bytes_clipped(mut fb, 44i32, 316i32, sx + iw, y, label, scale, text_col) }
+    else { draw_text_clipped(mut fb, 44i32, 316i32, sx + iw, y, label, scale, text_col) }
 }
 priv fn draw_thinking_dots(mut fb: [u16], elapsed_ms: u64) {
     let step = ((elapsed_ms / 240u64) % 3u64).to_i32()
-    for di in 0i32..3i32 { fill_circle(mut fb, 162i32 + di * 18i32, 214i32, 5i32, if di == step { col_sky() } else { col_bar_dim() }) }
+    for di in 0i32..3i32 { fill_circle(mut fb, 162i32 + di * 18i32, 214i32, 5i32, if di == step { COL_SKY } else { COL_BAR_DIM }) }
 }
 priv fn dirty_of(x: i32, y: i32, w: i32, h: i32) -> DirtyRect { DirtyRect { x0: x.to_u16(), y0: y.to_u16(), x1: (x + w).to_u16(), y1: (y + h).to_u16() } }
 priv fn union_dirty(a: DirtyRect, b: DirtyRect) -> DirtyRect
@@ -99,23 +97,24 @@ priv fn union_dirty(a: DirtyRect, b: DirtyRect) -> DirtyRect
     if bc.x0 >= bc.x1 || bc.y0 >= bc.y1 { return ac }
     DirtyRect { x0: std.num.min(ac.x0, bc.x0), y0: std.num.min(ac.y0, bc.y0), x1: std.num.max(ac.x1, bc.x1), y1: std.num.max(ac.y1, bc.y1) }
 }
+priv fn vu_style(active: u16, peak: u16) -> VuStyle { VuStyle { bg: COL_BG, dim: COL_BAR_DIM, active, peak } }
 priv fn finish_speaking_anim(mut fb: [u16], vu_bars: [u8]) -> DirtyRect {
-    draw_vu_bars(mut fb, HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H, vu_bars, col_bg(), col_bar_dim(), col_mint(), col_signal())
+    draw_vu_bars(mut fb, Rect { x: HOME_VU_X, y: HOME_VU_Y, w: HOME_VU_W, h: HOME_VU_H }, vu_bars, vu_style(COL_MINT, COL_SIGNAL))
     union_dirty(dirty_of(HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H), dirty_of(HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H))
 }
 priv fn render_recording_vu_anim(mut fb: [u16], vu_bars: [u8]) -> DirtyRect {
-    draw_vu_bars(mut fb, HOME_REC_VU_X, HOME_REC_VU_Y, HOME_REC_VU_W, HOME_REC_VU_H, vu_bars, col_bg(), col_bar_dim(), col_signal(), col_warn())
+    draw_vu_bars(mut fb, Rect { x: HOME_REC_VU_X, y: HOME_REC_VU_Y, w: HOME_REC_VU_W, h: HOME_REC_VU_H }, vu_bars, vu_style(COL_SIGNAL, COL_WARN))
     dirty_of(HOME_REC_VU_X, HOME_REC_VU_Y, HOME_REC_VU_W, HOME_REC_VU_H)
 }
 priv fn render_subtle_listen_anim(mut fb: [u16], elapsed_ms: u64) -> DirtyRect {
-    fill_rect(mut fb, 130i32, 236i32, 100i32, 8i32, col_bg())
+    fill_rect(mut fb, 130i32, 236i32, 100i32, 8i32, COL_BG)
     let phase = (elapsed_ms / 80u64) % 16u64
     let pw = 24i32 + (if phase < 8u64 { phase } else { 15u64 - phase }).to_i32() * 6i32
-    fill_rect(mut fb, (SCREEN_W.to_i32() - pw) / 2i32, 238i32, pw, 3i32, col_mint())
+    fill_rect(mut fb, (SCREEN_W.to_i32() - pw) / 2i32, 238i32, pw, 3i32, COL_MINT)
     DirtyRect { x0: 130u16, y0: 236u16, x1: 230u16, y1: 244u16 }
 }
 priv fn render_thinking_anim(mut fb: [u16], elapsed_ms: u64) -> DirtyRect {
-    fill_rect(mut fb, 150i32, 206i32, 60i32, 16i32, col_bg()); draw_thinking_dots(mut fb, elapsed_ms)
+    fill_rect(mut fb, 150i32, 206i32, 60i32, 16i32, COL_BG); draw_thinking_dots(mut fb, elapsed_ms)
     DirtyRect { x0: 150u16, y0: 206u16, x1: 210u16, y1: 222u16 }
 }
 priv fn hit_button(
@@ -129,13 +128,13 @@ priv fn hit_button(
     draw_text_centered(mut fb, r.x + 4i32, r.w - 8i32, r.y + (r.h - (ATLAS_CELL_H * scale).to_i32()) / 2i32, label, scale, if p { cols.p_fg } else { cols.fg })
 }
 priv fn std_cols(bg: u16, border: u16, fg: u16) -> BtnCols {
-    BtnCols { bg, p_bg: col_signal(), border, p_border: col_signal(), fg, p_fg: col_black() }
+    BtnCols { bg, p_bg: COL_SIGNAL, border, p_border: COL_SIGNAL, fg, p_fg: COL_BLACK }
 }
 priv fn hit_std_button(
     mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>, ctx: FrameContext,
     id: str, action: str, arg: str, r: Rect, label: str, scale: u32,
 ) {
-    hit_button(mut fb, mut hits, ctx, id, action, arg, r, label, scale, std_cols(col_surface(), col_border(), col_ink()))
+    hit_button(mut fb, mut hits, ctx, id, action, arg, r, label, scale, std_cols(COL_SURFACE, COL_BORDER, COL_INK))
 }
 priv fn hit_panel_button(
     mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>, ctx: FrameContext,
@@ -160,64 +159,64 @@ priv fn draw_battery_badge(mut fb: [u16], battery_pct: i8, charging: bool) {
     if battery_pct < 0i8 { return }
     let pct = clamp_i32(battery_pct.to_i32(), 0i32, 100i32); let txt = "${pct}%"
     let bolt_w = if charging { 8i32 } else { 0i32 }
-    let sx = (SCREEN_W.to_i32() - (25i32 + bolt_w + measure_utf8_bytes(txt, 1u32).to_i32())) / 2i32; let y = 318i32
-    let (outline_col, fill_col, text_col) = if charging { (col_mint(), col_mint(), col_mint()) }
-        else if pct <= 15i32 { (col_signal(), col_signal(), col_signal()) }
-        else if pct <= 30i32 { (col_warn(), col_warn(), col_muted()) }
-        else { (col_muted(), col_ink(), col_muted()) }
+    let sx = (SCREEN_W.to_i32() - (25i32 + bolt_w + measure_text(txt, 1u32).to_i32())) / 2i32; let y = 318i32
+    let (outline_col, fill_col, text_col) = if charging { (COL_MINT, COL_MINT, COL_MINT) }
+        else if pct <= 15i32 { (COL_SIGNAL, COL_SIGNAL, COL_SIGNAL) }
+        else if pct <= 30i32 { (COL_WARN, COL_WARN, COL_MUTED) }
+        else { (COL_MUTED, COL_INK, COL_MUTED) }
     stroke_rect(mut fb, sx, y, 18i32, 10i32, 1i32, outline_col)
     fill_rect(mut fb, sx + 18i32, y + 3i32, 2i32, 4i32, outline_col)
     let raw_fw = (pct * 14i32 + 50i32) / 100i32
     let fw = if pct > 0i32 && raw_fw < 1i32 { 1i32 } else { clamp_i32(raw_fw, 0i32, 14i32) }
     if fw > 0i32 { fill_rect(mut fb, sx + 2i32, y + 2i32, fw, 6i32, fill_col) }
-    if charging { for r in 0u64..9u64 { draw_bitmap_row_clipped(mut fb, 0i32, SCREEN_W.to_i32(), sx + 22i32, y + r.to_i32(), 1i32, 5u32, BOLT_ROWS[r], 0x10u16, col_mint()) } }
+    if charging { for r in 0u64..9u64 { draw_bitmap_row_clipped(mut fb, 0i32, SCREEN_W.to_i32(), sx + 22i32, y + r.to_i32(), 1i32, 5u32, BOLT_ROWS[r], 0x10u16, COL_MINT) } }
     draw_text(mut fb, sx + 25i32 + bolt_w, y, txt, 1u32, text_col)
 }
 priv fn draw_header_bar(mut fb: [u16], station_name: str, led_col: u16, linked: bool) {
     let name = upper_or(station_name, "LARK")
-    let sx = (SCREEN_W.to_i32() - (12i32 + measure_utf8_bytes(name, 1u32).to_i32())) / 2i32
+    let sx = (SCREEN_W.to_i32() - (12i32 + measure_text(name, 1u32).to_i32())) / 2i32
     fill_circle(mut fb, sx + 4i32, 46i32, 4i32, led_col)
-    draw_text(mut fb, sx + 12i32, 41i32, name, 1u32, if linked { col_muted() } else { col_warn() })
+    draw_text(mut fb, sx + 12i32, 41i32, name, 1u32, if linked { COL_MUTED } else { COL_WARN })
 }
 priv fn render_home_banner(state: UiState, clock: str, pressed_idx: i32, banner_idx: i32, mut fb: [u16]) {
-    draw_text_centered(mut fb, 40i32, 280i32, 74i32, clock, 4u32, col_ink())
+    draw_text_centered(mut fb, 40i32, 280i32, 74i32, clock, 4u32, COL_INK)
     let acc = accent_col(state.accent)
-    fill_panel(mut fb, 48i32, 144i32, 264i32, 108i32, col_surface(), if pressed_idx == banner_idx { col_signal() } else { acc }, 2i32)
+    fill_panel(mut fb, 48i32, 144i32, 264i32, 108i32, COL_SURFACE, if pressed_idx == banner_idx { COL_SIGNAL } else { acc }, 2i32)
     fill_rect(mut fb, 50i32, 146i32, 6i32, 104i32, acc)
     draw_text_clipped(mut fb, 64i32, 304i32, 64i32, 154i32, upper_or(state.title, "DONE"), 1u32, acc)
     let (hd, bd) = (state.heading.trim(), state.body.trim())
-    if !hd.is_empty() { draw_text_clipped(mut fb, 64i32, 304i32, 64i32, 172i32, hd, 2u32, col_ink()) }
+    if !hd.is_empty() { draw_text_clipped(mut fb, 64i32, 304i32, 64i32, 172i32, hd, 2u32, COL_INK) }
     if !bd.is_empty() {
         let lines = wrap_lines(bd, 236u32, 1u32, 3u64); let ly = if hd.is_empty() { 176i32 } else { 202i32 }
-        for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 304i32, 64i32, ly + li.to_i32() * 14i32, lines[li], 1u32, col_muted()) }
+        for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 304i32, 64i32, ly + li.to_i32() * 14i32, lines[li], 1u32, COL_MUTED) }
     }
 }
 priv fn has_active_timer(state: UiState, now_ms: i64) -> bool {
     state.timer_end_ms > 0i64 && now_ms > 0i64 && state.timer_end_ms > now_ms - 1000i64
 }
 priv fn render_home_center(state: UiState, now_ms: i64, clock: str, linked: bool, face_idx: i32, pressed_idx: i32, mut fb: [u16]) {
-    draw_text_centered(mut fb, 40i32, 280i32, 102i32, clock, 5u32, if pressed_idx == face_idx { col_signal() } else { col_ink() })
+    draw_text_centered(mut fb, 40i32, 280i32, 102i32, clock, 5u32, if pressed_idx == face_idx { COL_SIGNAL } else { COL_INK })
     if has_active_timer(state, now_ms) {
         let rem = format_countdown(state.timer_end_ms - now_ms); let lbl = state.timer_label.trim()
-        draw_text_centered(mut fb, 44i32, 272i32, 176i32, if lbl.is_empty() { rem } else { "${rem} · ${std.text.upper(lbl)}" }, 2u32, col_signal())
+        draw_text_centered(mut fb, 44i32, 272i32, 176i32, if lbl.is_empty() { rem } else { "${rem} · ${std.text.upper(lbl)}" }, 2u32, COL_SIGNAL)
     } else if !linked {
-        draw_icon_11(mut fb, 118i32, 178i32, "wifi_off", 2u32, col_warn())
-        draw_text(mut fb, 148i32, 178i32, "OFFLINE", 2u32, col_warn())
+        draw_icon_11(mut fb, 118i32, 178i32, "wifi_off", 2u32, COL_WARN)
+        draw_text(mut fb, 148i32, 178i32, "OFFLINE", 2u32, COL_WARN)
     } else {
         let wx = std.text.upper(state.weather_text.trim())
         if !wx.is_empty() {
-            if starts_with_emoji(wx) { draw_text_centered(mut fb, 44i32, 272i32, 176i32, wx, 2u32, col_ink()) }
+            if starts_with_emoji(wx) { draw_text_centered(mut fb, 44i32, 272i32, 176i32, wx, 2u32, COL_INK) }
             else {
                 let icon = if !state.weather_icon.is_empty() { state.weather_icon.clone() } else { weather_icon_for_summary(wx) }
-                draw_icon_label_centered(mut fb, 176i32, icon, wx, 2u32, col_warn(), col_ink())
+                draw_icon_label_centered(mut fb, 176i32, icon, wx, 2u32, COL_WARN, COL_INK)
             }
         }
     }
 }
 priv fn render_home_idle(
-    state: UiState, now_ms: i64, clock: str, date: str, eff_status: str, ctx: FrameContext,
+    state: UiState, now_ms: i64, clock: str, date: str, eff_status: UiStatus, ctx: FrameContext,
     mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>,
-) -> (bool, u8) {
+) -> (bool, VuMode) {
     let face_idx = add_hit(mut hits, "listen", "listen", "", Rect { x: 40i32, y: 56i32, w: 280i32, h: 200i32 })
     if state.has_banner && ctx.linked {
         let bidx = add_hit(mut hits, "menu-back", "menu-back", "", Rect { x: 48i32, y: 148i32, w: 264i32, h: 108i32 })
@@ -226,9 +225,9 @@ priv fn render_home_idle(
         render_home_center(state, now_ms, clock, ctx.linked, face_idx, ctx.pressed_idx, mut fb)
         if !date.is_empty() {
             let dy = if !ctx.linked && !has_active_timer(state, now_ms) { 212i32 } else { 208i32 }
-            draw_text_centered(mut fb, 44i32, 272i32, dy, date, 1u32, col_muted())
+            draw_text_centered(mut fb, 44i32, 272i32, dy, date, 1u32, COL_MUTED)
         }
-        if eff_status == "recording" && state.subtle_listen { let _ = render_subtle_listen_anim(mut fb, ctx.elapsed_ms) }
+        if eff_status == .Recording && state.subtle_listen { let _ = render_subtle_listen_anim(mut fb, ctx.elapsed_ms) }
     }
     if state.show_intercom && ctx.linked {
         hit_std_button(mut fb, mut hits, ctx, "intercom", "menu-open", "intercom", Rect { x: 72i32, y: 266i32, w: 102i32, h: 40i32 }, "CALL", 2u32)
@@ -237,62 +236,63 @@ priv fn render_home_idle(
         hit_std_button(mut fb, mut hits, ctx, "menu", "menu-open", "menu", Rect { x: 116i32, y: 266i32, w: 128i32, h: 40i32 }, "MENU", 2u32)
     }
     if ctx.paint { draw_battery_badge(mut fb, state.battery_pct, state.charging) }
-    (eff_status == "recording" && state.subtle_listen, 0u8)
+    (eff_status == .Recording && state.subtle_listen, VuMode.Off)
 }
 priv fn render_home_screen(
     state: UiState, ctx: FrameContext, vu_bars: [u8], mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>,
-) -> (bool, u8) {
+) -> (bool, VuMode) {
     let now_ms = if state.unix_ms > 0i64 { state.unix_ms + ctx.elapsed_ms.to_i64() } else { 0i64 }
     let (clock, date) = (format_clock_hhmm(now_ms, state.tz_offset_secs), format_date_short(now_ms, state.tz_offset_secs))
-    let eff_status = if !ctx.linked { "idle" } else { state.status }
-    let led_col = if !ctx.linked { col_warn() } else if eff_status == "recording" && !state.subtle_listen { col_signal() }
-        else if eff_status == "thinking" { col_sky() } else { col_mint() }
+    let eff_status: UiStatus = if !ctx.linked { .Idle } else { state.status }
+    let led_col = if !ctx.linked { COL_WARN } else if eff_status == .Recording && !state.subtle_listen { COL_SIGNAL }
+        else if eff_status == .Thinking { COL_SKY } else { COL_MINT }
     if ctx.paint {
-        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), COL_BG)
         draw_header_bar(mut fb, state.station_name, led_col, ctx.linked)
     }
-    if eff_status == "idle" || (eff_status == "recording" && state.subtle_listen) {
+    if eff_status == .Idle || (eff_status == .Recording && state.subtle_listen) {
         return render_home_idle(state, now_ms, clock, date, eff_status, ctx, mut fb, mut hits)
     }
-    if eff_status == "recording" {
-        hit_button(mut fb, mut hits, ctx, "rec-cancel", "rec-cancel", "", Rect { x: 70i32, y: 264i32, w: 104i32, h: 42i32 }, "CANCEL", 2u32, std_cols(col_surface(), col_border(), col_muted()))
-        hit_button(mut fb, mut hits, ctx, "rec-send", "rec-send", "", Rect { x: 186i32, y: 264i32, w: 104i32, h: 42i32 }, "SEND", 2u32, std_cols(col_signal(), col_signal(), col_black()))
+    if eff_status == .Recording {
+        hit_button(mut fb, mut hits, ctx, "rec-cancel", "rec-cancel", "", Rect { x: 70i32, y: 264i32, w: 104i32, h: 42i32 }, "CANCEL", 2u32, std_cols(COL_SURFACE, COL_BORDER, COL_MUTED))
+        hit_button(mut fb, mut hits, ctx, "rec-send", "rec-send", "", Rect { x: 186i32, y: 264i32, w: 104i32, h: 42i32 }, "SEND", 2u32, std_cols(COL_SIGNAL, COL_SIGNAL, COL_BLACK))
         if ctx.paint {
-            draw_text_centered(mut fb, 44i32, 272i32, 74i32, clock, 3u32, col_muted())
-            draw_icon_label_centered(mut fb, 130i32, "mic", upper_or(state.status_label, "LISTENING"), 2u32, col_signal(), col_signal())
+            draw_text_centered(mut fb, 44i32, 272i32, 74i32, clock, 3u32, COL_MUTED)
+            draw_icon_label_centered(mut fb, 130i32, "mic", upper_or(state.status_label, "LISTENING"), 2u32, COL_SIGNAL, COL_SIGNAL)
             let _ = render_recording_vu_anim(mut fb, vu_bars)
         }
-        return (true, 1u8)
+        return (true, VuMode.Mic)
     }
-    if eff_status == "thinking" {
+    if eff_status == .Thinking {
         hit_std_button(mut fb, mut hits, ctx, "stop", "stop", "", Rect { x: 112i32, y: 264i32, w: 136i32, h: 42i32 }, "STOP", 2u32)
         if ctx.paint {
-            draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, col_muted())
+            draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, COL_MUTED)
             let lbl = upper_or(state.status_label, "THINKING")
-            draw_icon_label_centered(mut fb, 162i32, phase_icon_for_label(lbl), lbl, 2u32, col_sky(), col_sky())
+            draw_icon_label_centered(mut fb, 162i32, phase_icon_for_label(lbl), lbl, 2u32, COL_SKY, COL_SKY)
             draw_thinking_dots(mut fb, ctx.elapsed_ms)
         }
-        return (true, 0u8)
+        return (true, VuMode.Off)
     }
     hit_std_button(mut fb, mut hits, ctx, "stop", "stop", "", Rect { x: 112i32, y: 268i32, w: 136i32, h: 40i32 }, "STOP", 2u32)
     if ctx.paint {
-        draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, col_ink())
-        draw_icon_label_centered(mut fb, 152i32, "speaker", upper_or(state.status_label, "SPEAKING"), 1u32, col_mint(), col_mint())
-        fill_rect(mut fb, 56i32, 178i32, 248i32, 1i32, col_rule())
-        draw_ticker_band(mut fb, HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H, state.caption.trim(), 2u32,
-            state.ticker_elapsed_ms + ctx.elapsed_ms, state.ticker_speed_px_s, state.ticker_hold_ms, col_bg(), col_ink())
-        draw_vu_bars(mut fb, HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H, vu_bars, col_bg(), col_bar_dim(), col_mint(), col_signal())
+        draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, COL_INK)
+        draw_icon_label_centered(mut fb, 152i32, "speaker", upper_or(state.status_label, "SPEAKING"), 1u32, COL_MINT, COL_MINT)
+        fill_rect(mut fb, 56i32, 178i32, 248i32, 1i32, COL_RULE)
+        draw_ticker_band(mut fb, Rect { x: HOME_TICKER_X, y: HOME_TICKER_Y, w: HOME_TICKER_W, h: HOME_TICKER_H }, state.caption.trim(),
+            state.ticker_elapsed_ms + ctx.elapsed_ms,
+            TickerStyle { scale: 2u32, speed_px_s: state.ticker_speed_px_s, hold_ms: state.ticker_hold_ms, bg: COL_BG, fg: COL_INK })
+        draw_vu_bars(mut fb, Rect { x: HOME_VU_X, y: HOME_VU_Y, w: HOME_VU_W, h: HOME_VU_H }, vu_bars, vu_style(COL_MINT, COL_SIGNAL))
     }
-    (true, 2u8)
+    (true, VuMode.Speaker)
 }
 priv fn render_timer_alert_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
     let idx = add_hit(mut hits, "timer-dismiss", "stop", "", Rect { x: 0i32, y: 0i32, w: SCREEN_W.to_i32(), h: SCREEN_H.to_i32() })
     if !ctx.paint { return }
-    fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), if ctx.pressed_idx == idx { col_ink() } else { col_signal() })
-    draw_icon_11(mut fb, 169i32, 66i32, "bell", 2u32, col_black())
-    draw_text_centered(mut fb, 30i32, 300i32, 112i32, trim_or(state.heading, "00:00"), 5u32, col_black())
-    draw_text_centered(mut fb, 40i32, 280i32, 188i32, upper_or(state.timer_label, "TIMER DONE"), 2u32, col_black())
-    draw_text_centered(mut fb, 40i32, 280i32, 248i32, "TAP TO DISMISS", 2u32, col_black())
+    fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), if ctx.pressed_idx == idx { COL_INK } else { COL_SIGNAL })
+    draw_icon_11(mut fb, 169i32, 66i32, "bell", 2u32, COL_BLACK)
+    draw_text_centered(mut fb, 30i32, 300i32, 112i32, trim_or(state.heading, "00:00"), 5u32, COL_BLACK)
+    draw_text_centered(mut fb, 40i32, 280i32, 188i32, upper_or(state.timer_label, "TIMER DONE"), 2u32, COL_BLACK)
+    draw_text_centered(mut fb, 40i32, 280i32, 248i32, "TAP TO DISMISS", 2u32, COL_BLACK)
 }
 priv fn add_item_hit(mut hits: std.arena.Arena<HitId, HitBox>, it: UiItem, def_act: str, def_arg: str, y: i32, h: i32) -> i32 {
     let act = if it.action.is_empty() { def_act.clone() } else { it.action.clone() }
@@ -301,12 +301,12 @@ priv fn add_item_hit(mut hits: std.arena.Arena<HitId, HitBox>, it: UiItem, def_a
 }
 priv fn render_tagged_row(state: UiState, it: UiItem, i: u64, kind: TaggedKind, is_p: bool, y: i32, row_h: i32, mut fb: [u16]) {
     let active = kind == .Menu && !state.active_id.is_empty() && (it.id == state.active_id || it.arg == state.active_id)
-    let bg = if is_p { col_signal() } else if active { col_surface_hi() } else { col_surface() }
-    fill_panel(mut fb, 56i32, y, 248i32, row_h, bg, if is_p || active { col_signal() } else { col_border() }, 2i32)
+    let bg = if is_p { COL_SIGNAL } else if active { COL_SURFACE_HI } else { COL_SURFACE }
+    fill_panel(mut fb, 56i32, y, 248i32, row_h, bg, if is_p || active { COL_SIGNAL } else { COL_BORDER }, 2i32)
     let tag = if !it.tag.is_empty() { it.tag.clone() } else { "0${i + 1u64}" }
     let ty = y + (row_h - 22i32) / 2i32
-    draw_text(mut fb, 68i32, ty, tag, 2u32, if is_p { col_black() } else { col_signal() })
-    draw_text_clipped(mut fb, 106i32, 296i32, 106i32, ty, it.label, 2u32, if is_p { col_black() } else { col_ink() })
+    draw_text(mut fb, 68i32, ty, tag, 2u32, if is_p { COL_BLACK } else { COL_SIGNAL })
+    draw_text_clipped(mut fb, 106i32, 296i32, 106i32, ty, it.label, 2u32, if is_p { COL_BLACK } else { COL_INK })
 }
 priv fn render_tagged_items(
     state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>,
@@ -321,29 +321,29 @@ priv fn render_tagged_items(
     draw_nav_row(mut fb, mut hits, ctx, 0u32, 1u32)
 }
 priv fn render_menu_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
-    begin_screen(mut fb, ctx.paint, state.title, "MENU", 42i32, col_muted())
+    begin_screen(mut fb, ctx.paint, state.title, "MENU", 42i32, COL_MUTED)
     render_tagged_items(state, ctx, mut fb, mut hits, 76i32, 40i32, .Menu)
 }
 priv fn render_choice_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
-    begin_screen(mut fb, ctx.paint, state.title, "CHOOSE", 38i32, col_signal())
+    begin_screen(mut fb, ctx.paint, state.title, "CHOOSE", 38i32, COL_SIGNAL)
     let hd = state.heading.trim()
-    if ctx.paint && !hd.is_empty() { draw_text_centered(mut fb, 48i32, 264i32, 66i32, hd, 1u32, col_muted()) }
+    if ctx.paint && !hd.is_empty() { draw_text_centered(mut fb, 48i32, 264i32, 66i32, hd, 1u32, COL_MUTED) }
     let count = std.num.min(state.items.len(), 4u64)
     let row_h = if count <= 2u64 { 66i32 } else if count == 3u64 { 50i32 } else { 40i32 }
     render_tagged_items(state, ctx, mut fb, mut hits, if hd.is_empty() { 76i32 } else { 88i32 }, row_h, .Choice)
 }
 priv fn render_list_row(it: UiItem, is_p: bool, y: i32, mut fb: [u16]) {
-    let fg = if is_p { col_black() } else { col_ink() }
-    fill_panel(mut fb, 56i32, y, 248i32, 52i32, if is_p { col_signal() } else { col_surface() }, if is_p { col_signal() } else { col_border() }, 2i32)
+    let fg = if is_p { COL_BLACK } else { COL_INK }
+    fill_panel(mut fb, 56i32, y, 248i32, 52i32, if is_p { COL_SIGNAL } else { COL_SURFACE }, if is_p { COL_SIGNAL } else { COL_BORDER }, 2i32)
     if it.detail.trim().is_empty() { draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 15i32, it.label, 2u32, fg); return }
     draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 7i32, it.label, 2u32, fg)
-    draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 33i32, it.detail, 1u32, if is_p { col_black() } else { col_muted() })
+    draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 33i32, it.detail, 1u32, if is_p { COL_BLACK } else { COL_MUTED })
 }
 priv fn render_list_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
     let count = state.items.len().to_u32(); let (page, total, start) = paginate(count, 3u32, state.page)
-    begin_screen(mut fb, ctx.paint, state.title, "LIST", 44i32, col_muted())
+    begin_screen(mut fb, ctx.paint, state.title, "LIST", 44i32, COL_MUTED)
     if count == 0u32 {
-        if ctx.paint { draw_text_centered(mut fb, 52i32, 256i32, 152i32, trim_or(state.empty_text, "NONE"), 2u32, col_muted()) }
+        if ctx.paint { draw_text_centered(mut fb, 52i32, 256i32, 152i32, trim_or(state.empty_text, "NONE"), 2u32, COL_MUTED) }
     } else {
         for i in 0u32..3u32 {
             if start + i >= count { break }
@@ -356,10 +356,10 @@ priv fn render_list_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut
 }
 priv fn render_volume_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
     let vol = clamp_i32(state.volume.to_i32(), 0i32, 100i32)
-    begin_screen(mut fb, ctx.paint, "VOLUME", "VOLUME", 48i32, col_muted())
+    begin_screen(mut fb, ctx.paint, "VOLUME", "VOLUME", 48i32, COL_MUTED)
     if ctx.paint {
-        draw_text_centered(mut fb, 52i32, 256i32, 92i32, "${vol}%", 4u32, col_ink())
-        draw_progress_bar(mut fb, Rect { x: 68i32, y: 154i32, w: 224i32, h: 18i32 }, 4i32, vol, col_surface(), 2i32, col_signal())
+        draw_text_centered(mut fb, 52i32, 256i32, 92i32, "${vol}%", 4u32, COL_INK)
+        draw_progress_bar(mut fb, Rect { x: 68i32, y: 154i32, w: 224i32, h: 18i32 }, 4i32, vol, COL_SURFACE, 2i32, COL_SIGNAL)
     }
     hit_std_button(mut fb, mut hits, ctx, "vol-down", "volume-step", "-10", Rect { x: 68i32, y: 188i32, w: 98i32, h: 54i32 }, "-", 3u32)
     hit_std_button(mut fb, mut hits, ctx, "vol-up", "volume-step", "10", Rect { x: 194i32, y: 188i32, w: 98i32, h: 54i32 }, "+", 3u32)
@@ -367,33 +367,33 @@ priv fn render_volume_screen(state: UiState, ctx: FrameContext, mut fb: [u16], m
 }
 priv fn render_stats_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
     let count = state.stats.len().to_u32(); let (page, total, start) = paginate(count, 6u32, state.page)
-    begin_screen(mut fb, ctx.paint, "STATS", "STATS", 44i32, col_muted())
+    begin_screen(mut fb, ctx.paint, "STATS", "STATS", 44i32, COL_MUTED)
     if ctx.paint {
         for i in 0u32..6u32 {
             if start + i >= count { break }
             let row = state.stats[(start + i).to_u64()]; let y = 84i32 + i.to_i32() * 28i32
-            draw_text_clipped(mut fb, 56i32, 160i32, 56i32, y, std.text.upper(row.label), 1u32, col_muted())
-            draw_text_right(mut fb, 148i32, 156i32, y, row.value, 1u32, col_ink())
-            fill_rect(mut fb, 56i32, y + 18i32, 248i32, 1i32, col_rule())
+            draw_text_clipped(mut fb, 56i32, 160i32, 56i32, y, std.text.upper(row.label), 1u32, COL_MUTED)
+            draw_text_right(mut fb, 148i32, 156i32, y, row.value, 1u32, COL_INK)
+            fill_rect(mut fb, 56i32, y + 18i32, 248i32, 1i32, COL_RULE)
         }
     }
     draw_nav_row(mut fb, mut hits, ctx, page, total)
 }
 priv fn render_listening_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
-    let is_playing = state.status != "paused"; let acc = if is_playing { col_mint() } else { col_warn() }
+    let is_playing = state.status != .Paused; let acc = if is_playing { COL_MINT } else { COL_WARN }
     begin_screen(mut fb, ctx.paint, state.title, if is_playing { "NOW PLAYING" } else { "PAUSED" }, 34i32, acc)
     if ctx.paint {
-        draw_text_centered(mut fb, 52i32, 256i32, 56i32, "VOL ${state.volume}%", 1u32, col_muted())
-        fill_panel(mut fb, 52i32, 74i32, 256i32, 118i32, col_surface(), acc, 2i32)
+        draw_text_centered(mut fb, 52i32, 256i32, 56i32, "VOL ${state.volume}%", 1u32, COL_MUTED)
+        fill_panel(mut fb, 52i32, 74i32, 256i32, 118i32, COL_SURFACE, acc, 2i32)
         let lines = wrap_lines(state.heading.trim(), 232u32, 2u32, 2u64)
-        for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, 86i32 + li.to_i32() * 24i32, lines[li], 2u32, col_ink()) }
+        for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, 86i32 + li.to_i32() * 24i32, lines[li], 2u32, COL_INK) }
         let bd = state.body.trim()
-        if !bd.is_empty() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, if lines.len() > 1u64 { 136i32 } else { 114i32 }, bd, 1u32, col_muted()) }
-        draw_progress_bar(mut fb, Rect { x: 64i32, y: 170i32, w: 232i32, h: 12i32 }, 2i32, state.progress, col_bg(), 1i32, acc)
+        if !bd.is_empty() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, if lines.len() > 1u64 { 136i32 } else { 114i32 }, bd, 1u32, COL_MUTED) }
+        draw_progress_bar(mut fb, Rect { x: 64i32, y: 170i32, w: 232i32, h: 12i32 }, 2i32, state.progress, COL_BG, 1i32, acc)
     }
-    let seek_c = BtnCols { bg: col_surface(), p_bg: col_surface_hi(), border: col_border(), p_border: col_border(), fg: col_ink(), p_fg: col_ink() }
-    let play_c = BtnCols { bg: acc, p_bg: col_ink(), border: acc, p_border: acc, fg: col_black(), p_fg: col_black() }
-    let stop_c = BtnCols { bg: col_surface(), p_bg: col_danger(), border: col_danger(), p_border: col_danger(), fg: col_danger(), p_fg: col_black() }
+    let seek_c = BtnCols { bg: COL_SURFACE, p_bg: COL_SURFACE_HI, border: COL_BORDER, p_border: COL_BORDER, fg: COL_INK, p_fg: COL_INK }
+    let play_c = BtnCols { bg: acc, p_bg: COL_INK, border: acc, p_border: acc, fg: COL_BLACK, p_fg: COL_BLACK }
+    let stop_c = BtnCols { bg: COL_SURFACE, p_bg: COL_DANGER, border: COL_DANGER, p_border: COL_DANGER, fg: COL_DANGER, p_fg: COL_BLACK }
     hit_panel_button(mut fb, mut hits, ctx, "listen-back", Rect { x: 52i32, y: 204i32, w: 74i32, h: 50i32 }, "-15S", 1u32, 222i32, seek_c)
     hit_panel_button(mut fb, mut hits, ctx, "listen-toggle", Rect { x: 132i32, y: 204i32, w: 96i32, h: 50i32 }, if is_playing { "PAUSE" } else { "PLAY" }, 2u32, 220i32, play_c)
     hit_panel_button(mut fb, mut hits, ctx, "listen-fwd", Rect { x: 234i32, y: 204i32, w: 74i32, h: 50i32 }, "+15S", 1u32, 222i32, seek_c)
@@ -403,38 +403,38 @@ priv fn render_card_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut
     let acc = accent_col(state.accent)
     begin_screen(mut fb, ctx.paint, state.title, "LARK", 44i32, acc)
     if ctx.paint {
-        fill_panel(mut fb, 52i32, 78i32, 256i32, 178i32, col_surface(), acc, 2i32)
+        fill_panel(mut fb, 52i32, 78i32, 256i32, 178i32, COL_SURFACE, acc, 2i32)
         let y = 90i32; let (hd, bd) = (state.heading.trim(), state.body.trim())
-        if !hd.is_empty() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y, hd, 2u32, col_ink()); y += 30i32 }
+        if !hd.is_empty() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y, hd, 2u32, COL_INK); y += 30i32 }
         if !bd.is_empty() {
             let lines = wrap_lines(bd, 232u32, 1u32, 7u64)
-            for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y + li.to_i32() * 15i32, lines[li], 1u32, col_muted()) }
+            for li in 0u64..lines.len() { draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y + li.to_i32() * 15i32, lines[li], 1u32, COL_MUTED) }
         }
         if state.progress >= 0i32 && state.progress <= 100i32 {
-            draw_progress_bar(mut fb, Rect { x: 64i32, y: 232i32, w: 232i32, h: 12i32 }, 2i32, state.progress, col_bg(), 1i32, acc)
+            draw_progress_bar(mut fb, Rect { x: 64i32, y: 232i32, w: 232i32, h: 12i32 }, 2i32, state.progress, COL_BG, 1i32, acc)
         }
     }
     draw_nav_row(mut fb, mut hits, ctx, 0u32, 1u32)
 }
 priv fn render_checklist_row(it: UiItem, is_p: bool, y: i32, mut fb: [u16]) {
     let checked = it.tag == "x" || it.tag == "done"
-    let border = if is_p { col_signal() } else if checked { col_mint() } else { col_border() }
-    let fg = if is_p { col_black() } else if checked { col_muted() } else { col_ink() }
-    fill_panel(mut fb, 56i32, y, 248i32, 40i32, if is_p { col_signal() } else { col_surface() }, border, 2i32)
+    let border = if is_p { COL_SIGNAL } else if checked { COL_MINT } else { COL_BORDER }
+    let fg = if is_p { COL_BLACK } else if checked { COL_MUTED } else { COL_INK }
+    fill_panel(mut fb, 56i32, y, 248i32, 40i32, if is_p { COL_SIGNAL } else { COL_SURFACE }, border, 2i32)
     if checked {
-        fill_rect(mut fb, 66i32, y + 10i32, 20i32, 20i32, if is_p { col_black() } else { col_mint() })
-        draw_text(mut fb, 72i32, y + 14i32, "x", 1u32, if is_p { col_signal() } else { col_black() })
+        fill_rect(mut fb, 66i32, y + 10i32, 20i32, 20i32, if is_p { COL_BLACK } else { COL_MINT })
+        draw_text(mut fb, 72i32, y + 14i32, "x", 1u32, if is_p { COL_SIGNAL } else { COL_BLACK })
     } else {
-        stroke_rect(mut fb, 66i32, y + 10i32, 20i32, 20i32, 2i32, if is_p { col_black() } else { col_border() })
+        stroke_rect(mut fb, 66i32, y + 10i32, 20i32, 20i32, 2i32, if is_p { COL_BLACK } else { COL_BORDER })
     }
     draw_text_clipped(mut fb, 96i32, 296i32, 96i32, y + 9i32, it.label, 2u32, fg)
-    if checked && !is_p { fill_rect(mut fb, 96i32, y + 20i32, 192i32, 2i32, col_muted()) }
+    if checked && !is_p { fill_rect(mut fb, 96i32, y + 20i32, 192i32, 2i32, COL_MUTED) }
 }
 priv fn render_checklist_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
     let count = state.items.len().to_u32(); let (page, total, start) = paginate(count, 4u32, state.page)
-    begin_screen(mut fb, ctx.paint, state.title, "CHECKLIST", 40i32, col_mint())
+    begin_screen(mut fb, ctx.paint, state.title, "CHECKLIST", 40i32, COL_MINT)
     if count == 0u32 {
-        if ctx.paint { draw_text_centered(mut fb, 52i32, 256i32, 152i32, trim_or(state.empty_text, "EMPTY LIST"), 2u32, col_muted()) }
+        if ctx.paint { draw_text_centered(mut fb, 52i32, 256i32, 152i32, trim_or(state.empty_text, "EMPTY LIST"), 2u32, COL_MUTED) }
     } else {
         for i in 0u32..4u32 {
             if start + i >= count { break }
@@ -446,41 +446,41 @@ priv fn render_checklist_screen(state: UiState, ctx: FrameContext, mut fb: [u16]
     draw_nav_row(mut fb, mut hits, ctx, page, total)
 }
 priv fn render_canvas_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
-    begin_screen(mut fb, ctx.paint, state.title, "", 36i32, col_muted())
+    begin_screen(mut fb, ctx.paint, state.title, "", 36i32, COL_MUTED)
     if ctx.paint { draw_canvas_ops(mut fb, state.body) }
     draw_nav_row(mut fb, mut hits, ctx, 0u32, 1u32)
 }
 priv fn render_pair_screen(state: UiState, ctx: FrameContext, mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) {
-    begin_screen(mut fb, ctx.paint, state.title, "PAIR LARK", 36i32, col_ink())
+    begin_screen(mut fb, ctx.paint, state.title, "PAIR LARK", 36i32, COL_INK)
     if ctx.paint { draw_qr(mut fb, 180i32, 68i32, 194i32, state.qr_size, state.qr_bits_hex) }
     hit_std_button(mut fb, mut hits, ctx, "pair-close", "menu-back", "", Rect { x: 112i32, y: 272i32, w: 136i32, h: 38i32 }, "CLOSE", 2u32)
 }
-priv fn dispatch_screen(state: UiState, ctx: FrameContext, vu_bars: [u8], mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) -> (bool, u8) {
+priv fn dispatch_screen(state: UiState, ctx: FrameContext, vu_bars: [u8], mut fb: [u16], mut hits: std.arena.Arena<HitId, HitBox>) -> (bool, VuMode) {
     if !ctx.linked { return render_home_screen(state, ctx, vu_bars, mut fb, mut hits) }
     match state.screen {
-        "timer_alert" => render_timer_alert_screen(state, ctx, mut fb, mut hits),
-        "menu" => render_menu_screen(state, ctx, mut fb, mut hits),
-        "list" => render_list_screen(state, ctx, mut fb, mut hits),
-        "volume" => render_volume_screen(state, ctx, mut fb, mut hits),
-        "stats" => render_stats_screen(state, ctx, mut fb, mut hits),
-        "card" => render_card_screen(state, ctx, mut fb, mut hits),
-        "choice" => render_choice_screen(state, ctx, mut fb, mut hits),
-        "checklist" => render_checklist_screen(state, ctx, mut fb, mut hits),
-        "canvas" => render_canvas_screen(state, ctx, mut fb, mut hits),
-        "listening" => render_listening_screen(state, ctx, mut fb, mut hits),
-        "pair" => render_pair_screen(state, ctx, mut fb, mut hits),
-        _ => return render_home_screen(state, ctx, vu_bars, mut fb, mut hits),
+        .TimerAlert => render_timer_alert_screen(state, ctx, mut fb, mut hits),
+        .Menu => render_menu_screen(state, ctx, mut fb, mut hits),
+        .List => render_list_screen(state, ctx, mut fb, mut hits),
+        .Volume => render_volume_screen(state, ctx, mut fb, mut hits),
+        .Stats => render_stats_screen(state, ctx, mut fb, mut hits),
+        .Card => render_card_screen(state, ctx, mut fb, mut hits),
+        .Choice => render_choice_screen(state, ctx, mut fb, mut hits),
+        .Checklist => render_checklist_screen(state, ctx, mut fb, mut hits),
+        .Canvas => render_canvas_screen(state, ctx, mut fb, mut hits),
+        .Listening => render_listening_screen(state, ctx, mut fb, mut hits),
+        .Pair => render_pair_screen(state, ctx, mut fb, mut hits),
+        .Home => return render_home_screen(state, ctx, vu_bars, mut fb, mut hits),
     }
-    (false, 0u8)
+    (false, VuMode.Off)
 }
 
 /// Returns the active 60 FPS animation kind for `state` when linked.
 pub fn ui_anim_kind(state: UiState, linked: bool) -> u8 {
-    if !linked || state.screen != "home" { return ANIM_KIND_NONE }
+    if !linked || state.screen != .Home { return ANIM_KIND_NONE }
     match state.status {
-        "speaking" => ANIM_KIND_SPEAKING,
-        "recording" => if state.subtle_listen { ANIM_KIND_SUBTLE } else { ANIM_KIND_RECORDING },
-        "thinking" => ANIM_KIND_THINKING,
+        .Speaking => ANIM_KIND_SPEAKING,
+        .Recording => if state.subtle_listen { ANIM_KIND_SUBTLE } else { ANIM_KIND_RECORDING },
+        .Thinking => ANIM_KIND_THINKING,
         _ => ANIM_KIND_NONE,
     }
 }
@@ -492,8 +492,9 @@ pub fn render_ui_anim_zero_alloc(
 ) -> DirtyRect {
     if fb.len() < SCREEN_PIXELS { return DirtyRect {} }
     if anim_kind == ANIM_KIND_SPEAKING {
-        draw_ticker_band_bytes(mut fb, HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H,
-            caption_utf8, 2u32, ticker_elapsed_ms + elapsed_ms, speed_px_s, hold_ms, col_bg(), col_ink())
+        draw_ticker_band(mut fb, Rect { x: HOME_TICKER_X, y: HOME_TICKER_Y, w: HOME_TICKER_W, h: HOME_TICKER_H },
+            caption_utf8, ticker_elapsed_ms + elapsed_ms,
+            TickerStyle { scale: 2u32, speed_px_s, hold_ms, bg: COL_BG, fg: COL_INK })
         return finish_speaking_anim(mut fb, vu_bars)
     }
     if anim_kind == ANIM_KIND_RECORDING { return render_recording_vu_anim(mut fb, vu_bars) }
@@ -509,7 +510,7 @@ pub fn render_ui(state: UiState, options: RenderOptions, vu_bars: [u8], mut fb: 
     if !options.full_redraw && anim != ANIM_KIND_NONE {
         let dirty = render_ui_anim_zero_alloc(anim, state.caption.trim(), state.ticker_elapsed_ms,
             state.ticker_speed_px_s, state.ticker_hold_ms, options.elapsed_ms, vu_bars, mut fb)
-        let vu_mode: u8 = if anim == ANIM_KIND_SPEAKING { 2u8 } else if anim == ANIM_KIND_RECORDING { 1u8 } else { 0u8 }
+        let vu_mode: VuMode = if anim == ANIM_KIND_SPEAKING { .Speaker } else if anim == ANIM_KIND_RECORDING { .Mic } else { .Off }
         return RenderResult { dirty, hits, needs_anim: true, vu_mode }
     }
     let ctx = FrameContext { elapsed_ms: options.elapsed_ms, linked: options.linked, pressed_idx: options.pressed_idx, paint: true }

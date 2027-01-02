@@ -7,6 +7,7 @@ priv const TURN_WORKER_COUNT: u64 = 6u64
 priv const TURN_POLL_NS: u64 = 50_000_000u64
 priv const TIMER_TICK_NS: u64 = 1_000_000_000u64
 priv const WAL_CHECKPOINT_INTERVAL_NS: u64 = 300_000_000_000u64
+priv const MESSAGE_PRUNE_INTERVAL_NS: u64 = 6u64 * 3_600u64 * 1_000_000_000u64
 priv const STOP_POLL_NS: u64 = 200_000_000u64
 priv const DC_POLL_TIMEOUT_NS: u64 = 250_000_000u64
 priv const DC_RESTART_BACKOFF_NS: u64 = 2_000_000_000u64
@@ -100,7 +101,7 @@ priv fn build_auth_and_models(cfg: RuntimeConfig) -> (llm_auth.AuthStore, llm_au
 }
 priv fn open_brain(cfg: RuntimeConfig, tz_offset_secs: Option<i32>, tz_name: Option<str>) -> lark_llm.Brain needs { std.Log, std.sys.Env, std.sys.Fs } {
     let (auth, env_models) = build_auth_and_models(cfg); let candidates: Vec<str> = []
-    let primary_path = cfg.agent_file.trim(); if !primary_path.is_empty() { candidates.push(primary_path.clone()) }
+    let primary_path = cfg.agent_file().trim(); if !primary_path.is_empty() { candidates.push(primary_path.clone()) }
     if !cfg.data_dir.trim().is_empty() {
         let fallback_path = std.path.join(cfg.data_dir.trim(), "agents/lark.md")
         if fallback_path != primary_path { candidates.push(fallback_path) }
@@ -137,10 +138,11 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } fails { DaemonError } {
     let cfg = config.clone()
     if !cfg.data_dir.trim().is_empty() { ensure_daemon_dir(cfg.data_dir, "data dir")? }
-    if !cfg.db_path.is_empty() && cfg.db_path != ":memory:" {
-        if (try std.path.parent(cfg.db_path)) is .Ok(parent) && !parent.is_empty() { ensure_daemon_dir(parent, "parent dir")? }
+    let db_file = cfg.db_path()
+    if !db_file.is_empty() && db_file != ":memory:" {
+        if (try std.path.parent(db_file)) is .Ok(parent) && !parent.is_empty() { ensure_daemon_dir(parent, "parent dir")? }
     }
-    let db = lark_db.LarkDb.open(cfg.db_path) catch { e => fail DaemonError.Db { msg: std.text.show(e) } }
+    let db = lark_db.LarkDb.open(db_file) catch { e => fail DaemonError.Db { msg: std.text.show(e) } }
     let (tz_offset_secs, tz_name) = lark_llm.detect_local_timezone(std.time.wall_ns() / 1_000_000i64)
     let brain = open_brain(cfg, tz_offset_secs, tz_name)
     let edge = lark_edge.Edge.new(lark_edge.EdgeConfig {
@@ -158,8 +160,10 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
     )
     match (try router.restore_timers()) {
         .Ok(active) if active > 0u64 => log_daemon("restored ${active} active timer(s)"),
-        .Ok(_) => (), .Err(e) => log_daemon_warn("timer restore warning: ${e.msg}"),
+        .Ok(_) => (), .Err(e) => log_daemon_warn("timer restore warning: ${e.message()}"),
     }
+    let pruned_startup = router.prune_old_messages(.None)
+    if pruned_startup > 0u64 { log_daemon("pruned ${pruned_startup} old message(s) older than ${lark_db.MESSAGE_RETENTION_DAYS}d") }
     let init_state = if cfg.skip_speech { "disabled" } else { "loading" }
     for name in ["stt", "tts", "silero", "smart_turn"] { router.set_model_status(name, init_state) }
     let http_srv = match (try lark_http.HttpServer.start(lark_http.HttpConfig {
@@ -170,7 +174,7 @@ pub fn start_daemon(config: RuntimeConfig) -> Daemon
         .Err(std.sys.IoError { kind, .. }) => { abort_edge_and_router(move edge, move edge_runner, move router); fail DaemonError.Http { msg: "bind ${cfg.host}:${cfg.port}: ${kind.message()}" } }
     }
     let (http_port, http_handle) = (http_srv.bound_port(), http_srv.handle())
-    let req_proxy_port = if cfg.port == 0u16 && cfg.media_proxy_port == 8767u16 { 0u16 } else { cfg.media_proxy_port }
+    let req_proxy_port = if cfg.port == 0u16 && cfg.media_proxy_port == MEDIA_PROXY_PORT { 0u16 } else { cfg.media_proxy_port }
     let proxy_srv = match (try lark_http.MediaProxyServer.start(cfg.host, req_proxy_port, router.share(), .None)) {
         .Ok(p) => move p,
         .Err(std.sys.IoError { kind, .. }) => {
@@ -315,27 +319,28 @@ priv fn warmup_speech_models_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Opt
     needs { std.Log, std.sys.Fs, std.sys.Net, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
     if flags_stopping(h.flags) { return }
-    match (try phonon.PhononEngine.open(cfg.stt_models_dir)) {
+    let stt_dir = cfg.stt_models_dir()
+    match (try phonon.PhononEngine.open(stt_dir)) {
         .Ok(eng) => {
-            if (try eng.warm_voice(lark_api.DEFAULT_VOICE)) is .Err(we) { log_daemon_warn("Phonon default voice prefill warning: ${std.text.show(we)}") }
+            if (try eng.warm_voice(lark_api.HOUSEHOLD_VOICE_ID)) is .Err(we) { log_daemon_warn("Phonon default voice prefill warning: ${std.text.show(we)}") }
             h.edge.configure_tts(.Phonon { engine: move eng })
-            report_model_load(h.router, "tts", "ready", "Gradium Phonon 31M EN TTS ready (${cfg.stt_models_dir})", false)
+            report_model_load(h.router, "tts", "ready", "Gradium Phonon 31M EN TTS ready (${stt_dir})", false)
         }
         .Err(e) => report_model_load(h.router, "tts", "error", "Phonon TTS unavailable: ${std.text.show(e)}", true),
     }
     if flags_stopping(h.flags) { return }
-    match (try lark_edge.SttEngine.open(cfg.stt_models_dir)) {
+    match (try lark_edge.SttEngine.open(stt_dir)) {
         .Ok(eng) => {
             if (try h.router.list_stations()) is .Ok(stations) { h.edge.set_stt_hotwords(collect_household_hotwords(stations.view_of())) }
             let label = eng.model_name(); h.edge.configure_stt(.Ears { engine: move eng })
-            report_model_load(h.router, "stt", "ready", "blood-stt (${label}) ready (${cfg.stt_models_dir})", false)
+            report_model_load(h.router, "stt", "ready", "blood-stt (${label}) ready (${stt_dir})", false)
         }
         .Err(e) => report_model_load(h.router, "stt", "error", "STT unavailable: ${std.text.show(e)}", true),
     }
 }
 priv fn warmup_silero_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) needs { std.Log, std.sys.Fs, std.sys.Net } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
-    if flags_stopping(h.flags) { return }; let path = std.path.join(cfg.stt_models_dir, vad.SILERO_MODEL)
+    if flags_stopping(h.flags) { return }; let path = std.path.join(cfg.stt_models_dir(), vad.SILERO_MODEL)
     match (try vad.SileroEngine.open(path)) {
         .Ok(eng) => { h.edge.configure_silero(move eng); report_model_load(h.router, "silero", "ready", "Silero VAD ready (${path})", false) }
         .Err(e) => report_model_load(h.router, "silero", "disabled", "Silero VAD skipped: ${std.text.show(e)}", true),
@@ -343,7 +348,7 @@ priv fn warmup_silero_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Dae
 }
 priv fn warmup_smart_turn_task(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<DaemonHandle>>>) needs { std.Log, std.sys.Fs, std.sys.Net } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
-    if flags_stopping(h.flags) { return }; let path = std.path.join(cfg.stt_models_dir, vad.SMART_TURN_MODEL)
+    if flags_stopping(h.flags) { return }; let path = std.path.join(cfg.stt_models_dir(), vad.SMART_TURN_MODEL)
     match (try vad.SmartTurnEngine.open(path)) {
         .Ok(eng) => { h.edge.configure_smart_turn(move eng); report_model_load(h.router, "smart_turn", "ready", "Smart Turn ready (${path})", false) }
         .Err(e) => report_model_load(h.router, "smart_turn", "disabled", "Smart Turn skipped: ${std.text.show(e)}", true),
@@ -361,14 +366,20 @@ priv fn run_speech_warmup(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daem
     }
 }
 priv fn run_timer_tick_loop(move ctx: Shared<Mutex<Option<DaemonHandle>>>)
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(h) = clone_handle_box(move ctx) else { return }; defer DaemonHandle.release(move h)
     let last_ckpt_ns = std.sys.Clock.now()
+    let last_prune_ns = std.sys.Clock.now()
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !wait_stop_slice(h.flags, TIMER_TICK_NS) {
-            for t in h.router.tick_clock_and_timers(true) { if t.wake_agent && !flags_stopping(h.flags) { let _ = h.router.wake_timer(t) } }
+            for t in h.router.tick_clock_and_timers() { if t.wake_agent && !flags_stopping(h.flags) { let _ = h.router.wake_timer(t) } }
             let now_ns = std.sys.Clock.now()
             if now_ns >= last_ckpt_ns + WAL_CHECKPOINT_INTERVAL_NS { last_ckpt_ns = now_ns; let _ = h.router.checkpoint_db(false) }
+            if now_ns >= last_prune_ns + MESSAGE_PRUNE_INTERVAL_NS {
+                last_prune_ns = now_ns
+                let pruned = h.router.prune_old_messages(.None)
+                if pruned > 0u64 { log_daemon("pruned ${pruned} old message(s) older than ${lark_db.MESSAGE_RETENTION_DAYS}d") }
+            }
         }
     }
 }
@@ -400,9 +411,6 @@ priv fn run_weather_loop(cfg: RuntimeConfig, move ctx: Shared<Mutex<Option<Daemo
 priv fn make_dc_contact(id: i64, address: str, name: str) -> lark_core.DcContact {
     lark_core.DcContact { id, address: address.clone(), display_name: name.clone(), name: name.clone(), is_verified: true, is_bot: false, is_blocked: false }
 }
-priv fn set_dc_meta(mut db: lark_db.LarkDb, key: str, val: str) needs { std.Log, std.sys.Fs } {
-    if (try db.set_meta(key, val)) is .Err(e) { log_daemon_warn("Delta Chat meta ${key} write warning: ${std.text.show(e)}") }
-}
 priv fn dc_send_text(mut client: deltachat.Client, cid: i64, body: str, warn_on_err: bool) -> std.Result<(), lark_core.DeltaChatError>
     needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls } {
     match (try client.send_text(cid, body)) {
@@ -417,15 +425,14 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
         .Ok(c) => move c, .Err(e) => { log_daemon_err("Delta Chat native open failed: ${e.msg}"); return }
     }
     defer deltachat.Client.close(move client)
-    let db = match (try lark_db.LarkDb.open(cfg.db_path)) {
+    let db = match (try lark_db.LarkDb.open(cfg.db_path())) {
         .Ok(d) => move d, .Err(e) => { log_daemon_err("Delta Chat DB open failed: ${std.text.show(e)}"); return }
     }
     defer lark_db.LarkDb.close(move db)
     let (dc, addr) = (lark_core.DcService.new(accounts_dir, cfg.relay), client.address())
-    if !addr.is_empty() { set_dc_meta(mut db, "dc_address", addr.clone()) }
-    if (try client.pairing_qr()) is .Ok(full_qr) { set_dc_meta(mut db, "dc_pairing_qr", lark_core.shorten_deltachat_invite(full_qr)) }
-    if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(1i64) })) is .Err(_) { () }
-    let _ = h.router.notify(); log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
+    let full_qr: Option<str> = match (try client.pairing_qr()) { .Ok(q) => .Some(q), .Err(_) => .None }
+    if (try h.router.record_dc_identity(1i64, addr.clone(), full_qr)) is .Err(e) { log_daemon_warn("Delta Chat identity meta write warning: ${std.text.show(e)}") }
+    log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
     let poll_ms = DC_POLL_TIMEOUT_NS / 1_000_000u64
     provide { lark_core.RouterToolHost(h.router.tool_host_box()) } {
         while !flags_stopping(h.flags) {
@@ -446,9 +453,9 @@ priv fn run_dc_session(cfg: RuntimeConfig, h: DaemonHandle)
                         { words => h.router.broadcast(words).count > 0u64 },
                         { key, cname => match (try h.router.remote_issue(key, cname)) {
                             .Ok(url) => { log_daemon("Delta Chat remote_issue ok for ${key}"); .Ok(url) }
-                            .Err(err) => { log_daemon_warn("Delta Chat remote_issue failed for ${key}: ${err.msg}"); .Err(err.msg) }
+                            .Err(err) => { log_daemon_warn("Delta Chat remote_issue failed for ${key}: ${err.message()}"); .Err(err.message()) }
                         } },
-                        { key => if (try h.router.remote_revoke(key)) is .Err(err) { log_daemon_warn("Delta Chat remote revoke failed: ${err.msg}") } },
+                        { key => if (try h.router.remote_revoke(key)) is .Err(err) { log_daemon_warn("Delta Chat remote revoke failed: ${err.message()}") } },
                         { turn => (try h.router.ask(turn.text, .None, .Some("${turn.sender} via Delta Chat"), .None, turn.is_private)).ok() },
                         { cid, reply_text => dc_send_text(mut client, cid, reply_text, true) },
                     )

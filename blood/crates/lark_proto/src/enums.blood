@@ -1,0 +1,175 @@
+/// Typed wire enums for Lark binary wire protocol v2 (1:1 with wire `u8` constants).
+namespace lark_proto
+
+/// Display geometry advertised in `MSG_HELLO`.
+@derive(Copy, Eq, Show)
+pub enum HelloShape { Round, Rect }
+
+pub fn HelloShape.from_u8(v: u8) -> Option<HelloShape> {
+    match v {
+        SHAPE_ROUND => .Some(.Round),
+        SHAPE_RECT => .Some(.Rect),
+        _ => .None,
+    }
+}
+pub fn HelloShape.to_u8(s: HelloShape) -> u8 {
+    match s { .Round => SHAPE_ROUND, .Rect => SHAPE_RECT }
+}
+
+/// Capture control op in `MSG_REC_CTRL`.
+@derive(Copy, Eq, Show)
+pub enum RecOp { Stop, Start, Cancel }
+
+pub fn RecOp.from_u8(v: u8) -> Option<RecOp> {
+    match v {
+        REC_OP_STOP => .Some(.Stop),
+        REC_OP_START => .Some(.Start),
+        REC_OP_CANCEL => .Some(.Cancel),
+        _ => .None,
+    }
+}
+pub fn RecOp.to_u8(op: RecOp) -> u8 {
+    match op { .Stop => REC_OP_STOP, .Start => REC_OP_START, .Cancel => REC_OP_CANCEL }
+}
+
+/// Playback control op in `MSG_TTS_CTRL`.
+@derive(Copy, Eq, Show)
+pub enum TtsOp { Stop, Start, End }
+
+pub fn TtsOp.from_u8(v: u8) -> Option<TtsOp> {
+    match v {
+        TTS_OP_STOP => .Some(.Stop),
+        TTS_OP_START => .Some(.Start),
+        TTS_OP_END => .Some(.End),
+        _ => .None,
+    }
+}
+pub fn TtsOp.to_u8(op: TtsOp) -> u8 {
+    match op { .Stop => TTS_OP_STOP, .Start => TTS_OP_START, .End => TTS_OP_END }
+}
+
+/// LED animation mode in `MSG_LED`.
+@derive(Copy, Eq, Show)
+pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
+
+pub fn LedMode.from_u8(v: u8) -> Option<LedMode> {
+    match v {
+        LED_MODE_OFF => .Some(.Off),
+        LED_MODE_ON => .Some(.On),
+        LED_MODE_BLINK_SLOW => .Some(.BlinkSlow),
+        LED_MODE_BLINK_FAST => .Some(.BlinkFast),
+        LED_MODE_PULSE => .Some(.Pulse),
+        _ => .None,
+    }
+}
+pub fn LedMode.to_u8(mode: LedMode) -> u8 {
+    match mode {
+        .Off => LED_MODE_OFF, .On => LED_MODE_ON, .BlinkSlow => LED_MODE_BLINK_SLOW,
+        .BlinkFast => LED_MODE_BLINK_FAST, .Pulse => LED_MODE_PULSE,
+    }
+}
+
+/// Hardware chime kind in `MSG_CHIME`.
+@derive(Copy, Eq, Show)
+pub enum ChimeKind { Tap, Think, Cancel, Intercom, Ring }
+
+pub fn ChimeKind.from_u8(v: u8) -> Option<ChimeKind> {
+    match v {
+        CHIME_TAP => .Some(.Tap),
+        CHIME_THINK => .Some(.Think),
+        CHIME_CANCEL => .Some(.Cancel),
+        CHIME_INTERCOM => .Some(.Intercom),
+        CHIME_RING => .Some(.Ring),
+        _ => .None,
+    }
+}
+pub fn ChimeKind.to_u8(kind: ChimeKind) -> u8 {
+    match kind {
+        .Tap => CHIME_TAP, .Think => CHIME_THINK, .Cancel => CHIME_CANCEL,
+        .Intercom => CHIME_INTERCOM, .Ring => CHIME_RING,
+    }
+}
+
+/// Input event kind in `MSG_INPUT`.
+@derive(Copy, Eq, Show)
+pub enum InputKind { ButtonClick, ButtonLong, MuteChanged, ImuShake, ImuFlip, VoiceBargeIn, RotaryDelta }
+
+pub fn InputKind.from_u8(v: u8) -> Option<InputKind> {
+    match v {
+        INPUT_KIND_BUTTON_CLICK => .Some(.ButtonClick),
+        INPUT_KIND_BUTTON_LONG => .Some(.ButtonLong),
+        INPUT_KIND_MUTE_CHANGED => .Some(.MuteChanged),
+        INPUT_KIND_IMU_SHAKE => .Some(.ImuShake),
+        INPUT_KIND_IMU_FLIP => .Some(.ImuFlip),
+        INPUT_KIND_VOICE_BARGE_IN => .Some(.VoiceBargeIn),
+        INPUT_KIND_ROTARY_DELTA => .Some(.RotaryDelta),
+        _ => .None,
+    }
+}
+pub fn InputKind.to_u8(kind: InputKind) -> u8 {
+    match kind {
+        .ButtonClick => INPUT_KIND_BUTTON_CLICK, .ButtonLong => INPUT_KIND_BUTTON_LONG,
+        .MuteChanged => INPUT_KIND_MUTE_CHANGED, .ImuShake => INPUT_KIND_IMU_SHAKE, .ImuFlip => INPUT_KIND_IMU_FLIP,
+        .VoiceBargeIn => INPUT_KIND_VOICE_BARGE_IN, .RotaryDelta => INPUT_KIND_ROTARY_DELTA,
+    }
+}
+
+/// Rejection reason in `MSG_REJECT`.
+@derive(Copy, Eq, Show)
+pub enum RejectReason { BadToken, BadVersion, BadHello }
+
+pub fn RejectReason.from_u8(v: u8) -> Option<RejectReason> {
+    match v {
+        REJECT_BAD_TOKEN => .Some(.BadToken),
+        REJECT_BAD_VERSION => .Some(.BadVersion),
+        REJECT_BAD_HELLO => .Some(.BadHello),
+        _ => .None,
+    }
+}
+pub fn RejectReason.to_u8(reason: RejectReason) -> u8 {
+    match reason { .BadToken => REJECT_BAD_TOKEN, .BadVersion => REJECT_BAD_VERSION, .BadHello => REJECT_BAD_HELLO }
+}
+
+/// Envelope message type; unknown codes are preserved for forward compatibility.
+@derive(Copy, Eq, Show)
+pub enum MsgType {
+    Hello, Telemetry, Tap, RecPcm, RecEnd, TtsAck, Input, Sensors, Ping, Pong,
+    Welcome, Reject, RecCtrl, TtsCtrl, TtsPcm, Chime, Power, Volume, Led, UiState,
+    Unknown(u8),
+}
+
+pub fn MsgType.from_u8(v: u8) -> Option<MsgType> {
+    match v {
+        MSG_HELLO => .Some(.Hello),
+        MSG_TELEMETRY => .Some(.Telemetry),
+        MSG_TAP => .Some(.Tap),
+        MSG_REC_PCM => .Some(.RecPcm),
+        MSG_REC_END => .Some(.RecEnd),
+        MSG_TTS_ACK => .Some(.TtsAck),
+        MSG_INPUT => .Some(.Input),
+        MSG_SENSORS => .Some(.Sensors),
+        MSG_PING => .Some(.Ping),
+        MSG_PONG => .Some(.Pong),
+        MSG_WELCOME => .Some(.Welcome),
+        MSG_REJECT => .Some(.Reject),
+        MSG_REC_CTRL => .Some(.RecCtrl),
+        MSG_TTS_CTRL => .Some(.TtsCtrl),
+        MSG_TTS_PCM => .Some(.TtsPcm),
+        MSG_CHIME => .Some(.Chime),
+        MSG_POWER => .Some(.Power),
+        MSG_VOLUME => .Some(.Volume),
+        MSG_LED => .Some(.Led),
+        MSG_UI_STATE => .Some(.UiState),
+        _ => .None,
+    }
+}
+pub fn MsgType.to_u8(m: MsgType) -> u8 {
+    match m {
+        .Hello => MSG_HELLO, .Telemetry => MSG_TELEMETRY, .Tap => MSG_TAP, .RecPcm => MSG_REC_PCM,
+        .RecEnd => MSG_REC_END, .TtsAck => MSG_TTS_ACK, .Input => MSG_INPUT, .Sensors => MSG_SENSORS,
+        .Ping => MSG_PING, .Pong => MSG_PONG, .Welcome => MSG_WELCOME, .Reject => MSG_REJECT,
+        .RecCtrl => MSG_REC_CTRL, .TtsCtrl => MSG_TTS_CTRL, .TtsPcm => MSG_TTS_PCM, .Chime => MSG_CHIME,
+        .Power => MSG_POWER, .Volume => MSG_VOLUME, .Led => MSG_LED, .UiState => MSG_UI_STATE,
+        .Unknown(v) => v,
+    }
+}

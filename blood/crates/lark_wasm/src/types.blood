@@ -2,26 +2,6 @@
 namespace lark_wasm
 
 @derive(Eq, Show, std.Json)
-pub struct WeatherView {
-    pub location: str = "", pub temp_c: i32 = 0, pub code: i32 = 0, pub summary: str = "", pub updated_ms: i64 = 0,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct HouseholdView {
-    pub voice: str = "", pub weather_location: str = "", pub weather_lat: str = "", pub weather_lon: str = "",
-    pub dc_account_id: i64 = 0, pub dc_address: str = "", pub weather: Option<WeatherView> = .None,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct StationView {
-    pub id: str = "", pub name: str = "", pub owner_name: str = "",
-    pub voice: str = "", pub effective_voice: str = "",
-    pub auto_listen: bool = true, pub online: bool = false, pub live_state: str = "offline",
-    pub terminal_id: Option<str> = .None, pub volume: Option<i64> = .None,
-    pub battery_pct: Option<i64> = .None, pub charging: Option<bool> = .None,
-}
-
-@derive(Eq, Show, std.Json)
 pub struct TimerView {
     pub id: str = "", pub station_id: str = "", pub label: str = "", pub say: str = "", pub chime: str = "",
     pub fire_at: str = "", pub fire_at_local: str = "", pub remaining_s: i64 = 0, pub r#recur: Option<str> = .None,
@@ -35,8 +15,8 @@ pub struct MemoryView {
 
 @derive(Eq, Show, std.Json)
 pub struct SnapshotView {
-    pub household: HouseholdView = HouseholdView {}
-    pub stations: Vec<StationView> = []
+    pub household: lark_api.HouseholdInfo = lark_api.HouseholdInfo {}
+    pub stations: Vec<lark_api.StationInfo> = []
     pub timers: Vec<TimerView> = []
     pub memories: Vec<MemoryView> = []
     pub media: lark_api.MediaConfigPublic = lark_api.MediaConfigPublic {}

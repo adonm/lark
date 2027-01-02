@@ -8,28 +8,51 @@ pub const DAEMON_VERSION: str = "0.1.0"
 @derive(std.Eq, std.Show)
 pub struct ConfigError { pub msg: str }
 
+priv const BIND_HOST: str = "0.0.0.0"
+priv const HTTP_PORT: u16 = 8765u16
+priv const DEVICE_PORT: u16 = lark_proto.DEVICE_PORT
+priv const MEDIA_PROXY_PORT: u16 = 8767u16
+
 /// Complete runtime configuration for the unified pure-Blood Lark daemon.
 @derive(std.Eq, std.Show)
 pub struct RuntimeConfig {
-    pub repo_dir: str = ".", pub data_dir: str = "", pub db_path: str = "", pub agent_file: str = "",
-    pub stt_models_dir: str = "", pub admin_token: str = "", pub device_token: str = "",
-    pub host: str = "0.0.0.0", pub port: u16 = 8765u16,
-    pub edge_host: str = "0.0.0.0", pub edge_port: u16 = lark_edge.DEFAULT_DEVICE_PORT,
-    pub media_proxy_port: u16 = 8767u16, pub relay: str = lark_core.DEFAULT_CHATMAIL_RELAY,
+    pub repo_dir: str = ".", pub data_dir: str = "",
+    pub db_path_override: Option<str> = .None, pub agent_file_override: Option<str> = .None, pub stt_models_dir_override: Option<str> = .None,
+    pub admin_token: str = "", pub device_token: str = "",
+    pub host: str = BIND_HOST, pub port: u16 = HTTP_PORT,
+    pub edge_host: str = BIND_HOST, pub edge_port: u16 = DEVICE_PORT,
+    pub media_proxy_port: u16 = MEDIA_PROXY_PORT, pub relay: str = lark_api.CHATMAIL_RELAY,
     pub opentunnel_bin: Option<str> = .None,
     pub model_primary: Option<str> = .None, pub model_fallback: Option<str> = .None, pub model_deep: Option<str> = .None,
     pub llm_base_url: Option<str> = .None, pub llm_model: Option<str> = .None, pub weather_location: Option<str> = .None,
     pub skip_speech: bool = false, pub skip_dc: bool = false, pub otel_endpoint: str = "",
 }
 
+/// Derived SQLite database path for this config.
+pub fn RuntimeConfig.db_path(config: RuntimeConfig) -> str {
+    match config.db_path_override { .Some(p) => p.clone(), .None => std.path.join(config.data_dir, "lark.db") }
+}
+/// Derived local STT/TTS model cache directory for this config.
+pub fn RuntimeConfig.stt_models_dir(config: RuntimeConfig) -> str {
+    match config.stt_models_dir_override { .Some(p) => p.clone(), .None => std.path.join(config.data_dir, "stt-models") }
+}
+/// Derived agent markdown prompt path for this config.
+pub fn RuntimeConfig.agent_file(config: RuntimeConfig) -> str {
+    match config.agent_file_override { .Some(p) => p.clone(), .None => std.path.join(config.repo_dir, "agents/lark.md") }
+}
+
+/// Top-level CLI mode selected by `larkd`.
+@derive(Copy, std.Eq, std.Show)
+pub enum CliAction { Help, Version, PrintOpenApi, Run }
+
 /// Parsed command-line flags accepted by `larkd`.
 @derive(std.Eq, std.Show)
 pub struct CliFlags {
-    pub show_help: bool = false, pub show_version: bool = false, pub print_openapi: bool = false,
+    pub action: CliAction = .Run,
     pub host: Option<str> = .None, pub port: Option<u16> = .None,
     pub edge_host: Option<str> = .None, pub edge_port: Option<u16> = .None,
     pub data_dir: Option<str> = .None, pub db_path: Option<str> = .None,
-    pub skip_speech: Option<bool> = .None, pub skip_dc: Option<bool> = .None,
+    pub skip_speech: bool = false, pub skip_dc: bool = false,
 }
 
 /// Returns the formatted version string printed by `--version`.
@@ -46,10 +69,10 @@ pub fn usage_text() -> str {
     Options:
       -h, --help                Show this help text and exit
       -V, --version             Print version and exit
-          --host <ADDR>         HTTP/SSE bind address (default: 0.0.0.0; env: LARK_HOST)
-          --port <PORT>         HTTP/SSE TCP port (default: 8765; env: LARK_PORT)
-          --edge-host <ADDR>    Device TCP v2 bind address (default: 0.0.0.0; env: LARK_EDGE_HOST)
-          --edge-port <PORT>    Device TCP v2 port (default: 8766; env: LARK_EDGE_PORT)
+          --host <ADDR>         HTTP/SSE bind address (default: ${BIND_HOST}; env: LARK_HOST)
+          --port <PORT>         HTTP/SSE TCP port (default: ${HTTP_PORT}; env: LARK_PORT)
+          --edge-host <ADDR>    Device TCP v2 bind address (default: ${BIND_HOST}; env: LARK_EDGE_HOST)
+          --edge-port <PORT>    Device TCP v2 port (default: ${DEVICE_PORT}; env: LARK_EDGE_PORT)
           --data-dir <PATH>     Persistent data directory (default: ~/.local/share/lark; env: LARK_DATA_DIR)
           --db-path <PATH>      SQLite database path (default: <data-dir>/lark.db; env: LARK_DB_PATH)
           --skip-speech         Skip local blood-stt, Phonon TTS, and ONNX warmup (env: LARK_SKIP_SPEECH=1)
@@ -155,16 +178,21 @@ priv fn require_non_empty(raw: str, flag_name: str) -> str fails { ConfigError }
 }
 
 /// Parses `larkd` CLI arguments (`--help`, `--version`, `--host`, `--port`, `--edge-host`, `--edge-port`, `--data-dir`, `--db-path`, `--skip-speech`, `--skip-dc`).
+priv fn select_action(cur: CliAction, next: CliAction) -> CliAction {
+    let rank = match cur { .Run => 0u8, .PrintOpenApi => 1u8, .Version => 2u8, .Help => 3u8 }
+    let next_rank = match next { .Run => 0u8, .PrintOpenApi => 1u8, .Version => 2u8, .Help => 3u8 }
+    if next_rank > rank { next } else { cur }
+}
 pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
     let (flags, i) = (CliFlags {}, 0u64)
     while i < args.len() {
         let raw = args[i]; i += 1u64
         match raw {
-            "-h" | "--help" => { flags.show_help = true; continue }
-            "-V" | "--version" => { flags.show_version = true; continue }
-            "--print-openapi" => { flags.print_openapi = true; continue }
-            "--skip-speech" => { flags.skip_speech = .Some(true); continue }
-            "--skip-dc" => { flags.skip_dc = .Some(true); continue }
+            "-h" | "--help" => { flags.action = select_action(flags.action, .Help); continue }
+            "-V" | "--version" => { flags.action = select_action(flags.action, .Version); continue }
+            "--print-openapi" => { flags.action = select_action(flags.action, .PrintOpenApi); continue }
+            "--skip-speech" => { flags.skip_speech = true; continue }
+            "--skip-dc" => { flags.skip_dc = true; continue }
             _ => (),
         }
         let (opt_name, opt_val): (str, str) = match (try std.text.split_once(raw, "=")) {
@@ -191,16 +219,12 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
 /// Applies parsed `CliFlags` overrides onto an existing `RuntimeConfig`.
 pub fn apply_cli_flags(config: RuntimeConfig, flags: CliFlags) -> RuntimeConfig {
     let next = config.clone()
-    if flags.data_dir is .Some(d) {
-        let prev = config.data_dir; next.data_dir = d.clone()
-        if next.db_path == std.path.join(prev, "lark.db") { next.db_path = std.path.join(d, "lark.db") }
-        if next.stt_models_dir == std.path.join(prev, "stt-models") { next.stt_models_dir = std.path.join(d, "stt-models") }
-    }
-    if flags.db_path is .Some(p) { next.db_path = p.clone() }
+    if flags.data_dir is .Some(d) { next.data_dir = d.clone() }
+    if flags.db_path is .Some(p) { next.db_path_override = .Some(p.clone()) }
     if flags.host is .Some(h) { next.host = h.clone() }
     if flags.edge_host is .Some(eh) { next.edge_host = eh.clone() }
     next.port = flags.port ?? next.port; next.edge_port = flags.edge_port ?? next.edge_port
-    next.skip_speech = flags.skip_speech ?? next.skip_speech; next.skip_dc = flags.skip_dc ?? next.skip_dc
+    next.skip_speech = next.skip_speech || flags.skip_speech; next.skip_dc = next.skip_dc || flags.skip_dc
     next
 }
 
@@ -213,23 +237,23 @@ pub fn load_runtime_config(flags: CliFlags = CliFlags {}) -> RuntimeConfig needs
     let device_token = load_device_token(data_dir, admin_token)
     RuntimeConfig {
         repo_dir: repo_dir.clone(), data_dir: data_dir.clone(),
-        db_path: flags.db_path.clone() ?? env_str(env, "LARK_DB_PATH", std.path.join(data_dir, "lark.db")),
-        agent_file: env_str(env, "LARK_AGENT_FILE", std.path.join(repo_dir, "agents/lark.md")),
-        stt_models_dir: env_str(env, "LARK_STT_MODELS_DIR", std.path.join(data_dir, "stt-models")),
+        db_path_override: match flags.db_path { .Some(p) => .Some(p.clone()), .None => env_first(env, ["LARK_DB_PATH"]) },
+        agent_file_override: env_first(env, ["LARK_AGENT_FILE"]),
+        stt_models_dir_override: env_first(env, ["LARK_STT_MODELS_DIR"]),
         admin_token, device_token,
-        host: flags.host.clone() ?? env_str(env, "LARK_HOST", "0.0.0.0"),
-        port: flags.port ?? env_u16(env, ["LARK_PORT"], 8765u16),
-        edge_host: flags.edge_host.clone() ?? env_str(env, "LARK_EDGE_HOST", "0.0.0.0"),
-        edge_port: flags.edge_port ?? env_u16(env, ["LARK_DEVICE_PORT", "LARK_EDGE_PORT"], lark_edge.DEFAULT_DEVICE_PORT),
-        media_proxy_port: env_u16(env, ["LARK_MEDIA_PROXY_PORT"], 8767u16),
-        relay: env_str(env, "LARK_CHATMAIL_RELAY", lark_core.DEFAULT_CHATMAIL_RELAY),
+        host: flags.host.clone() ?? env_str(env, "LARK_HOST", BIND_HOST),
+        port: flags.port ?? env_u16(env, ["LARK_PORT"], HTTP_PORT),
+        edge_host: flags.edge_host.clone() ?? env_str(env, "LARK_EDGE_HOST", BIND_HOST),
+        edge_port: flags.edge_port ?? env_u16(env, ["LARK_DEVICE_PORT", "LARK_EDGE_PORT"], DEVICE_PORT),
+        media_proxy_port: env_u16(env, ["LARK_MEDIA_PROXY_PORT"], MEDIA_PROXY_PORT),
+        relay: env_str(env, "LARK_CHATMAIL_RELAY", lark_api.CHATMAIL_RELAY),
         opentunnel_bin: resolve_opentunnel_bin(data_dir, env),
         model_primary: env_first(env, ["LARK_MODEL_PRIMARY"]), model_fallback: env_first(env, ["LARK_MODEL_FALLBACK"]),
         model_deep: env_first(env, ["LARK_MODEL_DEEP"]), llm_base_url: env_first(env, ["LARK_LLM_BASE_URL"]),
         llm_model: env_first(env, ["LARK_LLM_MODEL"]),
         weather_location: match env_first(env, ["LARK_WEATHER_LOCATION"]) { .Some(v) => .Some(v), .None => read_lark_env_value("LARK_WEATHER_LOCATION") },
-        skip_speech: flags.skip_speech ?? env_bool(env, ["LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH"]),
-        skip_dc: flags.skip_dc ?? env_bool(env, ["LARK_SKIP_DC", "LARK_DISABLE_DC"]),
+        skip_speech: flags.skip_speech || env_bool(env, ["LARK_SKIP_SPEECH", "LARK_DISABLE_SPEECH"]),
+        skip_dc: flags.skip_dc || env_bool(env, ["LARK_SKIP_DC", "LARK_DISABLE_DC"]),
         otel_endpoint: env_first(env, ["OTEL_EXPORTER_OTLP_ENDPOINT", "LARK_OTEL_ENDPOINT"]) ?? "",
     }
 }

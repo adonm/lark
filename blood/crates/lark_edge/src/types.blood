@@ -3,13 +3,12 @@ namespace lark_edge
 
 // ---- Protocol, audio, and local speech constants ---------------------------
 
-pub const DEFAULT_DEVICE_PORT: u16 = lark_proto.DEFAULT_DEVICE_PORT
+
 pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 pub const TTS_BUFFER_MS: u64 = 12000u64
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
-pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
-pub const DEFAULT_STT_LANG: str = "en"
-pub const AUDIO_BAR_COUNT: u64 = 12u64
+priv const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
+priv const DEFAULT_STT_LANG: str = "en"
 
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
@@ -103,10 +102,10 @@ pub struct TerminalSensors {
 /// LED animation mode for `MSG_LED`.
 @derive(Copy, Eq, Show, std.Json) pub enum LedMode { Off, On, BlinkSlow, BlinkFast, Pulse }
 
-pub fn LedMode.code(mode: LedMode) -> u8 {
+pub fn LedMode.code(mode: LedMode) -> lark_proto.LedMode {
     match mode {
-        .Off => lark_proto.LED_MODE_OFF, .On => lark_proto.LED_MODE_ON, .BlinkSlow => lark_proto.LED_MODE_BLINK_SLOW,
-        .BlinkFast => lark_proto.LED_MODE_BLINK_FAST, .Pulse => lark_proto.LED_MODE_PULSE
+        .Off => lark_proto.LedMode.Off, .On => lark_proto.LedMode.On, .BlinkSlow => lark_proto.LedMode.BlinkSlow,
+        .BlinkFast => lark_proto.LedMode.BlinkFast, .Pulse => lark_proto.LedMode.Pulse
     }
 }
 
@@ -119,10 +118,10 @@ pub struct LedCommand {
 /// Built-in hardware chime kind for `MSG_CHIME` and procedural chime synthesis.
 @derive(Copy, Eq, Show, std.Json) pub enum ChimeKind { Tap, Think, Cancel, Intercom, Celebrate, Ring }
 
-pub fn ChimeKind.code(kind: ChimeKind) -> u8 {
+pub fn ChimeKind.code(kind: ChimeKind) -> lark_proto.ChimeKind {
     match kind {
-        .Tap => lark_proto.CHIME_TAP, .Think => lark_proto.CHIME_THINK, .Cancel => lark_proto.CHIME_CANCEL,
-        .Intercom | .Celebrate => lark_proto.CHIME_INTERCOM, .Ring => lark_proto.CHIME_RING
+        .Tap => lark_proto.ChimeKind.Tap, .Think => lark_proto.ChimeKind.Think, .Cancel => lark_proto.ChimeKind.Cancel,
+        .Intercom | .Celebrate => lark_proto.ChimeKind.Intercom, .Ring => lark_proto.ChimeKind.Ring
     }
 }
 
@@ -133,7 +132,7 @@ pub struct ModelStatus { pub state: str = "disabled", pub error: str = "" }
 /// Configuration for the unified `Edge` runtime and its TCP terminal server.
 @derive(Eq, Show, std.Json)
 pub struct EdgeConfig {
-    pub host: str = "0.0.0.0", pub port: u16 = DEFAULT_DEVICE_PORT, pub device_token: str = "", pub data_dir: str = "",
+    pub host: str = "0.0.0.0", pub port: u16 = lark_proto.DEVICE_PORT, pub device_token: str = "", pub data_dir: str = "",
     pub stt_model: str = DEFAULT_STT_MODEL, pub stt_lang: str = DEFAULT_STT_LANG, pub tts_lang: str = "en",
     pub disable_models: bool = false, pub max_connections: u64 = 16, pub handshake_timeout_ms: u64 = 5000,
     pub read_idle_timeout_ms: u64 = 75000, pub ping_interval_ms: u64 = 12000,
@@ -179,8 +178,8 @@ pub enum ScreenSpec {
     Listening { title: str, subtitle: str = "", playing: bool = true, progress: i32 = 0i32, volume: u8 = 55u8 },
 }
 
-priv fn card_accent_str(a: CardAccent) -> str {
-    match a { .Mint => "mint", .Peach => "orange", .Sky => "sky", .Warn => "warn", .Danger => "danger" }
+priv fn card_accent(a: CardAccent) -> lark_ui.Accent {
+    match a { .Mint => .Mint, .Peach => .Orange, .Sky => .Sky, .Warn => .Warn, .Danger => .Danger }
 }
 
 priv fn opt_progress(p: Option<u8>) -> i32 { match p { .Some(v) => v.to_i32(), .None => -1i32 } }
@@ -212,18 +211,18 @@ priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
 pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState {
     match screen {
         .Home { state } => {
-            let status = match state.status {
-                .Idle | .Sleeping => "idle", .Recording => "recording", .Thinking => "thinking", .Speaking => "speaking"
+            let status: lark_ui.UiStatus = match state.status {
+                .Idle | .Sleeping => .Idle, .Recording => .Recording, .Thinking => .Thinking, .Speaking => .Speaking
             }
-            let vu_mode: u8 = match state.status {
-                .Speaking => lark_proto.VU_MODE_SPEAKER,
-                .Recording if !state.subtle_listen => lark_proto.VU_MODE_MIC,
-                _ => lark_proto.VU_MODE_OFF
+            let vu_mode: lark_ui.VuMode = match state.status {
+                .Speaking => .Speaker,
+                .Recording if !state.subtle_listen => .Mic,
+                _ => .Off
             }
             let cap = state.caption.trim()
             let clean_wx = state.weather_text.trim()
             let ui = lark_ui.UiState {
-                screen: "home", rev, status, station_name: state.station_name.clone(),
+                screen: .Home, rev, status, station_name: state.station_name.clone(),
                 unix_ms: state.unix_ms, tz_offset_secs: state.tz_offset_secs,
                 weather_text: clean_wx.clone(), weather_icon: lark_ui.weather_icon_for_summary(clean_wx),
                 timer_label: state.timer_label.clone(), timer_end_ms: state.timer_end_ms,
@@ -231,43 +230,43 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
                 ticker_speed_px_s: compute_ticker_speed_px_s(cap, lark_ui.measure_text(cap, 2u32).to_u16()),
                 ticker_hold_ms: 200u16, ticker_elapsed_ms: 0u64, vu_mode,
                 subtle_listen: state.subtle_listen, show_intercom: state.show_intercom,
-                auto_listen: state.auto_listen, accent: "orange", progress: -1i32,
+                auto_listen: state.auto_listen, accent: .Orange, progress: -1i32,
                 has_banner: false, battery_pct: state.battery_pct, charging: state.charging,
             }
             if state.banner is .Some(b) {
                 ui.has_banner = true; ui.title = b.title.clone(); ui.heading = b.heading.clone()
-                ui.body = b.body.clone(); ui.accent = card_accent_str(b.accent); ui.progress = opt_progress(b.progress)
+                ui.body = b.body.clone(); ui.accent = card_accent(b.accent); ui.progress = opt_progress(b.progress)
             }
             ui
         }
         .TimerAlert { label, remaining, ringing } => lark_ui.UiState {
-            screen: "timer_alert", rev, timer_label: label.clone(), heading: remaining.clone(), ringing,
+            screen: .TimerAlert, rev, timer_label: label.clone(), heading: remaining.clone(), ringing,
         }
         .Menu { title, items, page, active_id } => lark_ui.UiState {
-            screen: "menu", rev, title: title.clone(), page, active_id: active_id.clone(), items: to_ui_items(items.view_of()),
+            screen: .Menu, rev, title: title.clone(), page, active_id: active_id.clone(), items: to_ui_items(items.view_of()),
         }
         .List { title, items, empty_text, page } => lark_ui.UiState {
-            screen: "list", rev, title: title.clone(), empty_text: empty_text.clone(), page, items: to_ui_items(items.view_of()),
+            screen: .List, rev, title: title.clone(), empty_text: empty_text.clone(), page, items: to_ui_items(items.view_of()),
         }
-        .Detail { title, body, page } => lark_ui.UiState { screen: "card", rev, title: title.clone(), body: body.clone(), page }
-        .Volume { level } => lark_ui.UiState { screen: "volume", rev, volume: level }
+        .Detail { title, body, page } => lark_ui.UiState { screen: .Card, rev, title: title.clone(), body: body.clone(), page }
+        .Volume { level } => lark_ui.UiState { screen: .Volume, rev, volume: level }
         .Listening { title, subtitle, playing, progress, volume } => lark_ui.UiState {
-            screen: "listening", rev, status: if playing { "playing" } else { "paused" },
+            screen: .Listening, rev, status: if playing { .Playing } else { .Paused },
             title: if playing { "NOW PLAYING" } else { "PAUSED" }, heading: title.clone(), body: subtitle.clone(),
-            accent: if playing { "mint" } else { "warn" }, progress, volume,
+            accent: if playing { .Mint } else { .Warn }, progress, volume,
         }
         .Pair { label, invite } => {
             let (qr_size, qr_bits_hex) = pack_qr_bits_hex(invite)
-            lark_ui.UiState { screen: "pair", rev, title: label.clone(), qr_size, qr_bits_hex }
+            lark_ui.UiState { screen: .Pair, rev, title: label.clone(), qr_size, qr_bits_hex }
         }
         .Stats { stats, page } => {
             let ui_stats: Vec<lark_ui.UiStatRow> = Vec.with_capacity(stats.len())
             for s in stats { ui_stats.push(lark_ui.UiStatRow { label: s.label.clone(), value: s.value.clone() }) }
-            lark_ui.UiState { screen: "stats", rev, page, stats: move ui_stats }
+            lark_ui.UiState { screen: .Stats, rev, page, stats: move ui_stats }
         }
         .CustomCard { params } => lark_ui.UiState {
-            screen: "card", rev, station_name: params.station_name.clone(), title: params.title.clone(),
-            heading: params.heading.clone(), body: params.body.clone(), accent: card_accent_str(params.accent),
+            screen: .Card, rev, station_name: params.station_name.clone(), title: params.title.clone(),
+            heading: params.heading.clone(), body: params.body.clone(), accent: card_accent(params.accent),
             progress: opt_progress(params.progress),
         }
     }
@@ -291,10 +290,10 @@ priv fn to_ui_items(items: [ListItem]) -> Vec<lark_ui.UiItem> {
 pub enum EdgeEvent {
     Connected { info: TerminalInfo }, Disconnected { terminal_id: str, reason: str },
     Tap { terminal_id: str, action: str, arg: str, x: u16, y: u16 },
-    Input { terminal_id: str, kind: u8, id: u8, value: u8 },
+    Input { terminal_id: str, kind: lark_proto.InputKind, id: u8, value: u8 },
     Telemetry { terminal_id: str, telemetry: TerminalTelemetry }, Sensors { terminal_id: str, sensors: TerminalSensors },
     RecStart { terminal_id: str, session: u16 }, RecEnd { terminal_id: str, session: u16, cancelled: bool },
-    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false },
+    MicSpeechDetected { terminal_id: str },
     Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false },
     NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false },
     PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool },

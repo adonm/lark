@@ -36,11 +36,12 @@ priv fn setup_conn_poller(fd: view std.os.Fd, conn_id: u64, deps: view ConnDeps)
     .Some(move poller)
 }
 priv fn dispatch_decoded_envelopes(
-    move envs: Vec<lark_proto.WireEnvelope>, fd: view std.os.Fd, conn_id: u64, now_ms: u64,
+    mut envs: Vec<lark_proto.WireEnvelope>, fd: view std.os.Fd, conn_id: u64, now_ms: u64,
     deps: view ConnDeps, mut tx_buf: std.bytes.Bytes, mut terminal_id_opt: Option<str>,
 ) -> bool needs { std.Log, std.sys.Net, std.sys.Clock } {
-    for env in move envs {
-        if terminal_id_opt is .Some(tid) { handle_device_envelope(tid, conn_id, env, now_ms, deps.reg, deps.silero, deps.wakers, deps.cancels, deps.events, deps.jobs) }
+    let batch = std.mem.replace(mut envs, Vec.new())
+    for env in move batch {
+        if terminal_id_opt is .Some(tid) { handle_device_envelope(tid, conn_id, env, now_ms, deps) }
         else if handle_handshake_envelope(env, fd, conn_id, deps, mut tx_buf) is .Some(tid) { terminal_id_opt = .Some(tid) }
         else { return true }
     }
@@ -48,7 +49,8 @@ priv fn dispatch_decoded_envelopes(
 }
 priv fn read_incoming_phase(
     fd: view std.os.Fd, conn_id: u64, deps: view ConnDeps, mut decoder: lark_proto.EnvelopeDecoder,
-    mut rx_scratch: std.bytes.Bytes, mut tx_buf: std.bytes.Bytes, mut terminal_id_opt: Option<str>, mut last_activity_ns: u64,
+    mut envs: Vec<lark_proto.WireEnvelope>, mut rx_scratch: std.bytes.Bytes, mut tx_buf: std.bytes.Bytes,
+    mut terminal_id_opt: Option<str>, mut last_activity_ns: u64,
 ) -> Option<str> needs { std.Log, std.sys.Net, std.sys.Clock } {
     loop {
         rx_scratch.clear()
@@ -56,9 +58,9 @@ priv fn read_incoming_phase(
             .Ok(0) => return .Some("EOF")
             .Ok(_) => {
                 last_activity_ns = std.sys.Clock.now()
-                match move (try decoder.push(rx_scratch.view_of())) {
+                match (try decoder.push_into(rx_scratch.view_of(), mut envs)) {
                     .Err(e) => return .Some("proto: ${std.text.show(e)}")
-                    .Ok(envs) => if dispatch_decoded_envelopes(move envs, fd, conn_id, last_activity_ns / 1_000_000, deps, mut tx_buf, mut terminal_id_opt) { return .Some("rejected") }
+                    .Ok(()) => if dispatch_decoded_envelopes(mut envs, fd, conn_id, last_activity_ns / 1_000_000, deps, mut tx_buf, mut terminal_id_opt) { return .Some("rejected") }
                 }
             }
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return .None
@@ -92,7 +94,7 @@ priv fn check_conn_timers(
     }
     if !authenticated || now_ns.saturating_sub(last_ping_ns) < ping_ms * 1_000_000 { return (.None, last_ping_ns) }
     let ping = lark_proto.encode_ping_pong(((now_ns / 1_000_000) & 0xffff_ffffu64).to_u32())
-    if (try lark_proto.encode_envelope(lark_proto.MSG_PING, 0, ping.view_of())) is .Ok(wire) { tx_buf.push_bytes(wire.view_of()) }
+    if (try lark_proto.encode_envelope(.Ping, 0, ping.view_of())) is .Ok(wire) { tx_buf.push_bytes(wire.view_of()) }
     (.None, now_ns)
 }
 
@@ -114,7 +116,8 @@ priv fn serve_one_connection(move fd: std.os.Fd, conn_id: u64, deps: view ConnDe
     defer std.sys.Net.close_quiet(move fd)
     let .Some(poller) = move setup_conn_poller(fd, conn_id, deps) else { return }
     let (handshake_ms, idle_ms, ping_ms) = Shared.with_mutex(deps.reg) { mut r => (r.handshake_timeout_ms, r.read_idle_timeout_ms, r.ping_interval_ms) }
-    let decoder = lark_proto.EnvelopeDecoder.new(); let rx_scratch = std.bytes.Bytes.with_capacity(16384); let tx_buf = std.bytes.Bytes.with_capacity(16384)
+    let decoder = lark_proto.EnvelopeDecoder.new(); let envs: Vec<lark_proto.WireEnvelope> = Vec.with_capacity(16)
+    let rx_scratch = std.bytes.Bytes.with_capacity(16384); let tx_buf = std.bytes.Bytes.with_capacity(16384)
     let tx_pos: u64 = 0; let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8); let terminal_id_opt: Option<str> = .None
     let last_activity_ns = std.sys.Clock.now(); let last_ping_ns = last_activity_ns
     let poll_mode = PollMode.ReadOnly; let disconnect_reason: str = "closed"
@@ -129,7 +132,7 @@ priv fn serve_one_connection(move fd: std.os.Fd, conn_id: u64, deps: view ConnDe
         let (timeout_reason, next_ping_ns) = check_conn_timers(terminal_id_opt.is_some(), std.sys.Clock.now(), last_activity_ns, last_ping_ns, handshake_ms, idle_ms, ping_ms, mut tx_buf)
         last_ping_ns = next_ping_ns
         if timeout_reason is .Some(err_reason) { disconnect_reason = err_reason; break }
-        let read_stop = read_incoming_phase(fd, conn_id, deps, mut decoder, mut rx_scratch, mut tx_buf, mut terminal_id_opt, mut last_activity_ns)
+        let read_stop = read_incoming_phase(fd, conn_id, deps, mut decoder, mut envs, mut rx_scratch, mut tx_buf, mut terminal_id_opt, mut last_activity_ns)
         let _ = flush_tx_buf(fd, mut tx_buf, mut tx_pos, false)
         if read_stop is .Some(err_reason) { disconnect_reason = err_reason; break }
     }

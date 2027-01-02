@@ -89,8 +89,8 @@ priv struct TerminalState {
     pub ctrl_out: Vec<Vec<u8>> = [], pub pcm_out: Vec<Vec<u8>> = [], pub rec_seq: u16 = 0,
     pub active_capture: Option<CaptureSession> = .None, pub room_floor: f64 = 0.0,
     pub room_floor_ready: bool = false, pub last_tap_speech_rms: f64 = 0.0,
-    pub active_stream_id: u32 = 0, pub active_voice: str = lark_api.DEFAULT_VOICE,
-    pub await_ack_id: u32 = 0, pub last_meter_ms: u64 = 0,
+    pub active_stream_id: u32 = 0, pub active_voice: str = lark_api.HOUSEHOLD_VOICE_ID,
+    pub await_ack_id: u32 = 0,
     pub last_telemetry: Option<TerminalTelemetry> = .None, pub last_sensors: Option<TerminalSensors> = .None,
 }
 
@@ -151,38 +151,86 @@ priv fn snapshot_capture_pcm(cap: CaptureSession) -> Vec<u8> {
         let total_frames = (raw.len() / audio_dsp.FRAME_10MS_BYTES).to_u32()
         let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }
         let cut_bytes = audio_dsp.find_quietest_cut_frame(raw, target, 50u32).to_u64() * audio_dsp.FRAME_10MS_BYTES
-        if cut_bytes > 0u64 && cut_bytes <= raw.len() { return lark_proto.copy_bytes(raw[0u64..cut_bytes]) }
+        if cut_bytes > 0u64 && cut_bytes <= raw.len() { return raw[0u64..cut_bytes].to_vec() }
     }
-    lark_proto.copy_bytes(raw)
+    raw.to_vec()
 }
-priv fn save_capture_stats(mut st: TerminalState, cap: CaptureSession) {
-    if cap.room_floor() is .Some(rf) { st.room_floor = rf; st.room_floor_ready = true }
-    if !cap.follow_up() && cap.is_voiced() && cap.speech_rms() > 0.0 { st.last_tap_speech_rms = cap.speech_rms() }
-}
-
 @derive(Copy)
 priv enum CaptureEndMode { DeviceEnded, StopAndTranscribe, StopAndDiscard }
 
-priv fn finalize_capture_locked(
-    mut r: ServerRegistry, mut st: TerminalState, move cap: CaptureSession,
-    terminal_id: str, aud_ms: u64, mode: CaptureEndMode,
-) -> (Option<EdgeEvent>, Option<FinalTranscribeJob>) {
-    save_capture_stats(mut st, cap)
-    if !(mode is .DeviceEnded) { let _ = push_rec_ctrl(mut st, lark_proto.REC_OP_STOP, cap.session) }
-    let follow_up = cap.follow_up(); let had_speech = cap.voiced_ms() >= 500; let speech_at_ms = cap.speech_at_ms()
+@derive(Copy)
+priv struct CaptureFinishInfo {
+    pub session: u16, pub follow_up: bool, pub had_speech: bool, pub speech_at_ms: u64,
+    pub room_floor: Option<f64>, pub voiced: bool, pub speech_rms: f64,
+}
+
+priv fn capture_finish_info(cap: CaptureSession) -> CaptureFinishInfo {
+    CaptureFinishInfo {
+        session: cap.session, follow_up: cap.follow_up(), had_speech: cap.voiced_ms() >= 500,
+        speech_at_ms: cap.speech_at_ms(), room_floor: cap.room_floor(),
+        voiced: cap.is_voiced(), speech_rms: cap.speech_rms(),
+    }
+}
+
+priv fn apply_capture_stats(mut st: TerminalState, info: CaptureFinishInfo) {
+    if info.room_floor is .Some(rf) { st.room_floor = rf; st.room_floor_ready = true }
+    if !info.follow_up && info.voiced && info.speech_rms > 0.0 { st.last_tap_speech_rms = info.speech_rms }
+}
+
+/// Snapshots a capture's PCM and closes its VAD state entirely outside the registry mutex.
+priv fn finish_capture_pcm(move cap: CaptureSession, mode: CaptureEndMode) -> (CaptureFinishInfo, Vec<u8>) {
+    let info = capture_finish_info(cap)
+    let snap: Vec<u8> = if mode is .StopAndDiscard { [] } else { snapshot_capture_pcm(cap) }
+    cap.close()
+    (info, move snap)
+}
+
+priv fn finalize_capture_state(
+    mut st: TerminalState, terminal_id: str, aud_ms: u64, mode: CaptureEndMode,
+    info: CaptureFinishInfo, move snap_pcm: Vec<u8>, stt_ready: bool, turn_seq: u64,
+) -> (Option<EdgeEvent>, Option<FinalTranscribeJob>, bool) {
+    apply_capture_stats(mut st, info)
+    if !(mode is .DeviceEnded) { let _ = push_rec_ctrl(mut st, lark_proto.RecOp.Stop, info.session) }
     if mode is .StopAndDiscard {
-        cap.close()
-        return (.Some(.NotCaught { terminal_id: terminal_id.clone(), had_speech: false, follow_up }), .None)
+        return (.Some(.NotCaught { terminal_id: terminal_id.clone(), had_speech: false, follow_up: info.follow_up }), .None, false)
     }
-    let snap_pcm = snapshot_capture_pcm(cap); cap.close()
-    if snap_pcm.is_empty() || r.stt_status.state != "ready" {
-        return (.Some(.NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up }), .None)
+    if snap_pcm.is_empty() || !stt_ready {
+        return (.Some(.NotCaught { terminal_id: terminal_id.clone(), had_speech: info.had_speech, follow_up: info.follow_up }), .None, false)
     }
-    r.next_turn_seq += 1
     (.None, .Some(FinalTranscribeJob {
-        terminal_id: terminal_id.clone(), pcm: move snap_pcm, speech_at_ms, audio_ms: aud_ms,
-        turn_seq: r.next_turn_seq, had_speech, follow_up,
-    }))
+        terminal_id: terminal_id.clone(), pcm: move snap_pcm, speech_at_ms: info.speech_at_ms,
+        audio_ms: aud_ms, turn_seq, had_speech: info.had_speech, follow_up: info.follow_up,
+    }), true)
+}
+
+/// Commits a detached capture finish under the registry lock with no PCM scanning or copying.
+priv fn commit_detached_finish(
+    reg: view Shared<Mutex<ServerRegistry>>, terminal_id: str, conn_id: u64, session: u16,
+    aud_ms: u64, mode: CaptureEndMode, info: CaptureFinishInfo, move snap_pcm: Vec<u8>,
+) -> Option<(Option<EdgeEvent>, Option<CaptureJob>)> {
+    let snap_box: Option<Vec<u8>> = .Some(move snap_pcm)
+    Shared.with_mutex(reg) { mut r =>
+        let stt_ready = r.stt_status.state == "ready"
+        let turn_seq = r.next_turn_seq + 1u64
+        let found_inner = r.terminals.with_mut(terminal_id) { mut st =>
+            if st.conn_id != conn_id || st.active_capture.is_some() || st.rec_seq != session { return Option<(Option<EdgeEvent>, Option<FinalTranscribeJob>, bool)>.None }
+            let pcm = std.mem.replace(mut snap_box, .None) ?? []
+            .Some(finalize_capture_state(mut st, terminal_id, aud_ms, mode, info, move pcm, stt_ready, turn_seq))
+        }
+        let found: Option<(Option<EdgeEvent>, Option<FinalTranscribeJob>, bool)> = match move found_inner { .Some(inner) => inner, .None => .None }
+        match move found {
+            .Some(tuple) => {
+                let (ev_opt, job_opt, used_seq) = tuple
+                if used_seq { r.next_turn_seq = turn_seq }
+                let cap_job: Option<CaptureJob> = match move job_opt {
+                    .Some(j) => .Some(.FinalTranscribe { job: move j }),
+                    .None => .None,
+                }
+                .Some((move ev_opt, move cap_job))
+            }
+            .None => .None,
+        }
+    }
 }
 
 /// Typed dense ordinal identifying one live slot in the terminal registry arena.
@@ -197,6 +245,26 @@ pub struct TerminalTable {
 
 pub fn TerminalTable.new() -> TerminalTable { TerminalTable { slots: std.arena.Arena.new(), index: Map.new(), free: [] } }
 pub fn TerminalTable.slot_of(t: TerminalTable, id: str) -> Option<TerminalSlotId> { t.index.lookup(id) }
+
+/// Borrows the live terminal state in place without map/arena churn.
+pub fn TerminalTable.with_ref<T>(t: TerminalTable, id: str, f: (TerminalState) -> T) -> Option<T> {
+    let .Some(sid) = t.slot_of(id) else { return .None }
+    match t.slots.get_view(sid) {
+        .Some(.Some(st)) => .Some(f(st)),
+        _ => .None,
+    }
+}
+
+/// Mutates the live terminal state in place without map/arena churn.
+pub fn TerminalTable.with_mut<T>(mut t: TerminalTable, id: str, f: (mut TerminalState) -> T) -> Option<T> {
+    let .Some(sid) = t.slot_of(id) else { return .None }
+    let held: Option<TerminalState> = .None
+    t.slots.update_at(sid) { mut slot => held = std.mem.replace(mut slot, .None) }
+    let .Some(st) = move held else { return .None }
+    let out = f(mut st)
+    t.slots.set_at(sid, .Some(move st))
+    .Some(move out)
+}
 
 pub fn TerminalTable.stream_info(t: TerminalTable, id: str, stream_id: u32) -> Result<(str, bool), EdgeError> {
     let .Some(sid) = t.slot_of(id) else { return .Err(.NotFound { id: id.clone() }) }
@@ -258,18 +326,18 @@ pub fn verify_device_token(got: str, expected: str) -> bool {
 priv fn next_tx_seq(mut st: TerminalState) -> u16 { let seq = st.tx_seq; st.tx_seq = seq + 1u16; seq }
 
 @overflow(wrap)
-priv fn next_rec_session(mut st: TerminalState) -> u16 {
-    let s = st.rec_seq + 1u16; let eff = if s == 0 { 1u16 } else { s }; st.rec_seq = eff; eff
+priv fn preview_next_rec_session(st: TerminalState) -> u16 {
+    let s = st.rec_seq + 1u16; if s == 0 { 1u16 } else { s }
 }
-priv fn encode_wire_packet(msg_type: u8, seq: u16, payload: [u8]) -> Option<Vec<u8>> {
-    if msg_type == lark_proto.MSG_TTS_PCM {
+priv fn encode_wire_packet(msg_type: lark_proto.MsgType, seq: u16, payload: [u8]) -> Option<Vec<u8>> {
+    if msg_type is .TtsPcm {
         let buf = std.bytes.Bytes.with_capacity(lark_proto.PROTO_HDR_LEN + payload.len())
         if (try lark_proto.encode_tts_pcm_frame_into(seq, payload, mut buf)) is .Ok(_) { return .Some(std.bytes.Bytes.into_vec(move buf)) }
         return .None
     }
     (try lark_proto.encode_envelope(msg_type, seq, payload)).ok()
 }
-priv fn push_queued_packet(mut st: TerminalState, to_pcm: bool, cap: u64, msg_type: u8, payload: [u8]) -> bool {
+priv fn push_queued_packet(mut st: TerminalState, to_pcm: bool, cap: u64, msg_type: lark_proto.MsgType, payload: [u8]) -> bool {
     let len = if to_pcm { st.pcm_out.len() } else { st.ctrl_out.len() }
     if st.closed || len >= cap { return false }
     let seq = next_tx_seq(mut st)
@@ -277,12 +345,12 @@ priv fn push_queued_packet(mut st: TerminalState, to_pcm: bool, cap: u64, msg_ty
     if to_pcm { st.pcm_out.push(move bytes) } else { st.ctrl_out.push(move bytes) }
     true
 }
-priv fn push_ctrl_packet(mut st: TerminalState, msg_type: u8, payload: [u8]) -> bool { push_queued_packet(mut st, false, CTRL_QUEUE_CAP, msg_type, payload) }
-priv fn push_rec_ctrl(mut st: TerminalState, op: u8, session: u16) -> bool {
-    push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg { op, session }).view_of())
+priv fn push_ctrl_packet(mut st: TerminalState, msg_type: lark_proto.MsgType, payload: [u8]) -> bool { push_queued_packet(mut st, false, CTRL_QUEUE_CAP, msg_type, payload) }
+priv fn push_rec_ctrl(mut st: TerminalState, op: lark_proto.RecOp, session: u16) -> bool {
+    push_ctrl_packet(mut st, lark_proto.MsgType.RecCtrl, lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg { op, session }).view_of())
 }
-priv fn push_tts_ctrl(mut st: TerminalState, to_pcm: bool, cap: u64, op: u8, audio_id: u32) -> bool {
-    push_queued_packet(mut st, to_pcm, cap, lark_proto.MSG_TTS_CTRL, lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg { op, audio_id }).view_of())
+priv fn push_tts_ctrl(mut st: TerminalState, to_pcm: bool, cap: u64, op: lark_proto.TtsOp, audio_id: u32) -> bool {
+    push_queued_packet(mut st, to_pcm, cap, lark_proto.MsgType.TtsCtrl, lark_proto.encode_tts_ctrl(lark_proto.TtsCtrlMsg { op, audio_id }).view_of())
 }
 priv fn emit_event(sink: view std.sync.Sink<EdgeEvent>, move ev: EdgeEvent) { let _ = sink.try_send(move ev) }
 
@@ -299,14 +367,14 @@ pub fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { Edg
 
 priv fn with_terminal_locked<T>(mut r: ServerRegistry, terminal_id: str, f: (mut TerminalState) -> Result<T, EdgeError>) -> Result<(u64, T), EdgeError> {
     if r.closed { return .Err(.Closed) }
-    let .Some(st) = r.terminals.remove(terminal_id) else { return .Err(.NotFound { id: terminal_id.clone() }) }
-    let out = f(mut st); let cid = st.conn_id; r.terminals.insert(terminal_id, move st)
+    let res: Option<(u64, Result<T, EdgeError>)> = r.terminals.with_mut(terminal_id) { mut st =>
+        let out = f(mut st)
+        let cid = st.conn_id
+        (cid, out)
+    }
+    let .Some(pair) = res else { return .Err(.NotFound { id: terminal_id.clone() }) }
+    let (cid, out) = pair
     match move out { .Ok(v) => .Ok((cid, move v)), .Err(e) => .Err(e) }
-}
-priv fn with_conn_locked<T>(mut r: ServerRegistry, terminal_id: str, conn_id: u64, f: (mut ServerRegistry, mut TerminalState) -> Option<T>) -> Option<T> {
-    let .Some(st) = r.terminals.remove(terminal_id) else { return .None }
-    let out: Option<T> = if st.conn_id == conn_id { f(mut r, mut st) } else { .None }
-    r.terminals.insert(terminal_id, move st); move out
 }
 priv fn wake_result<T>(wakers: view Shared<Mutex<WakerTable>>, move res: Result<(u64, T), EdgeError>) -> T fails { EdgeError } {
     let (cid, val) = unwrap_edge(move res)?; wake_conn(wakers, cid); val
@@ -314,7 +382,7 @@ priv fn wake_result<T>(wakers: view Shared<Mutex<WakerTable>>, move res: Result<
 
 // ---- Registry operations shared by TerminalServer and Edge -----------------
 
-priv fn registry_send_ctrl(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, msg_type: u8, payload: [u8]) -> () fails { EdgeError } {
+priv fn registry_send_ctrl(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, msg_type: lark_proto.MsgType, payload: [u8]) -> () fails { EdgeError } {
     wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         if push_ctrl_packet(mut st, msg_type, payload) { .Ok(()) } else { .Err(.Io { msg: "control output queue full for $terminal_id" }) }
     }})?
@@ -326,16 +394,19 @@ priv fn compute_ticker_speed_px_s(caption: str, strip_w: u16) -> u16 {
     let raw = (17.5 * strip_w.to_f64() / chars.to_f64()).to_i64()
     if raw < 130i64 { 130u16 } else if raw > 280i64 { 280u16 } else { raw.to_u16() }
 }
-priv fn registry_send_pcm_ordered(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, msg_type: u8, payload: [u8]) -> bool {
+priv fn registry_send_pcm_ordered(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, payload: [u8]) -> bool {
     (try wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
-        if push_queued_packet(mut st, true, PCM_QUEUE_CAP, msg_type, payload) { .Ok(()) } else { .Err(.Closed) }
+        if push_queued_packet(mut st, true, PCM_QUEUE_CAP, .TtsPcm, payload) { .Ok(()) } else { .Err(.Closed) }
     }})).is_ok()
 }
-priv fn registry_rec_finish_ctrl(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, op: u8) -> () fails { EdgeError } {
+priv fn registry_rec_finish_ctrl(reg: view Shared<Mutex<ServerRegistry>>, wakers: view Shared<Mutex<WakerTable>>, terminal_id: str, op: lark_proto.RecOp) -> () fails { EdgeError } {
     wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         let session = match st.active_capture { .Some(cap) => cap.session, .None => st.rec_seq }
-        if op == lark_proto.REC_OP_CANCEL { st.active_capture = .None }
-        let _ = push_rec_ctrl(mut st, op, session); .Ok(())
+        if !push_rec_ctrl(mut st, op, session) {
+            return .Err(.Io { msg: "control output queue full for $terminal_id" })
+        }
+        if op is .Cancel { st.active_capture = .None }
+        .Ok(())
     }})?
 }
 priv fn registry_stop_audio(
@@ -345,8 +416,10 @@ priv fn registry_stop_audio(
     cancel_playback_for(cancels, terminal_id)
     let stopped_id = wake_result(wakers, Shared.with_mutex(reg) { mut r => with_terminal_locked(mut r, terminal_id) { mut st =>
         let sid = if st.active_stream_id != 0 { st.active_stream_id } else { st.await_ack_id }
+        if sid != 0 && !push_tts_ctrl(mut st, false, CTRL_QUEUE_CAP, .Stop, sid) {
+            return .Err(.Io { msg: "control output queue full for $terminal_id" })
+        }
         st.active_stream_id = 0; st.await_ack_id = 0; st.pcm_out.clear()
-        if sid != 0 { let _ = push_tts_ctrl(mut st, false, CTRL_QUEUE_CAP, lark_proto.TTS_OP_STOP, sid) }
         .Ok(sid)
     }})?
     if stopped_id != 0 { emit_event(events, .PlaybackDone { terminal_id: terminal_id.clone(), stream_id: stopped_id, aborted: true }) }

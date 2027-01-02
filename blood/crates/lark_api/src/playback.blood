@@ -2,7 +2,7 @@
 namespace lark_api
 
 /// Default Gradium Phonon TTS voice ID (British English, crisp articulation for small speakers).
-pub const DEFAULT_VOICE: str = "edwin"
+pub const HOUSEHOLD_VOICE_ID: str = "edwin"
 
 /// Unstructured target hint decoded from HTTP/voice payloads.
 @derive(std.Eq, std.Show, std.Json)

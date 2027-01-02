@@ -65,7 +65,7 @@ priv fn listen_history_restart(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) 
 
 priv fn listen_history_remove(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) -> bool {
     let i = idx.to_u64(); if i >= s.listen.history.len() { return false }
-    post_json(mut s, mut cmds, .ListenRemove, "/remote/api/listen/history/remove", lark_api.MediaKeyRequest {
+    post_json(mut s, mut cmds, .ListenRemove, "${lark_api.REMOTE_API_LISTEN_HISTORY_REMOVE}", lark_api.MediaKeyRequest {
         media_key: s.listen.history[i].media_key.clone(),
     }); true
 }
@@ -119,7 +119,7 @@ priv fn on_listen_episode_msg(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -
             let i = idx.to_u64(); if i >= s.listen.results.len() { return .Some(false) }
             let item = s.listen.results[i]
             s.listen.status = "Loading episodes for ${item.title}…"
-            get_json(mut s, mut cmds, .ListenEpisodes, "/remote/api/listen/episodes?q=${web.percent_encode(listen_result_query(item))}&limit=30"); .Some(true)
+            get_json(mut s, mut cmds, .ListenEpisodes, "${lark_api.REMOTE_API_LISTEN_EPISODES}?q=${web.percent_encode(listen_result_query(item))}&limit=30"); .Some(true)
         }
         .ListenPlayEpisode(idx) => .Some(play_listen_episode(mut s, idx, mut cmds)),
         .ListenCloseEpisodes => { s.listen.episodes = []; s.listen.episodes_title = ""; s.listen.episodes_feed_url = ""; .Some(true) }
@@ -133,34 +133,34 @@ priv fn on_listen_queue_msg(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> 
             cmds.prevent_default(); if s.playback_queue.is_empty() { return .Some(false) }
             s.pb_queue_busy = true
             s.pb_queue_status = "Starting next item in queue…"
-            let payload = if s.active_tab == "listen" {
+            let payload = if s.active_tab == .Listen {
                 lark_api.PlaybackTargetRequest { device: s.listen.device.clone(), target: s.listen.target.clone() }
             } else {
                 lark_api.PlaybackTargetRequest { device: "tv", target: s.watch_target.clone() }
             }
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/next", payload); .Some(true)
+            post_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE_NEXT}", payload); .Some(true)
         }
         .PlaybackQueueClear => {
             cmds.prevent_default(); s.pb_queue_busy = true
             s.pb_queue_status = "Cleared Up Next queue."
-            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/clear", "{}"); .Some(true)
+            let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "${lark_api.REMOTE_API_PLAYBACK_QUEUE_CLEAR}", "{}"); .Some(true)
         }
         .PlaybackQueueRemove(idx) => {
             cmds.prevent_default(); let .Some(item) = s.playback_queue.get_view(idx) else { return .Some(false) }
             let id = item.id.clone(); s.pb_queue_busy = true
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/remove", lark_api.PlaybackQueueIdRequest { id }); .Some(true)
+            post_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE_REMOVE}", lark_api.PlaybackQueueIdRequest { id }); .Some(true)
         }
         .PlaybackQueueMove(idx, delta) => {
             cmds.prevent_default(); let .Some(item) = s.playback_queue.get_view(idx) else { return .Some(false) }
             let id = item.id.clone(); s.pb_queue_busy = true
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/move", lark_api.PlaybackQueueMoveRequest { id, delta: delta.to_i64() }); .Some(true)
+            post_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE_MOVE}", lark_api.PlaybackQueueMoveRequest { id, delta: delta.to_i64() }); .Some(true)
         }
         .PlaybackQueueAddWatchHistory(idx) => {
             cmds.prevent_default(); let i = idx.to_u64(); if i >= s.snapshot.media_history.len() { return .Some(false) }
             let e = s.snapshot.media_history[i]
             s.pb_queue_busy = true
             s.pb_queue_status = "Queued '${e.title}'."
-            post_json(mut s, mut cmds, .PlaybackQueue, "/remote/api/playback/queue/add", lark_api.PlaybackItemRequest {
+            post_json(mut s, mut cmds, .PlaybackQueue, "${lark_api.REMOTE_API_PLAYBACK_QUEUE_ADD}", lark_api.PlaybackItemRequest {
                 kind: e.kind.clone(), media_key: e.media_key.clone(), title: e.title.clone(),
                 imdb_id: e.imdb_id.clone(), season: e.season.to_i64(), episode: e.episode.to_i64(),
                 duration_secs: e.duration_secs,
@@ -170,31 +170,29 @@ priv fn on_listen_queue_msg(mut s: State, msg: Msg, mut cmds: web.Cmds<Msg>) -> 
     }
 }
 
-priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>, mut handled: bool) -> bool {
-    handled = true
+priv fn on_listen(mut s: State, msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     if on_listen_controls_msg(mut s, msg, ev, mut cmds) is .Some(d) { return d }
     if on_listen_history_msg(mut s, msg, mut cmds) is .Some(d) { return d }
     if on_listen_playback_controls_msg(mut s, msg, ev, mut cmds) is .Some(d) { return d }
     if on_listen_episode_msg(mut s, msg, mut cmds) is .Some(d) { return d }
     if on_listen_queue_msg(mut s, msg, mut cmds) is .Some(d) { return d }
-    handled = false
     false
 }
 
 priv fn notify_listen_fetch_ok(mut s: State, id: u32, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> Option<bool> {
-    if take_req(mut s.listen.search_req, id) { return .Some(handle_listen_search_reply(mut s, reply)) }
-    if take_req(mut s.listen.play_req, id) { return .Some(handle_listen_play_reply(mut s, reply, mut cmds)) }
-    if take_req(mut s.listen.hist_req, id) { return .Some(handle_listen_history_reply(mut s, reply)) }
-    if take_req(mut s.listen.progress_req, id) { return .Some(handle_listen_progress_reply(mut s, reply)) }
-    if take_req(mut s.listen.remove_req, id) { return .Some(handle_listen_remove_reply(mut s, reply)) }
-    if take_req(mut s.listen.ep_req, id) { return .Some(handle_listen_episodes_reply(mut s, reply)) }
-    if take_req(mut s.pb_queue_req, id) { return .Some(handle_playback_queue_reply(mut s, reply, mut cmds)) }
-    if take_req(mut s.pb_handoff_req, id) { return .Some(handle_playback_handoff_reply(mut s, reply)) }
+    if s.reqs.take(.ListenSearch, id) { return .Some(handle_listen_search_reply(mut s, reply)) }
+    if s.reqs.take(.ListenPlay, id) { return .Some(handle_listen_play_reply(mut s, reply, mut cmds)) }
+    if s.reqs.take(.ListenHistory, id) { return .Some(handle_listen_history_reply(mut s, reply)) }
+    if s.reqs.take(.ListenProgress, id) { return .Some(handle_listen_progress_reply(mut s, reply)) }
+    if s.reqs.take(.ListenRemove, id) { return .Some(handle_listen_remove_reply(mut s, reply)) }
+    if s.reqs.take(.ListenEpisodes, id) { return .Some(handle_listen_episodes_reply(mut s, reply)) }
+    if s.reqs.take(.PlaybackQueue, id) { return .Some(handle_playback_queue_reply(mut s, reply, mut cmds)) }
+    if s.reqs.take(.PlaybackHandoff, id) { return .Some(handle_playback_handoff_reply(mut s, reply)) }
     .None
 }
 
 priv fn notify_listen_fetch_err(mut s: State, id: u32, why: str) -> bool {
-    if take_req(mut s.pb_queue_req, id) { s.pb_queue_busy = false; s.pb_queue_status = "Up Next network error: ${why}"; return true }
-    if take_req(mut s.pb_handoff_req, id) { s.pb_queue_busy = false; s.pb_queue_status = "Handoff network error: ${why}"; return true }
+    if s.reqs.take(.PlaybackQueue, id) { s.pb_queue_busy = false; s.pb_queue_status = "Up Next network error: ${why}"; return true }
+    if s.reqs.take(.PlaybackHandoff, id) { s.pb_queue_busy = false; s.pb_queue_status = "Handoff network error: ${why}"; return true }
     handle_listen_fetch_err(mut s, id, why)
 }

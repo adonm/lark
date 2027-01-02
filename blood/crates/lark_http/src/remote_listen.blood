@@ -10,39 +10,36 @@ pub fn handle_remote_listen_history_get(router: lark_core.Router) -> HttpRespons
 }
 
 pub fn handle_remote_listen_mutation(
-    router: lark_core.Router, req: HttpRequest, _subpath: str,
+    router: lark_core.Router, req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
-    if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
-    match req.route_id {
-        141u32 => {
+    let .Some(rid) = route_id_of(req.route_id) else { fail http_error(404u16, "Not found") }
+    match rid {
+        .ListenSearch => {
             let b = decode_json_body<lark_api.ListenSearchRequest>(req, true)?
             json_ok(lark_api.ListenSearchReply {
                 ok: true, result: router.listen_search(req_str(b.query, 240u64, "Enter a podcast name or query to search")?),
             })
         }
-        142u32 => {
+        .ListenPlayPodcast => {
             let b = decode_json_body<lark_api.ListenPlayPodcastRequest>(req, true)?
-            let query = req_str(b.query, 2048u64, "Enter a podcast name or feed URL")?
-            let mode = bound_str(b.mode, 16u64, "mode")?
-            let target = bound_str(b.target, 120u64, "target")?
-            let device = std.text.ascii_lower_str(bound_str(b.device, 16u64, "device")?.trim())
-            if device == "tv" || (device.is_empty() && !target.is_empty()) {
-                let preq = lark_core.PodcastPlayReq {
-                    query, mode, target, station_id: bound_str(b.station_id, 64u64, "station_id")?,
-                    protocol: bound_str(b.protocol, 24u64, "protocol")?,
-                }
-                let tv = router.listen_play_podcast(preq) catch { e => fail map_core_error(e) }
+            b.query = req_str(b.query, 2048u64, "Enter a podcast name or feed URL")?
+            b.mode = bound_str(b.mode, 16u64, "mode")?; b.target = bound_str(b.target, 120u64, "target")?
+            b.device = bound_str(b.device, 16u64, "device")?.trim()
+            b.station_id = bound_str(b.station_id, 64u64, "station_id")?; b.protocol = bound_str(b.protocol, 24u64, "protocol")?
+            let device = std.text.ascii_lower_str(b.device.trim())
+            if device == "tv" || (device.is_empty() && !b.target.trim().is_empty()) {
+                let tv = router.listen_play_podcast(b) catch { e => fail map_core_error(e) }
                 return json_ok(lark_api.ListenPlayReply {
                     ok: true, tv: .Some(tv), playbacks: .Some(router.media_playback_snapshot()),
                     history: .Some(router.media_history_snapshot()), listen_history: .Some(router.listen_history()),
                 })
             }
-            let playback = router.listen_browser_podcast(query, mode) catch { e => fail map_core_error(e) }
+            let playback = router.listen_browser_podcast(b.query.clone(), b.mode.clone()) catch { e => fail map_core_error(e) }
             json_ok(lark_api.ListenPlayReply { ok: true, browser: true, playback: .Some(playback), listen_history: .Some(router.listen_history()) })
         }
-        145u32 => {
+        .ListenProgress => {
             let b = decode_json_body<lark_api.ListenProgressRequest>(req, true)?
             let saved = router.listen_save_progress(
                 req_str(b.media_key, 2300u64, "media_key is required")?,
@@ -50,22 +47,20 @@ pub fn handle_remote_listen_mutation(
             )
             json_ok(lark_api.ListenProgressReply { ok: true, saved, listen_history: .Some(router.listen_history()) })
         }
-        144u32 => {
+        .ListenHandoff => {
             let b = decode_json_body<lark_api.ListenHandoffRequest>(req, true)?
-            let device = bound_str(b.device, 16u64, "device")?
-            let hreq = lark_core.ListenHandoffReq {
-                media_key: bound_str(b.media_key, 2300u64, "media_key")?, device: device.clone(),
-                target: bound_str(b.target, 120u64, "target")?, station_id: bound_str(b.station_id, 64u64, "station_id")?,
-                protocol: bound_str(b.protocol, 24u64, "protocol")?,
-            }
-            let playback = router.listen_handoff(hreq) catch { e => fail map_core_error(e) }
+            b.device = bound_str(b.device, 16u64, "device")?
+            b.media_key = bound_str(b.media_key, 2300u64, "media_key")?; b.target = bound_str(b.target, 120u64, "target")?
+            b.station_id = bound_str(b.station_id, 64u64, "station_id")?; b.protocol = bound_str(b.protocol, 24u64, "protocol")?
+            let device = b.device.clone()
+            let playback = router.listen_handoff(b) catch { e => fail map_core_error(e) }
             json_ok(lark_api.ListenPlayReply {
                 ok: true, browser: std.text.ascii_lower_str(device.trim()) == "browser",
                 playback: .Some(playback), playbacks: .Some(router.media_playback_snapshot()),
                 listen_history: .Some(router.listen_history()),
             })
         }
-        146u32 => {
+        .ListenHistoryRemove => {
             let b = decode_json_body<lark_api.MediaKeyRequest>(req, true)?
             let removed = router.listen_remove_history(req_str(b.media_key, 2300u64, "media_key is required")?)
             json_ok(lark_api.ListenRemoveReply { ok: true, removed, listen_history: .Some(router.listen_history()) })

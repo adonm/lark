@@ -2,29 +2,6 @@
 /// select-timeout scheduler, and offline self-heal controller for ESP-VoCat (`net_client.c`).
 namespace lark_fw
 
-pub const PROTO_VERSION: u8 = 2u8
-pub const REC_STOP: u8 = 0u8
-pub const REC_START: u8 = 1u8
-pub const REC_CANCEL: u8 = 2u8
-pub const TTS_STOP: u8 = 0u8
-pub const TTS_START: u8 = 1u8
-pub const TTS_END: u8 = 2u8
-
-pub const MSG_PING: u8 = 0x0fu8
-pub const MSG_WELCOME: u8 = 0x81u8
-pub const MSG_REJECT: u8 = 0x82u8
-pub const MSG_REC_CTRL: u8 = 0x86u8
-pub const MSG_TTS_CTRL: u8 = 0x87u8
-pub const MSG_TTS_PCM: u8 = 0x88u8
-pub const MSG_CHIME: u8 = 0x8au8
-pub const MSG_POWER: u8 = 0x8bu8
-pub const MSG_VOLUME: u8 = 0x8cu8
-pub const MSG_LED: u8 = 0x8du8
-pub const MSG_UI_STATE: u8 = 0x90u8
-
-pub const TELEMETRY_FLAG_SLEEPING: u8 = 1u8
-pub const TELEMETRY_FLAG_CHARGING: u8 = 2u8
-
 priv const ACK_RETRY_MS: i64 = 20i64
 priv const WAKE_POLL_MS: i64 = 50i64
 
@@ -52,7 +29,8 @@ priv fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
 }
 
 priv fn copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, n: u64) {
-    for i in 0u64..n { dst[dst_off + i] = src[src_off + i] }
+    if n == 0u64 { return }
+    let _ = std.slice.copy_from(mut dst[dst_off..dst_off + n], src[src_off..src_off + n])
 }
 
 /// Encodes a Wire Protocol v2 `HELLO` payload (`11 + id + board + fw + token` bytes).
@@ -84,7 +62,7 @@ pub fn lark_fw_proto_encode_hello(
 pub fn lark_fw_proto_encode_rec_pcm(mut dst: [u8], session: u16, pcm: [u8]) -> u64 {
     let n = pcm.len()
     let total = 2u64 + n
-    if n > PROTO_MAX_PAYLOAD.to_u64() - 2u64 || total > dst.len() { return 0u64 }
+    if n > lark_proto.PROTO_MAX_PAYLOAD - 2u64 || total > dst.len() { return 0u64 }
     put_u16_le(mut dst, 0u64, session)
     copy_bytes(mut dst, 2u64, pcm, 0u64, n)
     total
@@ -104,8 +82,8 @@ pub fn lark_fw_proto_pack_telemetry(
     dst[0u64] = clamp_i8_u8(wifi_rssi)
     dst[1u64] = clamp_i8_u8(battery_pct)
     dst[2u64] = if cpu_pct > 100u32 { 100u8 } else { cpu_pct.to_u8() }
-    dst[3u64] = (if sleeping { TELEMETRY_FLAG_SLEEPING } else { 0u8 })
-        | (if charging { TELEMETRY_FLAG_CHARGING } else { 0u8 })
+    dst[3u64] = (if sleeping { lark_proto.TELEMETRY_FLAG_SLEEPING } else { 0u8 })
+        | (if charging { lark_proto.TELEMETRY_FLAG_CHARGING } else { 0u8 })
     put_u32_le(mut dst, 4u64, free_heap)
     put_u32_le(mut dst, 8u64, uptime_s)
     true
@@ -163,26 +141,28 @@ priv fn handle_msg_reject(payload: [u8]) needs { EspHal } {
 
 priv fn handle_msg_rec_ctrl(session: u32, payload: [u8]) needs { EspHal } {
     if payload.len() != 3u64 { return }
-    let op = payload[0u64]
-    if op == REC_STOP || op == REC_CANCEL {
-        EspHal.net_rec_stop(op == REC_CANCEL)
-    } else if op == REC_START {
-        EspHal.net_rec_start(session, read_u16_le(payload, 1u64))
+    match lark_proto.RecOp.from_u8(payload[0u64]) {
+        .Some(.Stop) => EspHal.net_rec_stop(false),
+        .Some(.Cancel) => EspHal.net_rec_stop(true),
+        .Some(.Start) => EspHal.net_rec_start(session, read_u16_le(payload, 1u64)),
+        .None => (),
     }
 }
 
 priv fn handle_msg_tts_ctrl(session: u32, payload: [u8]) needs { EspHal } {
     if payload.len() != 5u64 { return }
-    let op = payload[0u64]
     let audio_id = read_u32_le(payload, 1u64)
-    if op == TTS_START {
-        let _ = EspHal.net_tts_start(session, audio_id)
-    } else if op == TTS_END || op == TTS_STOP {
-        let _ = EspHal.net_tts_close(op == TTS_END, audio_id)
+    match lark_proto.TtsOp.from_u8(payload[0u64]) {
+        .Some(.Start) => { let _ = EspHal.net_tts_start(session, audio_id) },
+        .Some(.End) => { let _ = EspHal.net_tts_close(true, audio_id) },
+        .Some(.Stop) => { let _ = EspHal.net_tts_close(false, audio_id) },
+        .None => (),
     }
 }
 
-priv fn chime_to_tone_impl(wire_kind: u8) -> u8 { if wire_kind <= 4u8 { wire_kind } else { 0xFFu8 } }
+priv fn chime_to_tone_impl(wire_kind: u8) -> u8 {
+    match lark_proto.ChimeKind.from_u8(wire_kind) { .Some(kind) => lark_proto.ChimeKind.to_u8(kind), .None => 0xFFu8 }
+}
 
 priv fn handle_msg_chime(payload: [u8]) needs { EspHal } {
     if !payload.is_empty() {
@@ -194,26 +174,26 @@ priv fn handle_msg_chime(payload: [u8]) needs { EspHal } {
 /// Native Blood TCP Wire Protocol v2 message dispatcher (`handle_tcp_message` in `net_client.c`).
 @export("lark_fw_net_handle_msg")
 pub fn lark_fw_net_handle_msg(session: u32, msg_type: u8, payload: [u8]) needs { EspHal } {
-    match msg_type {
-        MSG_WELCOME => {
-            if payload.len() == 1u64 && payload[0u64] == PROTO_VERSION {
+    match lark_proto.MsgType.from_u8(msg_type) {
+        .Some(.Welcome) => {
+            if payload.len() == 1u64 && payload[0u64] == lark_proto.PROTO_VERSION {
                 EspHal.net_on_welcome(session, payload[0u64])
             }
         }
-        MSG_REJECT => handle_msg_reject(payload),
-        MSG_UI_STATE => EspHal.net_display_ui_state(payload),
-        MSG_POWER => { if !payload.is_empty() { EspHal.net_display_brightness(payload[0u64]) } }
-        MSG_REC_CTRL => handle_msg_rec_ctrl(session, payload),
-        MSG_TTS_PCM => EspHal.net_tts_pcm(payload),
-        MSG_TTS_CTRL => handle_msg_tts_ctrl(session, payload),
-        MSG_CHIME => handle_msg_chime(payload),
-        MSG_VOLUME => { if !payload.is_empty() && payload[0u64] <= 100u8 { EspHal.net_set_volume(payload[0u64]) } }
-        MSG_LED => {
+        .Some(.Reject) => handle_msg_reject(payload),
+        .Some(.UiState) => EspHal.net_display_ui_state(payload),
+        .Some(.Power) => { if !payload.is_empty() { EspHal.net_display_brightness(payload[0u64]) } }
+        .Some(.RecCtrl) => handle_msg_rec_ctrl(session, payload),
+        .Some(.TtsPcm) => EspHal.net_tts_pcm(payload),
+        .Some(.TtsCtrl) => handle_msg_tts_ctrl(session, payload),
+        .Some(.Chime) => handle_msg_chime(payload),
+        .Some(.Volume) => { if !payload.is_empty() && payload[0u64] <= 100u8 { EspHal.net_set_volume(payload[0u64]) } }
+        .Some(.Led) => {
             if payload.len() == 6u64 {
                 EspHal.net_set_led(payload[0u64], payload[1u64], payload[2u64], payload[3u64], read_u16_le(payload, 4u64))
             }
         }
-        MSG_PING => { if payload.len() == 4u64 { EspHal.net_send_pong(session, payload) } }
+        .Some(.Ping) => { if payload.len() == 4u64 { EspHal.net_send_pong(session, payload) } }
         _ => {}
     }
 }

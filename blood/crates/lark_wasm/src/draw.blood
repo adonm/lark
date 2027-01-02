@@ -73,10 +73,10 @@ priv fn memory_display(v: std.json.Value) -> str {
     }
     v.encode()
 }
-priv fn phase_badge_state(s: State) -> str { if s.phase != "idle" { s.phase.clone() } else if s.booted { "online" } else { "idle" } }
-priv fn phase_badge_text(s: State) -> str { if !s.booted { "WASM" } else if s.phase == "idle" { "LIVE" } else { std.text.upper(s.phase) } }
+priv fn phase_badge_state(s: State) -> str { if s.phase != .Idle { s.phase.as_str() } else if s.booted { "online" } else { "idle" } }
+priv fn phase_badge_text(s: State) -> str { if !s.booted { "WASM" } else if s.phase == .Idle { "LIVE" } else { std.text.upper(s.phase.as_str()) } }
 priv fn talk_label(s: State) -> str {
-    match s.phase { "recording" => "Tap to Send", "thinking" => "Thinking...", "speaking" => "Speaking...", _ => "Tap to Talk" }
+    match s.phase { .Recording => "Tap to Send", .Thinking => "Thinking...", .Speaking => "Speaking...", .Idle => "Tap to Talk" }
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
@@ -93,7 +93,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         }
         draw_header(s, mut v); draw_tabs(s, mut v)
         v.main_el { v =>
-            v.div { v => v.id("flash-region"); v.hidden(s.flash_msg.is_empty()); draw_flash(s, mut v) }
+            v.div { v => v.id("flash-region"); v.hidden(s.flash.is_none()); draw_flash(s, mut v) }
             draw_hook(s, mut v); draw_vocat_dock(s, mut v)
             v.div { v =>
                 v.id("remote-tab-body"); v.tabindex("-1"); draw_panel_stations(s, mut v); draw_panel_listen(s, mut v)
@@ -133,19 +133,18 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
 priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
     v.nav { v =>
         v.id("tabs-nav"); v.class("tabs-bar"); v.aria_label("Primary")
-        for (idx, label) in [(0u8, "Home"), (1u8, "Listen"), (2u8, "Watch"), (3u8, "Plan"), (4u8, "System")] {
-            let name = tab_name(idx)
-            v.a("/remote?tab=${name}") { v => v.class("tab-link"); v.on_click(.Tab(idx)); if s.active_tab == name { v.attr("aria-current", "page") }; v.text(label) }
+        for (tab, label) in [(Tab.Home, "Home"), (Tab.Listen, "Listen"), (Tab.Watch, "Watch"), (Tab.Plan, "Plan"), (Tab.System, "System")] {
+            v.a("/remote?tab=${tab.as_str()}") { v => v.class("tab-link"); v.on_click(.Tab(tab.index())); if s.active_tab == tab { v.attr("aria-current", "page") }; v.text(label) }
         }
     }
 }
 priv fn draw_flash(s: State, mut v: web.View<Msg>) {
-    if s.flash_msg.is_empty() { return }
-    let tone = if s.flash_tone == "error" { "error" } else { "ok" }
-    let role = if s.active_tab == "watch" && tone != "error" { "presentation" } else if tone == "error" { "alert" } else { "status" }
+    let .Some(fl) = s.flash else { return }
+    let tone = match fl.tone { .Error => "error", .Ok => "ok" }
+    let role = if s.active_tab == .Watch && tone != "error" { "presentation" } else if tone == "error" { "alert" } else { "status" }
     v.div { v =>
         v.class("status-banner"); v.attr("data-tone", tone); v.role(role)
-        v.span { v => v.class("status-banner-text"); v.text(s.flash_msg) }
+        v.span { v => v.class("status-banner-text"); v.text(fl.msg) }
         btn(mut v, "btn-ghost btn-icon status-dismiss", "×", .DismissFlash, false, "Dismiss notice")
     }
 }
@@ -184,27 +183,27 @@ priv fn draw_vocat_dock(s: State, mut v: web.View<Msg>) {
                 }
                 v.div { v =>
                     v.class("vocat-actions")
-                    v.button { v => v.id("vocat-talk-btn"); v.type_attr("button"); v.class("vocat-talk-btn"); v.attr("data-active", s.phase.clone()); v.disabled(s.phase == "thinking"); v.on_click(.Talk); v.text(talk_label(s)) }
-                    v.button { v => v.id("vocat-stop-btn"); v.type_attr("button"); v.class("btn-ghost"); v.hidden(s.phase == "idle"); v.on_click(.Stop); v.text("Cancel") }
+                    v.button { v => v.id("vocat-talk-btn"); v.type_attr("button"); v.class("vocat-talk-btn"); v.attr("data-active", s.phase.as_str()); v.disabled(s.phase == .Thinking); v.on_click(.Talk); v.text(talk_label(s)) }
+                    v.button { v => v.id("vocat-stop-btn"); v.type_attr("button"); v.class("btn-ghost"); v.hidden(s.phase == .Idle); v.on_click(.Stop); v.text("Cancel") }
                 }
                 v.p { v => v.id("vocat-caption"); v.class("vocat-caption"); v.role("status"); v.aria("live", "polite"); v.text(s.caption) }
             }
         }
     }
 }
-priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) { draw_tab_panel(mut v, "panel-home", s.active_tab == "home") { v => draw_stations_tab(s, mut v) } }
+priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) { draw_tab_panel(mut v, "panel-home", s.active_tab == .Home) { v => draw_stations_tab(s, mut v) } }
 priv fn draw_panel_plan(s: State, mut v: web.View<Msg>) {
-    draw_tab_panel(mut v, "panel-plan", s.active_tab == "plan") { v =>
-        draw_subtabs(mut v, "Plan sections", s.plan_sub == "calendar", "Calendar", .PlanSubTab(0u8), "Notes", .PlanSubTab(1u8))
-        v.div { v => v.id("panel-calendar"); v.hidden(s.plan_sub != "calendar"); draw_calendar_tab(s, mut v) }
-        v.div { v => v.id("panel-notes"); v.hidden(s.plan_sub != "notes"); draw_notes_tab(s, mut v) }
+    draw_tab_panel(mut v, "panel-plan", s.active_tab == .Plan) { v =>
+        draw_subtabs(mut v, "Plan sections", s.plan_sub == .Calendar, "Calendar", .PlanSubTab(0u8), "Notes", .PlanSubTab(1u8))
+        v.div { v => v.id("panel-calendar"); v.hidden(s.plan_sub != .Calendar); draw_calendar_tab(s, mut v) }
+        v.div { v => v.id("panel-notes"); v.hidden(s.plan_sub != .Notes); draw_notes_tab(s, mut v) }
     }
 }
 priv fn draw_panel_system(s: State, mut v: web.View<Msg>) {
-    draw_tab_panel(mut v, "panel-system", s.active_tab == "system") { v =>
-        draw_subtabs(mut v, "System sections", s.sys_sub != "log", "Daemon & Voice", .SysSubTab(0u8), "Activity Log", .SysSubTab(1u8))
-        v.div { v => v.id("panel-settings"); v.hidden(s.sys_sub == "log"); draw_settings_tab(s, mut v) }
-        v.div { v => v.id("panel-history"); v.hidden(s.sys_sub != "log"); draw_history_tab(s, mut v) }
+    draw_tab_panel(mut v, "panel-system", s.active_tab == .System) { v =>
+        draw_subtabs(mut v, "System sections", s.sys_sub != .Log, "Daemon & Voice", .SysSubTab(0u8), "Activity Log", .SysSubTab(1u8))
+        v.div { v => v.id("panel-settings"); v.hidden(s.sys_sub == .Log); draw_settings_tab(s, mut v) }
+        v.div { v => v.id("panel-history"); v.hidden(s.sys_sub != .Log); draw_history_tab(s, mut v) }
     }
 }
 priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
@@ -272,9 +271,9 @@ priv fn svg_rect(mut v: web.View<Msg>, r: SvgRect) {
         if !r.stroke.is_empty() { v.attr("stroke", r.stroke); v.attr("stroke-width", "1.5") }
     }
 }
-priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
-    let .Some(b_raw) = st.battery_pct else { return }; if b_raw < 0i64 { return }
-    let pct = std.num.min(b_raw, 100i64); let is_chg = st.charging ?? false
+priv fn draw_battery(st: lark_api.StationInfo, mut v: web.View<Msg>) {
+    let .Some(b_raw) = st.battery_pct else { return }; let b_i = b_raw.to_i64(); if b_i < 0i64 { return }
+    let pct = std.num.min(b_i, 100i64); let is_chg = st.charging ?? false
     let fill_w = (pct * 12i64 + 50i64) / 100i64
     let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else { std.num.min(fill_w, 12i64) }
     let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
@@ -291,7 +290,7 @@ priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
         v.text("${pct}%")
     }
 }
-priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<Msg>) {
+priv fn draw_station_card(s: State, st: lark_api.StationInfo, idx: u32, mut v: web.View<Msg>) {
     let sid = st.id.clone()
     v.article { v =>
         v.key("st-${sid}"); v.class("card")
@@ -396,11 +395,6 @@ priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
         }
     }
 }
-priv fn format_log_clock(ts_ms: i64, tz_offset_secs: i64) -> str {
-    if ts_ms < 1_000_000_000_000i64 { return "" }
-    let day_s = ((((ts_ms / 1000i64) + tz_offset_secs) % 86_400i64) + 86_400i64) % 86_400i64
-    "${pad2_u64((day_s / 3600i64).to_u64())}:${pad2_u64(((day_s % 3600i64) / 60i64).to_u64())}"
-}
 priv fn draw_note_row(s: State, m: MemoryView, m_idx: u32, mut v: web.View<Msg>) {
     v.li { v =>
         v.key("mem-${m.scope}-${m.key}"); v.class("item-row item-row-note")
@@ -458,7 +452,7 @@ priv fn draw_history_list(s: State, oldest_first: bool, mut v: web.View<Msg>) {
         v.class("item-list"); v.role("list"); let count = page.items.len()
         for idx in 0..count {
             let src_idx = if oldest_first { idx } else { count - 1u64 - idx }; let item = page.items[src_idx]
-            let t_str = format_log_clock(item.ts_ms, s.vocat.ui.tz_offset_secs)
+            let t_str = if item.ts_ms < 1_000_000_000_000i64 { "" } else { lark_ui.format_clock_hhmm(item.ts_ms, s.vocat.ui.tz_offset_secs) }
             let st_label = if item.channel == "remote" && item.station_id == "household" { "This Device" } else { item.station_id.clone() }
             v.li { v =>
                 v.key("hist-${item.id}"); if src_idx == count - 1u64 { v.id("log-latest") }; v.class("item-row")
@@ -473,7 +467,7 @@ priv fn draw_history_list(s: State, oldest_first: bool, mut v: web.View<Msg>) {
     }
     if page.has_more {
         v.div { v =>
-            v.class("btn-row log-more-row"); let loading = s.hist_more_req != 0u32
+            v.class("btn-row log-more-row"); let loading = s.reqs.is_active(.HistMore)
             btn(mut v, "btn-ghost btn-sm", if loading { "Loading…" } else { "Load Older Messages" }, .LogLoadMore, loading)
         }
     }

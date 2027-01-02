@@ -1,0 +1,135 @@
+/// Imperative shell around `ui.blood`: SQLite-backed read-model projection and pending UI write commits.
+namespace lark_core
+
+pub fn get_auto_listen_db(mut db: lark_db.LarkDb, station_id: str) -> bool needs { std.sys.Fs } {
+    match ((try db.get_station(station_id)).ok() ?? .None) { .Some(s) => s.auto_listen, .None => true }
+}
+
+priv fn sorted_active_timer_rows(mut db: lark_db.LarkDb, after_ms: Option<i64>) -> Vec<UiTimerRow> needs { std.sys.Fs } {
+    let out: Vec<UiTimerRow> = []
+    for row in (try db.list_timers(.None)).ok() ?? [] {
+        let .Some(ts) = (try std.time.parse_rfc3339(row.fire_at)).ok() else { continue }
+        let ms = ts.ns / 1_000_000i64
+        if match after_ms { .Some(cut) => ms > cut, .None => true } { out.push(UiTimerRow { id: row.id.clone(), label: row.label.clone(), fire_ms: ms }) }
+    }
+    out.sort_by { a, b => a.fire_ms.cmp(b.fire_ms) }; out
+}
+
+/// Returns active household timers as `(label, fire_at_ms)` sorted soonest-first.
+pub fn sorted_active_timer_list(mut db: lark_db.LarkDb, after_ms: Option<i64>) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let rows = sorted_active_timer_rows(mut db, after_ms); let out: Vec<(str, i64)> = Vec.with_capacity(rows.len())
+    for r in move rows { out.push((r.label, r.fire_ms)) }; out
+}
+
+/// Builds the on-device Intercom drawer item list (`All Rooms` + other room stations).
+pub fn build_intercom_items(mut db: lark_db.LarkDb, sender_station_id: str, online_station_ids: [str]) -> Vec<lark_edge.ListItem> needs { std.sys.Fs } {
+    let sender_low = std.text.lower(sender_station_id); let others: Vec<lark_db.Station> = []; let online_others: u64 = 0u64
+    for s in (try db.list_stations()).ok() ?? [] {
+        if std.text.lower(s.id) == sender_low { continue }
+        if lark_db.list_contains_ci(online_station_ids, std.text.lower(s.id)) { online_others += 1u64 }
+        others.push(s.clone())
+    }
+    let items: Vec<lark_edge.ListItem> = [lark_edge.ListItem {
+        id: "intercom-all", label: "All Rooms", detail: if online_others > 0u64 { "${online_others} online" } else { "Offline" },
+        action: "intercom-all", arg: "intercom-all", tag: "all",
+    }]
+    for s in others {
+        let is_on = lark_db.list_contains_ci(online_station_ids, std.text.lower(s.id)); let owner = s.owner_name.trim()
+        items.push(lark_edge.ListItem {
+            id: "intercom-${s.id}", label: s.name.clone(),
+            detail: if !is_on { "Offline" } else if !owner.is_empty() { "Online · ${owner}" } else { "Online" },
+            action: "intercom-${s.id}", arg: "intercom-${s.id}", tag: if is_on { "online" } else { "offline" },
+        })
+    }
+    items
+}
+
+priv fn push_telemetry_stats(mut items: Vec<lark_edge.StatItem>, state: TerminalState) {
+    if state.telemetry is .Some(tel) {
+        if tel.battery_pct >= 0i8 { items.push(lark_edge.StatItem { label: "Battery", value: if tel.charging { "${tel.battery_pct}% chg" } else { "${tel.battery_pct}%" } }) }
+        items.push(lark_edge.StatItem { label: "Wi-Fi", value: "${tel.wifi_rssi} dBm" })
+    }
+}
+
+priv fn push_sensor_stats(mut items: Vec<lark_edge.StatItem>, state: TerminalState) {
+    if state.sensors is .Some(sens) {
+        if sens.env_valid {
+            let env_parts: Vec<str> = []
+            if sens.temp_c is .Some(tc) { env_parts.push("${format_f64_tenths(tc)}C") }
+            if sens.humidity_pct is .Some(rh) { env_parts.push("${round_f64_i64(rh)}%") }
+            if !env_parts.is_empty() { items.push(lark_edge.StatItem { label: "Room", value: std.text.join(env_parts, " · ") }) }
+        }
+        if sens.muted { items.push(lark_edge.StatItem { label: "Mic", value: "Muted" }) }
+    }
+}
+
+/// Builds the on-device Stats drawer key/value entries.
+pub fn build_stats_items(mut db: lark_db.LarkDb, state: TerminalState, weather_text: str = "") -> Vec<lark_edge.StatItem> needs { std.sys.Fs } {
+    let st_opt = (try db.get_station(state.station_id)).ok() ?? .None
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let st_name = match st_opt { .Some(s) => s.name.clone(), .None => state.station_id.clone() }
+    let items: Vec<lark_edge.StatItem> = [lark_edge.StatItem { label: "Station", value: st_name }]
+    if st_opt is .Some(s) && !s.owner_name.trim().is_empty() { items.push(lark_edge.StatItem { label: "User", value: s.owner_name.trim() }) }
+    let voice_id = match st_opt { .Some(s) if !s.voice.trim().is_empty() => s.voice.trim(), _ => hh.voice.clone() }
+    let voice_name = match phonon.voice_by_id(voice_id) { .Some(v) => v.name, .None => voice_id }
+    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
+    let timer_cnt = (try db.count_timers(.None)).ok() ?? 0i64
+    let auto_on = match st_opt { .Some(s) => s.auto_listen, .None => true }
+    items.push(lark_edge.StatItem { label: "Voice", value: voice_name }); items.push(lark_edge.StatItem { label: "Volume", value: "${vol}%" })
+    items.push(lark_edge.StatItem { label: "Timers", value: "${timer_cnt}" }); items.push(lark_edge.StatItem { label: "Auto-mic", value: if auto_on { "On" } else { "Off" } })
+    if !weather_text.is_empty() { items.push(lark_edge.StatItem { label: "Weather", value: weather_text.clone() }) }
+    push_telemetry_stats(mut items, state); push_sensor_stats(mut items, state); items
+}
+
+priv fn station_identity(mut db: lark_db.LarkDb, station_id: str) -> (str, bool) needs { std.sys.Fs } {
+    match ((try db.get_station(station_id)).ok() ?? .None) { .Some(s) => (s.name, s.auto_listen), .None => (station_id.clone(), true) }
+}
+
+/// Loads the persisted station + active-timer inputs needed for pure Home rendering.
+pub fn load_ui_home(mut db: lark_db.LarkDb, state: TerminalState, _now_ms: i64) -> UiReadModel needs { std.sys.Fs } {
+    let (station_name, auto_listen) = station_identity(mut db, state.station_id)
+    let timer_rows = sorted_active_timer_rows(mut db, .None)
+    UiReadModel { station_name, auto_listen, timer_rows }
+}
+
+/// Loads the full persisted UI input set (station, timers, volume, intercom + stats drawers).
+pub fn load_ui_full(mut db: lark_db.LarkDb, state: TerminalState, env: UiRenderEnv) -> UiReadModel needs { std.sys.Fs } {
+    let home = load_ui_home(mut db, state, env.now_ms)
+    let volume = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.default_terminal_volume_for(state.id)
+    let intercom_items = build_intercom_items(mut db, state.station_id, env.online_station_ids.view_of())
+    let stats_items = build_stats_items(mut db, state, env.weather_text)
+    UiReadModel {
+        station_name: home.station_name, auto_listen: home.auto_listen, volume, timer_rows: home.timer_rows,
+        intercom_items, stats_items,
+    }
+}
+
+/// Imperative-shell render adapter: reads Home inputs, runs the pure renderer, and appends effects.
+pub fn emit_render_home_db(mut db: lark_db.LarkDb, mut state: TerminalState, status: LiveStatus, caption_opt: Option<str>, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
+    let rm = load_ui_home(mut db, state, env.now_ms)
+    emit_render_home(mut state, status, caption_opt, env, rm, mut effects)
+}
+
+/// Imperative-shell render adapter: reads full drawer inputs, runs the pure renderer, and appends effects.
+pub fn emit_render_drawer_db(mut db: lark_db.LarkDb, mut state: TerminalState, env: UiRenderEnv, mut effects: Vec<UiEffect>) needs { std.sys.Fs } {
+    let rm = load_ui_full(mut db, state, env)
+    emit_render_drawer(mut state, env, rm, mut effects)
+}
+
+/// Commits pure UI handler writes to SQLite, logging failures instead of silently dropping them.
+pub fn apply_ui_writes(mut db: lark_db.LarkDb, move writes: Vec<UiWrite>) needs { std.Log, std.sys.Fs } {
+    for w in move writes {
+        match w {
+            .SetVolume { terminal_id, level } => {
+                if (try db.set_terminal_volume(terminal_id, level)) is .Err(e) {
+                    std.Log.warn("larkd: ui volume write failed for ${terminal_id}: ${std.text.show(e)}")
+                }
+            },
+            .DeleteTimer { id } => {
+                if (try db.delete_timer(id)) is .Err(e) {
+                    std.Log.warn("larkd: ui timer delete failed for ${id}: ${std.text.show(e)}")
+                }
+            },
+        }
+    }
+}

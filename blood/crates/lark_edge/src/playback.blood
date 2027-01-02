@@ -1,4 +1,4 @@
-/// Playback pacing, monotonic StreamId allocation, PCM16 equalizer bars, and cancelable barge-in.
+/// Playback pacing, monotonic StreamId allocation, and cancelable barge-in.
 namespace lark_edge
 
 /// Thread-safe, strictly monotonic positive 31-bit stream ID allocator (skips 0 on wrap).
@@ -61,34 +61,3 @@ pub fn TtsPacer.wait_and_commit(
     !cancel.is_cancelled()
 }
 
-/// Computes 12 symmetrical perceptual equalizer bars (`0..=100`) into `out` with zero heap allocations.
-pub fn pcm16_audio_bars_into(pcm: [u8], mut out: [u8]) {
-    let count = AUDIO_BAR_COUNT
-    let n_out = if out.len() < count { out.len() } else { count }
-    let samples = pcm.len() / 2u64
-    if samples < 12u64 { for i in 0u64..n_out { out[i] = 0u8 }; return }
-    let weights: [f64; 12] = [0.46, 0.58, 0.72, 0.85, 0.96, 1.00, 1.00, 0.96, 0.85, 0.72, 0.58, 0.46]
-    let step = samples / count
-    for b in 0u64..n_out {
-        let s0 = b * step
-        let s1 = if b + 1u64 == count { samples } else { s0 + step }
-        let sum_sq: f64 = 0.0
-        for s in s0..s1 {
-            let off = s * 2u64
-            let v = (pcm[off].to_u16() | (pcm[off + 1u64].to_u16() << 8u16)).to_i16().to_f64()
-            sum_sq += v * v
-        }
-        let n = s1 - s0
-        let rms = if n > 0u64 { std.f64.sqrt(sum_sq / n.to_f64()) } else { 0.0 }
-        let adj = if rms > 140.0 { rms - 140.0 } else { 0.0 }
-        let norm = std.f64.sqrt(adj / 6200.0) * 100.0 * weights[b]
-        out[b] = if norm <= 0.0 { 0u8 } else if norm >= 100.0 { 100u8 } else { (norm + 0.5).to_u8() }
-    }
-}
-
-/// Computes 12 symmetrical perceptual equalizer bars (`0..=100`) from 16 kHz mono s16le PCM.
-pub fn pcm16_audio_bars(pcm: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(AUDIO_BAR_COUNT, 0u8)
-    pcm16_audio_bars_into(pcm, mut out.slice_mut(0u64, AUDIO_BAR_COUNT))
-    out
-}

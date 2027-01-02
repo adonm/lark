@@ -1,12 +1,11 @@
 namespace lark_db
 
-pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
-pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
+priv const DEFAULT_TERMINAL_VOLUME: i64 = 55
+priv const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
-pub const DEFAULT_VOICE: str = lark_api.DEFAULT_VOICE
-pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
-pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
-pub const DEFAULT_WEATHER_LON: str = "115.8605"
+pub const SCHEMA_VERSION: i64 = 2i64
+pub const MESSAGE_RETENTION_DAYS: i64 = 30i64
+pub const MESSAGE_RETENTION_MS: i64 = 30i64 * 86_400_000i64
 
 /// Returns the default initial volume for a terminal ID (`100` for virtual `web-*` dials, `55` for hardware).
 pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
@@ -18,7 +17,7 @@ priv const SCHEMA_TABLES: [str; 12] = [
     "timers", "calendar_events", "meta", "playback_checkpoints", "listening_progress", "playback_queue",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 17] = [
+priv const SCHEMA_STATEMENTS: [str; 22] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -36,6 +35,11 @@ priv const SCHEMA_STATEMENTS: [str; 17] = [
     "CREATE INDEX IF NOT EXISTS listening_progress_updated_at ON listening_progress (updated_at_ms, media_key)",
     "CREATE TABLE IF NOT EXISTS playback_queue (id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', media_key TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', subtitle TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', imdb_id TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, video_id TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '', episode_guid TEXT NOT NULL DEFAULT '', book_id TEXT NOT NULL DEFAULT '', artwork_url TEXT NOT NULL DEFAULT '', duration_secs REAL NOT NULL DEFAULT 0, target_hint TEXT NOT NULL DEFAULT '', added_by TEXT NOT NULL DEFAULT '', added_at_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS playback_queue_order ON playback_queue (position, added_at_ms)",
+    "CREATE INDEX IF NOT EXISTS timers_fire_at ON timers (fire_at, id)",
+    "CREATE INDEX IF NOT EXISTS timers_station_fire_at ON timers (station_id, fire_at, id)",
+    "CREATE INDEX IF NOT EXISTS messages_station_ts_id ON messages (station_id, ts_ms DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS messages_channel_ts_id ON messages (channel, ts_ms DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS messages_peer_lower ON messages (peer)",
 ]
 
 @derive(std.Eq, std.Show)
@@ -46,7 +50,7 @@ pub enum DbError {
     InvalidJson { msg: str },
 }
 
-@derive(std.Eq, std.Show, std.Json) pub struct HouseholdSettings { pub voice: str = DEFAULT_VOICE, pub dc_account_id: i64 = 0, pub weather_location: str = DEFAULT_WEATHER_LOCATION, pub weather_lat: str = DEFAULT_WEATHER_LAT, pub weather_lon: str = DEFAULT_WEATHER_LON }
+@derive(std.Eq, std.Show, std.Json) pub struct HouseholdSettings { pub voice: str = lark_api.HOUSEHOLD_VOICE_ID, pub dc_account_id: i64 = 0, pub weather_location: str = "Perth", pub weather_lat: str = "-31.9505", pub weather_lon: str = "115.8605" }
 @derive(std.Eq, std.Show) pub struct HouseholdPatch { pub voice: Option<str> = .None, pub dc_account_id: Option<i64> = .None, pub weather_location: Option<str> = .None, pub weather_lat: Option<str> = .None, pub weather_lon: Option<str> = .None }
 @derive(std.Eq, std.Show, std.Json) pub struct Station { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: i64 = 0 }
 @derive(std.Eq, std.Show) pub struct StationUpsert { pub id: str, pub name: str, pub voice: str = "", pub owner_name: str = "", pub auto_listen: bool = true, pub updated_at: Option<i64> = .None }
@@ -67,6 +71,7 @@ pub enum RemoteHistoryChannel { All, InPerson, DeltaChat }
 @derive(std.Eq, std.Show) pub struct MemoryRemove { pub scope: str, pub key: str, pub value_json: str, pub expected_version: Option<i64> = .None, pub updated_at: Option<i64> = .None, pub updated_by: str = "" }
 @derive(std.Eq, std.Show, std.Json) pub struct RemoveMemoryResult { pub row: Option<MemoryRow>, pub removed: u64 }
 @derive(std.Eq, std.Show, std.Json) pub struct TimerRow { pub id: str, pub station_id: str, pub label: str, pub say: str, pub chime: str, pub wake_agent: bool = false, pub created_at: str, pub fire_at: str, pub notes: Vec<str> = [], pub r#recur: str = "" }
+@derive(std.Eq, std.Show) pub struct TimerDueRow { pub id: str, pub fire_at: str, pub fire_at_ms: i64 = 0i64, pub r#recur: str = "" }
 
 /// Escapes SQL LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`.
 pub fn escape_like(value: str) -> str {
@@ -80,7 +85,7 @@ pub fn escape_like(value: str) -> str {
 }
 
 /// Typed pure-Blood handle to the Lark household database.
-pub linear struct LarkDb { pub path: str, priv db: bsqlite.Database }
+pub linear struct LarkDb { pub path: str, priv db: bsqlite.Database, priv tx_depth: i64 = 0i64 }
 
 priv fn sql_err(e: bsqlite.Error, ctx: str) -> DbError { DbError.Sql { msg: "${ctx}: ${std.text.show(e)}" } }
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
@@ -153,6 +158,10 @@ priv fn col_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
     if idx >= row.vals.len() || row.vals[idx].is_null() { .None } else { .Some(col_str(row, idx)) }
 }
 
+priv fn col_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    if idx >= row.vals.len() || row.vals[idx].is_null() { .None } else { .Some(col_i64(row, idx)) }
+}
+
 priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
     if idx >= row.vals.len() { return 0i64 }
     if row.vals[idx].as_i64() is .Some(n) { return n }
@@ -175,11 +184,16 @@ priv fn init_schema(mut ldb: LarkDb, is_file: bool) needs { std.sys.Fs } fails {
     if is_file {
         db_exec(mut ldb, "PRAGMA journal_mode = WAL")?
         db_exec(mut ldb, "PRAGMA synchronous = NORMAL")?
-        db_exec(mut ldb, "PRAGMA busy_timeout = 5000")?
     }
+    db_exec(mut ldb, "PRAGMA busy_timeout = 5000")?
     db_exec(mut ldb, "PRAGMA foreign_keys = ON")?
-    if SCHEMA_TABLES.len() == 0u64 { fail DbError.Sql { msg: "empty schema table list" } }
-    for stmt in SCHEMA_STATEMENTS { db_exec(mut ldb, stmt)? }
+    let current_version = query_i64(mut ldb, "PRAGMA user_version", [])?
+    if current_version != SCHEMA_VERSION {
+        if SCHEMA_TABLES.len() == 0u64 { fail DbError.Sql { msg: "empty schema table list" } }
+        for stmt in SCHEMA_STATEMENTS { db_exec(mut ldb, stmt)? }
+        if current_version < 2i64 { db_exec(mut ldb, "UPDATE messages SET peer = LOWER(peer) WHERE peer <> LOWER(peer)")? }
+        db_exec(mut ldb, "PRAGMA user_version = ${SCHEMA_VERSION}")?
+    }
 }
 
 priv fn open_initialized(path: str, move raw: bsqlite.Database, is_file: bool) -> LarkDb needs { std.sys.Fs } fails { DbError } {
@@ -202,19 +216,48 @@ pub fn LarkDb.open_memory() -> LarkDb needs { std.sys.Fs } fails { DbError } {
     open_initialized(":memory:", move raw, false)?
 }
 
+/// Opens an uninitialized in-memory scratch handle with no schema DDL (for linear placeholders).
+pub fn LarkDb.open_empty_scratch() -> LarkDb needs { std.sys.Fs } fails { DbError } {
+    let raw = try { bsqlite.Database.open_memory_rw()? } catch { e => fail sql_err(e, "open_memory_rw") }
+    LarkDb { path: ":memory:", db: move raw }
+}
+
 /// Closes the underlying database handle.
 pub fn LarkDb.close(move ldb: LarkDb) needs { std.sys.Fs } {
     let LarkDb { db, .. } = move ldb
     bsqlite.Database.close(move db)
 }
 
-/// Runs `body` inside an immediate SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT`), rolling back on error.
+/// Runs `body` inside an immediate SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT`), or a named
+/// `SAVEPOINT` when already inside a transaction, rolling back on error.
 pub fn LarkDb.transaction<T>(mut ldb: LarkDb, body: |mut LarkDb| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { DbError, E } {
-    db_exec(mut ldb, "BEGIN IMMEDIATE")?
+    let nested = ldb.db.is_in_transaction()
+    let depth = ldb.tx_depth
+    let sp = "lark_sp_${depth}"
+    if nested {
+        ldb.tx_depth = depth + 1i64
+        db_exec(mut ldb, "SAVEPOINT ${sp}")?
+    } else {
+        db_exec(mut ldb, "BEGIN IMMEDIATE")?
+    }
     let committed = false
-    defer { if !committed && ldb.db.is_in_transaction() { let _ = try ldb.db.exec("ROLLBACK") } }
+    defer {
+        ldb.tx_depth = depth
+        if !committed && ldb.db.is_in_transaction() {
+            if nested {
+                let _ = try ldb.db.exec("ROLLBACK TO SAVEPOINT ${sp}")
+                let _ = try ldb.db.exec("RELEASE SAVEPOINT ${sp}")
+            } else {
+                let _ = try ldb.db.exec("ROLLBACK")
+            }
+        }
+    }
     let val = body(mut ldb)?
-    db_exec(mut ldb, "COMMIT")?
+    if nested {
+        db_exec(mut ldb, "RELEASE SAVEPOINT ${sp}")?
+    } else {
+        db_exec(mut ldb, "COMMIT")?
+    }
     committed = true
     val
 }

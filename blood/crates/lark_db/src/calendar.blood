@@ -61,14 +61,7 @@ priv fn calendar_event_from_row(row: bsqlite.OutRow) -> CalendarEvent {
     }
 }
 
-@overflow(wrap)
-priv fn fnv1a_64(s: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    for i in 0u64..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
-    h
-}
-
-priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str { let h = fnv1a_64(std.text.lower("${start_date}|${start_time}|${title}")) % 1_000_000_000u64; if h == 0u64 { "cal-0${now_ms}" } else { "cal-${h}" } }
+priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str { let bs: [u8] = std.text.lower("${start_date}|${start_time}|${title}"); let h = std.hash.fnv1a(bs) % 1_000_000_000u64; if h == 0u64 { "cal-0${now_ms}" } else { "cal-${h}" } }
 priv fn norm_hhmm(raw: str) -> str { match date.normalize_hhmm(raw) { .Some(t) => t, .None => raw.trim() } }
 
 pub fn LarkDb.list_calendar_events(mut ldb: LarkDb) -> Vec<CalendarEvent> needs { std.sys.Fs } fails { DbError } {

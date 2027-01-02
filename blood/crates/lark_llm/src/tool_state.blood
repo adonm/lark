@@ -12,8 +12,8 @@ priv fn resolve_tool_station_id(obj: std.json.Value, ctx: ToolContext, tool_name
 }
 priv fn write_hw_fields(mut w: std.json.Writer, hw: HardwareInfo, include_online: bool) {
     if include_online { w.field_bool("online", hw.online) }
-    write_raw_field(mut w, "capabilities", hw.capabilities_json)
-    if hw.sensors_json is .Some(sj) { write_raw_field(mut w, "sensors", sj) }
+    lark_api.write_raw_json_field(mut w, "capabilities", hw.capabilities_json)
+    if hw.sensors_json is .Some(sj) { lark_api.write_raw_json_field(mut w, "sensors", sj) }
 }
 priv fn parse_state_include_item(item: view std.json.Value) -> Option<str> fails { LlmError } {
     let s = parse_str_val(item, "state.include", 1u64, 32u64)?
@@ -120,18 +120,18 @@ priv fn write_state_memory(mut w: std.json.Writer, mut db: lark_db.LarkDb, stati
     w.key("memory"); w.begin_array()
     for row in rows {
         if trim_mem && row.value_json.len() > 256u64 { write_memory_preview_row(mut w, row) }
-        else { write_memory_row_json(mut w, row) }
+        else { w.value(row.json_view()) }
     }
     w.end_array()
 }
 priv fn write_state_timers(mut w: std.json.Writer, mut db: lark_db.LarkDb, station_id: str, now_ms: i64, eff_tz_off: Option<i32>, eff_tz_name: Option<str>) needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     match ToolHost.timer_list(station_id)? {
-        .Some(raw_timers) => write_raw_field(mut w, "timers", raw_timers),
+        .Some(raw_timers) => lark_api.write_raw_json_field(mut w, "timers", raw_timers),
         .None => {
             let rows = db.list_timers(.None) catch { e => fail db_err_to_llm(e) }
             w.key("timers")
             w.begin_array()
-            for row in rows { write_timer_row_state_json(mut w, row, now_ms, eff_tz_off, eff_tz_name) }
+            for row in rows { w.value(timer_row_json_view(row, now_ms, eff_tz_off, eff_tz_name)) }
             w.end_array()
         }
     }
@@ -147,7 +147,7 @@ priv fn write_state_calendar(mut w: std.json.Writer, obj: std.json.Value, mut db
 priv fn write_state_media(mut w: std.json.Writer, mut db: lark_db.LarkDb) needs { ToolHost, std.sys.Fs } fails { LlmError } {
     let cfg = db.get_media_config() catch { e => fail db_err_to_llm(e) }
     w.key("media"); w.begin_object()
-    w.field("config", cfg.to_public()); write_raw_field(mut w, "playback", ToolHost.media_playback_snapshot())
+    w.field("config", cfg.to_public()); lark_api.write_raw_json_field(mut w, "playback", ToolHost.media_playback_snapshot())
     w.end_object()
 }
 

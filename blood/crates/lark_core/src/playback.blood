@@ -18,6 +18,26 @@ pub fn PlaybackKind.as_str(k: PlaybackKind) -> str {
     match k { .Movie => "movie", .Series => "series", .Podcast => "podcast" }
 }
 
+/// Playback lifecycle state shared across cast status and persisted session snapshots.
+@derive(Copy, std.Eq, std.Show)
+pub enum PlaybackState { Idle, Buffering, Playing, Paused, Stopped, Unknown }
+
+pub fn PlaybackState.parse_wire(raw: str) -> PlaybackState {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "idle" => .Idle, "buffering" => .Buffering, "playing" => .Playing,
+        "paused" => .Paused, "stopped" => .Stopped, _ => .Unknown,
+    }
+}
+pub fn PlaybackState.as_wire(s: PlaybackState) -> str {
+    match s { .Idle => "idle", .Buffering => "buffering", .Playing => "playing", .Paused => "paused", .Stopped => "stopped", .Unknown => "unknown" }
+}
+pub fn PlaybackState.is_active(s: PlaybackState) -> bool {
+    match s { .Playing | .Paused | .Buffering => true, _ => false }
+}
+pub fn PlaybackState.from_bs(s: bs_core.PlaybackState) -> PlaybackState {
+    match s { .Idle => .Idle, .Buffering => .Buffering, .Playing => .Playing, .Paused => .Paused, .Stopped => .Stopped, .Unknown => .Unknown }
+}
+
 /// Destination device for unified playback and cross-device handoff.
 @derive(std.Eq, std.Show)
 pub enum PlaybackTarget {
@@ -30,12 +50,6 @@ pub fn parse_playback_target(hint: lark_api.PlaybackTargetHint) -> PlaybackTarge
     let (dev, proto, tgt) = (std.text.ascii_lower_str(hint.device.trim()), std.text.ascii_lower_str(hint.protocol.trim()), std.text.ascii_lower_str(hint.target.trim()))
     if dev == "browser" || proto == "browser" || tgt == "browser" || tgt == "this browser" || tgt == "phone" { return PlaybackTarget.Browser }
     PlaybackTarget.Tv { target: hint.target.trim(), station_id: hint.station_id.trim(), protocol: hint.protocol.trim() }
-}
-
-/// Request payload for universal cross-device handoff across Browser, VoCat rooms, and TVs.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PlaybackHandoffReq {
-    pub media_key: str = "", pub from_target_id: str = "", pub device: str = "", pub target: str = "", pub station_id: str = "", pub protocol: str = "",
 }
 
 /// Policy for clearing any lingering audio/audiobook queue when claiming a cast target.
@@ -152,8 +166,8 @@ pub fn Router.playback_queue_clear(r: Router) -> u64 needs { std.sys.Fs } fails 
     if n > 0u64 { let _ = r.notifier.notify() }; n
 }
 
-priv fn tv_play_outcome(kind: str, pb: lark_api.ActiveMediaPlayback, media_key: str) -> lark_api.PlaybackPlayOutcome {
-    lark_api.PlaybackPlayOutcome { kind: kind.clone(), device: "tv", title: pb.title.clone(), target_name: pb.target_name.clone(), media_key: media_key.clone(), tv: .Some(pb.clone()), listen: .None }
+priv fn tv_play_outcome(kind: PlaybackKind, pb: lark_api.ActiveMediaPlayback, media_key: str) -> lark_api.PlaybackPlayOutcome {
+    lark_api.PlaybackPlayOutcome { kind: kind.as_str(), device: "tv", title: pb.title.clone(), target_name: pb.target_name.clone(), media_key: media_key.clone(), tv: .Some(pb.clone()), listen: .None }
 }
 
 /// Starts playback of any unified [[lark_api.PlaybackItem]] on the specified [[PlaybackTarget]].
@@ -163,11 +177,11 @@ pub fn Router.playback_play_item(r: Router, item: lark_api.PlaybackItem, target:
     match kind {
         .Movie | .Series => {
             let .Tv { target: tgt, station_id: sid, protocol: proto } = target else { fail CoreError.BadRequest { msg: "Movies and TV shows play on a household TV target" } }
-            let pb = r.media_play(MediaPlayRequest {
+            let pb = r.media_play(lark_api.MediaPlayRequest {
                 query: item.title.clone(), imdb_id: item.imdb_id.clone(), kind: kind.as_str(), title: item.title.clone(),
-                season: item.season, episode: item.episode, url: item.source_url.clone(), target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone(),
+                season: item.season.to_i64(), episode: item.episode.to_i64(), url: item.source_url.clone(), target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone(),
             })?
-            tv_play_outcome(kind.as_str(), pb, item.media_key)
+            tv_play_outcome(kind, pb, item.media_key)
         }
         .Podcast => {
             let q = if !item.feed_url.trim().is_empty() { item.feed_url.trim() } else { item.title.trim() }
@@ -177,8 +191,8 @@ pub fn Router.playback_play_item(r: Router, item: lark_api.PlaybackItem, target:
                     lark_api.PlaybackPlayOutcome { kind: "podcast", device: "browser", title: lp.title.clone(), target_name: "Browser", media_key: lp.media_key.clone(), tv: .None, listen: .Some(lp) }
                 }
                 .Tv { target: tgt, station_id: sid, protocol: proto } => {
-                    let pb = r.listen_play_podcast(PodcastPlayReq { query: q, target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone() })?
-                    tv_play_outcome("podcast", pb, item.media_key)
+                    let pb = r.listen_play_podcast(lark_api.ListenPlayPodcastRequest { query: q, target: tgt.clone(), station_id: sid.clone(), protocol: proto.clone() })?
+                    tv_play_outcome(PlaybackKind.Podcast, pb, item.media_key)
                 }
             }
         }
@@ -196,8 +210,8 @@ pub fn Router.playback_play_next(r: Router, target: PlaybackTarget) -> lark_api.
 priv fn find_active_video_playback(r: Router, from_target_id: str) -> Option<lark_api.ActiveMediaPlayback> {
     let want = from_target_id.trim()
     for pb in r.media_playback_snapshot() {
-        let is_video = pb.kind == "movie" || pb.kind == "series"
-        let is_live = pb.state == "playing" || pb.state == "paused" || pb.state == "buffering"
+        let is_video = match PlaybackKind.parse(pb.kind) { .Some(.Movie) | .Some(.Series) => true, _ => false }
+        let is_live = PlaybackState.is_active(PlaybackState.parse_wire(pb.state))
         if is_video && ((!want.is_empty() && pb.target_id == want) || (want.is_empty() && is_live)) {
             return .Some(pb.clone())
         }
@@ -205,7 +219,7 @@ priv fn find_active_video_playback(r: Router, from_target_id: str) -> Option<lar
     .None
 }
 
-priv fn handoff_video_to_tv(r: Router, src_pb: lark_api.ActiveMediaPlayback, req: PlaybackHandoffReq) -> lark_api.PlaybackHandoffOutcome
+priv fn handoff_video_to_tv(r: Router, src_pb: lark_api.ActiveMediaPlayback, req: lark_api.PlaybackHandoffRequest) -> lark_api.PlaybackHandoffOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { CoreError } {
     let live_pos = src_pb.position_secs
     if (try r.media_control(src_pb.target_id, "", "status")) is .Ok(polled) && polled.position_secs > 0.0 { live_pos = polled.position_secs }
@@ -218,9 +232,9 @@ priv fn handoff_video_to_tv(r: Router, src_pb: lark_api.ActiveMediaPlayback, req
         season: src_pb.season, episode: src_pb.episode, source_url: src_url.clone(), position_secs: live_pos, duration_secs: src_pb.duration_secs, now_ms: wall_now_ms(),
     })
     if (try r.media_control(src_pb.target_id, "", "stop")) is .Err(_) { () }
-    let started = r.media_play(MediaPlayRequest {
+    let started = r.media_play(lark_api.MediaPlayRequest {
         query: src_pb.title.clone(), imdb_id: src_pb.imdb_id.clone(), kind: src_pb.kind.clone(), title: src_pb.title.clone(),
-        season: src_pb.season, episode: src_pb.episode, url: src_url, target: req.target.clone(), station_id: req.station_id.clone(), protocol: req.protocol.clone(),
+        season: src_pb.season.to_i64(), episode: src_pb.episode.to_i64(), url: src_url, target: req.target.clone(), station_id: req.station_id.clone(), protocol: req.protocol.clone(),
     })?
     lark_api.PlaybackHandoffOutcome {
         kind: started.kind.clone(), title: started.title.clone(), from_device: src_pb.target_name.clone(),
@@ -229,7 +243,7 @@ priv fn handoff_video_to_tv(r: Router, src_pb: lark_api.ActiveMediaPlayback, req
 }
 
 /// Universal cross-device handoff across Browser, VoCat/KALLSUP rooms, and household TVs.
-pub fn Router.playback_handoff(r: Router, req: PlaybackHandoffReq) -> lark_api.PlaybackHandoffOutcome
+pub fn Router.playback_handoff(r: Router, req: lark_api.PlaybackHandoffRequest) -> lark_api.PlaybackHandoffOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { CoreError } {
     let (mk, dev, proto) = (req.media_key.trim(), std.text.ascii_lower_str(req.device.trim()), std.text.ascii_lower_str(req.protocol.trim()))
     let active_audio = Shared.with_mutex(r.listening_queues) { mut m => !m.is_empty() }
@@ -239,7 +253,7 @@ pub fn Router.playback_handoff(r: Router, req: PlaybackHandoffReq) -> lark_api.P
         }
     }
     let effective_dev = if !dev.is_empty() { dev } else { "tv" }
-    let lp = r.listen_handoff(ListenHandoffReq { media_key: mk, device: effective_dev.clone(), target: req.target.clone(), station_id: req.station_id.clone(), protocol: proto })?
+    let lp = r.listen_handoff(lark_api.ListenHandoffRequest { media_key: mk, device: effective_dev.clone(), target: req.target.clone(), station_id: req.station_id.clone(), protocol: proto })?
     let to_label = if effective_dev == "browser" { "Browser" } else if !req.target.trim().is_empty() { req.target.trim() } else { "TV" }
     lark_api.PlaybackHandoffOutcome {
         kind: lp.kind.clone(), title: lp.title.clone(), from_device: req.from_target_id.trim(),

@@ -27,21 +27,19 @@ pub fn LarkDb.get_listening_progress(mut ldb: LarkDb, media_key: str) -> Option<
     query_one(mut ldb, "SELECT ${LISTENING_COLS} FROM listening_progress WHERE media_key = ?", [val_text(key)], listening_progress_from_row)?
 }
 
-priv fn prune_listening_progress(mut ldb: LarkDb, max_rows: u64) needs { std.sys.Fs } fails { DbError } requires max_rows > 0u64 {
-    prune_media_table(mut ldb, "listening_progress", "finished DESC", max_rows)?
-}
-
 /// Saves or updates one listening progress row, then prunes overflow beyond [[MAX_LISTENING_PROGRESS]] (2000), evicting finished rows oldest-first before any in-progress entries.
 pub fn LarkDb.save_listening_progress(mut ldb: LarkDb, lp: ListeningProgress) needs { std.sys.Fs } fails { DbError } {
     let key = lp.media_key.trim()
     if key.is_empty() { return }
-    let _ = db_exec_params(mut ldb, "INSERT INTO listening_progress (${LISTENING_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET kind = excluded.kind, title = excluded.title, author = excluded.author, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, work_id = excluded.work_id, release_key = excluded.release_key, source_url = excluded.source_url, files_json = excluded.files_json, file_index = excluded.file_index, file_count = excluded.file_count, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, finished = excluded.finished, updated_at_ms = excluded.updated_at_ms", [
-        val_text(key), val_text(lp.kind.trim()), val_text(lp.title.trim()), val_text(lp.author.trim()),
-        val_text(lp.feed_url.trim()), val_text(lp.episode_guid.trim()), val_text(lp.work_id.trim()),
-        val_text(lp.release_key.trim()), val_text(lp.source_url.trim()), val_text(lp.files_json.trim()),
-        val_int(lp.file_index), val_int(lp.file_count), val_real(lp.position_secs), val_real(lp.duration_secs), val_bool(lp.finished), val_int(lp.updated_at_ms),
-    ])?
-    prune_listening_progress(mut ldb, MAX_LISTENING_PROGRESS)?
+    ldb.transaction { mut tx =>
+        let _ = db_exec_params(mut tx, "INSERT INTO listening_progress (${LISTENING_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET kind = excluded.kind, title = excluded.title, author = excluded.author, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, work_id = excluded.work_id, release_key = excluded.release_key, source_url = excluded.source_url, files_json = excluded.files_json, file_index = excluded.file_index, file_count = excluded.file_count, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, finished = excluded.finished, updated_at_ms = excluded.updated_at_ms", [
+            val_text(key), val_text(lp.kind.trim()), val_text(lp.title.trim()), val_text(lp.author.trim()),
+            val_text(lp.feed_url.trim()), val_text(lp.episode_guid.trim()), val_text(lp.work_id.trim()),
+            val_text(lp.release_key.trim()), val_text(lp.source_url.trim()), val_text(lp.files_json.trim()),
+            val_int(lp.file_index), val_int(lp.file_count), val_real(lp.position_secs), val_real(lp.duration_secs), val_bool(lp.finished), val_int(lp.updated_at_ms),
+        ])?
+        prune_media_table(mut tx, "listening_progress", "finished DESC", MAX_LISTENING_PROGRESS)?
+    }?
 }
 
 /// Lists recent listening progress newest-first (capped at [[MAX_LISTENING_PROGRESS]]).

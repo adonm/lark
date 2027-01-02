@@ -78,7 +78,7 @@ priv fn release_tool_runtime(move rt: LarkToolRuntime) needs { std.sys.Fs } {
 
 priv layer LarkToolExecutor(rt: LarkToolRuntime): llm.ToolExecutor needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } {
     fn execute(name: str, args_json: str) -> str fails { llm.LlmError } {
-        let auth_local = rt.auth_snap.clone()
+        let auth_local = if canonical_tool_name(name) == "web" { rt.auth_snap.clone() } else { llm_auth.AuthStore.new() }
         let res: Result<ToolResult, LlmError> = match canonical_tool_name(name) {
             "web" => try run_web_tool(args_json, rt.ctx, mut auth_local, rt.deep_model, rt.web_cache, web_lookup.DEFAULT_WIKIPEDIA_BASE_URL, web_lookup.DEFAULT_EXA_MCP_URL),
             "calc" => try run_calc_tool(args_json, rt.ctx), "media" => try run_media_tool(args_json, rt.ctx),
@@ -90,7 +90,8 @@ priv layer LarkToolExecutor(rt: LarkToolRuntime): llm.ToolExecutor needs { http.
             },
             _ => Shared.with_mutex(rt.db_slot) { mut opt => match std.mem.replace(mut opt, .None) {
                 .Some(db_owned) => {
-                    let out = try execute_tool(name, args_json, rt.ctx, mut db_owned, mut auth_local, rt.deep_model, rt.web_cache)
+                    let runtime = ToolRuntime { auth: auth_local, deep_model: rt.deep_model.clone(), web_cache: rt.web_cache.share() }
+                    let out = try execute_tool(name, args_json, rt.ctx, mut db_owned, move runtime)
                     if std.mem.replace(mut opt, .Some(move db_owned)) is .Some(extra) { lark_db.LarkDb.close(move extra) }
                     out
                 }
@@ -213,7 +214,7 @@ pub fn Brain.run_turn(mut brain: Brain, input: TurnInput, mut db: lark_db.LarkDb
     Vec.append_move(mut request_msgs, move prior)
     let new_msgs_start = request_msgs.len()
     request_msgs.push(llm.ChatMessage.User { text: input.text.clone() })
-    let placeholder = lark_db.LarkDb.open_memory() catch { e => fail db_err_to_llm(e) }
+    let placeholder = lark_db.LarkDb.open_empty_scratch() catch { e => fail db_err_to_llm(e) }
     let owned_db = std.mem.replace(mut db, move placeholder)
     let db_path = owned_db.path.clone()
     let db_slot: Shared<Mutex<Option<lark_db.LarkDb>>> = Shared.new_mutex(.Some(move owned_db))
